@@ -15,6 +15,7 @@ from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
 from app.jobs.project_firestore import (
     CITATION_SCHEMA,
     CONVERSATION_SCHEMA,
+    TRUSTED_ROSTER_IDENTITY_SCHEMA,
     USER_SCOPE_SCHEMA,
     FirestoreProjector,
     struct_array_parameter,
@@ -696,10 +697,14 @@ ORDER BY check_name
                     max(citation_dates, default=fallback_end),
                 ),
                 struct_array_parameter("user_scope_rows", USER_SCOPE_SCHEMA, scope_rows),
+                struct_array_parameter("trusted_roster_identities", TRUSTED_ROSTER_IDENTITY_SCHEMA, scope_rows.identity_rows),
                 struct_array_parameter(
                     "conversation_rows", CONVERSATION_SCHEMA, conversation_rows
                 ),
                 struct_array_parameter("citation_rows", CITATION_SCHEMA, citation_rows),
+                bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", self._settings.monitor_lcs_exclusive_start),
+                bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", self._settings.monitor_lcs_exclusive_end),
+                bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", self._settings.misw_logs_enabled),
                 bigquery.ScalarQueryParameter("window_start", "TIMESTAMP", window_start),
                 bigquery.ScalarQueryParameter("window_end", "TIMESTAMP", window_end),
                 bigquery.ScalarQueryParameter(

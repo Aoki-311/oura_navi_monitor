@@ -42,19 +42,29 @@ function dataTable(canvas, headers, rows) {
   table.className = "chartDataTable srOnly";
   table.innerHTML = `<caption>${escapeHtml(canvas.getAttribute("aria-label") || "グラフのデータ")}</caption><thead><tr>${headers.map((value) => `<th>${escapeHtml(value)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`).join("")}</tbody>`;
   canvas.insertAdjacentElement("afterend", table);
+  return table;
 }
 
 function chart(canvas, config, { summary, headers, rows }) {
   if (!canvas) return null;
-  if (!window.Chart) return showChartMessage(canvas, "グラフ機能を読み込めませんでした。");
-  const old = instances.get(canvas);
-  if (old) old.destroy();
   canvas.setAttribute("role", "img");
   canvas.setAttribute("aria-label", summary);
-  dataTable(canvas, headers, rows);
-  const instance = new window.Chart(canvas.getContext("2d"), config);
-  instances.set(canvas, instance);
-  return instance;
+  const table = dataTable(canvas, headers, rows);
+  try {
+    instances.get(canvas)?.destroy();
+    const instance = new window.Chart(canvas.getContext("2d"), config);
+    instances.set(canvas, instance);
+    return instance;
+  } catch {
+    // Chart.js may register a partial instance before throwing.
+    try { window.Chart?.getChart?.(canvas)?.destroy(); } catch { /* detached canvas */ }
+    instances.delete(canvas);
+    canvas.hidden = true;
+    canvas.parentElement.classList.add("chartFallback");
+    table.classList.remove("srOnly");
+    table.insertAdjacentHTML("beforebegin", moduleMessage("グラフを表示できないため、数値を表で表示します。"));
+    return null;
+  }
 }
 
 const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
@@ -109,7 +119,7 @@ export function trendChart(canvas, rows) {
       labels: rows.map((row) => row.date),
       datasets: [
         { type: "bar", label: "質問数", data: rows.map((row) => row.questions), backgroundColor: "rgba(79,124,255,.76)", borderRadius: 6, borderSkipped: false, yAxisID: "y" },
-        { type: "line", label: "完全交付率", data: rows.map((row) => row.completeDelivery?.value == null ? null : row.completeDelivery.value * 100), borderColor: palette.cyan, backgroundColor: "rgba(39,217,210,.12)", tension: .34, pointRadius: 3, yAxisID: "y1" },
+        { type: "line", label: "回答成功率", data: rows.map((row) => row.completeDelivery?.value == null ? null : row.completeDelivery.value * 100), borderColor: palette.cyan, backgroundColor: "rgba(39,217,210,.12)", tension: .34, pointRadius: 3, yAxisID: "y1" },
       ],
     },
     options: {
@@ -121,7 +131,7 @@ export function trendChart(canvas, rows) {
         x: { ticks: { color: palette.text }, grid: { display: false } },
       },
     },
-  }, { summary: "日別の質問数と完全交付率", headers: ["日付", "質問数", "完全交付率"], rows: rows.map((row) => [row.date, row.questions, row.completeDelivery?.value == null ? "未計測" : `${(row.completeDelivery.value * 100).toFixed(1)}%`]) });
+  }, { summary: "日別の質問数と回答成功率", headers: ["日付", "質問数", "回答成功率"], rows: rows.map((row) => [row.date, row.questions, row.completeDelivery?.value == null ? "未計測" : `${(row.completeDelivery.value * 100).toFixed(1)}%`]) });
 }
 
 export function usageTrendChart(canvas, rows) {

@@ -24,6 +24,7 @@ from app.contracts.admin import (
 from app.dependencies import get_user_management_service
 from app.domain.management_errors import ManagementError
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+from app.domain.roster_values import display_workplace
 from app.domain.label_records import (
     CanonicalLabelRecord,
     read_canonical_label,
@@ -60,9 +61,11 @@ def _user_payload(
         "email": str(value.get("email") or ""),
         "area": str(value.get("area") or ""),
         "areaKey": str(value.get("area_key") or ""),
-        "workplace": str(value.get("workplace") or ""),
+        "workplace": display_workplace(value.get("workplace")),
         "role": evaluation.normalized_role,
         "department": str(value.get("department") or ""),
+        "employmentType": value["employment_type"],
+        "hireYear": value["hire_year"],
         "mrExperience": value.get("mr_experience") or "-",
         "team": value.get("team") or "",
         "labelIds": list(value.get("label_ids") or []),

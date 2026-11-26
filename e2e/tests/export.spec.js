@@ -23,22 +23,22 @@ async function downloadText(download) {
 test("summary CSV is anchored to the visible run and downloaded before success is shown", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
-  await page.goto("/dashboard?overview_q=%E5%B1%B1%E7%94%B0&overview_activity=high&overview_sort=name_asc");
-  const button = page.getByRole("button", { name: "CSV" });
+  await page.goto("/dashboard?overview_q=roster_1&overview_activity=high&overview_sort=id_asc");
+  const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
   const downloadPromise = page.waitForEvent("download");
   await button.click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("monitor-job_1.csv");
-  expect(await downloadText(download)).toContain('"山田","high","name_asc"');
+  expect(await downloadText(download)).toContain('"roster_1","high","id_asc"');
   await expect(page.locator("#toast")).toContainText("CSVをダウンロードしました（1行）");
 
   const create = requests.find((row) => row.method === "POST" && row.path === "/api/export/jobs");
   expect(create.body).toMatchObject({
     kind: "overview_users",
-    q: "山田",
+    q: "roster_1",
     activity: "high",
-    sort: "name_asc",
+    sort: "id_asc",
     expectedPublishedRunId: "run-20260823-01",
     expectedRosterFingerprint: "roster-fingerprint-1",
     expectedContentFingerprint: "content-fingerprint-1",
@@ -56,29 +56,29 @@ test("summary CSV waits until the latest filter transaction is visible", async (
   const requests = [];
   await installApiMocks(page, {
     requests,
-    overviewUsersDelayByQuery: { "山田": 500 },
+    overviewUsersDelayByQuery: { "roster_1": 500 },
   });
   await page.goto("/dashboard");
-  const button = page.getByRole("button", { name: "CSV" });
+  const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
 
-  await page.locator("#overviewUserSearch").fill("山田");
+  await page.locator("#overviewUserSearch").fill("roster_1");
   await expect(button).toBeDisabled();
   await expect(button).toBeEnabled();
 
   const downloadPromise = page.waitForEvent("download");
   await button.click();
   const download = await downloadPromise;
-  expect(await downloadText(download)).toContain('"山田","","last_desc"');
+  expect(await downloadText(download)).toContain('"roster_1","","last_desc"');
   const create = exportCreates(requests).at(-1);
-  expect(create.body.q).toBe("山田");
+  expect(create.body.q).toBe("roster_1");
 });
 
 for (const scenario of [
   {
     name: "search",
-    mutate: (page) => page.locator("#overviewUserSearch").fill("山田"),
-    assertRequest: (body) => expect(body.q).toBe("山田"),
+    mutate: (page) => page.locator("#overviewUserSearch").fill("roster_1"),
+    assertRequest: (body) => expect(body.q).toBe("roster_1"),
   },
   {
     name: "activity",
@@ -87,15 +87,15 @@ for (const scenario of [
   },
   {
     name: "sort",
-    mutate: (page) => page.locator("#overviewSort").selectOption("name_asc"),
-    assertRequest: (body) => expect(body.sort).toBe("name_asc"),
+    mutate: (page) => page.locator("#overviewSort").selectOption("id_asc"),
+    assertRequest: (body) => expect(body.sort).toBe("id_asc"),
   },
 ]) {
   test(`summary CSV cancels an in-flight export when ${scenario.name} changes`, async ({ page }) => {
     const requests = [];
     await installApiMocks(page, { requests, exportCreateDelay: 700 });
     await page.goto("/dashboard");
-    const button = page.getByRole("button", { name: "CSV" });
+    const button = page.locator("#exportButton");
     await expect(button).toBeEnabled();
 
     let downloadCount = 0;
@@ -129,7 +129,7 @@ test("summary CSV cancels a known job while its download response is in flight",
   const requests = [];
   await installApiMocks(page, { requests, exportDownloadDelay: 700 });
   await page.goto("/dashboard");
-  const button = page.getByRole("button", { name: "CSV" });
+  const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
 
   let downloadCount = 0;
@@ -139,7 +139,7 @@ test("summary CSV cancels a known job while its download response is in flight",
   ));
   await button.click();
   await firstDownloadRequest;
-  await page.locator("#overviewUserSearch").fill("山田");
+  await page.locator("#overviewUserSearch").fill("roster_1");
 
   await expect.poll(() => exportDeletes(requests, "job_1").length).toBe(1);
   await page.waitForTimeout(800);
@@ -152,7 +152,7 @@ test("summary CSV cancels a known job while its download response is in flight",
   await button.click();
   const download = await downloadPromise;
   expect(downloadCount).toBe(1);
-  expect(await downloadText(download)).toContain('"山田","","last_desc"');
+  expect(await downloadText(download)).toContain('"roster_1","","last_desc"');
   const creates = exportCreates(requests);
   expect(creates).toHaveLength(2);
   expect(creates[1].body.idempotencyKey).not.toBe(creates[0].body.idempotencyKey);
@@ -162,7 +162,7 @@ test("download is the UI commit boundary and cleanup delay does not keep CSV bus
   const requests = [];
   await installApiMocks(page, { requests, exportDeleteDelay: 1200 });
   await page.goto("/dashboard");
-  const button = page.getByRole("button", { name: "CSV" });
+  const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
 
   const deleteResponsePromise = page.waitForResponse((response) => (
@@ -176,7 +176,7 @@ test("download is the UI commit boundary and cleanup delay does not keep CSV bus
   await expect(button).toBeEnabled({ timeout: 500 });
   await expect(button).not.toHaveAttribute("aria-busy", "true", { timeout: 500 });
   await expect(page.locator("#toast")).toContainText("CSVをダウンロードしました（1行）", { timeout: 500 });
-  await page.locator("#overviewUserSearch").fill("山田");
+  await page.locator("#overviewUserSearch").fill("roster_1");
   await expect(button).toBeDisabled();
   await expect(button).toBeEnabled();
   await deleteResponsePromise;
@@ -189,12 +189,12 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
     requests,
     overviewUsersDelayByQuery: { A: 800, B: 50 },
     overviewUsersByQuery: {
-      A: { users: [{ ...overviewUsers.users[0], name: "検索 A" }] },
-      B: { users: [{ ...overviewUsers.users[0], name: "検索 B" }] },
+      A: { users: [{ ...overviewUsers.users[0], area: "検索 A" }] },
+      B: { users: [{ ...overviewUsers.users[0], area: "検索 B" }] },
     },
   });
   await page.goto("/dashboard");
-  const button = page.getByRole("button", { name: "CSV" });
+  const button = page.locator("#exportButton");
   const search = page.locator("#overviewUserSearch");
   await expect(button).toBeEnabled();
 
@@ -251,7 +251,7 @@ for (const scenario of [
       beforeExportCreateResponse: (job) => job.jobId === "job_1" ? firstCreateGate : undefined,
     });
     await page.goto("/dashboard");
-    const button = page.getByRole("button", { name: "CSV" });
+    const button = page.locator("#exportButton");
     await expect(button).toBeEnabled();
     await scenario.prepare(page);
 
@@ -285,7 +285,7 @@ test("same export context reuses its idempotency key but a changed context gets 
   const requests = [];
   await installApiMocks(page, { requests, exportDownloadFailures: 1 });
   await page.goto("/dashboard");
-  const button = page.getByRole("button", { name: "CSV" });
+  const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
 
   const firstDeleteResponse = page.waitForResponse((response) => (
@@ -305,28 +305,28 @@ test("same export context reuses its idempotency key but a changed context gets 
   expect(retryCreates).toHaveLength(2);
   expect(retryCreates[1].body.idempotencyKey).toBe(retryCreates[0].body.idempotencyKey);
 
-  await page.locator("#overviewUserSearch").fill("山田");
+  await page.locator("#overviewUserSearch").fill("roster_1");
   await expect(button).toBeEnabled();
   const changedDownloadPromise = page.waitForEvent("download");
   await button.click();
   const changedDownload = await changedDownloadPromise;
   const changedCreate = exportCreates(requests).at(-1);
   expect(changedCreate.body.idempotencyKey).not.toBe(retryCreates[0].body.idempotencyKey);
-  expect(await downloadText(changedDownload)).toContain('"山田","","last_desc"');
+  expect(await downloadText(changedDownload)).toContain('"roster_1","","last_desc"');
 });
 
 test("user CSV stays disabled when personal analytics fails even if conversations remain", async ({ page }) => {
   await installApiMocks(page, { failDetail: true });
   await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("an invalid export response cannot start a download or show false success", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, invalidExportResponse: true });
   await page.goto("/dashboard");
-  await page.getByRole("button", { name: "CSV" }).click();
+  await page.locator("#exportButton").click();
   await expect(page.locator("#toast")).toContainText("CSVのダウンロード先が不正です");
   expect(requests.some((row) => row.path.endsWith("/download"))).toBeFalsy();
   await expect(page.locator("#toast")).not.toContainText("ダウンロードしました");

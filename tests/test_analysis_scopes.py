@@ -6,6 +6,8 @@ from app.domain.analysis_scopes import (
     SCOPE_POLICY_VERSION,
     SUMMARY_ROLES,
     SummaryCohort,
+    display_department,
+    employment_type,
     evaluate_membership,
     membership_for,
     summary_cohort_matches,
@@ -152,3 +154,13 @@ def test_invalid_roster_values_only_close_the_scope_owned_by_that_field() -> Non
     assert invalid_department.issues == ("invalid_department",)
     assert not invalid_department.membership.includes(AnalysisScope.GLOBAL)
     assert not invalid_department.membership.includes(AnalysisScope.USER_MAP)
+
+def test_public_department_labels_and_employment_remain_separate_from_membership() -> None:
+    for raw in ("DM本社", "本社（DM）", "本社(DM)"):
+        assert Department(raw) == Department.DM_HQ
+        assert display_department(raw) == "本社（DM）"
+        assert employment_type("社員MR", raw) == "-"
+    assert Department("本社（HCS）") == Department.HCS_HQ
+    assert display_department("DM専任") == "MR（DM）"
+    assert employment_type("社員MR", "MR(HCS)") == "社員"
+    assert employment_type("コントラクトMR", "MR(DM)") == "コントラクト"

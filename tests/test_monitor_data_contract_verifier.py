@@ -72,12 +72,18 @@ class _Client:
                 "run_id", "source_event_hash", "event_key_hash", "event_family",
                 "disposition", "observed_at",
             },
+            "citation_events": {"space_id"},
+            "answer_action_events": {"space_id"},
+            "demand_events": {"space_id"},
+            "conversation_events": {"space_id"},
             "question_events": {
+                "space_id", "user_message_id",
                 "event_id", "analytics_contract_version", "classification_reason_codes",
                 "product_resolution_status", "product_resolution_reason_codes",
                 "record_origin", "measurement_profile",
             },
             "answer_events": {
+                "space_id",
                 "event_id", "analytics_contract_version", "classification_reason_codes",
                 "product_resolution_status", "product_resolution_reason_codes",
                 "record_origin", "measurement_profile", "measurement_available",
@@ -86,7 +92,7 @@ class _Client:
             "user_scope": {
                 "snapshot_run_id", "snapshot_created_at", "roster_id", "name",
                 "email", "area", "area_key", "workplace", "role", "department",
-                "mr_experience", "label_ids_json", "labels_json",
+                "mr_experience", "hire_year", "label_ids_json", "labels_json",
                 "global_scope_enabled", "user_map_scope_enabled",
                 "roster_diagnostic_fingerprint", "global_label_catalog_status",
                 "user_map_label_catalog_status",

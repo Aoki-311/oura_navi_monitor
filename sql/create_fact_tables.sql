@@ -139,6 +139,7 @@ ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.answer_events`
 SET OPTIONS (partition_expiration_days = NULL);
 
 CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.answer_action_events` (
+  space_id STRING,
   event_id STRING NOT NULL,
   action_ts TIMESTAMP NOT NULL,
   action_date DATE NOT NULL,
@@ -164,6 +165,7 @@ ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.answer_action_events`
 SET OPTIONS (partition_expiration_days = NULL);
 
 CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.demand_events` (
+  space_id STRING,
   event_id STRING NOT NULL,
   question_event_id STRING NOT NULL,
   question_ts TIMESTAMP NOT NULL,
@@ -261,6 +263,7 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
   role STRING,
   department STRING,
   mr_experience STRING,
+  hire_year INT64,
   label_ids_json STRING,
   labels_json STRING,
   is_active BOOL,
@@ -278,7 +281,7 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
 )
 CLUSTER BY snapshot_run_id, roster_id, area_key, department;
 ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.user_scope`
-ADD COLUMN IF NOT EXISTS snapshot_run_id STRING,
+ADD COLUMN IF NOT EXISTS hire_year INT64,ADD COLUMN IF NOT EXISTS snapshot_run_id STRING,
 ADD COLUMN IF NOT EXISTS snapshot_created_at TIMESTAMP,
 ADD COLUMN IF NOT EXISTS name STRING,
 ADD COLUMN IF NOT EXISTS email STRING,
@@ -327,3 +330,17 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.pipeline_run_event_manif
 PARTITION BY DATE(observed_at)
 CLUSTER BY run_id, disposition, event_family
 OPTIONS (require_partition_filter = TRUE);
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.question_events` ADD COLUMN IF NOT EXISTS space_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.answer_events` ADD COLUMN IF NOT EXISTS space_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.conversation_events` ADD COLUMN IF NOT EXISTS space_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.citation_events` ADD COLUMN IF NOT EXISTS space_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.question_events` ADD COLUMN IF NOT EXISTS user_message_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.answer_action_events` ADD COLUMN IF NOT EXISTS space_id STRING;
+
+ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.demand_events` ADD COLUMN IF NOT EXISTS space_id STRING;

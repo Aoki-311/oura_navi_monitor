@@ -1,0 +1,85 @@
+"""Business-space attribution for the production chat source."""
+
+from datetime import datetime
+
+
+def conversation_space(conversation: dict, legacy_window: tuple[datetime, datetime] | None = None) -> str:
+    tags = {str(conversation[k]).strip() for k in ("space_id", "spaceId") if conversation.get(k)}
+    if tags:
+        return tags.pop() if len(tags) == 1 and tags <= {"lcs", "misw"} else "unattributed"
+    if legacy_window:
+        # Do not infer old history from the employee's current department or the last update.
+        try:
+            created = datetime.fromisoformat(str(conversation.get("createdAt")).replace("Z", "+00:00"))
+        except ValueError:
+            return "unattributed"
+        try:
+            updated = datetime.fromisoformat(str(conversation.get("updatedAt") or created).replace("Z", "+00:00"))
+        except ValueError:
+            return "unattributed"
+        if created.tzinfo and updated.tzinfo and legacy_window[0] <= created <= updated < legacy_window[1]:
+            return "lcs"
+    return "unattributed"
+
+
+def accepts_lcs_conversation(conversation: dict) -> bool:
+    tags = [str(conversation[key]).strip() for key in ("space_id", "spaceId") if conversation.get(key) is not None]
+    return all(tag == "lcs" for tag in tags)
+
+
+def matches_chat_source(payload: dict, source_space: str) -> bool:
+    if source_space == "lcs":
+        return accepts_lcs_conversation(payload)
+    return source_space == "misw" and conversation_space(payload) == "misw"
+
+
+def production_roots(settings) -> dict[str, str]:
+    roots = {"lcs": settings.monitor_firestore_chat_collection}
+    if getattr(settings, "misw_logs_enabled", False):
+        roots["misw"] = settings.monitor_misw_chat_collection
+    return roots
+
+
+def scoped_id(raw: str, space: str) -> str:
+    if not raw:
+        return ""
+    if space == "misw":
+        return "misw:" + raw
+    if raw.startswith(("misw:", "lcs:")):
+        return "lcs:" + raw
+    return raw
+
+
+def resolve_root(collection, user: dict, *, alternate: bool = False, read_args=None):
+    """Resolve a production root without transferring an existing employee's identity."""
+    from google.cloud.firestore_v1.base_query import FieldFilter
+
+    options = read_args or {}
+    subject = str(user.get("user_id") or "").strip()
+    email = str(user.get("email") or "").strip().casefold()
+    preferred = str(user.get("chat_user_id") or "").strip()
+    if not (subject and email and preferred):
+        return "identity_unmatched", None
+    reference = collection.document(preferred)
+    row = reference.get(**options)
+    if not row.exists:
+        if not alternate:
+            return "identity_unmatched", None
+        matches = list(collection.where(filter=FieldFilter("subject", "==", subject)).limit(2).stream(**options))
+        if not matches:
+            return "never_used", None
+        if len(matches) != 1:
+            return "identity_conflict", None
+        row = matches[0]
+        reference = row.reference
+    data = row.to_dict() or {}
+    if (data.get("identityVerified") is not True or data.get("subject") != subject
+            or str(data.get("userEmail") or "").strip().casefold() != email):
+        return "identity_conflict", None
+    return "ready", reference
+
+
+def accepts_child(payload: dict, space: str) -> bool:
+    if all(payload.get(key) is None for key in ("spaceId", "space_id")):
+        return True
+    return matches_chat_source(payload, space)

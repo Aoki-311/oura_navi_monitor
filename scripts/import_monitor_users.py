@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
+from pydantic import ValidationError
 from google.cloud import firestore
 from google.oauth2 import service_account
 
 from app.contracts.admin import UserCreate, UserPatch, normalize_email
-from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, membership_for
+from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, membership_for
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
+from app.domain.roster_values import BRANCH_AREAS, branch_key
 from app.domain.user_identity import roster_id_for_email
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService, area_key_for, normalize_roster_text
@@ -32,6 +34,7 @@ REMARK_TO_DEPARTMENT = {
     "MR(DM)": Department.DM_FIELD,
     "MR(HCS)": Department.HCS_FIELD,
     "MR(ブロック)": Department.BLOCK_FIELD,
+    "本社(HCS)": Department.HCS_HQ,
     "本社(DM)": Department.DM_HQ,
     "本社(ヘルスケア)": Department.HEALTHCARE_HQ,
     "本社(MisW)": Department.MISW_HQ,
@@ -57,6 +60,8 @@ class RosterPlan:
     source_rows: int = 0
     resolved_duplicate_rows: list[int] = field(default_factory=list)
     normalized_headquarters_rows: list[int] = field(default_factory=list)
+    corrected_branch_rows: list[int] = field(default_factory=list)
+    workbook_rows: dict[str, int] = field(default_factory=dict)
 
 
 def _canonical_remark(value: Any) -> str:
@@ -75,57 +80,85 @@ def load_roster_plan(
     try:
         candidates = [
             sheet for sheet in workbook
-            if tuple(str(sheet.cell(1, index).value or "").strip() for index in range(1, 8))
-            == EXPECTED_HEADERS
+            if tuple(str(value or "").strip() for value in next(
+                sheet.iter_rows(max_row=1, max_col=7, values_only=True), ()
+            )) == EXPECTED_HEADERS
         ]
         if len(candidates) != 1:
             raise ValueError("expected exactly one roster sheet with the required A:G headers")
         sheet = candidates[0]
-        has_team = sheet.max_column >= 9
-        if has_team and str(sheet.cell(1, 9).value or "").strip() != "HCSチーム":
-            raise ValueError("unexpected roster I column; expected HCSチーム")
-        source = list(sheet.iter_rows(min_row=2, max_col=9, values_only=True))
+        headers = [str(value or "").strip() for value in next(sheet.values)]
+        team_column = headers.index("HCSチーム") if "HCSチーム" in headers else None
+        year_column = headers.index("入社年度") if "入社年度" in headers else None
+        source = list(sheet.iter_rows(min_row=2, values_only=True))
+        branch_sheets = [tab for tab in workbook if tab.title.strip() == "DMエリア追加 支店別対象管轄エリア"]
+        branch_areas = dict(BRANCH_AREAS)
+        if branch_sheets:
+            # B:D uses vertically merged cells. Keep the last branch and area
+            # while reading prefectures (Tokyo/Shimane each occur twice).
+            tab = branch_sheets[0]
+            if tuple(cell.value for cell in tab[2][1:4]) != ("支店名", "県名", "DMエリア区分"):
+                raise ValueError("unexpected branch jurisdiction headers")
+            branch_areas = {}
+            branch = area = ""
+            for index, (office, prefecture, region) in enumerate(
+                tab.iter_rows(min_row=3, min_col=2, max_col=4, values_only=True), 3
+            ):
+                if not prefecture:
+                    continue
+                branch = branch_key(office) or branch
+                area = normalize_roster_text(region) or area
+                if not branch or area != BRANCH_AREAS.get(branch):
+                    raise ValueError(f"jurisdiction row {index} differs from the configured branch list")
+                if branch in branch_areas and branch_areas[branch] != area:
+                    raise ValueError(f"conflicting business areas for branch at row {index}")
+                branch_areas[branch] = area
     finally:
         workbook.close()
 
     grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     normalized_headquarters_rows: list[int] = []
+    corrected_branch_rows: list[int] = []
+    problems: list[str] = []
     for row_number, values in enumerate(source, 2):
         if not any(value not in (None, "") for value in values):
             continue
         row = dict(zip(EXPECTED_HEADERS, values[:7]))
-        remark = _canonical_remark(row["備考"])
         try:
-            department = REMARK_TO_DEPARTMENT[remark]
-        except KeyError as exc:
-            raise ValueError(f"unsupported roster remark: {remark}") from exc
-        area = normalize_roster_text(row["エリア"])
-        workplace = normalize_roster_text(row["勤務地"])
-        # This workbook calls the Toranomon headquarters 東京. Preserve the
-        # existing canonical headquarters identity, never infer field regions.
-        if (area, workplace) == ("東京", "虎ノ門") and department in {
-            Department.DM_HQ, Department.HEALTHCARE_HQ, Department.MISW_HQ,
-            Department.SALES_MARKETING_HQ, Department.ADMIN,
-        }:
-            area = "本社"
-            normalized_headquarters_rows.append(row_number)
-        payload = UserCreate(
-            name=normalize_roster_text(row["社員名"]),
-            email=str(row["社員メールアドレス"] or ""),
-            area=area,
-            workplace=workplace,
-            role=normalize_roster_text(row["役割"]),
-            department=department,
-            mr_experience=(
-                normalize_roster_text(row["テルモMR経歴"])
-                if department in {Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD}
-                else "-"
-            ),
-            team=normalize_roster_text(values[8]) if has_team and department is Department.HCS_FIELD else "",
-            expected_scope_policy_version=SCOPE_POLICY_VERSION,
-        )
-        grouped.setdefault(payload.email, []).append(
-            (row_number, {
+            remark = _canonical_remark(row["備考"])
+            department = REMARK_TO_DEPARTMENT.get(remark) or Department(remark)
+            area = normalize_roster_text(row["エリア"])
+            workplace = normalize_roster_text(row["勤務地"])
+            key = branch_key(workplace)
+            if key == "虎ノ門" and area in {"東京", "本社"}:
+                if area != "本社":
+                    normalized_headquarters_rows.append(row_number)
+                area, workplace = "本社", "虎ノ門"
+            else:
+                expected_area = branch_areas.get(key)
+                if branch_sheets and not expected_area:
+                    raise ValueError(f"unknown workplace {key}")
+                if expected_area:
+                    if expected_area != area:
+                        corrected_branch_rows.append(row_number)
+                    area = expected_area
+            payload = UserCreate(
+                name=normalize_roster_text(row["社員名"]),
+                email=str(row["社員メールアドレス"] or ""),
+                area=area,
+                workplace=workplace,
+                role=normalize_roster_text(row["役割"]),
+                department=department,
+                mr_experience=(
+                    normalize_roster_text(row["テルモMR経歴"])
+                    if department in {Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD}
+                    else "-"
+                ),
+                team=normalize_roster_text(values[team_column]) if team_column is not None and department is Department.HCS_FIELD else "",
+                hire_year=values[year_column] if year_column is not None and values[year_column] not in (None, "") else None,
+                expected_scope_policy_version=SCOPE_POLICY_VERSION,
+            )
+            user = {
                 "roster_id": roster_id_for_email(payload.email),
                 "user_id": "",
                 "name": payload.name,
@@ -137,29 +170,43 @@ def load_roster_plan(
                 "department": department.value,
                 "mr_experience": payload.mr_experience or "-",
                 "team": payload.team,
+                "hire_year": payload.hire_year,
                 "label_ids": [],
                 "chat_user_id": "",
                 "is_active": True,
-            })
-        )
+            }
+        except ValidationError as exc:
+            fields = ", ".join(".".join(map(str, err["loc"])) for err in exc.errors())
+            problems.append(f"row {row_number}: invalid {fields}")
+            continue
+        except ValueError as exc:
+            problems.append(f"row {row_number}: {exc}")
+            continue
+        grouped.setdefault(payload.email, []).append((row_number, user))
 
     users: list[dict[str, Any]] = []
     resolved_duplicate_rows: list[int] = []
     used_resolutions: set[str] = set()
+    workbook_rows: dict[str, int] = {}
     for email, entries in grouped.items():
         if len(entries) == 1:
+            workbook_rows[email] = entries[0][0]
             users.append(entries[0][1])
             continue
         preferred = resolutions.get(email)
         selected = [entry for entry in entries if entry[1]["department"] == preferred]
         if preferred is None or len(selected) != 1:
             rows = ", ".join(str(entry[0]) for entry in entries)
-            raise ValueError(f"duplicate email in roster rows {rows}; select one exact department explicitly")
+            problems.append(f"duplicate email in roster rows {rows}; select one exact department explicitly")
+            continue
         used_resolutions.add(email)
+        workbook_rows[email] = selected[0][0]
         users.append(selected[0][1])
         resolved_duplicate_rows.extend(entry[0] for entry in entries if entry is not selected[0])
     if set(resolutions) != used_resolutions:
-        raise ValueError("a duplicate resolution did not match a duplicated roster identity")
+        problems.append("a duplicate resolution did not match a duplicated roster identity")
+    if problems:
+        raise ValueError("\n".join(problems))
 
     memberships = [
         membership_for(
@@ -180,6 +227,8 @@ def load_roster_plan(
         source_rows=sum(len(entries) for entries in grouped.values()),
         resolved_duplicate_rows=sorted(resolved_duplicate_rows),
         normalized_headquarters_rows=normalized_headquarters_rows,
+        corrected_branch_rows=corrected_branch_rows,
+        workbook_rows=workbook_rows,
     )
 
 
@@ -215,14 +264,15 @@ def _apply_plan(plan: RosterPlan, *, actor: str, credential_file: str) -> dict[s
     bootstrap_fields = (
         "roster_id", "user_id", "chat_user_id", "name", "email", "area",
         "workplace", "area_key", "role", "department", "mr_experience",
-        "label_ids", "is_active", "team",
+        "label_ids", "is_active", "team", "hire_year",
     )
     for roster_id, current in existing_by_id.items():
         planned = planned_by_id[roster_id]
         mismatched = [
             field
             for field in bootstrap_fields
-            if current.get(field, "" if field == "team" else None) != planned.get(field)
+            if (field != "hire_year" or planned.get(field) is not None)
+            and current.get(field, "" if field == "team" else None) != planned.get(field)
         ]
         if mismatched:
             raise RuntimeError(
@@ -243,6 +293,7 @@ def _apply_plan(plan: RosterPlan, *, actor: str, credential_file: str) -> dict[s
                 department=item["department"],
                 mr_experience=item["mr_experience"],
                 team=item["team"],
+                hire_year=item.get("hire_year"),
                 expected_scope_policy_version=SCOPE_POLICY_VERSION,
             ),
             actor=actor,
@@ -255,7 +306,10 @@ def _apply_plan(plan: RosterPlan, *, actor: str, credential_file: str) -> dict[s
         raise RuntimeError("bootstrap readback does not match the planned roster")
     for current in applied:
         planned = planned_by_id[str(current.get("roster_id") or "")]
-        if any(current.get(field, "" if field == "team" else None) != planned.get(field) for field in bootstrap_fields):
+        if any(
+            current.get(field, "" if field == "team" else None) != planned.get(field)
+            for field in bootstrap_fields if field != "hire_year" or planned.get(field) is not None
+        ):
             raise RuntimeError("bootstrap field readback does not match the planned roster")
     return {
         "appliedUsers": len(applied),
@@ -303,6 +357,8 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
             key: planned[key] for key in _SOURCE_FIELDS
             if current.get(key, "" if key == "team" else None) != planned[key]
         }
+        if planned.get("hire_year") is not None and current.get("hire_year") != planned["hire_year"]:
+            changes["hire_year"] = planned["hire_year"]
         if current.get("area_key") != planned["area_key"]:
             # area_key is derived by the existing service, never directly written.
             changes.update(area=planned["area"], workplace=planned["workplace"])
@@ -393,7 +449,7 @@ def _apply_sync(
         )
     for item in diff["creates"]:
         manager.create_user(
-            UserCreate(**{key: item[key] for key in _SOURCE_FIELDS}, expected_scope_policy_version=SCOPE_POLICY_VERSION),
+            UserCreate(**{key: item[key] for key in _SOURCE_FIELDS}, hire_year=item.get("hire_year"), expected_scope_policy_version=SCOPE_POLICY_VERSION),
             actor=actor,
         )
     after = directory.list_users(include_inactive=True, include_deleted=True)
@@ -440,17 +496,32 @@ def main() -> int:
         "mode": "apply" if args.apply else "plan",
         "users": len(plan.users),
         "scopeCounts": plan.scope_counts,
+        "employmentCounts": dict(Counter(employment_type(row["role"], row["department"]) for row in plan.users)),
         "departmentCounts": plan.department_counts,
         "sourceRows": plan.source_rows,
         "resolvedDuplicateRows": plan.resolved_duplicate_rows,
         "normalizedHeadquartersRows": plan.normalized_headquarters_rows,
+        "correctedBranchRows": plan.corrected_branch_rows,
+        "areaCounts": dict(Counter(row["area_key"] for row in plan.users)),
+        "knownHireYears": sum(row.get("hire_year") is not None for row in plan.users),
         "scopePolicyVersion": SCOPE_POLICY_VERSION,
     }
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     if args.compare_current:
         directory = _directory_for(args.credential_file or "")
         comparison = _sync_diff(plan, directory.list_users(include_inactive=True, include_deleted=True))
-        print(json.dumps({"syncPlan": comparison["summary"]}, ensure_ascii=False, sort_keys=True))
+        # Row numbers connect this one-time operator preview to the workbook.
+        # Never log names, emails, or values of changed HR attributes.
+        differences = [
+            {"action": "create", "workbookRow": plan.workbook_rows[item["email"]],
+             "rosterId": item["roster_id"]} for item in comparison["creates"]
+        ] + [
+            {"action": "update", "workbookRow": plan.workbook_rows[normalize_email(item["current"]["email"])],
+             "rosterId": item["roster_id"], "fields": sorted(item["changes"])}
+            for item in comparison["updates"]
+        ]
+        print(json.dumps({"syncPlan": comparison["summary"], "differences": differences},
+                         ensure_ascii=False, sort_keys=True))
         return 0
     if not args.apply:
         return 0

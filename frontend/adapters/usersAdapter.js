@@ -1,5 +1,5 @@
 import { analyticsMetadataModel, coverageModel, measurementModel, scopeMetadataModel } from "./overviewAdapter.js";
-import { canonicalDepartment, isSummaryUser } from "../contracts/analysisScopes.js";
+import { canonicalDepartment, displayDepartment, isSummaryUser } from "../contracts/analysisScopes.js";
 import { contentDiagnosticsModel as parseContentDiagnostics } from "./contentDiagnosticsAdapter.js";
 
 const ACTIVITY_KEYS = new Set(["high", "middle", "low", "dormant"]);
@@ -86,13 +86,13 @@ export function usersModel(payload, expectedScope = "user_map") {
       }
       const item = {
         rosterId: requiredText(row?.rosterId, "ユーザーID"),
-        name: requiredText(row?.name, "社員名"),
-        email: requiredText(row?.email, "メール"),
+        employmentType: optionalText(row?.employmentType) || "-",
+        hireYear: Number.isInteger(row?.hireYear) ? row.hireYear : null,
         area: requiredText(row?.area, "エリア"),
         areaKey: requiredText(row?.areaKey, "エリアキー"),
         workplace: workplace || "未取得",
         role: role || "未取得",
-        department: department || "未取得",
+        department: displayDepartment(department) || "未取得",
         labels: labels(row?.labels),
         lastActiveAt: optionalText(row?.lastActiveAt),
         activeDays7,
@@ -104,7 +104,7 @@ export function usersModel(payload, expectedScope = "user_map") {
         activityLabel: activity ? requiredText(row?.activityLabel, "活性度ラベル") : "未測定",
         issues: rowIssues,
       };
-      issues.push(...rowIssues.map((message) => `${item.name}: ${message}`));
+      issues.push(...rowIssues.map((message) => `${item.rosterId}: ${message}`));
       return [item];
     } catch (error) {
       issues.push(`${index + 1}行目を表示できません: ${error.message}`);
@@ -136,7 +136,7 @@ export function usersModel(payload, expectedScope = "user_map") {
     metadata.metadataIssues.push("全体サマリー対象人数を確認できません。");
   }
   if (contentDiagnostics.notice) metadata.metadataIssues.push(contentDiagnostics.notice);
-  return { scopeUserCount, scopeMetadata, contentDiagnostics, ...metadata, users, issues };
+  return { filterOptions: payload.filterOptions, scopeUserCount, scopeMetadata, contentDiagnostics, ...metadata, users, issues };
 }
 
 export function userDetailEnvelope(payload) {
@@ -165,12 +165,12 @@ export function userProfileModel(payload) {
   };
   return {
     rosterId: requiredText(profile.rosterId, "ユーザーID"),
-    name: requiredText(profile.name, "社員名"),
-    email: requiredText(profile.email, "メール"),
+    employmentType: optionalText(profile.employmentType) || "-",
+    hireYear: Number.isInteger(profile.hireYear) ? profile.hireYear : null,
     area: legacyText(profile.area, "エリア"),
     workplace: legacyText(profile.workplace, "勤務地"),
     role: legacyText(profile.role, "役割"),
-    department: canonicalDepartment(legacyText(profile.department, "部門")),
+    department: displayDepartment(legacyText(profile.department, "部門")),
     mrExperience: legacyText(profile.mrExperience, "MR経験"),
     labels: labels(profile.labels),
     issues,
@@ -300,13 +300,14 @@ export function userNeedsModel(payload) {
 }
 
 export function conversationsModel(payload) {
-  if (!payload || !["ready", "identity_unmatched"].includes(payload.status) || !Array.isArray(payload.conversations)) throw new Error("会話一覧の形式が不正です。");
+  if (!payload || !["ready", "identity_unmatched", "identity_conflict", "never_used", "source_pending"].includes(payload.status) || !Array.isArray(payload.conversations)) throw new Error("会話一覧の形式が不正です。");
   const issues = [];
   const conversations = payload.conversations.flatMap((row, index) => {
     try {
       return [{
         conversationId: requiredText(row?.conversationId, "会話ID"),
         title: optionalText(row?.title),
+        spaceId: optionalText(row?.spaceId) || "unattributed",
         messageCount: requiredNumber(row?.messageCount, "メッセージ数", { integer: true }),
         updatedAt: optionalText(row?.updatedAt),
         updatedAtJst: optionalText(row?.updatedAtJst),
@@ -316,11 +317,11 @@ export function conversationsModel(payload) {
       return [];
     }
   });
-  return { status: payload.status, conversations, issues };
+  return { status: payload.status, conversations, nextCursor: optionalText(payload.page?.nextCursor), issues };
 }
 
 export function messageModel(payload) {
-  if (!payload || !["ready", "identity_unmatched"].includes(payload.status) || !Array.isArray(payload.messages) || typeof payload.page?.nextCursor !== "string") throw new Error("会話メッセージの形式が不正です。");
+  if (!payload || !["ready", "identity_unmatched", "identity_conflict", "never_used", "source_pending"].includes(payload.status) || !Array.isArray(payload.messages) || typeof payload.page?.nextCursor !== "string") throw new Error("会話メッセージの形式が不正です。");
   const issues = [];
   const messages = payload.messages.flatMap((row, index) => {
     try {
@@ -329,6 +330,9 @@ export function messageModel(payload) {
         timestampJst: optionalText(row?.timestampJst),
         role: requiredText(row?.role, "発言者"),
         roleLabel: optionalText(row?.roleLabel),
+        status: optionalText(row?.status),
+        mode: optionalText(row?.mode) || "unknown",
+        modeStatus: optionalText(row?.modeStatus) || "missing",
         content: optionalText(row?.content),
       }];
     } catch (error) {

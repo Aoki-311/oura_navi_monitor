@@ -13,7 +13,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.contracts.analytics import UserDetailResponse, UsersResponse
+from app.domain.analysis_scopes import display_department
+from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.repositories.export_jobs import ExportJobRepository
@@ -38,7 +39,8 @@ class ExportJobRequest(BaseModel):
     cohort: Literal["all", "dm", "hcs", "block"] = "all"
     areaKey: str = Field(default="", max_length=80)
     activity: str = Field(default="", pattern="^(|high|middle|low|dormant)$")
-    sort: str = Field(default="last_desc", pattern="^(last_desc|name_asc|messages_desc|success_desc)$")
+    sort: str = Field(default="last_desc", pattern=USER_SORT_PATTERN)
+    filters: UserFilters = Field(default_factory=UserFilters)
     expectedPublishedRunId: str = Field(min_length=1, max_length=160)
     expectedRosterFingerprint: str = Field(min_length=1, max_length=160)
     expectedContentFingerprint: str = Field(min_length=1, max_length=160)
@@ -233,6 +235,7 @@ def _create_content(
                 area_key=request.areaKey,
                 activity=request.activity,
                 sort=request.sort,
+                filters=request.filters,
                 window=window,
             ),
         )
@@ -257,7 +260,7 @@ def _create_content(
             )
         rows = [
             [
-                item.rosterId, item.name, item.email, item.role, item.department,
+                item.rosterId, item.name, item.email, item.role, display_department(item.department),
                 item.area, item.workplace, "; ".join(label.name for label in item.labels),
                 item.lastActiveAt,
                 item.activeDaysInPeriod, item.userMessageCountInPeriod,
@@ -275,7 +278,7 @@ def _create_content(
                 payload.windowStart,
                 payload.windowEnd,
                 payload.windowTimezone,
-                payload.cohort,
+                payload.cohort, item.employmentType, item.hireYear,
             ]
             for item in payload.users
         ]
@@ -287,7 +290,7 @@ def _create_content(
                 "最終利用", "期間内利用日数", "期間内質問数", "回答成功率", "measurement_state",
                 "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
-                "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR",
+                "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR", "雇用区分", "入社年度",
             ], rows),
             len(rows),
             {
@@ -354,7 +357,8 @@ def _create_content(
 
     for item, value in (
         ("社員名", profile.name), ("メール", profile.email), ("役割", profile.role),
-        ("部門", profile.department), ("エリア", profile.area), ("勤務地", profile.workplace),
+        ("利用者番号", profile.rosterId), ("雇用区分", profile.employmentType),
+        ("入社年度", profile.hireYear), ("部門", display_department(profile.department)), ("エリア", profile.area), ("勤務地", profile.workplace),
         ("MR経験", profile.mrExperience), ("分析ラベル", "; ".join(label.name for label in profile.labels)),
     ):
         add("プロフィール", item, value)
@@ -390,6 +394,13 @@ def _create_content(
     ):
         for row in values:
             add(section, row.label or row.key, row.count)
+        if section == "利用モード":
+            current = [row for row in values if row.key in ("internal", "websearch")]
+            denominator = sum(row.count for row in current)
+            add(section, "社内・社外の割合の分母", denominator)
+            add(section, "判定できない質問", measurement.totalCount - measurement.measuredCount)
+            for row in current:
+                add(section, f"{row.label}の割合", _percent(row.rate), f"分母 {denominator}件")
         add_measurement(section, "計測範囲", "", measurement)
     add("除外事項", "会話本文", "通常の分析CSVには含めません")
     stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")

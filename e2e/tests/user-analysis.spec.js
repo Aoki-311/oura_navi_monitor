@@ -31,11 +31,11 @@ for (const diagnosticCase of [
     await installApiMocks(page, { detailOverride: { contentDiagnostics: diagnosticCase.value } });
     await page.goto("/dashboard?page=user&roster=roster_1");
 
-    await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+    await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
     await expect(page.locator('[data-module="profile"]')).toContainText(diagnosticCase.message);
     await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
     await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
-    await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+    await expect(page.locator("#exportButton")).toBeDisabled();
   });
 }
 
@@ -74,7 +74,7 @@ test("malformed detail metadata never erases a valid personal analysis transacti
   await page.goto("/dashboard?page=user&roster=roster_1");
 
   await expect(page.locator("[data-freshness-banner]")).toContainText("更新情報を確認できません");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
@@ -101,7 +101,7 @@ test("missing legacy P95 and one broken need axis do not erase personal summary 
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
   await expect(page.locator('[data-module="needs"]')).toContainText("デバイス");
   await expect(page.locator('[data-module="needs"]')).not.toContainText("モード分析の計測範囲");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("missing profile metadata and one malformed trend row keep the valid personal body", async ({ page }) => {
@@ -116,7 +116,7 @@ test("missing profile metadata and one malformed trend row keep the valid person
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
 
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="profile"]')).toContainText("未取得");
   await expect(page.locator('[data-module="trend"] #personalTrend')).toHaveCount(1);
   await expect(page.locator('[data-module="trend"]')).not.toContainText("2行目");
@@ -136,14 +136,14 @@ test("one chart runtime failure on first render keeps every sibling body", async
   await installApiMocks(page);
   await page.goto("/dashboard?page=user&roster=roster_1");
 
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
   await expect(page.locator('[data-module="trend"] #personalTrend')).toHaveCount(1);
-  await expect(page.locator('[data-module="needs"]')).toContainText("製品グラフだけを表示できません");
+  await expect(page.locator('[data-module="needs"]')).toContainText("数値を表で表示");
   await expect(page.locator('[data-module="needs"]')).toContainText("質問テーマ");
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
   await expect(page.locator('[data-module="needs"] #personalCategories')).toHaveCount(1);
-  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.locator("#exportButton")).toBeEnabled();
 });
 
 test("malformed chooser metadata never erases valid users", async ({ page }) => {
@@ -151,7 +151,7 @@ test("malformed chooser metadata never erases valid users", async ({ page }) => 
   await page.goto("/dashboard?page=user");
 
   await expect(page.locator("[data-freshness-banner]")).toContainText("更新情報を確認できません");
-  await expect(page.locator(".userChoice").filter({ hasText: "山田 太郎" })).toHaveCount(1);
+  await expect(page.locator(".userChoice").filter({ hasText: "roster_1" })).toHaveCount(1);
 });
 
 test("inactive direct user link returns to the chooser with one clear explanation", async ({ page }) => {
@@ -168,9 +168,9 @@ test("the 80-person chooser is compact, searchable and paginated", async ({ page
   await page.goto("/dashboard?page=user");
   await expect(page.locator(".userChoice")).toHaveCount(15);
   await expect(page.locator(".chooserPanel")).toContainText("1–15 / 80名");
-  await page.locator("#userSearch").fill("利用者 80");
+  await page.locator("#userSearch").fill("roster_80");
   await expect(page.locator(".userChoice")).toHaveCount(1);
-  await expect(page.locator(".userChoice")).toContainText("利用者 80");
+  await expect(page.locator(".userChoice")).toContainText("roster_80");
 });
 
 test("a pending chooser refresh commits the latest local search and page", async ({ page }) => {
@@ -180,7 +180,7 @@ test("a pending chooser refresh commits the latest local search and page", async
   }));
   const refreshedRows = makeAnalyticsUsers(80).map((row, index) => ({
     ...row,
-    name: `対象更新 ${String(index + 1).padStart(2, "0")}`,
+    area: `対象更新 ${String(index + 1).padStart(2, "0")}`,
   }));
   let holdRefresh = false;
   let markRefreshStarted;
@@ -200,18 +200,18 @@ test("a pending chooser refresh commits the latest local search and page", async
   holdRefresh = true;
   await page.getByRole("button", { name: "再読込" }).click();
   await refreshStarted;
-  await page.locator("#userSearch").fill("対象");
+  await page.locator("#userSearch").fill("roster_");
   await page.getByRole("button", { name: "次のページ" }).click();
   await expect(page.locator(".chooserPanel")).toContainText("16–30 / 80名");
 
   releaseRefresh();
-  await expect(page.locator('.userChoice[data-roster="roster_16"]')).toContainText("対象更新 16");
-  await expect(page.locator("#userSearch")).toHaveValue("対象");
+  await expect(page.locator("#userChoices tbody tr").first()).toContainText("対象更新 23");
+  await expect(page.locator("#userSearch")).toHaveValue("roster_");
   await expect(page.locator(".chooserPanel")).toContainText("16–30 / 80名");
   expect(await page.evaluate(() => ({
     query: new URL(window.location.href).searchParams.get("user_q"),
     page: new URL(window.location.href).searchParams.get("user_page"),
-  }))).toEqual({ query: "対象", page: "2" });
+  }))).toEqual({ query: "roster_", page: "2" });
 });
 
 test("a pending chooser refresh cannot overwrite a newer roster selection", async ({ page }) => {
@@ -233,30 +233,30 @@ test("a pending chooser refresh cannot overwrite a newer roster selection", asyn
     markRefreshDelivered();
   });
   await page.goto("/dashboard?page=user");
-  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("山田 太郎");
+  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("roster_1");
 
   holdNextChooserRefresh = true;
   await page.getByRole("button", { name: "再読込" }).click();
   await refreshStarted;
   await page.locator('.userChoice[data-roster="roster_1"]').click();
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
-  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.locator("#exportButton")).toBeEnabled();
 
   releaseRefresh();
   await refreshDelivered;
   await page.waitForTimeout(100);
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator(".chooserPanel")).toHaveCount(0);
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
-  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.locator("#exportButton")).toBeEnabled();
 });
 
 test("a shrinking chooser snapshot clamps the committed page and URL together", async ({ page }) => {
   const initialRows = makeAnalyticsUsers(80);
   const refreshedRows = makeAnalyticsUsers(10).map((row, index) => ({
     ...row,
-    name: `縮小後 ${String(index + 1).padStart(2, "0")}`,
+    area: `縮小後 ${String(index + 1).padStart(2, "0")}`,
   }));
   let holdRefresh = false;
   let markRefreshStarted;
@@ -278,7 +278,7 @@ test("a shrinking chooser snapshot clamps the committed page and URL together", 
   await refreshStarted;
   releaseRefresh();
 
-  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("縮小後 01");
+  await expect(page.locator("#userChoices tbody tr").first()).toContainText("縮小後 01");
   await expect(page.locator(".userChoice")).toHaveCount(10);
   await expect(page.locator(".chooserPanel")).toContainText("1–10 / 10名");
   expect(await page.evaluate(() => new URL(window.location.href).searchParams.get("user_page"))).toBeNull();
@@ -289,10 +289,10 @@ test("selected user URL survives reload and browser back returns to the chooser"
   await page.goto("/dashboard?page=user");
   await page.locator('.userChoice[data-roster="roster_1"]').click();
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
 
   await page.reload();
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await page.goBack();
   await expect(page).toHaveURL(/page=user(?!.*roster)/);
   await expect(page.locator(".chooserPanel")).toBeVisible();
@@ -305,7 +305,7 @@ test("chooser and detail share one analysis anchor while trace stays all-history
   await page.goto("/dashboard?page=user");
   await expect(page.locator('.userChoice[data-roster="roster_1"]')).toBeVisible();
   await page.locator('.userChoice[data-roster="roster_1"]').click();
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 
   const chooserRequest = requests.find((row) => row.path === "/api/analytics/users");
@@ -336,7 +336,7 @@ test("an expired chooser anchor refreshes list and detail with one new analysis 
   await page.clock.setFixedTime(new Date(Date.parse(initialAnchor) + 5 * 60 * 1000));
 
   await page.locator('.userChoice[data-roster="roster_1"]').click();
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
 
   const listRequests = requests.filter((row) => row.path === "/api/analytics/users");
   const detailRequests = requests.filter((row) => row.path === "/api/analytics/users/roster_1");
@@ -349,7 +349,7 @@ test("an expired chooser anchor refreshes list and detail with one new analysis 
   expect(refreshedListQuery.get("as_of")).toBeTruthy();
   expect(refreshedListQuery.get("as_of")).not.toBe(initialAnchor);
   expect(detailQuery.get("as_of")).toBe(refreshedListQuery.get("as_of"));
-  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.locator("#exportButton")).toBeEnabled();
 });
 
 test("a failed expired chooser transaction keeps the chooser route and disables CSV", async ({ page }) => {
@@ -369,8 +369,8 @@ test("a failed expired chooser transaction keeps the chooser route and disables 
   );
   await expect(page).toHaveURL(/page=user(?!.*roster)/);
   await expect(page.locator(".chooserPanel")).toHaveAttribute("data-expired-anchor-dom", "kept");
-  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("山田 太郎");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("roster_1");
+  await expect(page.locator("#exportButton")).toBeDisabled();
 
   const listRequests = requests.filter((row) => row.path === "/api/analytics/users");
   const detailRequests = requests.filter((row) => row.path === "/api/analytics/users/roster_1");
@@ -399,7 +399,7 @@ test("an ordinary failed refresh preserves the committed personal body, URL and 
     });
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("#personalTrend")).toHaveCount(1);
   const committedUrl = page.url();
   await page.locator('[data-module="profile"]').evaluate((element) => { element.dataset.committedPersonal = "kept"; });
@@ -411,7 +411,7 @@ test("an ordinary failed refresh preserves the committed personal body, URL and 
   await expect(page).toHaveURL(committedUrl);
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-committed-personal", "kept");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-committed-chart", "kept");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 
   releaseRefresh();
   await expect(page.locator("[data-freshness-banner] [data-user-anchor-error]")).toHaveText(
@@ -447,7 +447,7 @@ test("a DOM commit fault preserves the old personal chart instance and body", as
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-commit-fault-body", "kept");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-commit-fault-chart", "kept");
   expect(await page.evaluate(() => window.__committedPersonalDestroyCount)).toBe(0);
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("a captured model rejection during refresh cannot replace the committed personal analysis", async ({ page }) => {
@@ -458,7 +458,7 @@ test("a captured model rejection during refresh cannot replace the committed per
     return route.fulfill({ json: { ...detail, profile: null } });
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("#personalTrend")).toHaveCount(1);
   const committedUrl = page.url();
   await page.locator('[data-module="profile"]').evaluate((element) => { element.dataset.capturedModelDom = "kept"; });
@@ -472,9 +472,9 @@ test("a captured model rejection during refresh cannot replace the committed per
   );
   await expect(page).toHaveURL(committedUrl);
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-captured-model-dom", "kept");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-captured-model-chart", "kept");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("a same-user analytics refresh reuses the committed conversation journey even if a new trace request would fail", async ({ page }) => {
@@ -547,18 +547,18 @@ test("a delayed old-user conversation response cannot overwrite a newly selected
     } });
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await oldConversationStarted;
 
   await page.getByRole("button", { name: "ユーザー一覧に戻る" }).click();
   await expect(page.locator(".chooserPanel")).toBeVisible();
   await page.locator('.userChoice[data-roster="roster_2"]').click();
-  await expect(page.locator('[data-module="profile"]')).toContainText("佐藤 花子");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_2");
   await expect(page.locator("#conversationList")).toContainText("新ユーザーの会話");
 
   releaseOldConversation();
   await page.waitForTimeout(300);
-  await expect(page.locator('[data-module="profile"]')).toContainText("佐藤 花子");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_2");
   await expect(page.locator("#conversationList")).toContainText("新ユーザーの会話");
   await expect(page.locator("#conversationList")).not.toContainText("旧ユーザーの会話");
 });
@@ -568,13 +568,13 @@ test("clicking the active user navigation keeps the selected roster", async ({ p
   await page.goto("/dashboard?page=user&roster=roster_1");
   await page.getByRole("button", { name: "ユーザー分析" }).click();
   await expect(page).toHaveURL(/roster=roster_1/);
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
 });
 
 test("conversation failure stays inside the journey while personal analytics remains usable", async ({ page }) => {
   await installApiMocks(page, { failConversations: true });
   await page.goto("/dashboard?page=user&roster=roster_1");
-  await expect(page.locator('[data-module="profile"]')).toContainText("山田 太郎");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
   await expect(page.locator('[data-module="conversations"]')).toContainText("データを読み込めませんでした");
 });

@@ -29,6 +29,9 @@ function parseUser(row) {
   if (row.isDeleted != null && typeof row.isDeleted !== "boolean") {
     throw new Error("管理ユーザーの削除状態が不正です");
   }
+  if (row.hireYear != null && (!Number.isInteger(row.hireYear) || row.hireYear < 1000 || row.hireYear > 9999)) {
+    throw new Error("管理ユーザーの入社年度が不正です");
+  }
   const scopePolicyVersion = optionalText(row.scopePolicyVersion, "scope policy").trim();
   const scopePolicyVerified = Boolean(scopePolicyVersion);
   const rosterIssues = Array.isArray(row.rosterIssues)
@@ -45,6 +48,8 @@ function parseUser(row) {
     department: canonicalDepartment(optionalText(row.department, "department")),
     team: optionalText(row.team, "team"),
     mrExperience: optionalText(row.mrExperience, "mrExperience") || "-",
+    employmentType: optionalText(row.employmentType, "employmentType") || "-",
+    hireYear: row.hireYear ?? null,
     labelIds: row.labelIds.map((value) => requiredText(value, "labelId")),
     isActive: row.isActive,
     isDeleted: row.isDeleted === true,
@@ -111,9 +116,10 @@ export function managementMetadataModel(payload) {
   const model = {
     areas: textList(payload.areas, "areas"),
     workplaces: textList(payload.workplaces, "workplaces"),
+    branchAreas: payload.branchAreas || {},
     roles: textList(payload.roles, "roles"),
     summaryRoles: textList(payload.summaryRoles, "summaryRoles"),
-    departments: textList(payload.departments, "departments"),
+    departments: textList(payload.departments, "departments").map(canonicalDepartment),
     scopePolicyVersion: requiredText(payload.scopePolicyVersion, "scopePolicyVersion"),
     labelColors: textList(payload.labelColors, "labelColors"),
   };

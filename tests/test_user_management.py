@@ -760,3 +760,25 @@ def test_verified_chat_identity_is_unique_and_not_a_scope_owner() -> None:
 
     with pytest.raises(ValueError, match="cannot be rebound"):
         manager.bind_chat_identity(first["roster_id"], chat_user_id="chat-1", user_id="subject-new")
+
+def test_edit_or_clear_hire_year_without_overwriting_personnel_role() -> None:
+    manager, directory = service()
+    user = manager.create_user(user_create(
+        name="人事", email="hr@example.com", area="本社", workplace="虎ノ門",
+        role="本部メンバー", department="本社（HCS）", hire_year=2016,
+    ), actor="admin@example.com")
+    assert user["hire_year"] == 2016
+    revised = manager.update_user(user["roster_id"], patch_for(user, name="人事更新"), actor="admin@example.com")
+    assert revised["hire_year"] == 2016
+    cleared = manager.update_user(user["roster_id"], patch_for(revised, hire_year=None), actor="admin@example.com")
+    assert cleared["hire_year"] is None
+    assert cleared["role"] == "本部メンバー" and directory.audit[-1]["changed_fields"] == ["hire_year"]
+
+
+def test_admin_cannot_assign_niigata_to_a_different_field_area() -> None:
+    manager, _ = service()
+    with pytest.raises(ManagementError, match="関東A"):
+        manager.create_user(user_create(
+            name="検証", email="field@example.com", area="北海道東北", workplace="新　潟",
+            role="社員MR", department="MR（HCS）",
+        ), actor="admin@example.com")

@@ -77,7 +77,12 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "disposition",
         "observed_at",
     },
+    "citation_events": {"space_id"},
+    "answer_action_events": {"space_id"},
+    "demand_events": {"space_id"},
+    "conversation_events": {"space_id"},
     "question_events": {
+        "space_id", "user_message_id",
         "event_id",
         "analytics_contract_version",
         "classification_reason_codes",
@@ -87,6 +92,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "measurement_profile",
     },
     "answer_events": {
+        "space_id",
         "event_id",
         "analytics_contract_version",
         "classification_reason_codes",
@@ -109,6 +115,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "role",
         "department",
         "mr_experience",
+        "hire_year",
         "label_ids_json",
         "labels_json",
         "global_scope_enabled",
@@ -141,6 +148,7 @@ REQUIRED_API_ROUTINES = {
 API_READ_MAXIMUM_BYTES = 67_108_864
 REQUIRED_API_OUTPUT_COLUMNS: dict[str, set[str]] = {
     "dashboard_events_v2": {
+        "space_id",
         "question_event_id",
         "question_ts",
         "question_date",

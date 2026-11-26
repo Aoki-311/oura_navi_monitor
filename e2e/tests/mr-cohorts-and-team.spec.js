@@ -42,15 +42,15 @@ test("MR tabs scope every overview module, preserve filters and roundtrip throug
   await installCohortMocks(page, requests, { delayedCohort: "hcs" });
   await page.goto("/dashboard?preset=last_30d&area=%E9%96%A2%E8%A5%BF");
   await expectCohort(page, requests, "all", 155);
-  await expect(page.locator("#overviewUsers")).toContainText("DM利用者");
-  await expect(page.locator("#overviewUsers")).toContainText("HCS利用者");
-  await expect(page.locator("#overviewUsers")).toContainText("ブロック利用者");
+  await expect(page.locator("#overviewUsers")).toContainText("dm_1");
+  await expect(page.locator("#overviewUsers")).toContainText("hcs_1");
+  await expect(page.locator("#overviewUsers")).toContainText("block_1");
   await page.getByRole("tab", { name: "HCS", exact: true }).click();
   await expect(page).toHaveURL(/cohort=hcs/);
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
   await expectCohort(page, requests, "hcs", 75);
-  await expect(page.locator("#overviewUsers")).toContainText("HCS利用者");
-  await expect(page.locator("#overviewUsers")).not.toContainText("DM利用者");
+  await expect(page.locator("#overviewUsers")).toContainText("hcs_1");
+  await expect(page.locator("#overviewUsers")).not.toContainText("dm_1");
   expect(new URL(page.url()).searchParams.get("preset")).toBe("last_30d");
   expect(new URL(page.url()).searchParams.get("area")).toBe("関西");
   for (const path of cohortPaths.filter((path) => !path.endsWith("/regions"))) {
@@ -58,12 +58,12 @@ test("MR tabs scope every overview module, preserve filters and roundtrip throug
     expect(new URLSearchParams(call.search).get("area_key")).toBe("関西");
   }
   const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "CSV", exact: true }).click();
+  await page.locator("#exportButton").click();
   await download;
   expect(requests.find((row) => row.path === "/api/export/jobs" && row.method === "POST").body).toMatchObject({ cohort: "hcs", areaKey: "関西", preset: "last_30d" });
   await page.getByRole("tab", { name: "DM", exact: true }).click();
   await expectCohort(page, requests, "dm", 69);
-  await expect(page.locator("#overviewUsers")).toContainText("DM利用者");
+  await expect(page.locator("#overviewUsers")).toContainText("dm_1");
   await page.goBack();
   await expectCohort(page, requests, "hcs", 75);
   await page.reload();
@@ -79,7 +79,7 @@ test("a failed cohort switch never leaves the previous cohort data under the new
   await expect(page.locator('[data-cohort="hcs"]')).toHaveAttribute("aria-selected", "true");
   await expect(page.locator('[data-module="kpis"]')).toContainText("データを読み込めませんでした");
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "CSV", exact: true })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("a response from another cohort is rejected", async ({ page }) => {
@@ -87,7 +87,7 @@ test("a response from another cohort is rejected", async ({ page }) => {
   await page.goto("/dashboard?cohort=hcs");
   await expect(page.locator('[data-module="kpis"]')).toContainText("選択したMR区分のデータを確認できません");
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "CSV", exact: true })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("HCS team and MR experience save and reopen, and leaving HCS clears the team", async ({ page }) => {
@@ -164,18 +164,18 @@ test("block has its own overview, news, users and export and survives a reload",
   await installCohortMocks(page, requests);
   await page.goto("/dashboard?cohort=block");
   await expectCohort(page, requests, "block", 11);
-  await expect(page.locator("#overviewUsers")).toContainText("ブロック利用者");
-  await expect(page.locator("#overviewUsers")).not.toContainText("DM利用者");
-  await expect(page.locator("#overviewUsers")).not.toContainText("HCS利用者");
+  await expect(page.locator("#overviewUsers")).toContainText("block_1");
+  await expect(page.locator("#overviewUsers")).not.toContainText("dm_1");
+  await expect(page.locator("#overviewUsers")).not.toContainText("hcs_1");
   const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "CSV", exact: true }).click();
+  await page.locator("#exportButton").click();
   await download;
   expect(requests.find((row) => row.path === "/api/export/jobs" && row.method === "POST").body.cohort).toBe("block");
   await page.reload();
   await expectCohort(page, requests, "block", 11);
   await page.locator('[data-cohort="all"]').click();
   await expectCohort(page, requests, "all", 69 + 75 + 11);
-  await expect(page.locator("#overviewUsers")).toContainText("DM利用者");
-  await expect(page.locator("#overviewUsers")).toContainText("HCS利用者");
-  await expect(page.locator("#overviewUsers")).toContainText("ブロック利用者");
+  await expect(page.locator("#overviewUsers")).toContainText("dm_1");
+  await expect(page.locator("#overviewUsers")).toContainText("hcs_1");
+  await expect(page.locator("#overviewUsers")).toContainText("block_1");
 });

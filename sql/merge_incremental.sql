@@ -9,18 +9,20 @@
 CREATE TEMP TABLE _run_scope_by_user AS
 SELECT
   user_id,
-  ARRAY_AGG(roster_id ORDER BY updated_at DESC, roster_id LIMIT 1)[OFFSET(0)] AS roster_id,
+  MIN(roster_id) AS roster_id,
   COUNT(DISTINCT roster_id) AS roster_match_count
-FROM `${PROJECT_ID}.${DATASET_ID}.user_scope`
-WHERE snapshot_run_id = @run_id
-  AND NULLIF(user_id, '') IS NOT NULL
-  AND user_map_scope_enabled = TRUE
+FROM UNNEST(@trusted_roster_identities)
+WHERE NULLIF(user_id, '') IS NOT NULL
 GROUP BY user_id;
 
 CREATE TEMP TABLE _run_monitor_source AS
 WITH hashed AS (
   SELECT
-    event.*,
+    event.* REPLACE (CASE
+      WHEN event.space_id IS NOT NULL THEN event.space_id
+      WHEN event.event_ts >= @lcs_exclusive_start AND event.event_ts < @lcs_exclusive_end THEN 'lcs'
+      ELSE NULL
+    END AS space_id),
     COALESCE(event.event_ts, event.source_ts) AS event_effective_ts,
     SAFE_CAST(JSON_VALUE(event.payload_json, '$.answer_ts') AS TIMESTAMP)
       AS persistence_answer_ts,
@@ -40,7 +42,8 @@ WITH hashed AS (
       event.turn_id,
       event.message_id,
       event.user_id,
-      event.payload_json
+      IF(event.space_id IS NULL, event.payload_json,
+        TO_JSON_STRING(STRUCT(event.space_id AS space_id, event.payload_json AS payload_json))) AS payload_json
     )))) AS source_event_hash,
     TO_HEX(SHA256(TO_JSON_STRING(STRUCT(
       event.event_id,
@@ -55,6 +58,7 @@ WITH hashed AS (
       event.turn_id,
       event.message_id,
       event.user_id,
+      event.space_id,
       event.mode,
       event.device_class,
       event.endpoint_class,
@@ -68,22 +72,91 @@ WITH hashed AS (
     ON event.user_id = scope.user_id
   WHERE event.source_ts >= @window_start
     AND event.source_ts < @window_end
-), ranked AS (
-  SELECT
-    hashed.*,
-    ROW_NUMBER() OVER (
-      PARTITION BY COALESCE(NULLIF(event_id, ''), source_event_hash)
-      ORDER BY source_ts DESC, insert_id DESC
-    ) AS delivery_row_number,
-    MIN(event_content_hash) OVER (
-      PARTITION BY COALESCE(NULLIF(event_id, ''), source_event_hash)
-    ) AS minimum_content_hash,
-    MAX(event_content_hash) OVER (
-      PARTITION BY COALESCE(NULLIF(event_id, ''), source_event_hash)
-    ) AS maximum_content_hash
+), key_parts AS (
+  SELECT hashed.*,
+    SUBSTR(event_id, 1, STRPOS(event_id, ':')) AS event_prefix,
+    SUBSTR(event_id, STRPOS(event_id, ':') + 1) AS event_suffix
   FROM hashed
+), scoped AS (
+  -- Encode the suffix, not the event family, so question:<key> agrees
+  -- with the Firestore historical writer and demand parent references.
+  SELECT * EXCEPT(event_prefix, event_suffix) REPLACE (
+    CASE
+      WHEN NULLIF(request_id, '') IS NULL THEN request_id
+      WHEN space_id = 'misw' THEN CONCAT('misw:', request_id)
+      WHEN STARTS_WITH(request_id, 'misw:') OR STARTS_WITH(request_id, 'lcs:') THEN CONCAT('lcs:', request_id)
+      ELSE request_id END AS request_id,
+    CASE
+      WHEN NULLIF(event_id, '') IS NULL THEN event_id
+      WHEN space_id = 'misw' THEN CONCAT(event_prefix, 'misw:', event_suffix)
+      WHEN STARTS_WITH(event_suffix, 'misw:') OR STARTS_WITH(event_suffix, 'lcs:')
+        THEN CONCAT(event_prefix, 'lcs:', event_suffix)
+      ELSE event_id END AS event_id
+  ) FROM key_parts
+), ranked AS (
+  SELECT scoped.*,
+    ROW_NUMBER() OVER delivery_order AS delivery_row_number,
+    MIN(event_content_hash) OVER delivery_key AS minimum_content_hash,
+    MAX(event_content_hash) OVER delivery_key AS maximum_content_hash
+  FROM scoped
+  WINDOW delivery_key AS (
+    PARTITION BY IF(space_id IS NULL OR space_id = 'lcs', 'chat_users', CONCAT('tag:', space_id)),
+      COALESCE(NULLIF(event_id, ''), source_event_hash)
+  ), delivery_order AS (delivery_key ORDER BY source_ts DESC, insert_id DESC)
 )
 SELECT * FROM ranked;
+
+-- Check existing immutable owners before a replay can delete duplicates or
+-- update any facts. Read the governed history window, not just this batch's
+-- event date: the timestamp in a colliding second delivery can also differ.
+CREATE TEMP TABLE _run_fact_owner_conflicts AS
+WITH candidates AS (
+  SELECT source_event_hash, event_id, event_family AS family, user_id, roster_id, conversation_id, request_id, mode,
+    COALESCE(space_id, '') = 'misw' AS misw_root
+  FROM _run_monitor_source
+  WHERE event_family IN ('question_received', 'answer_completed', 'answer_action')
+  UNION ALL
+  SELECT source_event_hash, CONCAT('answer:', request_id), 'answer_completed',
+    user_id, roster_id, conversation_id, request_id, CAST(NULL AS STRING), COALESCE(space_id, '') = 'misw'
+  FROM _run_monitor_source WHERE event_family = 'message_persisted'
+  UNION ALL
+  SELECT source_event_hash, CONCAT(event_id, ':demand:', CAST(demand_order AS STRING)), 'demand',
+    user_id, roster_id, CAST(NULL AS STRING), CONCAT('question:', request_id), CAST(NULL AS STRING),
+    COALESCE(space_id, '') = 'misw'
+  FROM _run_monitor_source
+  CROSS JOIN UNNEST(IFNULL(JSON_QUERY_ARRAY(payload_json, '$.demands'), [])) WITH OFFSET demand_order
+  WHERE event_family = 'answer_completed'
+), existing AS (
+  SELECT event_id, 'question_received' AS family, user_id, roster_id, conversation_id, request_id, mode,
+    COALESCE(space_id, '') = 'misw' AS misw_root
+  FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
+  WHERE question_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+  UNION ALL
+  SELECT event_id, 'answer_completed', user_id, roster_id, conversation_id, request_id, mode, COALESCE(space_id, '') = 'misw'
+  FROM `${PROJECT_ID}.${DATASET_ID}.answer_events`
+  WHERE answer_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+  UNION ALL
+  SELECT event_id, 'answer_action', user_id, roster_id, conversation_id, request_id, mode, COALESCE(space_id, '') = 'misw'
+  FROM `${PROJECT_ID}.${DATASET_ID}.answer_action_events`
+  WHERE action_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+  UNION ALL
+  SELECT event_id, 'demand', user_id, roster_id, CAST(NULL AS STRING), question_event_id, CAST(NULL AS STRING), COALESCE(space_id, '') = 'misw'
+  FROM `${PROJECT_ID}.${DATASET_ID}.demand_events`
+  WHERE question_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+), compared AS (
+  SELECT incoming.source_event_hash,
+    CASE
+      WHEN (NULLIF(prior.user_id, '') IS NOT NULL AND prior.user_id != IFNULL(incoming.user_id, ''))
+        OR (NULLIF(prior.roster_id, '') IS NOT NULL AND prior.roster_id != IFNULL(incoming.roster_id, ''))
+        OR (NULLIF(prior.conversation_id, '') IS NOT NULL AND prior.conversation_id != IFNULL(incoming.conversation_id, ''))
+        OR (NULLIF(prior.request_id, '') IS NOT NULL AND prior.request_id != IFNULL(incoming.request_id, ''))
+        THEN 'persisted_fact_owner_conflict'
+      WHEN prior.mode IN ('internal', 'websearch', 'standard') AND incoming.mode IN ('internal', 'websearch', 'standard')
+        AND prior.mode != incoming.mode THEN 'persisted_fact_mode_conflict'
+    END AS issue_code
+  FROM candidates incoming JOIN existing prior USING (family, event_id, misw_root)
+)
+SELECT DISTINCT source_event_hash, issue_code FROM compared WHERE issue_code IS NOT NULL;
 
 -- Every excluded source row receives a closed issue code. The permanent ledger
 -- stores only source hashes and operational metadata, never raw ids or payloads.
@@ -92,9 +165,18 @@ SELECT source_event_hash, event_family, source_ts, event_effective_ts AS event_t
   'source_event_missing_event_id' AS issue_code, 'row_quarantined' AS disposition
 FROM _run_monitor_source WHERE NULLIF(event_id, '') IS NULL
 UNION ALL
+SELECT source_event_hash, event_family, source_ts, event_effective_ts, conflict.issue_code, 'row_quarantined'
+FROM _run_monitor_source JOIN _run_fact_owner_conflicts conflict USING (source_event_hash)
+UNION ALL
 SELECT source_event_hash, event_family, source_ts, event_effective_ts,
   'source_event_missing_user_id', 'row_quarantined'
 FROM _run_monitor_source WHERE NULLIF(user_id, '') IS NULL
+UNION ALL
+SELECT source_event_hash, event_family, source_ts, event_effective_ts,
+  'unconnected_business_space', 'row_quarantined'
+FROM _run_monitor_source
+WHERE space_id IS NOT NULL AND space_id != 'lcs'
+  AND NOT (space_id = 'misw' AND @misw_logs_enabled)
 UNION ALL
 SELECT source_event_hash, event_family, source_ts, event_effective_ts,
   'unsupported_event_family', 'row_quarantined'
@@ -168,7 +250,7 @@ WHERE source.delivery_row_number = 1
   );
 
 CREATE TEMP TABLE _run_affected_request_ids AS
-SELECT DISTINCT request_id
+SELECT DISTINCT COALESCE(space_id, 'unattributed') AS space_id, user_id, conversation_id, request_id
 FROM _run_admissible_monitor_events
 WHERE event_family IN ('question_received', 'answer_completed', 'message_persisted')
   AND NULLIF(request_id, '') IS NOT NULL;
@@ -207,42 +289,46 @@ SET affected_answer_partition_end = GREATEST(
 -- then let the canonical MERGEs below recreate exactly one row. Unrelated
 -- historical rows and distinct event_ids are never touched.
 CREATE TEMP TABLE _run_duplicate_fact_keys AS
-SELECT 'question_events' AS fact_table, target.event_id
+SELECT 'question_events' AS fact_table, target.event_id, COALESCE(target.space_id, '') = 'misw' AS misw_root
 FROM `${PROJECT_ID}.${DATASET_ID}.question_events` target
 JOIN (
-  SELECT DISTINCT event_id
+  SELECT DISTINCT event_id, COALESCE(space_id, '') = 'misw' AS misw_root
   FROM _run_admissible_monitor_events
   WHERE event_family = 'question_received'
-) source USING (event_id)
+) source ON target.event_id = source.event_id
+  AND (COALESCE(target.space_id, '') = 'misw') = source.misw_root
 WHERE target.question_date BETWEEN event_partition_start AND event_partition_end
-GROUP BY target.event_id
+GROUP BY target.event_id, COALESCE(target.space_id, '') = 'misw'
 HAVING COUNT(*) > 1
 UNION ALL
-SELECT 'answer_events' AS fact_table, target.event_id
+SELECT 'answer_events' AS fact_table, target.event_id, COALESCE(target.space_id, '') = 'misw' AS misw_root
 FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` target
 JOIN (
-  SELECT DISTINCT event_id
+  SELECT DISTINCT event_id, COALESCE(space_id, '') = 'misw' AS misw_root
   FROM _run_admissible_monitor_events
   WHERE event_family = 'answer_completed'
-) source USING (event_id)
+) source ON target.event_id = source.event_id
+  AND (COALESCE(target.space_id, '') = 'misw') = source.misw_root
 WHERE target.answer_date BETWEEN event_partition_start AND event_partition_end
-GROUP BY target.event_id
+GROUP BY target.event_id, COALESCE(target.space_id, '') = 'misw'
 HAVING COUNT(*) > 1;
 
 DELETE FROM `${PROJECT_ID}.${DATASET_ID}.question_events` target
 WHERE target.question_date BETWEEN event_partition_start AND event_partition_end
-  AND target.event_id IN (
-    SELECT event_id
-    FROM _run_duplicate_fact_keys
-    WHERE fact_table = 'question_events'
+  AND EXISTS (
+    SELECT 1 FROM _run_duplicate_fact_keys dup
+    WHERE dup.event_id = target.event_id
+      AND dup.misw_root = (COALESCE(target.space_id, '') = 'misw')
+      AND dup.fact_table = 'question_events'
   );
 
 DELETE FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` target
 WHERE target.answer_date BETWEEN event_partition_start AND event_partition_end
-  AND target.event_id IN (
-    SELECT event_id
-    FROM _run_duplicate_fact_keys
-    WHERE fact_table = 'answer_events'
+  AND EXISTS (
+    SELECT 1 FROM _run_duplicate_fact_keys dup
+    WHERE dup.event_id = target.event_id
+      AND dup.misw_root = (COALESCE(target.space_id, '') = 'misw')
+      AND dup.fact_table = 'answer_events'
   );
 
 UPDATE `${PROJECT_ID}.${DATASET_ID}.pipeline_event_issues` target
@@ -396,6 +482,8 @@ USING (
       event_id,
       COALESCE(event_ts, source_ts) AS question_ts,
       DATE(COALESCE(event_ts, source_ts), '${MONITOR_TIMEZONE}') AS question_date,
+      JSON_VALUE(event.payload_json, '$.user_message_id') AS user_message_id,
+      event.space_id,
       event.user_id,
       event.roster_id,
       request_id,
@@ -436,8 +524,11 @@ USING (
   WHERE row_number = 1
 ) source
 ON target.event_id = source.event_id
+AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.question_date BETWEEN event_partition_start AND event_partition_end
 WHEN MATCHED THEN UPDATE SET
+  user_message_id = COALESCE(source.user_message_id, target.user_message_id),
+  space_id = COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'),
   question_ts = source.question_ts,
   question_date = source.question_date,
   user_id = source.user_id,
@@ -447,7 +538,7 @@ WHEN MATCHED THEN UPDATE SET
   conversation_id = source.conversation_id,
   turn_id = source.turn_id,
   message_id = source.message_id,
-  mode = source.mode,
+  mode = CASE WHEN source.mode IN ('internal', 'websearch', 'standard') THEN source.mode ELSE COALESCE(target.mode, 'unknown') END,
   device_class = source.device_class,
   endpoint_class = source.endpoint_class,
   valid_question = source.valid_question,
@@ -459,6 +550,7 @@ WHEN MATCHED THEN UPDATE SET
   source_event_ts = source.source_event_ts,
   materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
+  user_message_id, space_id,
   event_id, question_ts, question_date, user_id, roster_id, request_id,
   trace_id, conversation_id, turn_id, message_id, mode, device_class,
   endpoint_class, valid_question, attachment_count,
@@ -471,6 +563,7 @@ WHEN NOT MATCHED THEN INSERT (
   producer_git_sha, record_origin, measurement_profile, source_event_ts,
   materialized_at
 ) VALUES (
+  source.user_message_id, COALESCE(source.space_id, 'unattributed'),
   source.event_id, source.question_ts, source.question_date, source.user_id,
   source.roster_id, source.request_id, source.trace_id,
   source.conversation_id, source.turn_id, source.message_id, source.mode,
@@ -494,6 +587,7 @@ USING (
       event_id,
       COALESCE(event_ts, source_ts) AS answer_ts,
       DATE(COALESCE(event_ts, source_ts), '${MONITOR_TIMEZONE}') AS answer_date,
+      event.space_id,
       event.user_id,
       event.roster_id,
       request_id,
@@ -555,12 +649,14 @@ USING (
   WHERE row_number = 1
 ) source
 ON target.event_id = source.event_id
+AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.answer_date BETWEEN event_partition_start AND event_partition_end
 WHEN MATCHED THEN UPDATE SET
+  space_id = COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'),
   answer_ts = source.answer_ts, answer_date = source.answer_date, user_id = source.user_id,
   roster_id = source.roster_id, request_id = source.request_id, trace_id = source.trace_id,
   conversation_id = source.conversation_id, turn_id = source.turn_id, message_id = source.message_id,
-  mode = source.mode, device_class = source.device_class, terminal = source.terminal,
+  mode = CASE WHEN source.mode IN ('internal', 'websearch', 'standard') THEN source.mode ELSE COALESCE(target.mode, 'unknown') END, device_class = source.device_class, terminal = source.terminal,
   runtime_status = source.runtime_status, failure_stage = source.failure_stage, failure_code = source.failure_code,
   primary_question_category = source.primary_question_category, question_categories = source.question_categories,
   classification_status = source.classification_status,
@@ -584,6 +680,7 @@ WHEN MATCHED THEN UPDATE SET
   measurement_profile = source.measurement_profile,
   source_event_ts = source.source_event_ts, materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
+  space_id,
   event_id, answer_ts, answer_date, user_id, roster_id, request_id, trace_id, conversation_id, turn_id,
   message_id, mode, device_class, terminal, runtime_status, failure_stage, failure_code,
   primary_question_category, question_categories, classification_status,
@@ -598,6 +695,7 @@ WHEN NOT MATCHED THEN INSERT (
   record_origin, measurement_profile,
   source_event_ts, materialized_at
 ) VALUES (
+  COALESCE(source.space_id, 'unattributed'),
   source.event_id, source.answer_ts, source.answer_date, source.user_id, source.roster_id, source.request_id,
   source.trace_id, source.conversation_id, source.turn_id, source.message_id, source.mode, source.device_class,
   source.terminal, source.runtime_status, source.failure_stage, source.failure_code,
@@ -640,7 +738,10 @@ SET
 FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` answer
 WHERE question.question_date BETWEEN event_partition_start AND event_partition_end
   AND answer.answer_date BETWEEN event_partition_start AND event_partition_end
-  AND question.request_id = answer.request_id;
+  AND question.request_id = answer.request_id
+  AND question.user_id = answer.user_id AND question.roster_id = answer.roster_id
+  AND question.conversation_id = answer.conversation_id
+  AND COALESCE(question.space_id, 'unattributed') = COALESCE(answer.space_id, 'unattributed');
 
 -- Persist outcome is a separate owner and may arrive after answer_completed.
 UPDATE `${PROJECT_ID}.${DATASET_ID}.answer_events` answer
@@ -667,7 +768,7 @@ SET
 FROM (
   SELECT * EXCEPT(source_ts, insert_id)
   FROM (
-    SELECT request_id, conversation_id, message_id,
+    SELECT request_id, conversation_id, message_id, user_id, roster_id, space_id,
       SAFE_CAST(JSON_VALUE(payload_json, '$.answer_ts') AS TIMESTAMP) AS answer_ts,
       SAFE_CAST(JSON_VALUE(payload_json, '$.persisted') AS BOOL) AS persisted,
       SAFE_CAST(JSON_VALUE(payload_json, '$.assistant_error_present') AS BOOL) AS assistant_error_present,
@@ -678,13 +779,15 @@ FROM (
     WHERE event_family = 'message_persisted'
   ) persistence_candidates
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY request_id, conversation_id, message_id
+    PARTITION BY request_id, conversation_id, message_id, user_id, roster_id, space_id
     ORDER BY IF(persisted IS TRUE, 1, 0) DESC, source_ts DESC, insert_id DESC
   ) = 1
 ) persistence
 WHERE persistence.answer_ts IS NOT NULL
   AND answer.answer_date BETWEEN persistence_partition_start AND persistence_partition_end
   AND answer.answer_date = DATE(persistence.answer_ts, '${MONITOR_TIMEZONE}')
+  AND COALESCE(answer.space_id, 'unattributed') = COALESCE(persistence.space_id, 'unattributed')
+  AND answer.user_id = persistence.user_id AND answer.roster_id = persistence.roster_id
   AND answer.request_id = persistence.request_id
   AND answer.conversation_id = persistence.conversation_id
   AND COALESCE(answer.message_id, '') = COALESCE(persistence.message_id, '');
@@ -719,13 +822,19 @@ SET
       OR message_persisted IS NULL OR assistant_error_present IS NULL THEN 'measurement_missing'
     ELSE NULL END,
   materialized_at = CURRENT_TIMESTAMP()
-WHERE answer.answer_date BETWEEN affected_answer_partition_start AND affected_answer_partition_end;
+WHERE answer.answer_date BETWEEN affected_answer_partition_start AND affected_answer_partition_end
+  AND EXISTS (
+    SELECT 1 FROM _run_affected_request_ids affected
+    WHERE affected.request_id = answer.request_id AND affected.user_id = answer.user_id
+      AND affected.conversation_id = answer.conversation_id
+      AND affected.space_id = COALESCE(answer.space_id, 'unattributed')
+  );
 
 MERGE `${PROJECT_ID}.${DATASET_ID}.answer_action_events` target
 USING (
   SELECT * EXCEPT(row_number)
   FROM (
-    SELECT event_id, COALESCE(event_ts, source_ts) AS action_ts,
+    SELECT event_id, event.space_id, COALESCE(event_ts, source_ts) AS action_ts,
       DATE(COALESCE(event_ts, source_ts), '${MONITOR_TIMEZONE}') AS action_date,
       event.user_id, event.roster_id, request_id, conversation_id, turn_id, message_id,
       JSON_VALUE(payload_json, '$.target_message_id') AS target_message_id,
@@ -740,19 +849,23 @@ USING (
   ) WHERE row_number = 1
 ) source
 ON target.event_id = source.event_id
+AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.action_date BETWEEN event_partition_start AND event_partition_end
-WHEN MATCHED THEN UPDATE SET action_ts = source.action_ts, action_date = source.action_date,
+WHEN MATCHED THEN UPDATE SET
+  space_id = COALESCE(source.space_id, target.space_id, 'unattributed'),
+  action_ts = source.action_ts, action_date = source.action_date,
   user_id = source.user_id, roster_id = source.roster_id, request_id = source.request_id,
   conversation_id = source.conversation_id, turn_id = source.turn_id, message_id = source.message_id,
   target_message_id = source.target_message_id, action = source.action, feedback = source.feedback,
-  mode = source.mode, request_mode = source.request_mode, client_origin = source.client_origin,
+  mode = IF(source.mode IN ('internal', 'websearch', 'standard'), source.mode, COALESCE(target.mode, 'unknown')),
+  request_mode = source.request_mode, client_origin = source.client_origin,
   source_event_ts = source.source_event_ts, materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
-  event_id, action_ts, action_date, user_id, roster_id, request_id,
+  space_id, event_id, action_ts, action_date, user_id, roster_id, request_id,
   conversation_id, turn_id, message_id, target_message_id, action, feedback,
   mode, request_mode, client_origin, source_event_ts, materialized_at
 ) VALUES (
-  source.event_id, source.action_ts, source.action_date, source.user_id,
+  COALESCE(source.space_id, 'unattributed'), source.event_id, source.action_ts, source.action_date, source.user_id,
   source.roster_id, source.request_id, source.conversation_id, source.turn_id,
   source.message_id, source.target_message_id, source.action, source.feedback,
   source.mode, source.request_mode, source.client_origin,
@@ -764,6 +877,7 @@ USING (
   SELECT
     CONCAT(event.event_id, ':demand:', CAST(demand_order AS STRING)) AS event_id,
     CONCAT('question:', event.request_id) AS question_event_id,
+    event.space_id,
     COALESCE(event.event_ts, event.source_ts) AS question_ts,
     DATE(COALESCE(event.event_ts, event.source_ts), '${MONITOR_TIMEZONE}') AS question_date,
     event.user_id, event.roster_id,
@@ -789,8 +903,11 @@ USING (
   QUALIFY ROW_NUMBER() OVER (PARTITION BY event.event_id, demand_order ORDER BY event.source_ts DESC, event.insert_id DESC) = 1
 ) source
 ON target.event_id = source.event_id
+AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.question_date BETWEEN event_partition_start AND event_partition_end
-WHEN MATCHED THEN UPDATE SET question_event_id = source.question_event_id, question_ts = source.question_ts,
+WHEN MATCHED THEN UPDATE SET
+  space_id = COALESCE(source.space_id, target.space_id, 'unattributed'),
+  question_event_id = source.question_event_id, question_ts = source.question_ts,
   question_date = source.question_date, user_id = source.user_id, roster_id = source.roster_id,
   demand_id = source.demand_id, demand_order = source.demand_order, question_category = source.question_category,
   analytics_task = source.analytics_task, analytics_contract_version = source.analytics_contract_version,
@@ -802,14 +919,14 @@ WHEN MATCHED THEN UPDATE SET question_event_id = source.question_event_id, quest
   system_fault = source.system_fault, reason_codes = source.reason_codes,
   source_event_ts = source.source_event_ts, materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
-  event_id, question_event_id, question_ts, question_date, user_id,
+  space_id, event_id, question_event_id, question_ts, question_date, user_id,
   roster_id, demand_id, demand_order, question_category, analytics_task,
   analytics_contract_version, classification_reason_codes,
   product_keys, product_names, product_resolution_status,
   product_resolution_reason_codes, requirement, delivery_state, evidence_state,
   system_fault, reason_codes, source_event_ts, materialized_at
 ) VALUES (
-  source.event_id, source.question_event_id, source.question_ts,
+  COALESCE(source.space_id, 'unattributed'), source.event_id, source.question_event_id, source.question_ts,
   source.question_date, source.user_id, source.roster_id, source.demand_id,
   source.demand_order, source.question_category, source.analytics_task,
   source.analytics_contract_version, source.classification_reason_codes,

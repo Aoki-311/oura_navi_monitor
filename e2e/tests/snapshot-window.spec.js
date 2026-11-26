@@ -23,10 +23,10 @@ test("an initial cross-module window mismatch isolates the mismatched module and
   await page.goto("/dashboard");
 
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
-  await expect(page.locator("#overviewUsers")).toContainText("山田 太郎");
+  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="ranking"]')).not.toContainText("異なる期間の地域");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
 test("a later user-window mismatch preserves the committed Summary body and disables CSV", async ({ page }) => {
@@ -36,7 +36,7 @@ test("a later user-window mismatch preserves the committed Summary body and disa
     overviewUsersByQuery: {
       "window-mismatch": {
         ...otherWindow,
-        users: [{ ...overviewUsers.users[0], name: "異なる期間のユーザー" }],
+        users: [{ ...overviewUsers.users[0], area: "異なる期間のユーザー" }],
       },
     },
   });
@@ -44,17 +44,17 @@ test("a later user-window mismatch preserves the committed Summary body and disa
   await page.goto("/dashboard");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText(regions.regions[0].area);
-  await expect(page.locator("#overviewUsers")).toContainText("山田 太郎");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
+  await expect(page.locator("#exportButton")).toBeEnabled();
 
   await page.locator("#overviewUserSearch").fill("window-mismatch");
 
   await expect(page.locator("[data-freshness-banner]")).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText(regions.regions[0].area);
-  await expect(page.locator("#overviewUsers")).toContainText("山田 太郎");
+  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("異なる期間のユーザー");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
   expect(requests.filter((row) => row.path === "/api/analytics/overview")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/regions")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/overview/users")).toHaveLength(5);

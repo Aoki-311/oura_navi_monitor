@@ -1,3 +1,4 @@
+import { chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage } from "../components/userTableControls.js";
 import {
   getTraceMessages, getUserConversations, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
   timeRangeQuery,
@@ -8,7 +9,7 @@ import {
 } from "../adapters/usersAdapter.js";
 import { barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, trendChart } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
-import { chips, compareJapaneseNames, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
+import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
 import { normalizeDateRange, requestDateRange } from "../components/dateRangeControl.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
 import { renderFreshnessBanner } from "../components/freshnessBanner.js";
@@ -42,8 +43,11 @@ export class UserAnalysisPage {
     this.newsRequest = null;
     this.analysisAsOf = analyticsAsOf || new Date().toISOString();
     this.userQuery = state.userQuery;
+    this.filters = state.userFilters || {};
+    this.sort = state.userSort || "id_asc";
     this.userPage = state.userPage;
     this.chooserUsers = [];
+    this.conversationSpace = "lcs";
     this.selectedConversation = "";
     this.messageCursor = "";
     this.messageRequest = null;
@@ -69,6 +73,8 @@ export class UserAnalysisPage {
       end: this.end,
       roster: this.rosterId,
       userQuery: this.userQuery,
+      userFilters: this.filters,
+      userSort: this.sort,
       userPage: this.userPage,
     }, { initial: true });
   }
@@ -100,6 +106,8 @@ export class UserAnalysisPage {
       end: this.end,
       roster: rosterId,
       userQuery: this.userQuery,
+      userFilters: this.filters,
+      userSort: this.sort,
       userPage: this.userPage,
     }, { replace: true, render: false });
   }
@@ -111,6 +119,8 @@ export class UserAnalysisPage {
       end: this.end,
       roster: this.rosterId,
       userQuery: this.userQuery,
+      userFilters: this.filters,
+      userSort: this.sort,
       userPage: this.userPage,
     };
   }
@@ -130,6 +140,8 @@ export class UserAnalysisPage {
       rosterId: this.rosterId,
       analysisAsOf: this.analysisAsOf,
       userQuery: this.userQuery,
+      userFilters: this.filters,
+      userSort: this.sort,
       userPage: this.userPage,
       chooserUsers: this.chooserUsers,
     };
@@ -170,7 +182,7 @@ export class UserAnalysisPage {
         && !this.rosterId
         && this.chooserViewRevision !== chooserViewRevision
       ) {
-        liveChooserContext = { query: this.userQuery, page: this.userPage };
+        liveChooserContext = { query: this.userQuery, page: this.userPage, filters: this.filters, sort: this.sort };
       }
       if (!initial && chooserResult.status === "rejected") throw chooserResult.reason;
       if (!initial && nextRosterId && detailResult.status === "rejected") throw detailResult.reason;
@@ -206,7 +218,7 @@ export class UserAnalysisPage {
       }
 
       const stageRoot = document.createElement("div");
-      const commitChooserContext = liveChooserContext || { query: nextQuery, page: nextPage };
+      const commitChooserContext = liveChooserContext || { query: nextQuery, page: nextPage, filters: state.userFilters || {}, sort: state.userSort || "id_asc" };
       const publishSnapshot = this.setAnalyticsSnapshot;
       let stagedSnapshot = null;
       let chooserRouteNeedsSync = false;
@@ -221,6 +233,8 @@ export class UserAnalysisPage {
       this.end = nextRange.end;
       this.analysisAsOf = nextAsOf;
       this.userQuery = commitChooserContext.query;
+      this.filters = commitChooserContext.filters;
+      this.sort = commitChooserContext.sort;
       this.userPage = commitChooserContext.page;
       this.rosterId = committedRosterId;
       this.staging = true;
@@ -324,7 +338,7 @@ export class UserAnalysisPage {
         && !this.rosterId
         && this.chooserViewRevision !== chooserViewRevision
       ) {
-        liveChooserContext = { query: this.userQuery, page: this.userPage };
+        liveChooserContext = { query: this.userQuery, page: this.userPage, filters: this.filters, sort: this.sort };
       }
       this.root = liveRoot;
       this.preset = previous.preset;
@@ -334,6 +348,8 @@ export class UserAnalysisPage {
       this.analysisAsOf = previous.analysisAsOf;
       this.userQuery = liveChooserContext?.query ?? previous.userQuery;
       this.userPage = liveChooserContext?.page ?? previous.userPage;
+      this.filters = liveChooserContext?.filters ?? previous.userFilters;
+      this.sort = liveChooserContext?.sort ?? previous.userSort;
       this.chooserUsers = previous.chooserUsers;
       if (this.hasCommittedView) {
         this.restoreCommittedRoute();
@@ -378,7 +394,7 @@ export class UserAnalysisPage {
   }
 
   renderChooserShell() {
-    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="氏名・メール・役割・ラベル"></label><span class="chooserSortLabel">氏名順</span></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
+    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="利用者番号"></label><label>並び順<select id="chooserSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-chooser-facets></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
   }
 
   async fetchChooserModel(asOf = this.analysisAsOf, preset = { preset: this.preset, start: this.start, end: this.end }) {
@@ -395,24 +411,33 @@ export class UserAnalysisPage {
       null,
       model.metadataIssues,
     );
-    this.chooserUsers = [...model.users].sort((a, b) => compareJapaneseNames(a.name, b.name) || compareJapaneseNames(a.email, b.email));
-    this.renderChooserRows();
-    this.root.querySelector("#userSearch").addEventListener("input", (event) => {
-      this.chooserViewRevision += 1;
-      this.userQuery = event.target.value;
+    this.chooserUsers = model.users;
+    const options = model.filterOptions || filterOptions(model.users);
+    const update = () => {
       this.userPage = 1;
-      this.navigate("user", { roster: "", userQuery: this.userQuery, userPage: 1 }, { replace: true, render: false });
+      this.chooserViewRevision += 1;
+      this.navigate("user", { roster: "", ...this.routeState() }, { replace: true, render: false });
       this.renderChooserRows();
+    };
+    const search = this.root.querySelector("#userSearch");
+    const sort = this.root.querySelector("#chooserSort");
+    search.addEventListener("input", () => { this.userQuery = search.value; update(); });
+    sort.addEventListener("change", () => { this.sort = sort.value; update(); });
+    const bindFacets = () => renderFacets(this.root.querySelector("[data-chooser-facets]"), options, this.filters, (filters, clear) => {
+      this.filters = filters;
+      if (clear) {
+        this.userQuery = search.value = "";
+        this.sort = sort.value = "id_asc";
+      }
+      bindFacets();
+      update();
     });
+    bindFacets();
+    this.renderChooserRows();
   }
 
   renderChooserRows() {
-    const query = this.userQuery.normalize("NFKC").trim().toLocaleLowerCase("ja-JP");
-    const rows = this.chooserUsers.filter((row) => {
-      const labelText = row.labels.map((label) => label.name).join(" ");
-      const haystack = `${row.name} ${row.email} ${row.role} ${row.department} ${labelText}`.normalize("NFKC").toLocaleLowerCase("ja-JP");
-      return !query || haystack.includes(query);
-    });
+    const rows = chooserRows(this.chooserUsers, this.filters, this.userQuery, this.sort);
     const page = paginate(rows, this.userPage, this.compactCollection.matches ? 8 : 15);
     if (page.page !== this.userPage) {
       this.userPage = page.page;
@@ -423,7 +448,17 @@ export class UserAnalysisPage {
     }
     const choices = this.root.querySelector("#userChoices");
     const pagination = this.root.querySelector("#userChooserPagination");
-    choices.innerHTML = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span class="avatar">${escapeHtml(row.name.slice(0, 1))}</span><span><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)} · ${escapeHtml(row.area)}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small>${row.labels.length ? `<span class="chips">${chips(row.labels)}</span>` : ""}</span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーはいません。", "empty");
+    const cards = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.area)} · 雇用区分 ${escapeHtml(row.employmentType)} · 入社年度 ${row.hireYear ?? "-"}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small>${row.labels.length ? `<span class="chips">${chips(row.labels)}</span>` : ""}</span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーは0名です。", "empty");
+    if (!this.compactCollection.matches && page.total) {
+      const headings = ["id", "area", "role", "employment", "year", "activity"].map((key) => sortHeader(key, this.sort)).join("");
+      const rowHtml = page.items.map((row) => `<tr><td><button class="userChoice linkButton" data-roster="${escapeHtml(row.rosterId)}">${escapeHtml(row.rosterId)}</button>${chips(row.labels)}</td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.role)}<small>${escapeHtml(row.department)}</small></td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${escapeHtml(row.activityLabel)}</td></tr>`).join("");
+      choices.innerHTML = `<div class="tableScroll"><table><thead><tr>${headings}</tr></thead><tbody>${rowHtml}</tbody></table></div>`;
+      choices.querySelectorAll("[data-user-sort]").forEach((button) => button.addEventListener("click", () => {
+        const control = this.root.querySelector("#chooserSort");
+        control.value = button.dataset.userSort;
+        control.dispatchEvent(new Event("change"));
+      }));
+    } else choices.innerHTML = cards;
     pagination.innerHTML = page.total ? paginationMarkup(page) : "";
     choices.querySelectorAll(".userChoice").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
     bindPagination(pagination, page, (next) => {
@@ -524,9 +559,11 @@ export class UserAnalysisPage {
         return;
       }
       const values = model.totals;
+      if (!values) throw new Error(model.issues.newsShare);
       const breakdown = (rows) => rows.map(([label, count]) => `<span><span>${escapeHtml(label)}</span><b>${displayCount(count)}回</b></span>`).join("");
       const card = (key, label, count, rows) => `<article class="newsKpiCard" tabindex="0" data-news-kpi="${key}" aria-label="${escapeHtml(label)} ${displayCount(count)}回"><span>${escapeHtml(label)}</span><strong>${displayCount(count)}<small>回</small></strong><span class="newsKpiHint">内訳</span><div class="newsHoverDetails" role="tooltip">${breakdown(rows)}</div></article>`;
       target.innerHTML = `<div class="newsKpiGrid">${card("tabViews", "ニュース・学会の訪問", values.tabViews, [["ニュース", values.newsTabViews], ["学会情報", values.societyTabViews]])}${card("newsContentClicks", "ニュースの閲覧・原文クリック", values.newsContentClicks, [["国内", values.newsDomesticClicks], ["海外", values.newsOverseasClicks], ...(values.newsUnknownGeographyClicks > 0 ? [["未分類", values.newsUnknownGeographyClicks]] : [])])}${card("societyContentClicks", "学会情報の閲覧・原文クリック", values.societyContentClicks, model.societyCategories.map((row) => [row.label, row.clicks]))}</div>`;
+      if (model.issues.societyCategories) target.insertAdjacentHTML("beforeend", moduleMessage("学会の内訳：" + model.issues.societyCategories, "error"));
       if (model.state.freshness === "stale" || model.state.freshnessState === "stale") target.insertAdjacentHTML("beforeend", moduleMessage("更新が遅れています。直近の操作はまだ含まれていない場合があります。"));
       panel.dataset.loaded = "true";
     } catch (error) {
@@ -544,7 +581,7 @@ export class UserAnalysisPage {
     const labelNotice = contentDiagnostics?.notice
       ? moduleMessage(contentDiagnostics.notice, "error")
       : "";
-    body.innerHTML = `${labelNotice}<div class="profileMain"><span class="avatar large">${escapeHtml(profile.name.slice(0, 1))}</span><div><h3>${escapeHtml(profile.name)}</h3><p>${escapeHtml(profile.email)}</p>${profile.labels.length ? `<div class="chips">${chips(profile.labels)}</div>` : ""}</div><button id="editInManagement" class="primaryButton">ユーザー管理で編集</button></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
+    body.innerHTML = `${labelNotice}<div class="profileMain"><div><small>利用者番号</small><h3>${escapeHtml(profile.rosterId)}</h3>${profile.labels.length ? `<div class="chips">${chips(profile.labels)}</div>` : ""}</div><button id="editInManagement" class="primaryButton">ユーザー管理で編集</button></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>雇用区分</small>${escapeHtml(profile.employmentType)}</span><span><small>入社年度</small>${profile.hireYear ?? "-"}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
     body.closest(".panel").classList.add("profilePanel");
     body.querySelector("#editInManagement").addEventListener("click", () => this.navigate("management", { roster: this.rosterId }));
   }
@@ -605,11 +642,11 @@ export class UserAnalysisPage {
     const categories = dataContent(model.questionCategoryMeasurement, model.questionCategories, '<div class="chartBox"><canvas id="personalCategories"></canvas></div>', "質問テーマ");
     const taskRows = Array.isArray(model.tasks) ? model.tasks.map((row) => `<span>${escapeHtml(row.label)} <b>${displayCount(row.count)}</b></span>`).join("") : "";
     const tasks = dataContent(model.taskMeasurement, model.tasks, `<div class="taskList">${taskRows}</div>`, "質問種類");
-    body.innerHTML = `<div class="needsPrimary"><article class="subPanel"><h4>よく聞く製品</h4>${products}</article><article class="subPanel"><h4>質問テーマ</h4>${categories}</article></div><article class="taskPanel"><h4>質問種類</h4>${tasks}</article><div class="needsSecondary"><article class="subPanel"><h4>モード</h4>${dimension(model.modeMeasurement, model.modes, "personalModes", "利用モード")}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.devices, "personalDevices", "デバイス")}</article></div>`;
+    body.innerHTML = `<div class="needsPrimary"><article class="subPanel"><h4>よく聞く製品</h4>${products}</article><article class="subPanel"><h4>質問テーマ</h4>${categories}</article></div><article class="taskPanel"><h4>質問種類</h4>${tasks}</article><div class="needsSecondary"><article class="subPanel"><h4>モード</h4>${dimension(model.modeMeasurement, model.modes, "personalModes", "利用モード")}${modeCoverage(model.modeMeasurement, model.modes)}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.devices, "personalDevices", "デバイス")}</article></div>`;
     const charts = [
       ["#personalProducts", (canvas) => barChart(canvas, model.products || [], { horizontal: true, label: "質問数", color: "#7f88ff", summary: "よく質問する製品" })],
       ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories || [], { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の質問数" })],
-      ["#personalModes", (canvas) => doughnutChart(canvas, model.modes || [], { summary: "利用モードの構成" })],
+      ["#personalModes", (canvas) => doughnutChart(canvas, (model.modes || []).filter((row) => ["internal","websearch"].includes(row.key)), { summary: "利用モードの構成" })],
       ["#personalDevices", (canvas) => doughnutChart(canvas, model.devices || [], { summary: "利用デバイスの構成" })],
     ];
     charts.forEach(([selector, create]) => {
@@ -636,36 +673,77 @@ export class UserAnalysisPage {
     return { controller, generation: this.conversationGeneration };
   }
 
-  async loadConversations(rosterId = this.rosterId) {
-    const requestRosterId = String(rosterId || "");
-    if (!requestRosterId) return;
+  async loadConversations(rosterId = this.rosterId, cursor = "") {
+    if (!rosterId) return;
+    const space = this.conversationSpace;
+    const body = this.body("conversations");
+    if (!body) return;
+    if (!cursor) {
+      this.messageRequest?.abort();
+      this.selectedConversation = "";
+      this.messageCursor = "";
+      body.innerHTML = `<label>会話の記録元（全期間） <select data-conversation-space><option value="lcs">LCS</option><option value="misw">MisW</option></select></label><div class="conversationJourney"><aside id="conversationList" class="conversationList" aria-label="会話一覧"></aside><div id="messageList" class="messageList" aria-live="polite"></div></div>`;
+      const picker = body.querySelector("[data-conversation-space]");
+      picker.value = space;
+      picker.addEventListener("change", () => {
+        this.conversationSpace = picker.value;
+        void this.loadConversations();
+      });
+    }
+    const list = body.querySelector("#conversationList");
+    const messages = body.querySelector("#messageList");
+    if (!cursor) list.innerHTML = moduleMessage("読み込み中…", "loading");
+    list.querySelector("[data-history-action]")?.remove();
     const { controller, generation } = this.newConversationController();
+    const current = () => this.isCurrent() && generation === this.conversationGeneration
+      && rosterId === this.rosterId && space === this.conversationSpace;
+    const action = (label, next, error = "") => {
+      list.insertAdjacentHTML("beforeend", `<div data-history-action>${error ? moduleMessage(error, "error") : ""}<button class="ghostButton" type="button">${label}</button></div>`);
+      list.querySelector("[data-history-action] button").addEventListener("click", () => this.loadConversations(rosterId, next));
+    };
     try {
       const model = conversationsModel(await getUserConversations(
-        { roster_id: requestRosterId },
-        { signal: controller.signal },
+        { roster_id: rosterId, space, cursor }, { signal: controller.signal },
       ));
-      if (
-        !this.isCurrent()
-        || generation !== this.conversationGeneration
-        || requestRosterId !== this.rosterId
-      ) return;
-      const body = this.body("conversations");
-      if (!body) return;
-      body.innerHTML = '<div class="conversationJourney"><aside id="conversationList" class="conversationList" aria-label="会話一覧"></aside><div id="messageList" class="messageList" aria-live="polite"></div></div>';
-      if (model.status === "identity_unmatched") {
-        body.querySelector("#conversationList").innerHTML = moduleMessage("LCS利用履歴との紐付けがまだありません。");
-        body.querySelector("#messageList").innerHTML = moduleMessage("会話はありません。");
+      if (!current()) return;
+      if (!cursor) list.replaceChildren();
+      const notices = {
+        identity_unmatched: "利用履歴との紐付けがまだありません。",
+        identity_conflict: "複数の本人記録があり、会話を特定できません。",
+        source_pending: "この記録元はまだ接続されていません。",
+        never_used: "この記録元には会話がありません。",
+      };
+      if (model.status !== "ready") {
+        list.innerHTML = moduleMessage(notices[model.status]);
+        messages.replaceChildren();
         return;
       }
-      this.renderConversations(model.conversations, model.issues);
+      const shown = new Set([...list.querySelectorAll("[data-conversation]")].map((item) => item.dataset.conversation));
+      for (const row of model.conversations) {
+        if (shown.has(row.conversationId)) continue;
+        shown.add(row.conversationId);
+        const button = document.createElement("button");
+        button.className = "conversationItem";
+        button.dataset.conversation = row.conversationId;
+        const attribution = { lcs: "LCS", misw: "MisW", unattributed: "所属不明" }[row.spaceId] || "所属不明";
+        button.innerHTML = `<span>${escapeHtml(row.title || "無題の会話")}</span><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${displayCount(row.messageCount)}件 · ${attribution}</small>`;
+        list.append(button);
+        button.addEventListener("click", () => {
+          list.querySelector(".isSelected")?.classList.remove("isSelected");
+          button.classList.add("isSelected");
+          this.selectedConversation = row.conversationId;
+          this.messageCursor = "";
+          void this.loadMessages(false);
+        });
+      }
+      if (!shown.size && !model.nextCursor) list.innerHTML = moduleMessage("会話はありません。");
+      if (model.issues.length) list.insertAdjacentHTML("beforeend", moduleMessage(model.issues.join(" "), "error"));
+      if (model.nextCursor) action("過去の会話をさらに読み込む", model.nextCursor);
+      if (!this.selectedConversation) list.querySelector(".conversationItem")?.click();
     } catch (error) {
-      if (isCancellation(error)) return;
-      if (
-        this.isCurrent()
-        && generation === this.conversationGeneration
-        && requestRosterId === this.rosterId
-      ) this.fail("conversations", error);
+      if (!current() || isCancellation(error)) return;
+      if (!cursor) list.replaceChildren();
+      action("会話一覧を再試行", cursor, error.message);
     } finally {
       if (generation === this.conversationGeneration) {
         this.conversationAbortCleanup?.();
@@ -673,22 +751,6 @@ export class UserAnalysisPage {
         this.conversationRequest = null;
       }
     }
-  }
-
-  renderConversations(rows, issues = []) {
-    const list = this.root.querySelector("#conversationList");
-    const messages = this.root.querySelector("#messageList");
-    list.innerHTML = rows.map((row) => `<button class="conversationItem" data-conversation="${escapeHtml(row.conversationId)}"><span>${escapeHtml(row.title || "無題の会話")}</span><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${displayCount(row.messageCount)}件</small></button>`).join("") || moduleMessage("会話はありません。");
-    messages.innerHTML = `${moduleMessage(rows.length ? "左側から会話を選択してください。" : "メッセージはありません。")}`;
-    list.querySelectorAll(".conversationItem").forEach((button) => button.addEventListener("click", () => {
-      list.querySelectorAll(".conversationItem").forEach((item) => item.classList.remove("isSelected"));
-      button.classList.add("isSelected");
-      this.selectedConversation = button.dataset.conversation;
-      this.messageCursor = "";
-      this.loadMessages(false);
-    }));
-    const latest = list.querySelector(".conversationItem");
-    if (latest) latest.click();
   }
 
   newMessageController() {
@@ -711,12 +773,26 @@ export class UserAnalysisPage {
     const generation = ++this.messageGeneration;
     const controller = this.newMessageController();
     this.messageLoading = true;
+    target.querySelector("[data-message-retry]")?.remove();
     if (!append) target.innerHTML = moduleMessage("読み込み中…");
     else target.querySelector("#loadMoreMessages")?.setAttribute("disabled", "");
     try {
-      const model = messageModel(await getTraceMessages({ roster_id: this.rosterId, conversation_id: conversationId, cursor, limit: 100 }, { signal: controller.signal }));
+      const model = messageModel(await getTraceMessages({ roster_id: this.rosterId, space: this.conversationSpace, conversation_id: conversationId, cursor, limit: 100 }, { signal: controller.signal }));
       if (!this.isCurrent() || generation !== this.messageGeneration || conversationId !== this.selectedConversation) return;
-      const html = model.messages.map((row) => `<article class="messageBubble ${escapeHtml(row.role)}"><header><strong>${escapeHtml(row.roleLabel || row.role)}</strong><time>${escapeHtml(row.timestampJst || "-")}</time></header><p>${escapeHtml(row.content || "-")}</p></article>`).join("") || moduleMessage("メッセージはありません。");
+      if (model.status !== "ready") {
+        target.innerHTML = moduleMessage("この記録元の会話を参照できません。");
+        this.messageCursor = "";
+        return;
+      }
+      const modeLabels = { internal: "社内", websearch: "社外", standard: "旧・標準" };
+      const unknownLabels = { conflicting: "記録の不一致", invalid: "記録値が不正", missing: "判定根拠なし" };
+      const messageMode = (row) => row.role !== "user" ? "" :
+        `<small>モード ${modeLabels[row.mode] || unknownLabels[row.modeStatus] || "判定根拠なし"}${row.modeStatus === "recovered" ? "（履歴から復元）" : ""}</small>`;
+      const statusLabels = {
+        cancelled: "キャンセル", canceled: "キャンセル", failed: "失敗", error: "失敗",
+        interrupted: "中断", streaming: "生成中", pending: "待機中",
+      };
+      const html = model.messages.map((row) => `<article class="messageBubble ${escapeHtml(row.role)}"><header><strong>${escapeHtml(row.roleLabel || row.role)}</strong>${messageMode(row)}${statusLabels[row.status] ? `<small>${statusLabels[row.status]}</small>` : ""}<time>${escapeHtml(row.timestampJst || "-")}</time></header><p>${escapeHtml(row.content || "-")}</p></article>`).join("") || moduleMessage("メッセージはありません。");
       if (append) target.querySelector("#loadMoreMessages")?.remove();
       if (append) target.insertAdjacentHTML("beforeend", html); else target.innerHTML = html;
       this.messageCursor = model.nextCursor;
@@ -726,10 +802,10 @@ export class UserAnalysisPage {
       }
     } catch (error) {
       if (!isCancellation(error) && this.isCurrent() && generation === this.messageGeneration) {
-        if (append) {
-          target.querySelector("#loadMoreMessages")?.remove();
-          target.insertAdjacentHTML("beforeend", moduleMessage(error.message, "error"));
-        } else target.innerHTML = moduleMessage(error.message, "error");
+        if (!append) target.replaceChildren();
+        target.querySelector("#loadMoreMessages")?.remove();
+        target.insertAdjacentHTML("beforeend", `<div data-message-retry>${moduleMessage(error.message, "error")}<button type="button" class="ghostButton">メッセージを再試行</button></div>`);
+        target.querySelector("[data-message-retry] button").addEventListener("click", () => this.loadMessages(append));
       }
     } finally {
       if (generation === this.messageGeneration) {

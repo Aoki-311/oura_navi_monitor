@@ -12,7 +12,8 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     WHERE answer_date BETWEEN DATE_SUB(p_start_date, INTERVAL 1 DAY)
       AND DATE_ADD(p_end_date, INTERVAL 1 DAY)
     QUALIFY ROW_NUMBER() OVER (
-      PARTITION BY COALESCE(NULLIF(request_id, ''), event_id)
+      PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id, conversation_id,
+        COALESCE(NULLIF(request_id, ''), event_id)
       ORDER BY answer_ts DESC, source_event_ts DESC, event_id DESC
     ) = 1
   ), versioned_questions AS (
@@ -174,6 +175,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     q.question_date,
     q.roster_id,
     q.request_id,
+    COALESCE(q.space_id, 'unattributed') AS space_id,
     q.conversation_id,
     q.turn_id,
     scope.area_key,
@@ -213,6 +215,9 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     ON q.request_id IS NOT NULL
     AND q.request_id != ''
     AND q.request_id = answer.request_id
+    AND q.user_id = answer.user_id AND q.roster_id = answer.roster_id
+    AND q.conversation_id = answer.conversation_id
+    AND COALESCE(q.space_id, 'unattributed') = COALESCE(answer.space_id, 'unattributed')
     AND answer.answer_date BETWEEN DATE_SUB(q.question_date, INTERVAL 1 DAY)
       AND DATE_ADD(q.question_date, INTERVAL 1 DAY)
   LEFT JOIN `${PROJECT_ID}.${DATASET_ID}.user_scope` scope

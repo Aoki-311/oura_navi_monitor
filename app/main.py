@@ -13,6 +13,7 @@ from app.routers.analytics import router as analytics_router
 from app.routers.export import router as export_router
 from app.routers.health import router as health_router
 from app.routers.news_usage import router as news_usage_router
+from app.routers.rag_versions import router as rag_versions_router
 from app.routers.trace import router as trace_router
 from app.security.auth import AdminIdentity, require_admin
 from app.settings import get_settings
@@ -28,7 +29,7 @@ if settings.cors_allowed_origins:
         allow_origins=settings.cors_allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Content-Type", "X-Monitor-Admin-Email"],
+        allow_headers=["Content-Type", "X-Monitor-Admin-Email", "X-Command-Key"],
     )
 
 app.include_router(health_router)
@@ -37,6 +38,7 @@ app.include_router(admin_router)
 app.include_router(trace_router)
 app.include_router(export_router)
 app.include_router(news_usage_router)
+app.include_router(rag_versions_router)
 
 frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
 if frontend_dir.exists():
@@ -51,7 +53,7 @@ async def add_security_headers(request: Request, call_next) -> Response:
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
     if (
-        request.url.path == "/dashboard"
+        request.url.path in {"/dashboard", "/dashboard/materials"}
         or request.url.path.startswith("/api/")
     ):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
@@ -84,3 +86,8 @@ def dashboard(_admin: AdminIdentity = Depends(require_admin)) -> HTMLResponse:
     if file_path.exists():
         return HTMLResponse(file_path.read_text(encoding="utf-8"))
     return HTMLResponse("<h1>dashboard files not found</h1>", status_code=500)
+
+
+@app.get("/dashboard/materials", response_class=HTMLResponse)
+def material_versions(_admin: AdminIdentity = Depends(require_admin)) -> HTMLResponse:
+    return HTMLResponse((frontend_dir / "rag-versions.html").read_text(encoding="utf-8"))

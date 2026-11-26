@@ -69,3 +69,9 @@ def test_firestore_nanoseconds_and_bigquery_datetime_have_one_snapshot_receipt()
 def test_unparseable_snapshot_timestamp_fails_closed() -> None:
     with pytest.raises(ValueError, match="roster.updated_at is invalid"):
         roster_fingerprint(_roster("not-a-timestamp"))
+
+def test_optional_hire_year_preserves_old_receipt_and_hashes_new_value() -> None:
+    original = _roster("2026-08-30T01:02:03Z")
+    prior = roster_fingerprint(original)
+    assert roster_fingerprint([{**original[0], "hire_year": None}]) == prior
+    assert roster_fingerprint([{**original[0], "hire_year": 2017}]) != prior

@@ -1,4 +1,5 @@
-import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, isCancellation } from "../api/client.js";
+import { filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage } from "../components/userTableControls.js";
+import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, kpisModel, overviewEnvelope,
   productsModel, regionsModel, taskModel, usageTrendModel,
@@ -59,6 +60,7 @@ export class OverviewPage {
     this.query = state.overviewQuery;
     this.activity = state.overviewActivity;
     this.sort = state.overviewSort;
+    this.filters = state.overviewFilters || {};
     this.page = state.overviewPage;
     this.userModel = null;
     this.snapshotKey = "";
@@ -139,6 +141,7 @@ export class OverviewPage {
       query: state.overviewQuery || "",
       activity: state.overviewActivity || "",
       sort: state.overviewSort || "last_desc",
+      filters: state.overviewFilters || {},
       page: Math.max(1, Number(state.overviewPage) || 1),
     };
   }
@@ -153,6 +156,7 @@ export class OverviewPage {
       query: this.query,
       activity: this.activity,
       sort: this.sort,
+      filters: this.filters,
       page: this.page,
     };
   }
@@ -166,6 +170,7 @@ export class OverviewPage {
     this.query = context.query;
     this.activity = context.activity;
     this.sort = context.sort;
+    this.filters = context.filters || {};
     this.page = context.page;
     const period = this.root.querySelector("[data-overview-period]");
     if (period) period.textContent = `${periodLabel(this.currentContext())}の利用実態を、採用から個人まで順に確認できます。`;
@@ -187,6 +192,7 @@ export class OverviewPage {
       overviewQuery: this.query,
       overviewActivity: this.activity,
       overviewSort: this.sort,
+      overviewFilters: this.filters,
       overviewPage: this.page,
     }, { replace: true, render: false });
   }
@@ -281,7 +287,7 @@ export class OverviewPage {
       if (name !== "news" && raw.scope !== "global") throw new Error("データを取得できませんでした。");
       const model = name === "environment" ? environmentModel(raw)
         : name === "usage" ? { usage: usageTrendModel(raw), tasks: taskModel(raw) }
-        : newsUsageDashboardModel(raw);
+        : { ...newsUsageDashboardModel(raw), areaKey, cohort };
       if (deferCommit) return { model, range, request };
       this.moduleModels.set(name, model);
       this.moduleErrors.delete(name);
@@ -355,13 +361,39 @@ export class OverviewPage {
     }
     const render = (name, hasRows, create, { tall = false } = {}) => {
       const body = this.body(name);
-      body.innerHTML = hasRows ? `<div class="chartBox ${tall ? "tall" : "primaryChart"}"><canvas></canvas></div>` : moduleMessage("この期間の利用記録はありません。", "empty");
+      const issue = model.issues[name];
+      body.innerHTML = hasRows ? `<div class="chartBox ${tall ? "tall" : "primaryChart"}"><canvas></canvas></div>` : issue ? "" : moduleMessage("この期間の利用記録はありません。", "empty");
       if (hasRows) create(body.querySelector("canvas"));
+      if (issue) body.insertAdjacentHTML("beforeend", moduleMessage(issue, "error"));
     };
     render("newsTrend", model.trend.length > 0, (canvas) => newsDashboardTrendChart(canvas, model.trend));
-    render("newsShare", model.totals.contentClicks > 0, (canvas) => newsDashboardShareChart(canvas, model.totals));
+    render("newsShare", model.totals?.contentClicks > 0, (canvas) => newsDashboardShareChart(canvas, model.totals));
     render("newsCategories", model.newsCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
     render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
+    const panel = this.body("newsTrend");
+    panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span>');
+    const button = panel.querySelector("[data-news-export]");
+    const status = panel.querySelector("[data-news-export-status]");
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      status.textContent = "CSVを取得中…";
+      try {
+        const blob = await downloadNewsReport({
+          start: model.windowStart, end: model.windowEnd, cohort: model.cohort, area_key: model.areaKey,
+          expected_published_run_id: model.publishedRunId, expected_roster_fingerprint: model.rosterFingerprint,
+        }, { signal: this.signal });
+        if (!this.isCurrent() || !button.isConnected) return;
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `news-usage-${model.cohort}-${model.windowStart.slice(0,10)}-${model.windowEnd.slice(0,10)}.csv`;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        status.textContent = "表示中の期間・地域のNews・学会レポートをダウンロードしました。";
+      } catch (error) {
+        if (!isCancellation(error)) status.textContent = error.message;
+      } finally { button.disabled = false; }
+    });
   }
 
   fail(name, error) {
@@ -547,6 +579,7 @@ export class OverviewPage {
         q: context.query,
         activity: context.activity,
         sort: context.sort,
+        filters: JSON.stringify(context.filters || {}),
       }, { signal: this.signal }).then((raw) => usersModel(assertCohort(raw, context.cohort), "global")),
     ]);
   }
@@ -737,6 +770,7 @@ export class OverviewPage {
     this.query = commitContext.query;
     this.activity = commitContext.activity;
     this.sort = commitContext.sort;
+    this.filters = commitContext.filters || {};
     this.page = commitContext.page;
     this.staging = true;
     this.stagedRenderFailed = false;
@@ -833,6 +867,7 @@ export class OverviewPage {
       this.query = previousContext.query;
       this.activity = previousContext.activity;
       this.sort = previousContext.sort;
+    this.filters = previousContext.filters || {};
       this.page = previousContext.page;
       this.stagedRenderFailed = false;
       throw error;
@@ -890,10 +925,10 @@ export class OverviewPage {
     const hourly = Array.isArray(model.hourlyQuestions)
       ? '<div class="chartBox compactChart"><canvas id="hourChart"></canvas></div>'
       : moduleMessage("時間帯別質問を確認できません。", "error");
-    body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>利用モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}</article></div>`;
+    body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>利用モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}${modeCoverage(model.modeMeasurement, model.modeDistribution)}</article></div>`;
     if (body.querySelector("#hourChart")) barChart(body.querySelector("#hourChart"), model.hourlyQuestions, { label: "質問数", summary: "時間帯別の質問数" });
     if (body.querySelector("#deviceChart")) doughnutChart(body.querySelector("#deviceChart"), model.deviceDistribution, { summary: "デバイス別の利用構成" });
-    if (body.querySelector("#modeChart")) doughnutChart(body.querySelector("#modeChart"), model.modeDistribution, { summary: "利用モード別の構成" });
+    if (body.querySelector("#modeChart")) doughnutChart(body.querySelector("#modeChart"), model.modeDistribution.filter((row) => ["internal","websearch"].includes(row.key)), { summary: "利用モード別の構成" });
   }
 
   renderUsage(model) {
@@ -951,14 +986,14 @@ export class OverviewPage {
   }
 
   renderAreaChip(rows) {
-    const selected = rows.find((row) => row.areaKey === this.areaKey);
-    this.root.querySelector("#areaChip").innerHTML = selected ? `<button class="filterChip" id="clearArea" aria-label="${escapeHtml(selected.area)}の絞り込みを解除">${escapeHtml(selected.area)} <span aria-hidden="true">×</span></button>` : "";
+    const selected = rows.find((row) => row.areaKey === this.areaKey)?.area || this.areaKey;
+    this.root.querySelector("#areaChip").innerHTML = selected ? `<button class="filterChip" id="clearArea" aria-label="${escapeHtml(selected)}の絞り込みを解除">${escapeHtml(selected)} <span aria-hidden="true">×</span></button>` : "";
     this.root.querySelector("#clearArea")?.addEventListener("click", () => this.setArea(""));
   }
 
   installUserControls() {
     const body = this.body("users");
-    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="氏名またはメール"></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort"><option value="last_desc" ${this.sort === "last_desc" ? "selected" : ""}>最終利用が新しい順</option><option value="name_asc" ${this.sort === "name_asc" ? "selected" : ""}>社員名順</option><option value="messages_desc" ${this.sort === "messages_desc" ? "selected" : ""}>メッセージ数順</option><option value="success_desc" ${this.sort === "success_desc" ? "selected" : ""}>回答成功率順</option></select></label></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
+    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="利用者番号"></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-user-facets></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
     body.querySelector("#overviewUserSearch").addEventListener("input", (event) => {
       this.updateUserCollection({ query: event.target.value, page: 1 });
       this.setAnalyticsSnapshot(null);
@@ -994,6 +1029,7 @@ export class OverviewPage {
         q: this.query,
         activity: this.activity,
         sort: this.sort,
+        filters: JSON.stringify(this.filters),
       }, { signal: this.signal });
       if (!this.isCurrent() || generation !== this.operationGeneration) return;
       const model = usersModel(assertCohort(raw, this.cohort), "global");
@@ -1031,19 +1067,25 @@ export class OverviewPage {
     else this.setAnalyticsSnapshot(null);
     this.userRefreshError = "";
     this.userModel = model;
+    renderFacets(this.root.querySelector("[data-user-facets]"), model.filterOptions || filterOptions(model.users), this.filters, (filters, clear) => {
+      this.updateUserCollection({ filters, ...(clear ? { query: "", activity: "", sort: "last_desc" } : {}), page: 1 });
+      this.commitContext(this.currentContext());
+      this.refreshUsers();
+    });
     this.renderUserRows();
   }
 
-  updateUserCollection({ query = this.query, activity = this.activity, sort = this.sort, page = this.page }) {
+  updateUserCollection({ query = this.query, activity = this.activity, sort = this.sort, filters = this.filters, page = this.page }) {
     const serverFilterChanged = query !== this.query
       || activity !== this.activity
-      || sort !== this.sort;
+      || sort !== this.sort || JSON.stringify(filters) !== JSON.stringify(this.filters);
     if (serverFilterChanged) ++this.operationGeneration;
     this.query = query;
     this.activity = activity;
     this.sort = sort;
+    this.filters = filters;
     this.page = page;
-    this.navigate("overview", { overviewQuery: query, overviewActivity: activity, overviewSort: sort, overviewPage: page }, { replace: true, render: false });
+    this.navigate("overview", { overviewQuery: query, overviewActivity: activity, overviewSort: sort, overviewFilters: filters, overviewPage: page }, { replace: true, render: false });
     this.renderUserRows();
   }
 
@@ -1056,13 +1098,18 @@ export class OverviewPage {
       this.page = page.page;
       if (!this.staging) this.navigate("overview", { overviewPage: this.page }, { replace: true, render: false });
     }
-    const rowHtml = page.items.map((row) => `<tr><td><strong>${escapeHtml(row.name)}</strong>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}<small>${escapeHtml(row.role)}</small></td><td>${escapeHtml(row.email)}</td><td>${escapeHtml(row.area)}</td><td>${displayDateTime(row.lastActiveAt)}</td><td>${displayCount(row.activeDaysInPeriod)}</td><td>${displayCount(row.userMessageCountInPeriod)}</td><td>${displayMeasuredRate(row.completeDelivery)}</td><td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td><td><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細</button></td></tr>`).join("");
-    const cardHtml = page.items.map((row) => `<article class="userCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small><small>${escapeHtml(row.role)}・${escapeHtml(row.department)}</small>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}</div><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></header><dl><div><dt>エリア</dt><dd>${escapeHtml(row.area)}</dd></div><div><dt>最終利用</dt><dd>${displayDateTime(row.lastActiveAt)}</dd></div><div><dt>期間内利用日数</dt><dd>${displayCount(row.activeDaysInPeriod)}日</dd></div><div><dt>期間内質問数</dt><dd>${displayCount(row.userMessageCountInPeriod)}件</dd></div><div><dt>完全交付</dt><dd>${displayMeasuredRate(row.completeDelivery)}</dd></div></dl><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細を見る</button></article>`).join("");
+    const rowHtml = page.items.map((row) => `<tr><td><strong>${escapeHtml(row.rosterId)}</strong>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}</td><td>${escapeHtml(row.role)}</td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${displayDateTime(row.lastActiveAt)}</td><td>${displayCount(row.activeDaysInPeriod)}</td><td>${displayCount(row.userMessageCountInPeriod)}</td><td>${displayMeasuredRate(row.completeDelivery)}</td><td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td><td><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細</button></td></tr>`).join("");
+    const cardHtml = page.items.map((row) => `<article class="userCard"><header><div><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.role)}・${escapeHtml(row.department)}</small>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}</div><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></header><dl><div><dt>エリア</dt><dd>${escapeHtml(row.area)}</dd></div><div><dt>雇用区分</dt><dd>${escapeHtml(row.employmentType)}</dd></div><div><dt>入社年度</dt><dd>${row.hireYear ?? "-"}</dd></div><div><dt>最終利用</dt><dd>${displayDateTime(row.lastActiveAt)}</dd></div><div><dt>期間内利用日数</dt><dd>${displayCount(row.activeDaysInPeriod)}日</dd></div><div><dt>期間内質問数</dt><dd>${displayCount(row.userMessageCountInPeriod)}件</dd></div><div><dt>回答成功率</dt><dd>${displayMeasuredRate(row.completeDelivery)}</dd></div></dl><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細を見る</button></article>`).join("");
     const refreshErrorNote = this.userRefreshError
       ? `<p class="measurementNote" data-user-refresh-error role="alert">${escapeHtml(this.userRefreshError)}</p>`
       : "";
-    target.innerHTML = (page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="全体サマリーユーザー一覧"><table id="overviewUsers"><caption>${COHORT_LABELS[this.cohort]}の利用状況</caption><thead><tr><th>社員名・役割</th><th>メール</th><th>エリア</th><th>最終利用</th><th>期間内利用日数</th><th>期間内質問数</th><th>回答成功率</th><th>活性度</th><th></th></tr></thead><tbody>${rowHtml}</tbody></table></div></div><div class="mobileCards">${cardHtml}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty")) + refreshErrorNote;
+    target.innerHTML = (page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="全体サマリーユーザー一覧"><table id="overviewUsers"><caption>${COHORT_LABELS[this.cohort]}の利用状況</caption><thead><tr>${["id","role","area","employment","year","last","days","messages","success","activity"].map((key) => sortHeader(key, this.sort)).join("")}<th></th></tr></thead><tbody>${rowHtml}</tbody></table></div></div><div class="mobileCards">${cardHtml}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーは0名です。", "empty")) + refreshErrorNote;
     target.querySelectorAll("[data-roster]").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
+    target.querySelectorAll("[data-user-sort]").forEach((button) => button.addEventListener("click", () => {
+      this.updateUserCollection({ sort: button.dataset.userSort, page: 1 });
+      this.commitContext(this.currentContext());
+      this.refreshUsers();
+    }));
     bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
   }
 }

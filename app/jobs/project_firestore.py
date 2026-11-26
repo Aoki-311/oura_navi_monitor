@@ -25,6 +25,8 @@ from app.domain.analytics_roster_projection import (
     UserScopeProjection,
     project_user_scope,
 )
+from app.domain.message_modes import VALID_MODES
+from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, resolve_root, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService
@@ -62,6 +64,7 @@ class ChatConversationRecord:
     conversation_id: str
     conversation: dict[str, Any]
     messages: list[dict[str, Any]]
+    attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -105,12 +108,14 @@ def _stable_id(*parts: str) -> str:
 def project_conversation(
     *, roster_id: str, user_id: str, conversation_id: str,
     conversation: dict[str, Any], messages: list[dict[str, Any]],
-    timezone_name: str,
+    timezone_name: str, legacy_window: tuple[datetime, datetime] | None = None,
 ) -> dict[str, Any]:
+    source = "misw" if conversation_space(conversation) == "misw" else "lcs"
+    messages = [item for item in messages if accepts_child(item, source)]
     user_messages = [item for item in messages if str(item.get("role") or "").strip().lower() == "user"]
     assistant_messages = [item for item in messages if str(item.get("role") or "").strip().lower() == "assistant"]
     timestamps = [value for item in messages if (value := _timestamp(item.get("timestamp") or item.get("updatedAt"))) is not None]
-    modes = Counter(str(item.get("modeAtSend") or "").strip().lower() for item in messages if str(item.get("modeAtSend") or "").strip())
+    modes = Counter(mode for item in user_messages if (mode := str(item.get("modeAtSend") or "").strip().lower()) in VALID_MODES)
     conversation_updated_at = _timestamp(conversation.get("updatedAt"))
     if not timestamps and conversation_updated_at is None:
         raise ProjectionDataError("missing_conversation_timestamp")
@@ -119,7 +124,8 @@ def project_conversation(
     if first_active_at is None or last_active_at is None:
         raise ProjectionDataError("missing_conversation_timestamp")
     return {
-        "event_id": f"conversation:{_stable_id(roster_id, conversation_id)}",
+        "space_id": conversation_space(conversation, legacy_window),
+        "event_id": "conversation:" + scoped_id(_stable_id(roster_id, conversation_id), conversation_space(conversation)),
         "conversation_id": conversation_id,
         "user_id": user_id,
         "roster_id": roster_id,
@@ -130,7 +136,7 @@ def project_conversation(
         "assistant_message_count": len(assistant_messages),
         "followup_count": max(0, len(user_messages) - 1),
         "active_days": len({_local_date(value, timezone_name=timezone_name) for value in timestamps}),
-        "primary_mode": modes.most_common(1)[0][0] if modes else str(conversation.get("mode") or ""),
+        "primary_mode": modes.most_common(1)[0][0] if modes else "unknown",
         "status": str(conversation.get("visibility") or "active"),
         "source_event_ts": last_active_at,
         "materialized_at": datetime.now(timezone.utc),
@@ -139,15 +145,16 @@ def project_conversation(
 
 def project_citations(
     *, roster_id: str, user_id: str, conversation_id: str,
-    messages: Iterable[dict[str, Any]], timezone_name: str,
+    messages: Iterable[dict[str, Any]], timezone_name: str, space_id: str = "unattributed",
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for message in messages:
-        if str(message.get("role") or "").lower() != "assistant":
+        if str(message.get("role") or "").lower() != "assistant" or not accepts_child(message, "misw" if space_id == "misw" else "lcs"):
             continue
         grounded = message.get("grounded") if isinstance(message.get("grounded"), dict) else {}
         citations = grounded.get("citations") if isinstance(grounded.get("citations"), list) else []
         request_id = str(grounded.get("requestId") or message.get("requestId") or "").strip()
+        request_id = scoped_id(request_id, space_id)
         message_id = str(message.get("id") or message.get("messageId") or "").strip()
         answer_ts = _timestamp(message.get("timestamp") or message.get("updatedAt"))
         if answer_ts is None:
@@ -158,7 +165,8 @@ def project_citations(
             citation_id = str(citation.get("citation_id") or "").strip()
             rows.append(
                 {
-                    "event_id": f"citation:{_stable_id(roster_id, conversation_id, message_id, citation_id, str(index))}",
+                    "event_id": "citation:" + scoped_id(_stable_id(roster_id, conversation_id, message_id, citation_id, str(index)), space_id),
+                    "space_id": space_id,
                     "answer_event_id": f"answer:{request_id}" if request_id else "",
                     "answer_ts": answer_ts,
                     "answer_date": _local_date(answer_ts, timezone_name=timezone_name),
@@ -181,11 +189,13 @@ def project_citations(
     return rows
 
 
+TRUSTED_ROSTER_IDENTITY_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING")]
+
 USER_SCOPE_SCHEMA = [
     ("snapshot_run_id", "STRING"), ("snapshot_created_at", "TIMESTAMP"),
     ("roster_id", "STRING"), ("user_id", "STRING"), ("name", "STRING"), ("email", "STRING"),
     ("area", "STRING"), ("area_key", "STRING"),
-    ("workplace", "STRING"), ("role", "STRING"), ("department", "STRING"), ("mr_experience", "STRING"),
+    ("workplace", "STRING"), ("role", "STRING"), ("department", "STRING"), ("mr_experience", "STRING"), ("hire_year", "INT64"),
     ("label_ids_json", "STRING"), ("labels_json", "STRING"),
     ("is_active", "BOOL"), ("global_scope_enabled", "BOOL"), ("user_map_scope_enabled", "BOOL"),
     ("is_admin", "BOOL"), ("updated_at", "TIMESTAMP"),
@@ -197,6 +207,7 @@ USER_SCOPE_SCHEMA = [
 
 
 CONVERSATION_SCHEMA = [
+    ("space_id", "STRING"),
     ("event_id", "STRING"), ("conversation_id", "STRING"), ("user_id", "STRING"), ("roster_id", "STRING"),
     ("first_active_at", "TIMESTAMP"), ("last_active_at", "TIMESTAMP"), ("updated_date", "DATE"),
     ("user_message_count", "INT64"), ("assistant_message_count", "INT64"), ("followup_count", "INT64"),
@@ -204,6 +215,7 @@ CONVERSATION_SCHEMA = [
     ("source_event_ts", "TIMESTAMP"), ("materialized_at", "TIMESTAMP"),
 ]
 CITATION_SCHEMA = [
+    ("space_id", "STRING"),
     ("event_id", "STRING"), ("answer_event_id", "STRING"), ("answer_ts", "TIMESTAMP"), ("answer_date", "DATE"),
     ("user_id", "STRING"), ("roster_id", "STRING"), ("message_id", "STRING"), ("citation_order", "INT64"),
     ("source_type", "STRING"), ("source_system", "STRING"), ("document_key", "STRING"), ("display_title", "STRING"),
@@ -242,13 +254,13 @@ def _conversation_owner(path: str, *, root_collection: str) -> tuple[str, str] |
     return None
 
 
-def _message_owner(path: str, *, root_collection: str) -> tuple[str, str] | None:
+def _message_owner(path: str, *, root_collection: str, child: str = "messages") -> tuple[str, str] | None:
     parts = str(path or "").split("/")
     if (
         len(parts) == 6
         and parts[0] == root_collection
         and parts[2] == "conversations"
-        and parts[4] == "messages"
+        and parts[4] == child
         and all(parts)
     ):
         return parts[1], parts[3]
@@ -273,6 +285,7 @@ class FirestoreChatReader:
     ) -> None:
         self._client = client
         self._root_collection = str(root_collection or "").strip()
+        self.other_roots = frozenset()
         self._read_timeout_seconds = max(1, int(read_timeout_seconds))
         self._read_page_size = max(1, int(read_page_size))
 
@@ -361,7 +374,8 @@ class FirestoreChatReader:
                 document.reference.path, root_collection=self._root_collection
             )
             if owner is None:
-                snapshot.issues["unexpected_conversation_path"] += 1
+                if document.reference.path.split("/", 1)[0] not in self.other_roots:
+                    snapshot.issues["unexpected_conversation_path"] += 1
                 continue
             if owner in conversations:
                 snapshot.issues["duplicate_conversation_path"] += 1
@@ -377,12 +391,19 @@ class FirestoreChatReader:
                 document.reference.path, root_collection=self._root_collection
             )
             if owner is None:
-                snapshot.issues["unexpected_message_path"] += 1
+                if document.reference.path.split("/", 1)[0] not in self.other_roots:
+                    snapshot.issues["unexpected_message_path"] += 1
                 continue
             payload = document.to_dict() or {}
             messages.setdefault(owner, []).append({**payload, "id": document.id})
             message_count += 1
 
+        attempts = defaultdict(list)
+        if any(item.get("attemptContractVersion") for item in conversations.values()):
+            for document in self._paged_collection_group("message_attempts", progress=progress):
+                owner = _message_owner(document.reference.path, root_collection=self._root_collection, child="message_attempts")
+                if owner in conversations:
+                    attempts[owner].append(document.to_dict() or {})
         for owner, conversation in conversations.items():
             conversation_messages = messages.pop(owner, [])
             snapshot.conversations.append(
@@ -391,6 +412,7 @@ class FirestoreChatReader:
                     conversation_id=owner[1],
                     conversation=conversation,
                     messages=conversation_messages,
+                    attempts=attempts[owner],
                 )
             )
         snapshot.issues["orphan_message_conversation"] += sum(
@@ -447,27 +469,47 @@ class FirestoreProjector:
                 dict(sorted(issue_counts.items())),
             )
         matched = 0
-        roots = self._firestore.collection(self._settings.monitor_firestore_chat_collection)
-        for document in roots.stream(
-            retry=NO_INTERNAL_RETRY,
-            timeout=self._settings.monitor_firestore_read_timeout_seconds,
-        ):
-            payload = document.to_dict() or {}
-            if payload.get("identityVerified") is not True:
-                continue
-            try:
-                email = normalize_email(str(payload.get("userEmail") or ""))
-            except ValueError:
-                continue
+        roots = defaultdict(lambda: defaultdict(set))
+        emails_by_subject = defaultdict(set)
+        for space, collection in production_roots(self._settings).items():
+            for document in self._firestore.collection(collection).stream(
+                retry=NO_INTERNAL_RETRY, timeout=self._settings.monitor_firestore_read_timeout_seconds,
+            ):
+                payload = document.to_dict() or {}
+                if payload.get("identityVerified") is not True:
+                    continue
+                try:
+                    email = normalize_email(str(payload.get("userEmail") or ""))
+                except ValueError:
+                    continue
+                subject = str(payload.get("subject") or "").strip()
+                if subject:
+                    roots[email][space].add((document.id, subject))
+                    emails_by_subject[subject].add(email)
+        binding_issues = Counter()
+        for email, by_space in roots.items():
             user = users.get(email)
-            subject = str(payload.get("subject") or "").strip()
-            if user is None or not subject:
+            if not user:
+                binding_issues["verified_chat_root_without_roster"] += 1
                 continue
-            if user.get("chat_user_id") == document.id and user.get("user_id") == subject:
-                matched += 1
+            if any(len(candidates) != 1 for candidates in by_space.values()):
+                binding_issues["duplicate_verified_root"] += 1
                 continue
-            self._manager.bind_chat_identity(user["roster_id"], chat_user_id=document.id, user_id=subject)
+            identities = [next(iter(candidates)) for candidates in by_space.values()]
+            subject = identities[0][1]
+            if any(candidate[1] != subject for candidate in identities) or len(emails_by_subject[subject]) != 1:
+                binding_issues["verified_chat_identity_conflict"] += 1
+                continue
+            preferred = user.get("chat_user_id")
+            if (preferred and all(root_id != preferred for root_id, _ in identities)
+                    or user.get("user_id") not in (None, "", subject)):
+                continue
+            # Keep the application's original chat key. The second root may have its own key.
+            root_id = preferred or identities[0][0]
+            if not preferred or not user.get("user_id"):
+                self._manager.bind_chat_identity(user["roster_id"], chat_user_id=root_id, user_id=subject)
             matched += 1
+        self._binding_issues = binding_issues
         return matched
 
     def user_scope_rows(self) -> UserScopeProjection:
@@ -481,7 +523,7 @@ class FirestoreProjector:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
         conversation_rows: list[dict[str, Any]] = []
         citation_rows: list[dict[str, Any]] = []
-        issues: Counter[str] = Counter()
+        issues = Counter(getattr(self, "_binding_issues", {}))
         # Read the full collection before filtering active rows so an inactive
         # duplicate identity cannot make the active row look unambiguous.  This
         # is the same collection-level authority used by scope projection,
@@ -490,9 +532,7 @@ class FirestoreProjector:
             self._directory.list_users(include_inactive=True)
         )
         for record in records:
-            if record.value.get("is_active") is not True:
-                continue
-            if not record.identity_eligible or not record.projection_eligible:
+            if not record.identity_eligible:
                 for issue in record.issues:
                     issues[f"roster_{issue}"] += 1
                 continue
@@ -501,37 +541,48 @@ class FirestoreProjector:
             user_id = str(user.get("user_id") or "").strip()
             if not chat_user_id or not user_id:
                 continue
-            query = (
-                self._firestore.collection(self._settings.monitor_firestore_chat_collection)
-                .document(chat_user_id).collection("conversations")
-                .where(filter=FieldFilter("updatedAt", ">=", _firestore_iso(window_start)))
-                .where(filter=FieldFilter("updatedAt", "<", _firestore_iso(window_end)))
-            )
-            for conversation_doc in query.stream(
-                retry=NO_INTERNAL_RETRY,
-                timeout=self._settings.monitor_firestore_read_timeout_seconds
-            ):
-                conversation = conversation_doc.to_dict() or {}
-                message_docs = list(
-                    conversation_doc.reference.collection("messages")
-                    .order_by("timestamp")
-                    .stream(
-                        retry=NO_INTERNAL_RETRY,
-                        timeout=self._settings.monitor_firestore_read_timeout_seconds,
-                    )
-                )
-                messages = [{**(item.to_dict() or {}), "id": item.id} for item in message_docs]
-                try:
-                    conversation_rows.append(project_conversation(
-                        roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
-                        conversation=conversation, messages=messages,
-                        timezone_name=self._settings.monitor_timezone,
-                    ))
-                except ProjectionDataError as exc:
-                    issues[exc.code] += 1
+            for space, collection in production_roots(self._settings).items():
+                state, root = resolve_root(self._firestore.collection(collection), user, alternate=getattr(self._settings, "misw_logs_enabled", False),
+                                           read_args={"timeout": self._settings.monitor_firestore_read_timeout_seconds})
+                if state != "ready":
+                    if state != "never_used":
+                        issues[f"{space}_{state}"] += 1
                     continue
-                citation_rows.extend(project_citations(
-                    roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
-                    messages=messages, timezone_name=self._settings.monitor_timezone,
-                ))
+                conversations = root.collection("conversations")
+                read_args = {"retry": NO_INTERNAL_RETRY, "timeout": self._settings.monitor_firestore_read_timeout_seconds}
+                changed = {}
+                for lower, upper in ((_firestore_iso(window_start), _firestore_iso(window_end)), (window_start, window_end)):
+                    query = (conversations.where(filter=FieldFilter("updatedAt", ">=", lower))
+                             .where(filter=FieldFilter("updatedAt", "<", upper)))
+                    for snapshot in query.stream(**read_args):
+                        changed[snapshot.id] = snapshot
+                for conversation_doc in changed.values():
+                    conversation = conversation_doc.to_dict() or {}
+                    if not matches_chat_source(conversation, space):
+                        issues[f"invalid_{space}_conversation_tag"] += 1
+                        continue
+                    message_docs = list(
+                        conversation_doc.reference.collection("messages")
+                        .order_by("timestamp")
+                        .stream(
+                            retry=NO_INTERNAL_RETRY,
+                            timeout=self._settings.monitor_firestore_read_timeout_seconds,
+                        )
+                    )
+                    messages = [{**(item.to_dict() or {}), "id": item.id} for item in message_docs]
+                    try:
+                        conversation_rows.append(project_conversation(
+                            roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
+                            conversation=conversation, messages=messages,
+                            legacy_window=getattr(self._settings, "lcs_exclusive_window", None),
+                            timezone_name=self._settings.monitor_timezone,
+                        ))
+                    except ProjectionDataError as exc:
+                        issues[exc.code] += 1
+                        continue
+                    citation_rows.extend(project_citations(
+                        roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
+                        messages=messages, timezone_name=self._settings.monitor_timezone,
+                        space_id=conversation_rows[-1]["space_id"],
+                    ))
         return conversation_rows, citation_rows, dict(sorted(issues.items()))

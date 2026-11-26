@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
-from app.domain.analysis_scopes import Department, ScopeEvaluation, evaluate_membership
+from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership
 from app.domain.roster_values import (
     CANONICAL_AREAS,
     HEADQUARTERS_AREA,
@@ -181,6 +181,12 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         if evaluation.department is Department.HCS_FIELD
         else ""
     )
+    source["employment_type"] = employment_type(evaluation.normalized_role, evaluation.department)
+    year = source.get("hire_year")
+    if year is not None and (type(year) is not int or not 1000 <= year <= 9999):
+        issues.append("invalid_hire_year")
+        year = None
+    source["hire_year"] = year
     issues.extend(evaluation.issues)
     unique_issues = tuple(dict.fromkeys(issues))
     source[ROSTER_ISSUES_FIELD] = list(unique_issues)

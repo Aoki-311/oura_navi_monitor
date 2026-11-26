@@ -8,12 +8,21 @@ test("user management edits roster fields, labels and active state without scope
   await expect(page.locator(".drawer")).not.toContainText("サーバーが判定");
   await expect(page.locator('input[name="scope"]')).toHaveCount(0);
   await expect(page.locator('input[name="email"]')).toHaveAttribute("readonly", "");
+  await expect(page.locator("#rosterNumber")).toHaveValue("roster_1");
+  await expect(page.locator("#rosterNumber")).toHaveAttribute("readonly", "");
+  await expect(page.locator("#copyRosterNumber")).toBeVisible();
+  await expect(page.locator("#employmentType")).toHaveText("-");
+  await page.locator('select[name="role"]').selectOption("社員MR");
+  await expect(page.locator("#employmentType")).toHaveText("社員");
+  await expect(page.locator('select[name="department"] option:checked')).toHaveText("MR（DM）");
+  await page.locator('input[name="hire_year"]').fill("2018");
   await page.locator('input[name="name"]').fill("山田 太郎 更新");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toBeTruthy();
   const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1");
   expect(update.body).toMatchObject({
     name: "山田 太郎 更新",
+    hire_year: 2018,
     label_ids: ["label_1"],
     is_active: true,
     expected_updated_at: "2026-08-23T01:00:00Z",

@@ -21,6 +21,7 @@ class UserCreate(BaseModel):
     role: str = Field(min_length=1, max_length=80)
     department: Department
     mr_experience: str = Field(default="-", max_length=80)
+    hire_year: int | None = Field(default=None, strict=True, ge=1000, le=9999)
     team: str = Field(default="", max_length=120)
     label_ids: list[str] = Field(default_factory=list, max_length=30)
     is_active: bool = True
@@ -39,6 +40,7 @@ class UserPatch(BaseModel):
     role: str | None = Field(default=None, min_length=1, max_length=80)
     department: Department | None = None
     mr_experience: str | None = Field(default=None, max_length=80)
+    hire_year: int | None = Field(default=None, strict=True, ge=1000, le=9999)
     team: str | None = Field(default=None, max_length=120)
     label_ids: list[str] | None = Field(default=None, max_length=30)
     is_active: bool | None = None
@@ -107,6 +109,8 @@ class UserView(BaseModel):
     role: str
     department: str
     mrExperience: str
+    employmentType: str
+    hireYear: int | None
     team: str
     labelIds: list[str]
     isActive: bool
@@ -150,6 +154,7 @@ class ManagementMetadataResponse(BaseModel):
 
     areas: list[str]
     workplaces: list[str]
+    branchAreas: dict[str, str] = Field(default_factory=dict)
     roles: list[str]
     summaryRoles: list[str]
     departments: list[Department]

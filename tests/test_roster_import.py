@@ -239,6 +239,8 @@ def current_multisheet_workbook(tmp_path: Path) -> Path:
     geography.append([None, "■支店別対象管轄エリア"])
     geography.append([None, "支店名", "県名", "DMエリア区分"])
     geography.append([None, "新潟", "新潟県", "関東A"])
+    geography.append([None, "大阪", "大阪府", "関西"])
+    geography.append([None, "沖縄", "沖縄県", "九州"])
     workbook.save(path)
     return path
 
@@ -273,7 +275,7 @@ def test_current_multisheet_roster_uses_existing_fields_and_ignores_extra_role(
     assert load_roster_plan(current_multisheet_workbook) == plan
 
 
-def test_roster_area_is_not_inferred_from_workplace_or_map_coverage(
+def test_roster_area_uses_normalized_branch_and_jurisdiction_sheet(
     current_multisheet_workbook: Path,
 ) -> None:
     plan = load_roster_plan(current_multisheet_workbook)
@@ -283,7 +285,8 @@ def test_roster_area_is_not_inferred_from_workplace_or_map_coverage(
     assert all(item["area"] == item["area_key"] == "九州" for item in okinawa)
     niigata_hcs = [item for item in plan.users if item["workplace"] == "新 潟"]
     assert len(niigata_hcs) == 4
-    assert all(item["area"] == item["area_key"] == "北海道東北" for item in niigata_hcs)
+    assert all(item["area"] == item["area_key"] == "関東A" for item in niigata_hcs)
+    assert len(plan.corrected_branch_rows) == 4
 
 
 def test_new_departments_keep_block_as_mr_and_misw_outside_analytics(roster_workbook: Path) -> None:
@@ -451,3 +454,33 @@ def test_sync_refuses_missing_label_before_any_writes(hcs_workbook: Path) -> Non
     with pytest.raises(RuntimeError, match="missing labels"):
         importer._apply_sync(plan, directory=directory, actor="admin@example.com", expected_sync_digest=digest)
     assert directory.audit == []
+
+def test_hcs_headquarters_and_hire_year_are_independent_of_mr_experience(roster_workbook: Path) -> None:
+    workbook = load_workbook(roster_workbook)
+    sheet = workbook.active
+    sheet.cell(1, 8, "入社年度")
+    sheet.cell(2, 8, 2019)
+    sheet.append(["東京", "虎ノ門", "合成本部", "hq-hcs@example.com", "本部メンバー", "5年", "本社（HCS）"])
+    workbook.save(roster_workbook)
+    workbook.close()
+    plan = load_roster_plan(roster_workbook)
+    hq = plan.users[-1]
+    assert (hq["department"], hq["area_key"], hq["mr_experience"], hq["hire_year"]) == ("HCS本社", "本社・虎ノ門", "-", None)
+    assert plan.users[0]["hire_year"] == 2019
+    assert plan.scope_counts["global"] == 1
+    current = [{**row, "hire_year": 2010} for row in plan.users]
+    diff = importer._sync_diff(plan, current)
+    assert [item["changes"] for item in diff["updates"]] == [{"hire_year": 2019}]
+
+
+def test_preflight_collects_all_bad_rows_without_personal_details(roster_workbook: Path) -> None:
+    workbook = load_workbook(roster_workbook)
+    sheet = workbook.active
+    sheet["G2"] = "無効部門"
+    sheet["D4"] = "not-an-email"
+    workbook.save(roster_workbook)
+    workbook.close()
+    with pytest.raises(ValueError) as failure:
+        load_roster_plan(roster_workbook)
+    assert "row 2:" in str(failure.value) and "row 4:" in str(failure.value)
+    assert "not-an-email" not in str(failure.value)

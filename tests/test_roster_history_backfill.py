@@ -175,6 +175,7 @@ def test_insert_only_adapter_preserves_current_schema_without_updates():
 
 def job():
     instance = recovery.RosterHistoryBackfill.__new__(recovery.RosterHistoryBackfill)
+    instance.source_space = "lcs"
     instance.settings, instance.dataset = settings(), "project.dataset"
     instance.directory, instance.firestore = Directory([user()]), Firestore()
     return instance

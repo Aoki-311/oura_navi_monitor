@@ -1,7 +1,7 @@
 export function escapeHtml(value) {
   const node = document.createElement("span");
   node.textContent = String(value ?? "");
-  return node.innerHTML;
+  return node.innerHTML.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 export function moduleMessage(message = "データ取得不可", type = "info") {

@@ -14,6 +14,7 @@ class Department(StrEnum):
     BLOCK_FIELD = "MR(ブロック)"
     HEALTHCARE_HQ = "ヘルスケア本社"
     DM_HQ = "DM本社"
+    HCS_HQ = "HCS本社"
     MISW_HQ = "MisW本社"
     SALES_MARKETING_HQ = "セールスマーケ本社"
     ADMIN = "管理者"
@@ -23,7 +24,30 @@ class Department(StrEnum):
         normalized = unicodedata.normalize("NFKC", str(value or "")).strip()
         if normalized == "DM専任":
             return cls.DM_FIELD
+        if normalized.startswith("本社(") and normalized.endswith(")"):
+            normalized = normalized[3:-1] + "本社"
         return next((member for member in cls if member.value == normalized), None)
+
+
+def display_department(value: object) -> str:
+    """Human-readable spelling; storage and immutable receipts keep their keys."""
+    try:
+        key = Department(value).value
+    except ValueError:
+        return str(value or "")
+    if key.endswith("本社"):
+        return f"本社（{key[:-2]}）"
+    return key.replace("(", "（").replace(")", "）")
+
+
+def employment_type(role: object, department: object) -> str:
+    try:
+        field = Department(department) in _SUMMARY_DEPARTMENTS
+    except ValueError:
+        field = False
+    if field:
+        return {"社員MR": "社員", "コントラクトMR": "コントラクト"}.get(normalize_role(role), "-")
+    return "-"
 
 
 class AnalysisScope(StrEnum):

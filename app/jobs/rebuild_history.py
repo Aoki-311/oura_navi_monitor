@@ -18,11 +18,12 @@ from google.api_core.exceptions import NotFound
 from google.oauth2 import service_account
 
 from app.contracts.admin import normalize_email
-from app.domain.analysis_scopes import AnalysisScope, membership_for
 from app.domain.question_categories import (
     QuestionCategory,
     migrate_legacy_question_category,
 )
+from app.domain.message_modes import VALID_MODES, resolve_message_mode
+from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
     CITATION_SCHEMA,
@@ -50,6 +51,9 @@ _FAILED_RUNTIME = frozenset({"failed", "cancelled", "error"})
 
 
 QUESTION_SCHEMA = [
+    ("mode_evidence_exact", "BOOL"),
+    ("user_message_id", "STRING"),
+    ("space_id", "STRING"),
     ("event_id", "STRING"),
     ("question_ts", "TIMESTAMP"),
     ("question_date", "DATE"),
@@ -72,6 +76,8 @@ QUESTION_SCHEMA = [
 ]
 
 ANSWER_SCHEMA = [
+    ("mode_evidence_exact", "BOOL"),
+    ("space_id", "STRING"),
     ("event_id", "STRING"),
     ("answer_ts", "TIMESTAMP"),
     ("answer_date", "DATE"),
@@ -273,6 +279,73 @@ def _runtime_measurement(
     }
 
 
+def _accepted_inputs(messages, attempts, conversation_id, issues):
+    """Yield the input and exact response of each accepted run, including retries."""
+    by_id = {str(item.get("id") or item.get("messageId") or ""): item for item in messages}
+    by_input = defaultdict(list)
+    receipt_counts = Counter(item.get("requestId") for item in attempts if not item.get("preAdmission"))
+    for item in attempts:
+        if item.get("preAdmission"):
+            continue
+        question = by_id.get(item.get("userMessageId"))
+        if (not question or question.get("role") != "user" or not item.get("requestId")
+                or not item.get("attemptId") or not item.get("assistantMessageId") or item.get("conversationId") != conversation_id
+                or not item.get("turnId") or question.get("turnId") != item["turnId"]
+                or _timestamp(item.get("requestAcceptedAt")) is None
+                or receipt_counts[item["requestId"]] != 1):
+            issues["unresolved_acceptance_receipt"] += 1
+            continue
+        by_input[item["userMessageId"]].append(item)
+
+    questions = [item for item in messages if item.get("role") == "user"]
+    assistants = [item for item in messages if item.get("role") == "assistant"]
+    users_per_turn = Counter(item.get("turnId") for item in questions)
+    for question in questions:
+        message_id = str(question.get("id") or question.get("messageId") or "")
+        receipts = by_input.get(message_id, [])
+        original_seen = False
+        retry_answer_ids = set()
+        for receipt in receipts:
+            answer_id = receipt.get("assistantMessageId")
+            retry_answer_ids.add(answer_id)
+            answer = by_id.get(answer_id)
+            if answer and (answer.get("role") != "assistant" or answer.get("turnId") != receipt["turnId"]
+                           or (answer.get("requestId") and answer["requestId"] != receipt["requestId"])):
+                issues["receipt_assistant_identity_conflict"] += 1
+                answer = None
+            original = (_timestamp(question.get("timestamp")) == _timestamp(receipt["requestAcceptedAt"])
+                        or question.get("requestId") == receipt["requestId"])
+            original_seen |= original
+            # A later retry reuses the input's text, but has its own timestamp and mode.
+            accepted = {**question, "timestamp": receipt["requestAcceptedAt"], "requestId": receipt["requestId"],
+                        "attemptId": receipt["attemptId"], "modeAtSend": question.get("modeAtSend") if original else None}
+            yield accepted, answer, (receipt,), True
+        if original_seen:
+            continue
+        linked = []
+        for answer in assistants:
+            if (answer.get("id") or answer.get("messageId")) in retry_answer_ids:
+                continue
+            request = str(answer.get("requestId") or _nested_dict(answer.get("grounded")).get("requestId") or "")
+            turn = question.get("turnId")
+            if question.get("requestId"):
+                if request == question["requestId"] and (not turn or turn == answer.get("turnId")):
+                    linked.append(answer)
+            elif turn and users_per_turn[turn] == 1 and turn == answer.get("turnId"):
+                linked.append(answer)
+        if (not receipts and not linked and len(questions) == len(assistants) == 1
+                and not question.get("requestId") and not question.get("turnId")
+                and not assistants[0].get("turnId")):
+            # Older stores have a single persisted exchange and no turn schema. Preserve
+            # its historical delivery key, while keeping the two modes independent.
+            linked = assistants
+        if len(linked) > 1:
+            issues["ambiguous_historical_answer"] += 1
+        # Turn identity can pair a single historical answer for delivery metrics. Only
+        # explicit request identity can recover the original question's mode.
+        yield question, linked[0] if len(linked) == 1 else None, (), bool(question.get("requestId"))
+
+
 def compile_conversation_history(
     *,
     roster_id: str,
@@ -283,8 +356,13 @@ def compile_conversation_history(
     telemetry: TelemetryIndex,
     timezone_name: str,
     issues: Counter[str] | None = None,
+    legacy_window: tuple[datetime, datetime] | None = None,
+    attempts: Iterable[dict[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    del conversation
+    space = conversation_space(conversation, legacy_window)
+    source = "misw" if space == "misw" else "lcs"
+    messages = [item for item in messages if accepts_child(item, source)]
+    attempts = [item for item in attempts if accepts_child(item, source)]
     issue_counts = issues if issues is not None else Counter()
     ordered = sorted(
         messages,
@@ -292,22 +370,14 @@ def compile_conversation_history(
     )
     questions: list[dict[str, Any]] = []
     answers: list[dict[str, Any]] = []
-    for index, message in enumerate(ordered):
-        if str(message.get("role") or "").strip().lower() != "user":
-            continue
+    for message, assistant, receipts, exact_request in _accepted_inputs(
+        ordered, list(attempts), conversation_id, issue_counts
+    ):
         question_ts = _timestamp(message.get("timestamp") or message.get("updatedAt"))
         message_id = str(message.get("id") or message.get("messageId") or "").strip()
         if question_ts is None or not message_id:
             issue_counts["user_message_missing_identity_or_timestamp"] += 1
             continue
-        assistant: dict[str, Any] | None = None
-        for candidate in ordered[index + 1 :]:
-            role = str(candidate.get("role") or "").strip().lower()
-            if role == "user":
-                break
-            if role == "assistant":
-                assistant = candidate
-                break
         grounded = _nested_dict((assistant or {}).get("grounded"))
         request_id = str(
             (assistant or {}).get("requestId")
@@ -319,25 +389,33 @@ def compile_conversation_history(
             request_id = f"history:{_stable_id(roster_id, conversation_id, message_id)}"
         trace_id = str((assistant or {}).get("traceId") or message.get("traceId") or "").strip()
         turn_id = str(message.get("turnId") or (assistant or {}).get("turnId") or "").strip()
-        mode = str(message.get("modeAtSend") or (assistant or {}).get("modeAtSend") or "").strip().lower()
+
         request_telemetry = telemetry.requests_by_trace.get(trace_id, {})
         device = str(request_telemetry.get("device_class") or "unknown").strip().lower()
         terminal_payload = telemetry.terminal(request_id, trace_id)
         truth = telemetry.truth(request_id, trace_id)
+        mode = resolve_message_mode(
+            message, conversation_id=conversation_id, attempts=receipts,
+            request_mode=request_telemetry.get("mode") if exact_request and request_telemetry.get("request_id") == request_id else None,
+        ).value
         revision = str(terminal_payload.get("revision_name") or truth.get("revision_name") or "").strip()
         git_sha = str(terminal_payload.get("git_sha") or truth.get("git_sha") or "").strip()
+        stored_request = scoped_id(request_id, space)
         questions.append({
-            "event_id": f"question:{request_id}",
+            "event_id": f"question:{stored_request}",
+            "space_id": space,
             "question_ts": question_ts,
             "question_date": question_ts.astimezone(ZoneInfo(timezone_name)).date(),
             "user_id": user_id,
             "roster_id": roster_id,
-            "request_id": request_id,
+            "request_id": stored_request,
             "trace_id": trace_id,
             "conversation_id": conversation_id,
             "turn_id": turn_id,
-            "message_id": message_id,
-            "mode": mode or str(request_telemetry.get("mode") or "unknown").strip().lower(),
+            "message_id": receipts[0]["assistantMessageId"] if receipts else message_id,
+            "user_message_id": message_id,
+            "mode_evidence_exact": exact_request,
+            "mode": mode,
             "device_class": device,
             "attachment_count": len(message.get("attachmentFileIds"))
             if isinstance(message.get("attachmentFileIds"), list)
@@ -373,17 +451,20 @@ def compile_conversation_history(
         )
         stage_latency = truth.get("stage_latency_ms")
         answers.append({
-            "event_id": f"answer:{request_id}",
+            "event_id": f"answer:{stored_request}",
+            "mode_evidence_exact": bool(receipts or assistant.get("requestId") == request_id),
+            "space_id": space,
             "answer_ts": answer_ts,
             "answer_date": answer_ts.astimezone(ZoneInfo(timezone_name)).date(),
             "user_id": user_id,
             "roster_id": roster_id,
-            "request_id": request_id,
+            "request_id": stored_request,
             "trace_id": trace_id,
             "conversation_id": conversation_id,
             "turn_id": turn_id,
             "message_id": assistant_message_id,
-            "mode": mode or str(terminal_payload.get("mode") or "unknown").strip().lower(),
+            "mode": resolve_message_mode(assistant, conversation_id=conversation_id, attempts=receipts,
+                request_mode=terminal_payload.get("mode") if terminal_payload.get("request_id") == request_id else None).value,
             "device_class": device,
             "terminal": terminal,
             "runtime_status": runtime_status,
@@ -457,6 +538,16 @@ class HistoryRebuildJob:
             read_timeout_seconds=settings.monitor_firestore_read_timeout_seconds,
             read_page_size=settings.monitor_firestore_read_page_size,
         )
+        self.additional_readers = {}
+        roots = production_roots(settings)
+        if "misw" in roots:
+            self.additional_readers["misw"] = FirestoreChatReader(
+                self.firestore, root_collection=roots["misw"],
+                read_timeout_seconds=settings.monitor_firestore_read_timeout_seconds,
+                read_page_size=settings.monitor_firestore_read_page_size,
+            )
+            self.chat_reader.other_roots = {roots["misw"]}
+            self.additional_readers["misw"].other_roots = {roots["lcs"]}
         self.dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
 
     def _table_exists(self, name: str) -> bool:
@@ -466,7 +557,7 @@ class HistoryRebuildJob:
         except NotFound:
             return False
 
-    def telemetry(self, *, start: datetime, end: datetime) -> TelemetryIndex:
+    def telemetry(self, *, start: datetime, end: datetime, space: str = "lcs") -> TelemetryIndex:
         tables = [name for name in ("run_googleapis_com_stdout", "run_googleapis_com_stderr") if self._table_exists(name)]
         if not tables:
             return TelemetryIndex()
@@ -493,8 +584,15 @@ class HistoryRebuildJob:
         records = []
         for row in self.bigquery.query(sql, job_config=config, location=self.settings.monitor_bq_location).result():
             parsed = parse_telemetry_line(row.get("text_payload"), source_ts=row.get("source_ts"))
-            if parsed is not None:
+            if parsed is None:
+                continue
+            tag = parsed["payload"].get("space_id")
+            if tag == space:
                 records.append(parsed)
+            elif tag is None and space == "lcs":
+                period = self.settings.lcs_exclusive_window
+                if not self.settings.misw_logs_enabled or (period and period[0] <= row["source_ts"] < period[1]):
+                    records.append(parsed)
         return TelemetryIndex.from_records(records)
 
     def legacy_audits(self, *, start: datetime, end: datetime) -> list[dict[str, Any]]:
@@ -544,8 +642,7 @@ class HistoryRebuildJob:
         rows: HistoryRows,
         audits: list[dict[str, Any]],
         telemetry: TelemetryIndex,
-        eligible_identity_candidates: dict[str, list[dict[str, Any]]],
-        all_identity_candidates: dict[str, list[dict[str, Any]]],
+        identity_candidates: dict[str, list[dict[str, Any]]],
         users_by_email: dict[str, list[dict[str, Any]]],
     ) -> None:
         questions_by_request = {
@@ -572,46 +669,33 @@ class HistoryRebuildJob:
 
         for audit in audits:
             source_user_id = str(audit.get("user_id") or "").strip()
-            candidates = eligible_identity_candidates.get(source_user_id, [])
-            all_candidates = all_identity_candidates.get(source_user_id, [])
+            candidates = identity_candidates.get(source_user_id, [])
             if not candidates:
                 try:
                     source_email = normalize_email(source_user_id)
                 except ValueError:
                     source_email = ""
                 if source_email:
-                    email_candidates = users_by_email.get(source_email, [])
-                    candidates = [
-                        item
-                        for item in email_candidates
-                        if membership_for(
-                            role=item.get("role"),
-                            department=str(item.get("department") or ""),
-                            # Historical facts remain reconstructable after a
-                            # roster member is later deactivated. Current
-                            # denominators apply is_active in the API roster.
-                            is_active=True,
-                        ).includes(AnalysisScope.USER_MAP)
-                    ]
-                    all_candidates = email_candidates
+                    candidates = users_by_email.get(source_email, [])
+            if not candidates:
+                rows.exclusions["legacy_audit_not_in_roster"] += 1
+                continue
             if len(candidates) != 1:
-                if not candidates and len(all_candidates) == 1:
-                    rows.exclusions["legacy_audit_out_of_scope"] += 1
-                elif not candidates and not all_candidates:
-                    rows.exclusions["legacy_audit_not_in_roster"] += 1
-                else:
-                    rows.issues["legacy_audit_identity_unmatched_or_ambiguous"] += 1
+                rows.issues["legacy_audit_identity_unmatched_or_ambiguous"] += 1
                 continue
             user = candidates[0]
             roster_id = str(user.get("roster_id") or "").strip()
-            canonical_user_id = str(user.get("user_id") or source_user_id).strip()
+            canonical_user_id = str(user.get("user_id") or "").strip()
             event_ts = _timestamp(audit.get("event_ts"))
             trace_id = str(audit.get("trace_id") or "").strip()
             if event_ts is None or not trace_id or not roster_id or not canonical_user_id:
                 rows.issues["legacy_audit_missing_required_identity_or_timestamp"] += 1
                 continue
             raw_request_id = str(audit.get("request_id") or "").strip()
-            request_id = raw_request_id or f"legacy:{trace_id}"
+            raw_key = raw_request_id or f"legacy:{trace_id}"
+            request_id = scoped_id(raw_key, "lcs")
+            window = getattr(self.settings, "lcs_exclusive_window", None)
+            historical_space = "lcs" if window and window[0] <= event_ts < window[1] else "unattributed"
             request_telemetry = telemetry.requests_by_trace.get(trace_id, {})
             question_ts = telemetry.request_source_ts_by_trace.get(trace_id) or event_ts
             category = migrate_legacy_question_category(audit.get("question_category"))
@@ -624,9 +708,23 @@ class HistoryRebuildJob:
                 trace_id
             )
             if existing_question is not None:
-                if existing_question.get("roster_id") != roster_id:
+                if (existing_question.get("roster_id") != roster_id or existing_question.get("user_id") != canonical_user_id
+                        or (audit.get("conversation_id") and existing_question.get("conversation_id")
+                            and audit["conversation_id"] != existing_question["conversation_id"])):
                     rows.issues["legacy_question_identity_conflict"] += 1
                     continue
+                audit_mode = str(audit.get("mode") or "").strip().lower()
+                if (audit_mode in VALID_MODES and raw_request_id
+                        and existing_question.get("request_id") == request_id
+                        and existing_question.get("user_id") == canonical_user_id
+                        and audit.get("conversation_id") and existing_question.get("conversation_id") == audit["conversation_id"]
+                        and existing_question.get("trace_id") == trace_id):
+                    previous = existing_question.get("mode")
+                    if previous in VALID_MODES and audit_mode != previous:
+                        rows.issues["legacy_question_mode_conflict"] += 1
+                        existing_question["mode"] = "unknown"
+                    elif previous not in VALID_MODES:
+                        existing_question["mode"] = audit_mode
                 if category is not QuestionCategory.UNCLASSIFIED:
                     existing_question["question_category"] = category.value
                     existing_question["classification_status"] = classification_status
@@ -634,10 +732,11 @@ class HistoryRebuildJob:
                         "firestore_history_with_legacy_category"
                     )
             else:
-                terminal_payload = telemetry.terminal(request_id, trace_id)
-                truth = telemetry.truth(request_id, trace_id)
+                terminal_payload = telemetry.terminal(raw_key, trace_id)
+                truth = telemetry.truth(raw_key, trace_id)
                 question = {
                     "event_id": f"question:{request_id}",
+                    "space_id": historical_space,
                     "question_ts": question_ts,
                     "question_date": question_ts.astimezone(zone).date(),
                     "user_id": canonical_user_id,
@@ -678,8 +777,8 @@ class HistoryRebuildJob:
                 if existing_answer.get("roster_id") != roster_id:
                     rows.issues["legacy_answer_identity_conflict"] += 1
                 continue
-            terminal_payload = telemetry.terminal(request_id, trace_id)
-            truth = telemetry.truth(request_id, trace_id)
+            terminal_payload = telemetry.terminal(raw_key, trace_id)
+            truth = telemetry.truth(raw_key, trace_id)
             explicit_error = bool(audit.get("has_error")) or bool(
                 str(audit.get("error_code") or "").strip()
             )
@@ -699,6 +798,7 @@ class HistoryRebuildJob:
             stage_latency = truth.get("stage_latency_ms")
             answer = {
                 "event_id": f"answer:{request_id}",
+                "space_id": historical_space,
                 "answer_ts": event_ts,
                 "answer_date": event_ts.astimezone(zone).date(),
                 "user_id": canonical_user_id,
@@ -751,7 +851,19 @@ class HistoryRebuildJob:
         end: datetime,
         progress: ProgressCallback | None = None,
     ) -> HistoryRows:
-        telemetry = self.telemetry(start=start, end=end)
+        results = self._compile_source(start, end, progress, self.chat_reader, "lcs")
+        for space, reader in getattr(self, "additional_readers", {}).items():
+            extra = self._compile_source(start, end, progress, reader, space)
+            for family in ("questions", "answers", "conversations", "citations"):
+                getattr(results, family).extend(getattr(extra, family))
+            results.unmatched_users = sorted(set(results.unmatched_users) & set(extra.unmatched_users))
+            results.issues.update(extra.issues)
+            results.exclusions.update(extra.exclusions)
+        return results
+
+    def _compile_source(self, start, end, progress, reader, space):
+        telemetry = (self.telemetry(start=start, end=end) if space == "lcs" else
+                     self.telemetry(start=start, end=end, space=space))
         if progress is not None:
             progress(
                 "telemetry_join_keys_indexed",
@@ -759,7 +871,12 @@ class HistoryRebuildJob:
                 + len(telemetry.terminals_by_request)
                 + len(telemetry.truths_by_request),
             )
-        legacy_audits = self.legacy_audits(start=start, end=end)
+        legacy_audits = self.legacy_audits(start=start, end=end) if space == "lcs" else []
+        if getattr(self.settings, "misw_logs_enabled", False):
+            period = self.settings.lcs_exclusive_window
+            # The retired audit table has no trusted BU field.
+            legacy_audits = [audit for audit in legacy_audits if period and
+                             (stamp := _timestamp(audit.get("event_ts"))) and period[0] <= stamp < period[1]]
         if progress is not None:
             progress("legacy_audits_deduplicated", len(legacy_audits))
 
@@ -767,35 +884,19 @@ class HistoryRebuildJob:
             self.directory.list_users(include_inactive=True)
         )
         roster_issues: Counter[str] = Counter()
-        canonical_users: list[dict[str, Any]] = []
-        users: list[dict[str, Any]] = []
+        users = []
         for record in roster_records:
             for issue in record.issues:
                 roster_issues[f"roster_{issue}"] += 1
-            if not record.projection_eligible or not record.identity_eligible:
-                continue
-            user = record.value
-            canonical_users.append(user)
-            eligible = membership_for(
-                role=user.get("role"),
-                department=str(user.get("department") or ""),
-                # Preserve already-produced history for structurally eligible
-                # users; active-state filtering belongs to current analytics.
-                is_active=True,
-            ).includes(AnalysisScope.USER_MAP)
-            if eligible:
-                users.append(user)
+            if record.identity_eligible:
+                users.append(record.value)
         if progress is not None:
             progress("eligible_roster_users", len(users))
 
-        chat_snapshot = self.chat_reader.full_snapshot(progress=progress)
+        chat_snapshot = reader.full_snapshot(progress=progress)
         rows = HistoryRows(issues=Counter(chat_snapshot.issues))
         rows.issues.update(roster_issues)
-        eligible_roster_ids = {
-            str(user.get("roster_id") or "").strip() for user in users
-        }
-        eligible_identity_candidates: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        all_identity_candidates: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        identity_candidates: dict[str, list[dict[str, Any]]] = defaultdict(list)
         users_by_email: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
         def add_identity(
@@ -813,19 +914,8 @@ class HistoryRebuildJob:
             ):
                 target[key].append(user)
 
-        for user in canonical_users:
-            roster_id = str(user.get("roster_id") or "").strip()
-            add_identity(
-                all_identity_candidates,
-                str(user.get("user_id") or ""),
-                user,
-            )
-            if roster_id in eligible_roster_ids:
-                add_identity(
-                    eligible_identity_candidates,
-                    str(user.get("user_id") or ""),
-                    user,
-                )
+        for user in users:
+            add_identity(identity_candidates, str(user.get("user_id") or ""), user)
             users_by_email[str(user["email"])].append(user)
         roots_by_id: dict[str, Any] = {}
         roots_by_email: dict[str, list[Any]] = defaultdict(list)
@@ -860,12 +950,15 @@ class HistoryRebuildJob:
                     rows.issues["bound_identity_email_conflict"] += 1
                     rows.unmatched_users.append(str(user.get("roster_id") or ""))
                     continue
-            elif bound_root_id:
+            elif bound_root_id and not getattr(self.settings, "misw_logs_enabled", False):
                 rows.issues["bound_chat_root_missing"] += 1
                 rows.unmatched_users.append(str(user.get("roster_id") or ""))
                 continue
             else:
                 candidates = roots_by_email.get(user_email, [])
+                if getattr(self.settings, "misw_logs_enabled", False):
+                    candidates = [candidate for candidate in candidates if user.get("user_id")
+                                  and candidate.payload.get("subject") == user["user_id"]]
                 if len(candidates) == 1:
                     root_record = candidates[0]
                 elif len(candidates) > 1:
@@ -875,8 +968,8 @@ class HistoryRebuildJob:
                 continue
             root_payload = root_record.payload
             directory_user_id = str(user.get("user_id") or "").strip()
-            root_user_id = str(root_payload.get("subject") or root_payload.get("userId") or "").strip()
-            if directory_user_id and root_user_id and directory_user_id != root_user_id:
+            root_user_id = str(root_payload.get("subject") or "").strip()
+            if not root_user_id or (directory_user_id and directory_user_id != root_user_id):
                 rows.issues["bound_subject_conflict"] += 1
                 rows.unmatched_users.append(str(user.get("roster_id") or ""))
                 continue
@@ -886,10 +979,12 @@ class HistoryRebuildJob:
                 rows.unmatched_users.append(str(user.get("roster_id") or ""))
                 continue
             resolved_user = {**user, "user_id": user_id}
-            add_identity(eligible_identity_candidates, user_id, resolved_user)
-            add_identity(all_identity_candidates, user_id, resolved_user)
+            add_identity(identity_candidates, user_id, resolved_user)
             for conversation_record in conversations_by_root.get(root_record.root_id, []):
                 conversation = conversation_record.conversation
+                if not matches_chat_source(conversation, space):
+                    rows.issues[f"invalid_{space}_conversation_tag"] += 1
+                    continue
                 messages = conversation_record.messages
                 if not messages:
                     rows.exclusions["conversation_without_messages"] += 1
@@ -900,6 +995,8 @@ class HistoryRebuildJob:
                     conversation_id=conversation_record.conversation_id,
                     conversation=conversation,
                     messages=messages,
+                    legacy_window=getattr(self.settings, "lcs_exclusive_window", None),
+                    attempts=conversation_record.attempts,
                     telemetry=telemetry,
                     timezone_name=self.settings.monitor_timezone,
                     issues=rows.issues,
@@ -911,6 +1008,7 @@ class HistoryRebuildJob:
                         roster_id=str(user["roster_id"]), user_id=user_id,
                         conversation_id=conversation_record.conversation_id,
                         conversation=conversation, messages=messages,
+                        legacy_window=getattr(self.settings, "lcs_exclusive_window", None),
                         timezone_name=self.settings.monitor_timezone,
                     )
                 except ProjectionDataError as exc:
@@ -922,6 +1020,7 @@ class HistoryRebuildJob:
                     row for row in project_citations(
                         roster_id=str(user["roster_id"]), user_id=user_id,
                         conversation_id=conversation_record.conversation_id, messages=messages,
+                        space_id=projected_conversation["space_id"],
                         timezone_name=self.settings.monitor_timezone,
                     ) if start <= row["answer_ts"] < end
                 )
@@ -931,8 +1030,7 @@ class HistoryRebuildJob:
             rows=rows,
             audits=legacy_audits,
             telemetry=telemetry,
-            eligible_identity_candidates=eligible_identity_candidates,
-            all_identity_candidates=all_identity_candidates,
+            identity_candidates=identity_candidates,
             users_by_email=users_by_email,
         )
         if progress is not None:

@@ -41,6 +41,7 @@ function localizedError(status, detail) {
   if (status === 404) return new ApiError("対象データが見つかりません。", { status, code: "not_found" });
   if (status === 409) return new ApiError(parsed.message || "他の更新と競合しました。再読込してください。", { status, code: parsed.code || "conflict" });
   if (status === 422) return new ApiError(parsed.message || "入力内容を確認してください。", { status, code: parsed.code || "invalid_input" });
+  if (["content_snapshot_incomplete", "snapshot_unavailable", "publication_snapshot_conflict"].includes(parsed.code) && parsed.message) return new ApiError(parsed.message, { status, code: parsed.code });
   if (status >= 500) return new ApiError("データを読み込めませんでした。時間をおいて再度お試しください。", { status, code: "server_error" });
   return new ApiError("通信に失敗しました。", { status, code: parsed.code || "request_failed" });
 }
@@ -111,7 +112,7 @@ async function requestBlob(path, { params = {}, signal, timeoutMs = DEFAULT_TIME
   Object.entries(params || {}).forEach(([key, value]) => {
     if (value !== undefined && value !== null && String(value) !== "") url.searchParams.set(key, String(value));
   });
-  const allowedPath = /^\/api\/export\/jobs\/[^/]+\/download$/.test(url.pathname);
+  const allowedPath = url.pathname === "/api/news-usage/report.csv" || /^\/api\/export\/jobs\/[^/]+\/download$/.test(url.pathname);
   if (url.origin !== window.location.origin || !allowedPath) {
     throw new ApiError("CSVのダウンロード先が不正です。", { code: "invalid_download_url" });
   }
@@ -157,6 +158,7 @@ export function timeRangeQuery(preset, asOf) {
 export const getOverview = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview", { params, ...options });
 export const getEnvironment = (params = {}, options = {}) => requestJson("GET", "/api/analytics/environment", { params, ...options });
 export const getUsageTrend = (params = {}, options = {}) => requestJson("GET", "/api/analytics/trend", { params, ...options });
+export const downloadNewsReport = (params, options = {}) => requestBlob("/api/news-usage/report.csv", { params, ...options });
 export const getNewsUsageOverview = (params = {}, options = {}) => requestJson("GET", "/api/news-usage/overview", { params, ...options });
 export const getNewsUsageUser = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/news-usage/users/${encodeURIComponent(rosterId)}`, { params, ...options });
 export const getOverviewUsers = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview/users", { params, ...options });

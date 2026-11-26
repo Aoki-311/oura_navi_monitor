@@ -5,7 +5,7 @@ from datetime import datetime
 from functools import lru_cache
 from typing import List
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +42,42 @@ class Settings(BaseSettings):
     monitor_analytics_start_at: str = Field(default="")
     monitor_timezone: str = Field(default="Asia/Tokyo")
     monitor_log_level: str = Field(default="INFO")
+
+    # Only an independently confirmed production-exclusive interval can attribute untagged chats.
+    monitor_misw_chat_collection: str = ""
+    monitor_misw_source_evidence: str = ""
+
+    @property
+    def misw_logs_enabled(self) -> bool:
+        return bool(self.monitor_misw_chat_collection and self.monitor_misw_source_evidence.strip())
+
+    monitor_lcs_exclusive_start: datetime | None = None
+    monitor_lcs_exclusive_end: datetime | None = None
+
+    @model_validator(mode="after")
+    def production_chat_boundary(self):
+        if (self.monitor_source_service != "lcs-rag-app"
+                or self.monitor_firestore_database != "lcs-user-data"
+                or self.monitor_firestore_chat_collection != "chat_users"):
+            raise ValueError("Monitor requires the production lcs-rag-app chat source")
+        root, evidence = self.monitor_misw_chat_collection, self.monitor_misw_source_evidence.strip()
+        if bool(root) != bool(evidence):
+            raise ValueError("MisW requires a verified production chat root and receipt reference")
+        if root and (not re.fullmatch(r"[a-z][a-z0-9_]{1,99}", root)
+                     or root == self.monitor_firestore_chat_collection or "test" in root
+                     or root in {self.monitor_firestore_user_collection, self.monitor_firestore_label_collection}):
+            raise ValueError("invalid independent production MisW chat collection")
+        start, end = self.monitor_lcs_exclusive_start, self.monitor_lcs_exclusive_end
+        if (start is None) != (end is None) or (start and end and (
+                not start.tzinfo or not end.tzinfo or start >= end)):
+            raise ValueError("production LCS exclusive interval must contain two ordered zoned timestamps")
+        return self
+
+    @property
+    def lcs_exclusive_window(self) -> tuple[datetime, datetime] | None:
+        if self.monitor_lcs_exclusive_start and self.monitor_lcs_exclusive_end:
+            return self.monitor_lcs_exclusive_start, self.monitor_lcs_exclusive_end
+        return None
 
     @property
     def admin_allowlist(self) -> List[str]:
@@ -84,4 +120,10 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    if (settings.monitor_project_id != "lcs-developer-483404"
+            or settings.monitor_bq_dataset != "oura_navi_monitor"
+            or settings.monitor_firestore_user_collection != "monitor_users"
+            or settings.monitor_news_usage_source_service not in ("", "lcs-rag-app")):
+        raise ValueError("Monitor runtime requires production lcs-rag-app project, roster, analytics and News bindings")
+    return settings

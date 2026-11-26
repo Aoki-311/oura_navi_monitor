@@ -9,6 +9,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.contracts.analytics import UserFilters
+from app.domain.roster_values import display_workplace
+from app.domain.message_modes import VALID_MODES
 from app.domain.analytics_tasks import analytics_task, analytics_task_label
 from app.domain.analytics_snapshot import content_fingerprint, roster_fingerprint
 from app.domain.analysis_scopes import (
@@ -19,6 +22,7 @@ from app.domain.analysis_scopes import (
     SummaryCohort,
     summary_cohort_matches,
     display_area,
+    employment_type,
 )
 from app.domain.question_categories import (
     analytics_question_category,
@@ -233,6 +237,14 @@ def _distribution(counter: Counter[str], labels: dict[str, str] | None = None) -
         if labels is not None:
             row["label"] = labels.get(key, key)
         rows.append(row)
+    return rows
+
+
+def _mode_distribution(counts: Counter[str]) -> list[dict[str, Any]]:
+    rows = _distribution(counts, {"internal": "社内モード", "websearch": "社外モード", "standard": "旧・標準"})
+    current_questions = counts["internal"] + counts["websearch"]
+    for row in rows:
+        row["rate"] = _rate(row["count"], current_questions) if row["key"] != "standard" else None
     return rows
 
 
@@ -461,6 +473,8 @@ def _analytics_quality(
 
 def _measured_dimension(item: dict[str, Any], field: str) -> str | None:
     value = str(item.get(field) or "").strip().lower()
+    if field == "mode" and value not in VALID_MODES:
+        return None
     return value if value and value != "unknown" else None
 
 
@@ -505,7 +519,7 @@ def _usage_axes(
             device_measured, len(events),
             unmeasured_rows=[item for item in events if _measured_dimension(item, "device_class") is None],
         ),
-        "modeDistribution": _distribution(modes, {"internal": "社内モード", "websearch": "Web検索モード"}),
+        "modeDistribution": _mode_distribution(modes),
         "modeMeasurement": _measurement_coverage(
             mode_measured, len(events),
             unmeasured_rows=[item for item in events if _measured_dimension(item, "mode") is None],
@@ -1218,6 +1232,7 @@ class AnalyticsService:
         area_key: str = "",
         activity: str = "",
         sort: str = "last_desc",
+        filters: UserFilters | None = None,
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
         publication = self._publication_snapshot()
@@ -1271,7 +1286,19 @@ class AnalyticsService:
         labels = {str(item.get("label_id") or ""): item for item in label_rows}
         keyword = str(q or "").strip().lower()
         rows = []
+        selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
+        options: dict[str, set[str]] = {key: set() for key in UserFilters.model_fields}
         for user in roster:
+            employment = employment_type(user.get("role"), user.get("department"))
+            year = user.get("hire_year")
+            facets = {
+                "area": str(user["area"]), "role": str(user["role"]),
+                "employmentType": employment, "hireYear": str(year or "未設定"),
+            }
+            for key, value in facets.items():
+                options[key].add(value)
+            if any(facets[key] not in values for key, values in selected_filters.items() if values):
+                continue
             metric = metrics.get(str(user["roster_id"]), {})
             level = _activity_level(
                 activity_times.get(str(user["roster_id"]), []),
@@ -1280,7 +1307,7 @@ class AnalyticsService:
             )
             if activity and activity != level:
                 continue
-            if keyword and keyword not in str(user.get("name") or "").lower() and keyword not in str(user.get("email") or "").lower():
+            if keyword and keyword not in str(user["roster_id"]).lower():
                 continue
             selected_events = completion_by_user.get(str(user["roster_id"]), [])
             rows.append({
@@ -1289,7 +1316,9 @@ class AnalyticsService:
                 "email": user["email"],
                 "area": user["area"],
                 "areaKey": user["area_key"],
-                "workplace": str(user.get("workplace") or ""),
+                "employmentType": employment,
+                "hireYear": year,
+                "workplace": display_workplace(user.get("workplace")),
                 "role": str(user.get("role") or ""),
                 "department": str(user.get("department") or ""),
                 "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
@@ -1306,36 +1335,26 @@ class AnalyticsService:
                 "activity": level,
                 "activityLabel": _ACTIVITY_LABELS[level],
             })
-        if sort == "name_asc":
-            rows.sort(key=lambda item: (str(item.get("name") or ""), str(item.get("rosterId") or "")))
-        elif sort == "messages_desc":
-            rows.sort(
-                key=lambda item: (
-                    int(item.get("userMessageCountInPeriod") or 0),
-                    str(item.get("lastActiveAt") or ""),
-                    str(item.get("name") or ""),
-                ),
-                reverse=True,
-            )
-        elif sort == "success_desc":
-            rows.sort(
-                key=lambda item: (
-                    -1.0
-                    if item["completeDelivery"].get("value") is None
-                    else float(item["completeDelivery"]["value"]),
-                    str(item.get("lastActiveAt") or ""),
-                    str(item.get("name") or ""),
-                ),
-                reverse=True,
-            )
-        else:
-            rows.sort(
-                key=lambda item: (
-                    str(item.get("lastActiveAt") or ""),
-                    str(item.get("name") or ""),
-                ),
-                reverse=True,
-            )
+        # Stable secondary key, including rows with missing measurements.
+        rows.sort(key=lambda row: row["rosterId"])
+        column, direction = sort.rsplit("_", 1)
+        columns = {
+            "id": "rosterId", "name": "rosterId", "area": "area", "role": "role",
+            "employment": "employmentType", "year": "hireYear", "last": "lastActiveAt",
+            "days": "activeDaysInPeriod", "messages": "userMessageCountInPeriod",
+            "activity": "activity",
+        }
+
+        def sort_value(row: dict[str, Any]) -> Any:
+            if column == "success":
+                return row["completeDelivery"]["value"]
+            if column == "activity":
+                return -_ACTIVITY_ORDER.index(row["activity"])
+            return row[columns[column]]
+
+        measured = [row for row in rows if sort_value(row) not in (None, "")]
+        missing = [row for row in rows if sort_value(row) in (None, "")]
+        rows = sorted(measured, key=sort_value, reverse=direction == "desc") + missing
         return {
             **self._scope_metadata(
                 scope=scope,
@@ -1347,6 +1366,7 @@ class AnalyticsService:
             "cohort": SummaryCohort(cohort).value,
             "scopeUserCount": len(roster),
             "freshness": freshness,
+            "filterOptions": {key: sorted(values) for key, values in options.items()},
             "users": rows,
         }
 
@@ -1358,6 +1378,7 @@ class AnalyticsService:
         area_key: str = "",
         activity: str = "",
         sort: str = "last_desc",
+        filters: UserFilters | None = None,
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
         return self._users_for_scope(
@@ -1367,6 +1388,7 @@ class AnalyticsService:
             area_key=area_key,
             activity=activity,
             sort=sort,
+            filters=filters,
             window=window,
         )
 
@@ -1377,6 +1399,7 @@ class AnalyticsService:
         area_key: str = "",
         activity: str = "",
         sort: str = "last_desc",
+        filters: UserFilters | None = None,
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
         return self._users_for_scope(
@@ -1385,6 +1408,7 @@ class AnalyticsService:
             area_key=area_key,
             activity=activity,
             sort=sort,
+            filters=filters,
             window=window,
         )
 
@@ -1517,9 +1541,11 @@ class AnalyticsService:
                 "name": user["name"],
                 "email": user["email"],
                 "area": user["area"],
-                "workplace": user["workplace"],
+                "workplace": display_workplace(user["workplace"]),
                 "role": user["role"],
                 "department": user["department"],
+                "hireYear": user.get("hire_year"),
+                "employmentType": employment_type(user.get("role"), user.get("department")),
                 "mrExperience": user.get("mr_experience") or "-",
                 "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
             },
@@ -1580,7 +1606,7 @@ class AnalyticsService:
                 len(events),
                 unmeasured_rows=[item for item in events if not _classification_is_measured(item)],
             ),
-            "modes": _distribution(modes, {"internal": "社内モード", "websearch": "Web検索モード"}),
+            "modes": _mode_distribution(modes),
             "modeMeasurement": _measurement_coverage(
                 len(measured_modes),
                 len(events),

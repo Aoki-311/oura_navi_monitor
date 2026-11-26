@@ -2,51 +2,70 @@ const { test, expect } = require("@playwright/test");
 const { installApiMocks } = require("./fixtures");
 
 // Expected geography from DMエリア追加. Values are ordered by prefecture code
-// 01–46; Okinawa is intentionally absent from the SVG, not from area totals.
+// 01–47, including the Okinawa inset.
 const expectedAreas = [
   "北海道東北", "北海道東北", "北海道東北", "北海道東北", "北海道東北", "北海道東北", "北海道東北",
   "関東B", "関東A", "関東A", "関東A", "関東B", "首都圏A", "首都圏B", "関東A",
   "東海北陸", "東海北陸", "東海北陸", "首都圏A", "首都圏A", "東海北陸", "東海北陸", "東海北陸", "東海北陸",
   "関西", "関西", "関西", "関西", "関西", "関西",
   "中四国", "中四国", "中四国", "中四国", "中四国", "中四国", "中四国", "中四国", "中四国",
-  "九州", "九州", "九州", "九州", "九州", "九州", "九州",
+  "九州", "九州", "九州", "九州", "九州", "九州", "九州", "九州",
 ];
-const newlyMappedCodes = [10, 19, 16, 25, 31, 15, 18, 29, 32, 21, 30, 35, 24];
+const newlyMappedCodes = [10, 19, 16, 25, 31, 15, 18, 29, 32, 21, 30, 35, 24, 47];
 const filteredSummaryPaths = [
   "/api/analytics/overview", "/api/analytics/overview/users",
   "/api/analytics/environment", "/api/analytics/trend", "/api/news-usage/overview",
 ];
 
-async function clickPrefecture(page, prefecture) {
+// SVG groups have irregular shapes, and their bounding-box center can be
+// water or another prefecture. Use a painted, interior *viewport pixel*.
+async function prefecturePoint(page, prefecture) {
   await prefecture.scrollIntoViewIfNeeded();
-  // The bounding-box center can land in a lake or outside a concave coastline.
-  // Find an actual painted point and send a real pointer click through it.
-  const point = await prefecture.evaluate((shape) => {
-    const bounds = shape.getBoundingClientRect();
-    for (let row = 1; row < 10; row += 1) {
-      for (let column = 1; column < 10; column += 1) {
-        const x = bounds.left + bounds.width * column / 10;
-        const y = bounds.top + bounds.height * row / 10;
-        if (shape.contains(document.elementFromPoint(x, y))) return { x, y };
+  let point;
+  await expect.poll(async () => {
+    point = await prefecture.evaluate((shape) => {
+      const bounds = shape.getBoundingClientRect();
+      const left = Math.max(0, Math.ceil(bounds.left));
+      const right = Math.min(innerWidth - 1, Math.floor(bounds.right));
+      const top = Math.max(0, Math.ceil(bounds.top));
+      const bottom = Math.min(innerHeight - 1, Math.floor(bounds.bottom));
+      const interior = (x, y) => shape.contains(document.elementFromPoint(x, y));
+      for (const margin of [3, 1, 0]) {
+        for (let y = top; y <= bottom; y += 2) {
+          for (let x = left; x <= right; x += 2) {
+            if (interior(x, y) && interior(x - margin, y) && interior(x + margin, y)
+                && interior(x, y - margin) && interior(x, y + margin)) return { x, y };
+          }
+        }
       }
-    }
-    return null;
-  });
-  expect(point).not.toBeNull();
+      return null;
+    });
+    if (!point) return false;
+    await page.mouse.move(point.x, point.y);
+    return prefecture.evaluate(async (shape, pixel) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return shape.contains(document.elementFromPoint(pixel.x, pixel.y));
+    }, point);
+  }).toBe(true);
+  return point;
+}
+
+async function clickPrefecture(page, prefecture) {
+  const point = await prefecturePoint(page, prefecture);
   await page.mouse.click(point.x, point.y);
 }
 
 for (const cohort of ["all", "dm", "hcs"]) {
-  test(`${cohort} map assigns all 46 prefectures and newly covered prefectures filter area totals`, async ({ page }) => {
+  test(`${cohort} map assigns all 47 prefectures and newly covered prefectures filter area totals`, async ({ page }) => {
     const requests = [];
     const regions = [...new Set(expectedAreas)].map((areaKey) => ({
       areaKey, area: areaKey, rosterUsers: 10, activeUsers: 6, questions: 42, adoptionRate: .6, returnRate: .5,
     }));
     await installApiMocks(page, { requests, regionsOverride: { regions } });
     await page.goto(`/dashboard?cohort=${cohort}`);
-    await expect(page.locator(`#japanMap .mapRegion[data-code]`)).toHaveCount(46);
+    await expect(page.locator(`#japanMap .mapRegion[data-code]`)).toHaveCount(47);
     await expect(page.locator("#japanMap .mapNeutral")).toHaveCount(0);
-    await expect(page.locator('#japanMap [data-code="47"]')).toHaveCount(0);
+    await expect(page.locator('#japanMap [data-code="47"]')).toHaveCount(1);
     const assignments = await page.locator("#japanMap .prefecture[data-code]").evaluateAll((shapes) =>
       shapes.map((shape) => [Number(shape.dataset.code), shape.dataset.areaKey]).sort((a, b) => a[0] - b[0]));
     expect(assignments).toEqual(expectedAreas.map((area, index) => [index + 1, area]));
@@ -72,12 +91,17 @@ for (const cohort of ["all", "dm", "hcs"]) {
   });
 }
 
-test("map removes the remote-island inset and gives the mainland map visual priority", async ({ page }) => {
+test("map includes the selectable Okinawa inset without changing panel size", async ({ page }) => {
   await installApiMocks(page);
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto("/dashboard");
 
-  await expect(page.locator("#japanMap .okinawa")).toHaveCount(0);
+  const okinawa = page.locator("#japanMap .okinawa");
+  await expect(okinawa).toHaveCount(1);
+  await expect(okinawa).toHaveAttribute("aria-label", /沖縄.*九州/);
+  await okinawa.focus();
+  await okinawa.press("Enter");
+  await expect.poll(() => new URL(page.url()).searchParams.get("area")).toBe("九州");
   await expect(page.locator("#japanMap .boundary-line")).toHaveCount(0);
 
   const mapPanel = await page.locator('[data-module="map"]').boundingBox();
@@ -147,6 +171,25 @@ test("map zoom starts at 100 percent, supports local pan and returns exactly to 
   await expect(page.locator("[data-map-zoom-level]")).toHaveText("200%");
   await expect(page.locator(".mapTooltip")).toBeHidden();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBeTruthy();
+});
+
+test("zoomed prefecture click selects the area while dragging from it only pans", async ({ page }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard");
+  const svg = page.locator("#japanMap svg");
+  await page.locator("[data-map-zoom-in]").click();
+  const niigata = page.locator('#japanMap [data-code="15"]');
+  const beforeDrag = await svg.getAttribute("viewBox");
+  const point = await prefecturePoint(page, niigata);
+  await page.mouse.down();
+  await page.mouse.move(point.x + 24, point.y + 16, { steps: 6 });
+  await page.mouse.up();
+  await expect(svg).not.toHaveAttribute("viewBox", beforeDrag);
+  await expect(page).not.toHaveURL(/area=/);
+  await expect(niigata).toHaveAttribute("aria-pressed", "false");
+  await clickPrefecture(page, niigata);
+  await expect(page.locator("#areaChip")).toContainText("関東A");
+  await expect(niigata).toHaveAttribute("aria-pressed", "true");
 });
 
 test("map hover shows business metrics and click filters the whole summary with one area key", async ({ page }) => {

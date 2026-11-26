@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from app.domain.analytics_snapshot import content_fingerprint, roster_fingerprint
 from app.domain.analysis_scopes import AnalysisScope, membership_for
+from app.domain.roster_values import BRANCH_AREAS, branch_key
 from app.domain.label_records import read_canonical_label_collection
 from app.domain.roster_records import (
     ROSTER_ISSUES_FIELD,
@@ -32,9 +33,11 @@ class UserScopeProjection(list[dict[str, Any]]):
         rows: list[dict[str, Any]],
         *,
         fingerprints: dict[str, str],
+        identity_rows: list[dict[str, str]] | None = None,
     ) -> None:
         super().__init__(rows)
         self.fingerprints = dict(fingerprints)
+        self.identity_rows = list(identity_rows or [])
 
 
 def project_user_scope(
@@ -48,9 +51,20 @@ def project_user_scope(
         directory.list_users(include_inactive=True)
     )
     projection_time = projected_at or datetime.now(timezone.utc)
+    region_corrections = 0
     for record in records.analytics_records:
+        # A new publication uses the operational branch assignment. Keep the
+        # source document and already-published snapshots as they were.
+        user = record.value
+        branch_area = BRANCH_AREAS.get(branch_key(user.get("workplace")))
+        if branch_area and user["area"] != branch_area:
+            user.update(area=branch_area, area_key=branch_area)
+            region_corrections += 1
         if not record.value.get("updated_at"):
             record.value["updated_at"] = projection_time
+
+    if region_corrections:
+        LOGGER.warning("published roster uses branch jurisdiction for %d area conflicts", region_corrections)
 
     issue_counts: Counter[str] = Counter(dict(records.diagnostics.issue_counts))
     if issue_counts:
@@ -159,6 +173,7 @@ def project_user_scope(
                 "workplace": user.get("workplace"),
                 "role": user.get("role"),
                 "department": user.get("department"),
+                "hire_year": user.get("hire_year"),
                 "mr_experience": user.get("mr_experience"),
                 "label_ids_json": json.dumps(
                     list(user.get("label_ids") or []), ensure_ascii=False
@@ -191,4 +206,8 @@ def project_user_scope(
                 ),
             }
         )
-    return UserScopeProjection(rows, fingerprints=fingerprints)
+    identity_rows = [
+        {"roster_id": record.value["roster_id"], "user_id": str(record.value["user_id"]).strip()}
+        for record in records if record.identity_eligible and str(record.value.get("user_id") or "").strip()
+    ]
+    return UserScopeProjection(rows, fingerprints=fingerprints, identity_rows=identity_rows)

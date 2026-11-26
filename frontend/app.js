@@ -1,3 +1,4 @@
+import { parseFilters, userSort } from "./components/userTableControls.js";
 import { createExportJob, deleteExportJob, downloadExportJob, isCancellation } from "./api/client.js";
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
@@ -17,7 +18,7 @@ const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_
 const validCohorts = new Set(["all", "dm", "hcs", "block"]);
 const validActivities = new Set(["", "high", "middle", "low", "dormant"]);
 const validManagementStatuses = new Set(["all", "active", "inactive"]);
-const validOverviewSorts = new Set(["last_desc", "name_asc", "messages_desc", "success_desc"]);
+
 const validManagementSorts = new Set(["name_asc", "updated_desc", "area_asc"]);
 let toastTimer = 0;
 let renderGeneration = 0;
@@ -62,7 +63,10 @@ function stateFromUrl() {
     trendRange: moduleRange("trend"),
     overviewQuery: params.get("overview_q") || "",
     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
-    overviewSort: validOverviewSorts.has(params.get("overview_sort") || "last_desc") ? (params.get("overview_sort") || "last_desc") : "last_desc",
+    overviewSort: userSort(params.get("overview_sort"), "last_desc"),
+    overviewFilters: parseFilters(params.get("overview_filters")),
+    userFilters: parseFilters(params.get("user_filters")),
+    userSort: userSort(params.get("user_sort")),
     overviewPage: pageNumber("overview_page"),
     userQuery: params.get("user_q") || "",
     userPage: pageNumber("user_page"),
@@ -94,6 +98,9 @@ function dashboardUrl(state) {
   }
   const optional = {
     overview_q: state.overviewQuery,
+    overview_filters: Object.keys(state.overviewFilters || {}).length ? JSON.stringify(state.overviewFilters) : "",
+    user_filters: Object.keys(state.userFilters || {}).length ? JSON.stringify(state.userFilters) : "",
+    user_sort: state.userSort !== "id_asc" ? state.userSort : "",
     overview_activity: state.overviewActivity,
     overview_sort: state.overviewSort !== "last_desc" ? state.overviewSort : "",
     overview_page: state.overviewPage > 1 ? state.overviewPage : "",
@@ -142,6 +149,9 @@ function navigate(page, values = {}, options = {}) {
     area: values.area ?? ((page === current.page && page === "overview") ? current.area : ""),
     overviewQuery: values.overviewQuery ?? current.overviewQuery,
     overviewActivity: values.overviewActivity ?? current.overviewActivity,
+    overviewFilters: values.overviewFilters ?? current.overviewFilters,
+    userFilters: values.userFilters ?? current.userFilters,
+    userSort: values.userSort ?? current.userSort,
     overviewSort: values.overviewSort ?? current.overviewSort,
     overviewPage: values.overviewPage ?? current.overviewPage,
     userQuery: values.userQuery ?? current.userQuery,
@@ -272,6 +282,7 @@ function exportRouteContext(state) {
     q: isOverview ? state.overviewQuery : "",
     activity: isOverview ? state.overviewActivity : "",
     sort: isOverview ? state.overviewSort : "",
+    filters: isOverview ? state.overviewFilters : {},
   };
 }
 
@@ -350,7 +361,8 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
   });
   const showPeriod = state.page !== "management";
-  exportButton.hidden = !showPeriod;
+  exportButton.hidden = !showPeriod || (state.page === "user" && !state.roster);
+  exportButton.textContent = state.page === "user" ? "個人分析CSV" : "総覧のユーザー一覧CSV";
   invalidateExportContext();
   if (state.page === "management" && activePage?.name === "management" && activePage.isCurrent()) {
     try { await activePage.instance.load(); }
@@ -383,6 +395,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
         overviewQuery: context.query,
         overviewActivity: context.activity,
         overviewSort: context.sort,
+        overviewFilters: context.filters,
         overviewPage: context.page,
       };
       writeState(committedState, navigation.options);
@@ -421,6 +434,8 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
         end: route.end,
         roster: route.roster,
         userQuery: route.userQuery,
+        userFilters: route.userFilters,
+        userSort: route.userSort,
         userPage: route.userPage,
       };
       writeState(committedState, navigation.options);
@@ -567,6 +582,7 @@ exportButton.addEventListener("click", async () => {
       q: state.overviewQuery,
       activity: state.overviewActivity,
       sort: state.overviewSort,
+      filters: state.page === "overview" ? state.overviewFilters : {},
       expectedPublishedRunId: snapshot.publishedRunId,
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,

@@ -13,7 +13,7 @@ WHERE snapshot_run_id = @run_id;
 INSERT INTO `${PROJECT_ID}.${DATASET_ID}.user_scope` (
   snapshot_run_id, snapshot_created_at,
   roster_id, user_id, name, email, area, area_key, workplace, role, department,
-  mr_experience, label_ids_json, labels_json,
+  mr_experience, hire_year, label_ids_json, labels_json,
   is_active, global_scope_enabled, user_map_scope_enabled,
   is_admin, updated_at, roster_isolated_count, roster_issue_counts_json,
   roster_diagnostic_fingerprint, global_label_catalog_status,
@@ -23,7 +23,7 @@ INSERT INTO `${PROJECT_ID}.${DATASET_ID}.user_scope` (
 SELECT
   snapshot_run_id, snapshot_created_at,
   roster_id, user_id, name, email, area, area_key, workplace, role, department,
-  mr_experience, label_ids_json, labels_json,
+  mr_experience, hire_year, label_ids_json, labels_json,
   is_active, global_scope_enabled, user_map_scope_enabled,
   is_admin, updated_at, roster_isolated_count, roster_issue_counts_json,
   roster_diagnostic_fingerprint, global_label_catalog_status,
@@ -64,7 +64,15 @@ MERGE `${PROJECT_ID}.${DATASET_ID}.conversation_events` target
 USING (SELECT * FROM UNNEST(@conversation_rows)) source
 ON target.event_id = source.event_id
 AND target.updated_date BETWEEN @conversation_partition_start AND @conversation_partition_end
+WHEN MATCHED AND (
+  (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
+  OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
+  OR (NULLIF(target.conversation_id, '') IS NOT NULL AND NULLIF(source.conversation_id, '') IS NOT NULL AND target.conversation_id != source.conversation_id)
+  OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
+) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
 WHEN MATCHED THEN UPDATE SET
+  space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
+    COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
   conversation_id = source.conversation_id,
   user_id = source.user_id,
   roster_id = source.roster_id,
@@ -80,11 +88,13 @@ WHEN MATCHED THEN UPDATE SET
   source_event_ts = source.source_event_ts,
   materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
+  space_id,
   event_id, conversation_id, user_id, roster_id, first_active_at,
   last_active_at, updated_date, user_message_count, assistant_message_count,
   followup_count, active_days, primary_mode, status, source_event_ts,
   materialized_at
 ) VALUES (
+  COALESCE(source.space_id, 'unattributed'),
   source.event_id, source.conversation_id, source.user_id, source.roster_id,
   source.first_active_at, source.last_active_at, source.updated_date,
   source.user_message_count, source.assistant_message_count,
@@ -96,7 +106,15 @@ MERGE `${PROJECT_ID}.${DATASET_ID}.citation_events` target
 USING (SELECT * FROM UNNEST(@citation_rows)) source
 ON target.event_id = source.event_id
 AND target.answer_date BETWEEN @citation_partition_start AND @citation_partition_end
+WHEN MATCHED AND (
+  (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
+  OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
+  OR (NULLIF(target.message_id, '') IS NOT NULL AND NULLIF(source.message_id, '') IS NOT NULL AND target.message_id != source.message_id)
+  OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
+) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
 WHEN MATCHED THEN UPDATE SET
+  space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
+    COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
   answer_event_id = source.answer_event_id,
   answer_ts = source.answer_ts,
   answer_date = source.answer_date,
@@ -115,11 +133,13 @@ WHEN MATCHED THEN UPDATE SET
   source_event_ts = source.source_event_ts,
   materialized_at = source.materialized_at
 WHEN NOT MATCHED THEN INSERT (
+  space_id,
   event_id, answer_event_id, answer_ts, answer_date, user_id, roster_id,
   message_id, citation_order, source_type, source_system, document_key,
   display_title, page_number, access_status, trust_tier,
   primary_product_key, source_event_ts, materialized_at
 ) VALUES (
+  COALESCE(source.space_id, 'unattributed'),
   source.event_id, source.answer_event_id, source.answer_ts,
   source.answer_date, source.user_id, source.roster_id, source.message_id,
   source.citation_order, source.source_type, source.source_system,

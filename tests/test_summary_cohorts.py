@@ -28,7 +28,8 @@ def chat_service():
     template = directory.users[0]
     directory.users = [
         {**template, "roster_id": key, "email": f"{key}@example.com", "name": key,
-         "department": department, "role": role, "area": area, "area_key": area, "is_active": active}
+         "department": department, "role": role, "area": area, "area_key": area,
+         "workplace": "新潟" if area == "関東A" else "大阪", "is_active": active}
         for key, department, role, area, active in [
             ("dm", "DM専任", "本社MR", "関西", True),
             ("dm_idle", "MR(DM)", "コントラクトMR", "関西", True),
@@ -93,14 +94,14 @@ def test_cohort_composes_with_area_and_preserves_publication_identity():
 
 @pytest.mark.parametrize("has_usage", [False, True])
 @pytest.mark.parametrize("cohort,expected_areas", [
-    ("all", {"九州": 2, "北海道東北": 1, "関東A": 1}),
+    ("all", {"九州": 2, "関東A": 2}),
     ("dm", {"九州": 1, "関東A": 1}),
-    ("hcs", {"九州": 1, "北海道東北": 1}),
+    ("hcs", {"九州": 1, "関東A": 1}),
 ])
 def test_roster_regions_keep_okinawa_and_hcs_assignments_without_new_usage(
     cohort, expected_areas, has_usage,
 ):
-    """Map shapes and workplace geography must not redefine the roster area."""
+    """Business areas from the published roster apply across cohorts and activity states."""
     now = datetime.now(timezone.utc)
     directory = _Directory()
     template = directory.users[0]
@@ -111,7 +112,7 @@ def test_roster_regions_keep_okinawa_and_hcs_assignments_without_new_usage(
         for key, department, area, workplace in [
             ("dm_okinawa", "MR(DM)", "九州", "沖 縄"),
             ("hcs_okinawa", "MR(HCS)", "九州", "沖縄"),
-            ("hcs_niigata", "MR(HCS)", "北海道東北", "新 潟"),
+            ("hcs_niigata", "MR(HCS)", "関東A", "新 潟"),
             ("dm_niigata", "MR(DM)", "関東A", "新 潟"),
         ]
     ]
@@ -434,5 +435,44 @@ def test_news_overview_route_binds_cohort_and_keeps_unavailable_states_scoped():
         assert unavailable.status_code == 200
         assert unavailable.json()["cohort"] == "hcs"
         assert unavailable.json()["totals"] is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_filter_and_sort_are_identical_in_summary_api_and_administrative_csv():
+    service, window = chat_service()
+    app.dependency_overrides[get_settings] = _settings
+    app.dependency_overrides[get_analytics_service] = lambda: service
+    exports = _Exports()
+    app.dependency_overrides[get_export_job_repository] = lambda: exports
+    filters = {"area": ["関西", "関東A"], "hireYear": ["未設定"], "employmentType": ["社員"]}
+    try:
+        client = TestClient(app)
+        headers = {"x-monitor-admin-email": "admin@example.com"}
+        params = {
+            "filters": json.dumps(filters), "sort": "messages_desc",
+            "start": window.start_utc.isoformat(), "end": window.end_utc.isoformat(),
+        }
+        result = client.get("/api/analytics/overview/users", params=params, headers=headers)
+        assert result.status_code == 200, result.text
+        payload = result.json()
+        ids = [row["rosterId"] for row in payload["users"]]
+        assert ids == ["hcs", "hcs_idle"]
+        assert "コントラクト" in payload["filterOptions"]["employmentType"]
+        assert client.get("/api/analytics/overview/users", params={**params, "filters": "{"}, headers=headers).status_code == 422
+        body = {"kind": "overview_users", "filters": filters, "sort": params["sort"], "idempotencyKey": "filter-id-1"}
+        for key in ("publishedRunId", "scopePolicyVersion", "contentFingerprint", "rosterFingerprint",
+                    "windowStart", "windowEnd", "windowTimezone"):
+            body["expected" + key[0].upper() + key[1:]] = payload[key]
+        job = client.post("/api/export/jobs", json=body, headers=headers)
+        assert job.status_code == 201, job.text
+        download = client.get(job.json()["downloadUrl"], headers=headers)
+        rows = list(csv.DictReader(io.StringIO(download.text.lstrip("\ufeff"))))
+        assert [row["roster_id"] for row in rows] == ids
+        assert all(row["雇用区分"] == "社員" and row["入社年度"] == "" for row in rows)
+        assert all(row["メール"] for row in rows)
+        # Alphabetical ties are broken by the existing roster ID.
+        ties = service.overview_users(window=window, sort="employment_desc")["users"]
+        assert [r["rosterId"] for r in ties if r["employmentType"] == "社員"] == sorted(ids)
     finally:
         app.dependency_overrides.clear()

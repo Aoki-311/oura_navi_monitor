@@ -1,0 +1,6 @@
+.versionPage { max-width: 48rem; margin: auto; padding: 2rem 1rem; }
+.versionPage label { display: grid; gap: .3rem; margin-bottom: 1rem; }
+.versionPage fieldset, .versionPage section { margin: 1rem 0; padding: 1rem; border: 1px solid #8896a3; border-radius: .4rem; }
+.versionPage input, .versionPage select { padding: .6rem; width: 100%; min-width: 0; }
+.versionPage button { margin: .3rem; padding: .5rem; }
+.versionPage #details { white-space: pre-line; overflow-wrap: anywhere; }

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -169,6 +169,17 @@ class RegionRow(AnalyticsModel):
     returnRate: float | None
 
 
+USER_SORT_PATTERN = r"^(name_asc|(id|role|area|employment|year|last|days|messages|success|activity)_(asc|desc))$"
+FacetValue = Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class UserFilters(AnalyticsModel):
+    area: list[FacetValue] = Field(default_factory=list, max_length=100)
+    role: list[FacetValue] = Field(default_factory=list, max_length=100)
+    employmentType: list[FacetValue] = Field(default_factory=list, max_length=100)
+    hireYear: list[FacetValue] = Field(default_factory=list, max_length=100)
+
+
 class UserRow(AnalyticsModel):
     rosterId: str
     name: str
@@ -178,6 +189,8 @@ class UserRow(AnalyticsModel):
     workplace: str
     role: str
     department: str
+    employmentType: str = "-"
+    hireYear: int | None = None
     labels: list[AnalyticsLabel]
     lastActiveAt: str
     activeDays7: int
@@ -197,6 +210,8 @@ class UserProfile(AnalyticsModel):
     workplace: str
     role: str
     department: str
+    employmentType: str = "-"
+    hireYear: int | None = None
     mrExperience: str
     labels: list[AnalyticsLabel]
 
@@ -230,10 +245,16 @@ class UserTrendRow(AnalyticsModel):
     isPartial: bool
 
 
+class ConversationSourceWarning(AnalyticsModel):
+    code: Literal["space_mismatch", "invalid_message_count"]
+    count: int
+
+
 class ConversationRow(AnalyticsModel):
+    spaceId: Literal["lcs", "misw", "unattributed"] = "unattributed"
     conversationId: str
     title: str
-    messageCount: int
+    messageCount: int | None
     updatedAt: str
     updatedAtJst: str
 
@@ -326,6 +347,7 @@ class UsersResponse(AnalyticsModel):
     contentDiagnostics: ContentDiagnostics
     scopeUserCount: int
     freshness: DataFreshness
+    filterOptions: UserFilters = Field(default_factory=UserFilters)
     users: list[UserRow]
 
 
@@ -357,6 +379,12 @@ class UserDetailResponse(AnalyticsModel):
     deviceMeasurement: MeasurementCoverage
 
 
+class ConversationPage(AnalyticsModel):
+    nextCursor: str
+
+
 class ConversationsResponse(AnalyticsModel):
-    status: Literal["ready", "identity_unmatched"]
+    sourceWarnings: list[ConversationSourceWarning] = []
+    page: ConversationPage
+    status: Literal["ready", "identity_unmatched", "identity_conflict", "source_pending", "never_used"]
     conversations: list[ConversationRow]

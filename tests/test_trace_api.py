@@ -45,6 +45,12 @@ class _CollectionDirectory:
 
 
 class _Conversations:
+    def for_space(self, space):
+        return self if space == "lcs" else None
+
+    def resolve_owner(self, user):
+        return "ready", user["chat_user_id"]
+
     def list_messages(self, **_kwargs):
         return {
             "messages": [{

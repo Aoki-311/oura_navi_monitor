@@ -26,7 +26,10 @@ from app.domain.label_records import (
 )
 from app.domain.roster_records import read_canonical_roster
 from app.domain.roster_values import (
+    BRANCH_AREAS,
     CANONICAL_AREAS,
+    branch_key,
+    display_workplace,
     HEADQUARTERS_AREA,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
@@ -100,6 +103,9 @@ def area_key_for(*, area: str, workplace: str) -> str:
                 "headquarters workplace must be Toranomon",
             )
         return HEADQUARTERS_AREA_KEY
+    branch_area = BRANCH_AREAS.get(branch_key(normalized_workplace))
+    if branch_area and branch_area != normalized_area:
+        raise ManagementError("invalid_roster_value", f"勤務地の業務エリアは{branch_area}です")
     return normalized_area
 
 
@@ -127,7 +133,7 @@ class UserManagementService:
         before = dict(before or {})
         after = dict(after or {})
         tracked_fields = (
-            ("role", "department", "is_active", "is_deleted", "deleted_at", "deleted_by", "label_ids", "area", "workplace", "mr_experience", "team")
+            ("role", "department", "is_active", "is_deleted", "deleted_at", "deleted_by", "label_ids", "area", "workplace", "mr_experience", "team", "hire_year")
             if target_type == "user"
             else ("name", "color", "is_active")
         )
@@ -295,9 +301,10 @@ class UserManagementService:
         )
         return {
             "areas": list(CANONICAL_AREAS),
+            "branchAreas": dict(BRANCH_AREAS),
             "workplaces": sorted(
-                {
-                    normalize_roster_text(item.get("workplace", ""))
+                set(BRANCH_AREAS) | {HEADQUARTERS_WORKPLACE} | {
+                    display_workplace(normalize_roster_text(item.get("workplace", "")))
                     for item in users
                     if normalize_roster_text(item.get("workplace", ""))
                 }
@@ -346,6 +353,7 @@ class UserManagementService:
             "area_key": area_key_for(area=area, workplace=workplace),
             "role": normalize_roster_text(payload.role),
             "department": department.value,
+            "hire_year": payload.hire_year,
             "mr_experience": (
                 normalize_roster_text(payload.mr_experience) or "-"
                 if department in (Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD)
@@ -383,6 +391,8 @@ class UserManagementService:
         if current.get("is_deleted") is True:
             raise ManagementError("user_deleted", "deleted user cannot be edited")
         changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+        if "hire_year" in payload.model_fields_set:
+            changes["hire_year"] = payload.hire_year
         expected_scope_policy_version = str(
             changes.pop("expected_scope_policy_version", "") or ""
         ).strip()

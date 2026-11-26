@@ -38,9 +38,24 @@ export function newsUsageDashboardModel(raw, { scope = "global", rosterId = "" }
   for (const key of ["windowStart", "windowEnd", "publishedRunId", "rosterFingerprint"]) {
     if (!text(raw[key])) throw new Error("利用状況を取得できませんでした。");
   }
-  model.totals = totals(raw.totals);
-  model.trend = rows(raw.trend, (row) => ({ date: text(row.date), ...totals(row, { daily: true }) }));
-  model.newsCategories = rows(raw.newsCategories, (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), domesticClicks: count(row.domesticClicks), overseasClicks: count(row.overseasClicks), unknownGeographyClicks: count(row.unknownGeographyClicks ?? 0) }));
-  model.societyCategories = rows(raw.societyCategories, (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), sources: rows(row.sources, (source) => ({ key: text(source.key), label: text(source.label), clicks: count(source.clicks) })) }));
+  model.issues = {};
+  try { model.totals = totals(raw.totals); }
+  catch { model.totals = null; model.issues.newsShare = "クリック集計を確認できません。"; }
+  const validRows = (source, panel, parse) => {
+    if (!Array.isArray(source)) {
+      model.issues[panel] = "この内訳を確認できません。";
+      return [];
+    }
+    const valid = [];
+    for (const row of source) {
+      try { valid.push(parse(row)); } catch { /* Other valid rows remain available. */ }
+    }
+    const invalid = source.length - valid.length;
+    if (invalid) model.issues[panel] = `${invalid}行の数値を確認できません。`;
+    return valid;
+  };
+  model.trend = validRows(raw.trend, "newsTrend", (row) => ({ date: text(row.date), ...totals(row, { daily: true }) }));
+  model.newsCategories = validRows(raw.newsCategories, "newsCategories", (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), domesticClicks: count(row.domesticClicks), overseasClicks: count(row.overseasClicks), unknownGeographyClicks: count(row.unknownGeographyClicks ?? 0) }));
+  model.societyCategories = validRows(raw.societyCategories, "societyCategories", (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), sources: rows(row.sources, (source) => ({ key: text(source.key), label: text(source.label), clicks: count(source.clicks) })) }));
   return model;
 }

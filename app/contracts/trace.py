@@ -16,6 +16,8 @@ class TraceMessage(TraceModel):
     roleLabel: str
     content: str
     mode: str
+    modeStatus: Literal["recorded", "recovered", "missing", "conflicting", "invalid"] = "missing"
+    modeSource: str = ""
     feedback: str
     status: str
 
@@ -25,6 +27,6 @@ class TracePage(TraceModel):
 
 
 class TraceMessagesResponse(TraceModel):
-    status: Literal["ready", "identity_unmatched"]
+    status: Literal["ready", "identity_unmatched", "identity_conflict", "source_pending", "never_used"]
     messages: list[TraceMessage]
     page: TracePage

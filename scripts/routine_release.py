@@ -452,7 +452,7 @@ class Cloud:
                 "userMap": sum(r.evaluation.membership.user_map_enabled for r in current)}
 
     def roster_fingerprint(self) -> str:
-        fields = ("roster_id", "name", "email", "area", "area_key", "workplace", "department", "role", "team", "mr_experience", "label_ids", "is_active", "is_deleted")
+        fields = ("roster_id", "name", "email", "area", "area_key", "workplace", "department", "role", "team", "mr_experience", "hire_year", "label_ids", "is_active", "is_deleted")
         rows = []
         for row in self.directory().list_users(include_inactive=True, include_deleted=True):
             value = {key: row.get(key) for key in fields}

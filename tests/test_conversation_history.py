@@ -106,7 +106,7 @@ def _repository(conversations):
     return repository
 
 
-def test_conversation_rows_with_invalid_counts_are_skipped_locally() -> None:
+def test_visible_conversations_with_invalid_counts_remain_accessible() -> None:
     repository = _repository(
         [
             _Document(
@@ -124,7 +124,8 @@ def test_conversation_rows_with_invalid_counts_are_skipped_locally() -> None:
 
     rows = repository.list_conversations(chat_user_id="chat-1", limit=200)
 
-    assert [row["conversationId"] for row in rows] == ["visible"]
+    assert [row["conversationId"] for row in rows] == ["visible", "broken"]
+    assert rows[1]["messageCount"] is None
     assert rows[0]["updatedAtJst"] == "2026-08-24 09:00:00"
 
 
@@ -179,3 +180,34 @@ def test_hidden_or_unknown_conversation_and_invalid_cursor_are_rejected() -> Non
             conversation_id="visible",
             cursor="not-base64!",
         )
+
+
+def test_conversation_cursor_scans_hidden_rows_and_resumes_with_retained_sort_key():
+    visible = lambda name: _Document(name, {"messageCount": 1, "updatedAt": "2026-08-24T00:00:00Z"})
+    docs = [visible("z")] + [_Document(f"h{i}", {"visibility": "hidden"}) for i in range(202)] + [visible("b"), visible("a")]
+
+    class Keyset(_MessageQuery):
+        def start_after(self, position):
+            position = position["__name__"] if isinstance(position, dict) else position
+            index = next(i for i, doc in enumerate(self._documents) if doc.id == position.id)
+            return Keyset(self._documents, start=index + 1)
+
+    class Root(_RootDocument):
+        def collection(self, name):
+            return Keyset(docs)
+
+    class Roots:
+        def document(self, name):
+            return Root(docs)
+
+    repository = _repository([])
+    repository._root = Roots
+    first = repository.conversation_page(chat_user_id="employee", limit=2)
+    assert [row["conversationId"] for row in first["conversations"]] == ["z", "b"]
+    cursor = first["page"]["nextCursor"]
+    assert cursor
+    second = repository.conversation_page(chat_user_id="employee", limit=2, cursor=cursor)
+    assert [row["conversationId"] for row in second["conversations"]] == ["a"]
+    assert not second["page"]["nextCursor"]
+    with pytest.raises(ValueError, match="cursor"):
+        repository.conversation_page(chat_user_id="other", limit=2, cursor=cursor)

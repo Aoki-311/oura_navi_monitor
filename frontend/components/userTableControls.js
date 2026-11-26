@@ -1,0 +1,85 @@
+import { escapeHtml } from "./dom.js";
+import { compareNullable } from "./collection.js";
+
+const facets = { area: "エリア", role: "役割", employmentType: "雇用区分", hireYear: "入社年度" };
+export const userColumns = {
+  id: ["利用者番号", "rosterId"], role: ["役割", "role"], area: ["エリア", "area"],
+  employment: ["雇用区分", "employmentType"], year: ["入社年度", "hireYear"],
+  last: ["最終利用", "lastActiveAt"], days: ["期間内利用日数", "activeDaysInPeriod"],
+  messages: ["期間内質問数", "userMessageCountInPeriod"], success: ["回答成功率", "completeDelivery"],
+  activity: ["活性度", "activity"],
+};
+
+export function userSort(value, fallback = "id_asc") {
+  if (value === "name_asc") return "id_asc";
+  const [key, direction, extra] = String(value || "").split("_");
+  return !extra && Object.hasOwn(userColumns, key) && ["asc", "desc"].includes(direction) ? `${key}_${direction}` : fallback;
+}
+
+export function parseFilters(value) {
+  try {
+    const parsed = typeof value === "string" ? JSON.parse(value) : value;
+    return Object.fromEntries(Object.keys(facets).flatMap((key) => {
+      const values = parsed?.[key];
+      return Array.isArray(values) && values.length
+        ? [[key, [...new Set(values.filter((v) => typeof v === "string" && v && v.length <= 120))].sort().slice(0, 100)]]
+        : [];
+    }));
+  } catch { return {}; }
+}
+
+export function sortOptions(selected) {
+  return Object.entries(userColumns).flatMap(([key, [label]]) => ["asc", "desc"].map((direction) =>
+    `<option value="${key}_${direction}" ${selected === key + "_" + direction ? "selected" : ""}>${label}（${direction === "asc" ? "昇順" : "降順"}）</option>`
+  )).join("");
+}
+
+export function sortHeader(key, sort) {
+  const current = sort.startsWith(key + "_");
+  const ascending = sort.endsWith("_asc");
+  const direction = current && ascending ? "desc" : "asc";
+  return `<th scope="col" aria-sort="${current ? ascending ? "ascending" : "descending" : "none"}"><button type="button" class="linkButton" data-user-sort="${key}_${direction}">${userColumns[key][0]}${current ? ascending ? " ↑" : " ↓" : ""}</button></th>`;
+}
+
+export function filterOptions(rows) {
+  return Object.fromEntries(Object.keys(facets).map((key) =>
+    [key, [...new Set(rows.map((row) => String(row[key] ?? "未設定")))].sort()]
+  ));
+}
+
+export function renderFacets(root, options, filters, change) {
+  root.innerHTML = Object.entries(facets).map(([key, label]) => {
+    const values = [...new Set([...(options?.[key] || []), ...(filters[key] || [])])];
+    return `<label>${label}<select multiple size="3" data-facet="${key}" aria-label="${label}（複数選択）">${values.map((v) =>
+      `<option value="${escapeHtml(v)}" ${filters[key]?.includes(v) ? "selected" : ""}>${escapeHtml(v)}</option>`).join("")}</select></label>`;
+  }).join("") + '<button type="button" class="ghostButton" data-clear-filters>条件をクリア</button>';
+  const selectors = Array.from(root.querySelectorAll("[data-facet]"));
+  selectors.forEach((select) => select.addEventListener("change", () => {
+    const selections = selectors.map((field) => [
+      field.dataset.facet, Array.from(field.selectedOptions, (option) => option.value),
+    ]);
+    change(parseFilters(Object.fromEntries(selections)));
+  }));
+  root.querySelector("[data-clear-filters]").addEventListener("click", () => change({}, true));
+}
+
+export function chooserRows(users, filters, query, sort) {
+  const [key, direction] = sort.split("_");
+  const value = (row) => {
+    if (key === "success") return row.completeDelivery?.value;
+    if (key === "activity") return ["dormant", "low", "middle", "high"].indexOf(row.activity);
+    return row[userColumns[key][1]];
+  };
+  return users.filter((row) => row.rosterId.toLowerCase().includes(query.trim().toLowerCase())
+    && Object.entries(filters).every(([field, selected]) => selected.includes(String(row[field] ?? "未設定"))))
+    .sort((a, b) => compareNullable(value(a), value(b), direction) || compareNullable(a.rosterId, b.rosterId, "asc"));
+}
+
+export function modeCoverage(measurement, rows) {
+  if (!measurement) return "";
+  const known = (rows || []).filter((row) => ["internal", "websearch"].includes(row.key));
+  const denominator = known.reduce((total, row) => total + row.count, 0);
+  const counts = known.map((row) => `${row.label} ${row.count}件（${denominator ? (row.count * 100 / denominator).toFixed(1) + "%" : "－"}）`).join(" / ");
+  const legacy = (rows || []).find((row) => row.key === "standard")?.count || 0;
+  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / 旧・標準 ${legacy}件 / 判定できない質問 ${measurement.totalCount - measurement.measuredCount}件（全${measurement.totalCount}件）</p>`;
+}

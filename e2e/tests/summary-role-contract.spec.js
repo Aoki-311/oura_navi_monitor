@@ -33,10 +33,10 @@ test("summary isolates non-exact roles, keeps valid rows, and disables CSV", asy
   await page.goto("/dashboard");
 
   await expect(page.locator("#overviewUsers tbody tr")).toHaveCount(2);
-  await expect(page.locator("#overviewUserResults")).toContainText("Summary MR");
-  await expect(page.locator("#overviewUserResults")).toContainText("Summary Contract");
-  await expect(page.locator("#overviewUserResults")).not.toContainText("Summary Member");
-  await expect(page.locator("#overviewUserResults")).not.toContainText("Summary Unknown");
+  await expect(page.locator("#overviewUserResults")).toContainText("summary_mr");
+  await expect(page.locator("#overviewUserResults")).toContainText("summary_contract");
+  await expect(page.locator("#overviewUserResults")).not.toContainText("summary_member");
+  await expect(page.locator("#overviewUserResults")).not.toContainText("summary_unknown");
   await expect(page.locator("[data-content-diagnostics]")).toHaveCount(0);
   const modelState = await page.evaluate(async () => {
     const { usersModel } = await import("/dashboard-assets/adapters/usersAdapter.js");
@@ -75,7 +75,7 @@ test("summary isolates non-exact roles, keeps valid rows, and disables CSV", asy
   });
   expect(modelState.scopeUserCount).toBeNull();
   expect(modelState.contentDiagnostics.exportAvailable).toBeFalsy();
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator("#exportButton")).toBeDisabled();
   expect(requests.some((row) => row.path === "/api/export/jobs")).toBeFalsy();
 });
 
@@ -98,11 +98,11 @@ test("user map chooser and user detail keep roles outside the summary contract",
 
   await page.goto("/dashboard?page=user");
   await expect(page.locator(".userChoice")).toHaveCount(2);
-  await expect(page.locator("#userChoices")).toContainText("User Map Member");
-  await expect(page.locator("#userChoices")).toContainText("User Map Unknown");
+  await expect(page.locator("#userChoices")).toContainText("roster_1");
+  await expect(page.locator("#userChoices")).toContainText("user_map_unknown");
 
   await page.locator('[data-roster="roster_1"]').click();
-  await expect(page.locator('[data-module="profile"]')).toContainText("User Map Member");
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="profile"]')).toContainText("本社メンバー");
 });
 

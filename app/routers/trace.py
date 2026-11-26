@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.contracts.analytics import ConversationsResponse
@@ -36,38 +38,46 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
 @router.get("/conversations", response_model=ConversationsResponse)
 def trace_conversations(
     roster_id: str = Query(min_length=1, max_length=80),
+    space: Literal["lcs", "misw"] = "lcs",
+    cursor: str = Query(default="", max_length=1500),
     limit: int = Query(default=200, ge=1, le=500),
     _admin: AdminIdentity = Depends(require_admin),
     directory: UserDirectoryRepository = Depends(get_user_directory_repository),
     conversations: ConversationHistoryRepository = Depends(get_conversation_history_repository),
 ) -> dict:
     user = _trace_user(directory, roster_id)
-    chat_user_id = str(user.get("chat_user_id") or "").strip()
-    if not chat_user_id:
-        return {"conversations": [], "status": "identity_unmatched"}
-    return {
-        "conversations": conversations.list_conversations(
-            chat_user_id=chat_user_id,
-            limit=limit,
-        ),
-        "status": "ready",
-    }
+    conversations = conversations.for_space(space)
+    status, chat_user_id = _source_owner(conversations, user)
+    if status != "ready":
+        return {"conversations": [], "page": {"nextCursor": ""}, "status": status}
+    try:
+        return conversations.conversation_page(chat_user_id=chat_user_id, limit=limit, cursor=cursor)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _source_owner(conversations: ConversationHistoryRepository | None, user: dict) -> tuple[str, str]:
+    if conversations is None:
+        return "source_pending", ""
+    return conversations.resolve_owner(user)
 
 
 @router.get("/messages", response_model=TraceMessagesResponse)
 def trace_messages(
     roster_id: str = Query(min_length=1, max_length=80),
-    conversation_id: str = Query(min_length=1, max_length=180),
+    conversation_id: str = Query(min_length=1, max_length=180, pattern=r"^[^/]+$"),
+    space: Literal["lcs", "misw"] = "lcs",
     limit: int = Query(default=100, ge=1, le=500),
-    cursor: str = Query(default="", max_length=200),
+    cursor: str = Query(default="", max_length=1500),
     _admin: AdminIdentity = Depends(require_admin),
     directory: UserDirectoryRepository = Depends(get_user_directory_repository),
     conversations: ConversationHistoryRepository = Depends(get_conversation_history_repository),
 ) -> dict:
     user = _trace_user(directory, roster_id)
-    chat_user_id = str(user.get("chat_user_id") or "").strip()
-    if not chat_user_id:
-        return {"messages": [], "page": {"nextCursor": ""}, "status": "identity_unmatched"}
+    conversations = conversations.for_space(space)
+    status, chat_user_id = _source_owner(conversations, user)
+    if status != "ready":
+        return {"messages": [], "page": {"nextCursor": ""}, "status": status}
     try:
         result = conversations.list_messages(
             chat_user_id=chat_user_id,

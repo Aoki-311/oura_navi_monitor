@@ -460,7 +460,7 @@ def test_incremental_conversation_projection_isolates_collection_identity_confli
 
     assert conversations == []
     assert citations == []
-    assert issues == {"roster_duplicate_identity": 1}
+    assert issues == {"roster_duplicate_identity": 2}
 
 
 class _Reference:
@@ -669,3 +669,29 @@ def test_paged_reader_resumes_after_confirmed_prefix_when_rpc_deadline_interrupt
 
     assert [row.id for row in rows] == ["message_0", "message_1", "message_2"]
     assert ("firestore_messages_resume", 1) in progress
+
+def test_projection_validates_branch_region_and_preserves_raw_firestore_row() -> None:
+    user = {
+        "roster_id": "niigata", "name": "利用者", "email": "niigata@example.com",
+        "area": "北海道東北", "area_key": "北海道東北", "workplace": "新　潟",
+        "role": "社員MR", "department": "MR(HCS)", "hire_year": 2014, "is_active": True,
+        "updated_at": datetime(2026, 8, 24, tzinfo=timezone.utc),
+    }
+    projector = FirestoreProjector.__new__(FirestoreProjector)
+    projector._directory = _Directory([user])
+    projected, = projector.user_scope_rows()
+    assert projected["area_key"] == projected["area"] == "関東A"
+    assert projected["hire_year"] == 2014
+    assert user["area"] == user["area_key"] == "北海道東北"
+
+
+def test_bound_identity_with_missing_hr_profile_is_ingested_without_analytics_membership():
+    template = {"roster_id": "incomplete", "user_id": "trusted-id", "email": "employee@example.com",
+                "name": "", "area": "", "is_active": True}
+    projector = FirestoreProjector.__new__(FirestoreProjector)
+    projector._directory = _Directory([template])
+    projected = projector.user_scope_rows()
+    assert list(projected) == []
+    assert projected.identity_rows == [{"roster_id": "incomplete", "user_id": "trusted-id"}]
+    projector._directory = _Directory([template, {**template, "roster_id": "other", "email": "other@example.com"}])
+    assert projector.user_scope_rows().identity_rows == []

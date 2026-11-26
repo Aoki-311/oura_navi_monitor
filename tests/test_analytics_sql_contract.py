@@ -138,7 +138,7 @@ def test_incremental_sql_uses_window_parameters_merge_and_no_plaintext_content_c
     assert "answer_text" not in lowered
     assert "topic_ideation" not in lowered
     assert "left join `${project_id}.${dataset_id}.user_scope` scope" not in lowered
-    assert "user_map_scope_enabled = true" in lowered
+    assert "user_map_scope_enabled = true" not in lowered  # Archive all bound roster users; analytics scopes filter readers.
     assert "scope.is_active = true" not in lowered
     assert "concat('question:', event.request_id) as question_event_id" in lowered
     assert "target.request_date between" in lowered
@@ -961,7 +961,7 @@ def test_persistence_truth_is_monotonic_and_identity_exact() -> None:
 
     normalized = " ".join(_sql("merge_incremental.sql").lower().split())
     assert (
-        "partition by request_id, conversation_id, message_id "
+        "partition by request_id, conversation_id, message_id, user_id, roster_id, space_id "
         "order by if(persisted is true, 1, 0) desc, source_ts desc, insert_id desc"
     ) in normalized
     assert (
@@ -1251,3 +1251,80 @@ def test_schema_migration_batches_new_columns_into_one_metadata_update_per_table
         assert aggregates.count(
             f"ALTER TABLE `${{PROJECT_ID}}.${{DATASET_ID}}.{table}`\nADD COLUMN"
         ) == 1
+
+def test_same_raw_request_in_two_spaces_preserves_all_fact_keys_and_answer_owner():
+    """Execute the actual key expressions and dashboard join against colliding raw IDs."""
+    sql = _sql("merge_incremental.sql")
+    parts = sql.split("SELECT hashed.*,", 1)[1].split("FROM hashed", 1)[0].strip()
+    keys = sql.split("SELECT * EXCEPT(event_prefix, event_suffix) REPLACE (", 1)[1].split(") FROM key_parts", 1)[0]
+    db = sqlite3.connect(":memory:")
+    db.create_function("STRPOS", 2, lambda value, delim: value.find(delim) + 1)
+    db.create_function("STARTS_WITH", 2, str.startswith)
+    db.create_function("CONCAT", -1, lambda *items: "".join(items))
+    db.execute("CREATE TABLE raw(space_id TEXT, request_id TEXT, event_id TEXT)")
+    db.executemany("INSERT INTO raw VALUES (?, ?, ?)", [
+        (space, request, f"{family}:{request}")
+        for space, request in (("lcs", "r"), ("misw", "r"), ("lcs", "misw:r"), ("lcs", "lcs:r"))
+        for family in ("question", "answer", "answer_action")
+    ])
+    db.execute(f"""CREATE TEMP TABLE events AS
+        WITH key_parts AS (SELECT raw.*, {parts} FROM raw)
+        SELECT space_id, {keys} FROM key_parts""")
+    assert db.execute("SELECT count(*), count(distinct event_id) FROM events").fetchone() == (12, 12)
+    parents = db.execute("""SELECT a.space_id, a.event_id || ':demand:0', q.event_id
+        FROM events a JOIN events q ON q.event_id = 'question:' || a.request_id AND a.space_id = q.space_id
+        WHERE a.event_id LIKE 'answer:%' ORDER BY q.event_id""").fetchall()
+    assert ("misw", "answer:misw:r:demand:0", "question:misw:r") in parents
+    assert len(parents) == 4 and len({row[1] for row in parents}) == 4
+    assert "CONCAT('question:', event.request_id) AS question_event_id" in sql
+    assert "CONCAT(event.event_id, ':demand:', CAST(demand_order AS STRING)) AS event_id" in sql
+
+    # Even in a legacy snapshot where a raw request was stored unescaped, the
+    # join itself matches by space, person and conversation before measuring.
+    join = _sql("create_api_views.sql").split("LEFT JOIN canonical_answers answer", 1)[1]
+    join = join.split("AND answer.answer_date BETWEEN", 1)[0]
+    db.executescript("""
+        CREATE TABLE facts(space_id TEXT, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT);
+        INSERT INTO facts VALUES ('lcs','same','roster','conv','r'),('misw','same','roster','conv','r'),
+            (NULL,'same','roster','conv','r'),('lcs','other','other','conv','r');
+    """)
+    linked = db.execute(f"SELECT q.rowid, answer.rowid FROM facts q LEFT JOIN facts answer {join}").fetchall()
+    assert linked == [(1,1), (2,2), (3,3), (4,4)]
+
+    gate = sql.split("'unconnected_business_space', 'row_quarantined'", 1)[1].split("UNION ALL", 1)[0]
+    for enabled, expected in [(False, ["misw", "other"]), (True, ["other"])]:
+        rows = db.execute(f"""WITH _run_monitor_source(space_id) AS (VALUES ('lcs'), ('misw'), ('other'), (NULL))
+                             SELECT space_id {gate} ORDER BY space_id""", {"misw_logs_enabled": enabled}).fetchall()
+        assert [row[0] for row in rows] == expected
+    db.close()
+
+
+def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
+    sql = _sql("merge_incremental.sql")
+    conflict_query = sql.split("), compared AS (", 1)[1].split(";", 1)[0]
+    db = sqlite3.connect(":memory:")
+    columns = "event_id TEXT, family TEXT, misw_root BOOL, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, mode TEXT"
+    db.execute(f"CREATE TABLE existing({columns})")
+    db.execute(f"CREATE TABLE candidates({columns}, source_event_hash TEXT)")
+    original = ("question:x", "question_received", False, "sub", "roster", "chat", "x", "internal")
+    db.execute("INSERT INTO existing VALUES (?,?,?,?,?,?,?,?)", original)
+    for label, idx, replacement in [
+        ("valid", 7, "internal"), ("other-user", 3, "another-sub"), ("other-roster", 4, "another-roster"),
+        ("other-chat", 5, "different-chat"), ("other-request", 6, "another-request"), ("other-mode", 7, "websearch"),
+        ("old-receipt", 7, "unknown"), ("other-root", 2, True),
+    ]:
+        row = list(original)
+        row[idx] = replacement
+        db.execute("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?)", (*row, label))
+    rows = dict(db.execute("WITH compared AS (" + conflict_query))
+    assert rows == {
+        "other-user": "persisted_fact_owner_conflict", "other-roster": "persisted_fact_owner_conflict",
+        "other-chat": "persisted_fact_owner_conflict", "other-request": "persisted_fact_owner_conflict",
+        "other-mode": "persisted_fact_mode_conflict",
+    }
+    db.close()
+    admission = sql.split("CREATE TEMP TABLE _run_admissible_monitor_events", 1)[1].split(";", 1)[0]
+    assert "issue.source_event_hash = source.source_event_hash" in admission and "row_quarantined" in admission
+    assert sql.index("JOIN _run_fact_owner_conflicts") < sql.index("CREATE TEMP TABLE _run_admissible_monitor_events")
+    assert sql.index("CREATE TEMP TABLE _run_admissible_monitor_events") < sql.index("CREATE TEMP TABLE _run_duplicate_fact_keys")
+    assert "'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict'" in _sql("check_data_quality.sql")

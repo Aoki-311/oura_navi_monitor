@@ -13,7 +13,7 @@ const AREA_BY_PREFECTURE_CODE = new Map([
   ...[16, 17, 18, 21, 22, 23, 24].map((code) => [code, "東海北陸"]),
   ...[25, 26, 27, 28, 29, 30].map((code) => [code, "関西"]),
   ...[31, 32, 33, 34, 35, 36, 37, 38, 39].map((code) => [code, "中四国"]),
-  ...[40, 41, 42, 43, 44, 45, 46].map((code) => [code, "九州"]),
+  ...[40, 41, 42, 43, 44, 45, 46, 47].map((code) => [code, "九州"]),
 ]);
 const MAP_ZOOM_LEVELS = Object.freeze([1, 1.25, 1.5, 1.75, 2]);
 
@@ -31,7 +31,7 @@ function preparePrefectures(container) {
   const svg = container.querySelector("svg");
   if (!svg) throw new Error("日本地図の形式を確認できませんでした");
   svg.classList.add("japanMapSvg");
-  svg.setAttribute("aria-label", "北海道・本州・四国・九州の地域別利用状況");
+  svg.setAttribute("aria-label", "全国47都道府県の地域別利用状況");
   svg.querySelectorAll(".prefecture[data-code]").forEach((prefecture) => {
     const title = prefecture.querySelector("title");
     prefecture.dataset.prefectureName = title?.textContent?.split("/")[0]?.trim() || "";
@@ -153,9 +153,6 @@ function installMapViewport(container, svg, hideTooltip) {
       scale,
       moved: false,
     };
-    svg.setPointerCapture(event.pointerId);
-    container.classList.add("isDragging");
-    hideTooltip();
   });
 
   svg.addEventListener("pointermove", (event) => {
@@ -163,7 +160,11 @@ function installMapViewport(container, svg, hideTooltip) {
     const deltaX = event.clientX - drag.startX;
     const deltaY = event.clientY - drag.startY;
     if (!drag.moved && Math.hypot(deltaX, deltaY) < 5) return;
-    drag.moved = true;
+    if (!drag.moved) {
+      drag.moved = true;
+      svg.setPointerCapture(event.pointerId);
+      container.classList.add("isDragging");
+    }
     viewport = {
       ...viewport,
       x: clamp(drag.viewport.x - deltaX / drag.scale, base.x, base.x + base.width - drag.viewport.width),
@@ -185,6 +186,9 @@ function installMapViewport(container, svg, hideTooltip) {
       window.setTimeout(() => { suppressClick = false; }, 0);
     }
   };
+  svg.addEventListener("pointerleave", (event) => {
+    if (drag && !drag.moved) finishDrag(event, true);
+  });
   svg.addEventListener("pointerup", (event) => finishDrag(event));
   svg.addEventListener("pointercancel", (event) => finishDrag(event, true));
   svg.addEventListener("click", (event) => {
@@ -221,8 +225,8 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
     shape.setAttribute("role", "button");
     shape.setAttribute("aria-pressed", String(key === selectedAreaKey));
     shape.setAttribute("aria-label", row
-      ? `${prefecture ? `${prefecture}、` : ""}${row.area}、アクティブ${displayCount(row.activeUsers)}人、質問${displayCount(row.questions)}件、利用率${displayRate(row.adoptionRate)}、再訪率${displayRate(row.returnRate)}`
-      : `${key}、データなし`);
+      ? `${prefecture ? `${prefecture}、` : ""}${row.area}エリア合計、期間内アクティブ${displayCount(row.activeUsers)}人、質問${displayCount(row.questions)}件、利用率${displayRate(row.adoptionRate)}、再訪率${displayRate(row.returnRate)}`
+      : `${prefecture ? `${prefecture}、` : ""}${key}、データなし`);
     const show = (event) => {
       if (container.classList.contains("isDragging")) {
         tooltip.hidden = true;
@@ -230,7 +234,7 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
       }
       tooltip.hidden = false;
       tooltip.innerHTML = row
-        ? `<strong>${escapeHtml(row.area)}</strong>${prefecture ? `<small>${escapeHtml(prefecture)}</small>` : ""}<span>アクティブ ${displayCount(row.activeUsers)} / ${displayCount(row.rosterUsers)}人</span><span>質問 ${displayCount(row.questions)}件</span><span>利用率 ${displayRate(row.adoptionRate)}</span><span>再訪率 ${displayRate(row.returnRate)}</span>`
+        ? `<strong>${escapeHtml(row.area)}エリア合計</strong>${prefecture ? `<small>${escapeHtml(prefecture)}</small>` : ""}<span>期間内アクティブ ${displayCount(row.activeUsers)}人</span><span>対象者 ${displayCount(row.rosterUsers)}人</span><span>質問 ${displayCount(row.questions)}件</span><span>利用率 ${displayRate(row.adoptionRate)}</span><span>再訪率 ${displayRate(row.returnRate)}</span>`
         : `<strong>${escapeHtml(key)}</strong><span>データなし</span>`;
       const bounds = container.getBoundingClientRect();
       const shapeBounds = shape.getBoundingClientRect();

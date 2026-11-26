@@ -381,7 +381,7 @@ def test_history_rebuild_keeps_existing_events_after_roster_user_is_deactivated(
     assert rows.unmatched_users == []
 
 
-def test_history_rebuild_isolates_invalid_roster_rows_before_identity_matching() -> None:
+def test_history_rebuild_isolates_invalid_identities_and_keeps_verified_subjects_without_names() -> None:
     valid_inactive = {
         "roster_id": "valid-inactive",
         "email": "valid-inactive@example.com",
@@ -455,13 +455,13 @@ def test_history_rebuild_isolates_invalid_roster_rows_before_identity_matching()
         end=datetime(2026, 9, 1, tzinfo=timezone.utc),
     )
 
-    assert [row["roster_id"] for row in rows.questions] == ["valid-inactive"]
-    assert rows.unmatched_users == []
+    assert [row["roster_id"] for row in rows.questions] == ["valid-inactive", "missing-name"]
+    assert rows.unmatched_users == ["missing-name"]
     assert rows.issues["roster_invalid_is_active"] == 1
     assert rows.issues["roster_invalid_email"] == 1
     assert rows.issues["roster_roster_id_document_mismatch"] == 1
     assert rows.issues["roster_missing_name"] == 1
-    assert rows.exclusions["legacy_audit_not_in_roster"] == len(invalid_users)
+    assert rows.exclusions["legacy_audit_not_in_roster"] == len(invalid_users) - 1
 
 
 def test_history_rebuild_excludes_duplicate_normalized_identity_from_root_matching() -> None:
@@ -555,8 +555,7 @@ def test_legacy_audit_migration_preserves_exact_category_but_not_old_success_cla
             }
         ],
         telemetry=telemetry,
-        eligible_identity_candidates={"subject-1": [user]},
-        all_identity_candidates={"subject-1": [user]},
+        identity_candidates={"subject-1": [user]},
         users_by_email={"member@example.com": [user]},
     )
 
@@ -576,3 +575,37 @@ def test_history_verification_marker_is_owned_by_pipeline_state() -> None:
     assert "source = 'history_rebuild'" in text
     assert "published_run_id" in text
     assert text.index('verification["passed"]') < text.index("job.record_verified_rebuild")
+
+
+def test_production_history_reads_both_spaces_for_a_verified_management_only_employee():
+    from app.settings import Settings
+
+    entry = {"roster_id": "admin-member", "email": "staff@example.com", "department": "管理者",
+             "chat_user_id": "first-root", "user_id": "subject", "role": "本社スタッフ"}
+    def snapshot(space, root_id):
+        return FullChatSnapshot(
+            roots=[ChatRootRecord(root_id, {"userEmail": entry["email"], "subject": "subject", "identityVerified": True})],
+            conversations=[ChatConversationRecord(root_id, "same", {"spaceId": space}, _messages())],
+        )
+    job = _history_job(users=[entry], snapshot=snapshot("lcs", "first-root"))
+    job.settings = Settings(monitor_misw_chat_collection="misw_chat_users", monitor_misw_source_evidence="checked")
+    job.additional_readers = {"misw": _ChatReader(snapshot("misw", "second-root"))}
+    rows = job.compile(start=datetime(2026, 8, 1, tzinfo=timezone.utc), end=datetime(2026, 9, 1, tzinfo=timezone.utc))
+    assert not rows.issues and not rows.unmatched_users
+    assert {(q["space_id"], q["request_id"]) for q in rows.questions} == {("lcs", "request-1"), ("misw", "misw:request-1")}
+    assert len({q["event_id"] for q in rows.conversations}) == 2
+
+
+def test_retired_lcs_audit_request_namespace_cannot_collide_with_misw():
+    from app.settings import Settings
+
+    source = {"roster_id": "r", "email": "member@example.com", "user_id": "sub", "chat_user_id": "bound", "department": "DM専任"}
+    job = _history_job(users=[source], snapshot=FullChatSnapshot(roots=[
+        ChatRootRecord("bound", {"userEmail": source["email"], "subject": "sub", "identityVerified": True})]))
+    job.settings = Settings(monitor_lcs_exclusive_start="2026-08-01T00:00:00Z", monitor_lcs_exclusive_end="2026-09-01T00:00:00Z")
+    job.legacy_audits = lambda **_kwargs: [{"event_ts": datetime(2026, 8, 20, tzinfo=timezone.utc), "trace_id": "trace",
+        "request_id": "misw:q1", "user_id": "sub", "mode": "standard"}]
+    rows = job.compile(start=datetime(2026, 8, 1, tzinfo=timezone.utc), end=datetime(2026, 9, 1, tzinfo=timezone.utc))
+    assert rows.questions[0]["event_id"] == "question:lcs:misw:q1"
+    assert rows.questions[0]["space_id"] == "lcs"
+    assert rows.answers[0]["event_id"] == "answer:lcs:misw:q1"

@@ -81,7 +81,7 @@ test("personal News cards expose visits, domestic-overseas and society breakdown
   await expect(page.locator('[data-module="summary"] [data-module="news"] .newsKpiCard')).toHaveCount(3);
   await expect(page.locator('[data-module="summary"]')).not.toContainText("18/20件");
   await expect(page.locator("main")).not.toContainText(/\d+\s*\/\s*\d+.*計測|部分記録|一部計測|途中集計/);
-  await expect(page.locator("main .measurementNote")).toHaveCount(0);
+  await expect(page.locator("[data-module=needs]")).toContainText("社内・社外の割合の分母");
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");
 });
 
@@ -100,20 +100,20 @@ test("selecting a user gives immediate feedback and back restores chooser search
   await installApiMocks(page, { usersOverride: { users: makeAnalyticsUsers(80) } });
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
-  await page.route(/\/api\/analytics\/users\/roster_16(?:\?.*)?$/, async (route) => {
+  await page.route(/\/api\/analytics\/users\/roster_23(?:\?.*)?$/, async (route) => {
     await gate;
-    await route.fulfill({ json: { ...detail, profile: { ...detail.profile, rosterId: "roster_16", name: "利用者 16" } } });
+    await route.fulfill({ json: { ...detail, profile: { ...detail.profile, rosterId: "roster_23", name: "利用者 16" } } });
   });
-  await page.goto("/dashboard?page=user&user_q=利用者&user_page=2");
-  const chosen = page.locator('.userChoice[data-roster="roster_16"]');
+  await page.goto("/dashboard?page=user&user_q=roster_&user_page=2");
+  const chosen = page.locator('.userChoice[data-roster="roster_23"]');
   await expect(chosen).toBeVisible();
   await chosen.click();
   await expect(chosen).toHaveAttribute("aria-busy", "true");
   await expect(page.locator("[data-pending-user] .loadingSpinner")).toBeVisible();
   release();
-  await expect(page).toHaveURL(/roster=roster_16/);
+  await expect(page).toHaveURL(/roster=roster_23/);
   await page.getByRole("button", { name: "ユーザー一覧に戻る" }).click();
-  await expect(page.locator("#userSearch")).toHaveValue("利用者");
+  await expect(page.locator("#userSearch")).toHaveValue("roster_");
   await expect(page.locator("#userChooserPagination")).toContainText("16–30 / 80名");
   await expect(page.locator("[data-pending-user]")).toHaveCount(0);
 });

@@ -202,32 +202,25 @@ WITH valid_trace_contract_registrations AS (
   LEFT JOIN trace_enforced_completed_ask_request_counts request
     USING (revision_name, cloud_trace, cloud_span_id, endpoint_class)
 ), business_request_ids AS (
-  SELECT DISTINCT request_id
+  SELECT DISTINCT request_id, user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_key
   FROM _run_admissible_monitor_events
   WHERE event_family IN ('question_received', 'answer_completed', 'message_persisted')
     AND endpoint_class IN ('ask', 'ask_stream')
     AND NULLIF(request_id, '') IS NOT NULL
 ), questions AS (
-  SELECT question.*
+  SELECT question.*, affected.space_key
   FROM `${PROJECT_ID}.${DATASET_ID}.question_events` question
-  JOIN business_request_ids affected USING (request_id)
-  WHERE question.question_date BETWEEN
-    DATE_SUB(event_partition_start, INTERVAL 1 DAY)
-    AND DATE_ADD(event_partition_end, INTERVAL 1 DAY)
+  JOIN business_request_ids affected USING (request_id, user_id, roster_id, conversation_id)
+  WHERE question.question_date BETWEEN DATE_SUB(event_partition_start, INTERVAL 1 DAY) AND DATE_ADD(event_partition_end, INTERVAL 1 DAY)
+    AND COALESCE(question.space_id, 'unattributed') = affected.space_key
 ), answers AS (
-  SELECT answer.*
+  SELECT answer.*, affected.space_key
   FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` answer
-  JOIN business_request_ids affected USING (request_id)
-  WHERE answer.answer_date BETWEEN
-    DATE_SUB(affected_answer_partition_start, INTERVAL 1 DAY)
-    AND DATE_ADD(affected_answer_partition_end, INTERVAL 1 DAY)
+  JOIN business_request_ids affected USING (request_id, user_id, roster_id, conversation_id)
+  WHERE answer.answer_date BETWEEN DATE_SUB(affected_answer_partition_start, INTERVAL 1 DAY) AND DATE_ADD(affected_answer_partition_end, INTERVAL 1 DAY)
+    AND COALESCE(answer.space_id, 'unattributed') = affected.space_key
 ), question_links AS (
-  SELECT DISTINCT question.request_id
-  FROM `${PROJECT_ID}.${DATASET_ID}.question_events` question
-  JOIN business_request_ids affected USING (request_id)
-  WHERE question.question_date BETWEEN
-    DATE_SUB(event_partition_start, INTERVAL 1 DAY)
-    AND DATE_ADD(event_partition_end, INTERVAL 1 DAY)
+  SELECT DISTINCT request_id, user_id, roster_id, conversation_id, space_key FROM questions
 ), checks AS (
   SELECT 'run_manifest_accounting_mismatch' AS check_name,
     ABS(
@@ -251,9 +244,9 @@ WITH valid_trace_contract_registrations AS (
   UNION ALL
   SELECT 'duplicate_question_event_id' AS check_name, COUNT(*) - COUNT(DISTINCT event_id) AS failure_count FROM questions
   UNION ALL
-  SELECT 'duplicate_answer_event_id', COUNT(*) - COUNT(DISTINCT event_id) FROM answers
+  SELECT 'duplicate_answer_event_id', COUNT(*) - COUNT(DISTINCT TO_JSON_STRING(STRUCT(space_key, event_id))) FROM answers
   UNION ALL
-  SELECT 'duplicate_answer_request_id', COUNT(*) - COUNT(DISTINCT request_id) FROM answers
+  SELECT 'duplicate_answer_request_id', COUNT(*) - COUNT(DISTINCT TO_JSON_STRING(STRUCT(space_key, user_id, roster_id, conversation_id, request_id))) FROM answers
   WHERE request_id IS NOT NULL AND request_id != ''
   UNION ALL
   SELECT 'duplicate_source_question_event_id', COUNTIF(
@@ -269,6 +262,13 @@ WITH valid_trace_contract_registrations AS (
   SELECT 'source_event_missing_identity', COUNTIF(issue_code IN (
     'source_event_missing_event_id', 'source_event_missing_user_id'
   )) FROM _run_event_issues
+  UNION ALL
+  SELECT 'persisted_fact_owner_conflict', COUNTIF(issue_code = 'persisted_fact_owner_conflict') FROM _run_event_issues
+  UNION ALL
+  SELECT 'persisted_fact_mode_conflict', COUNTIF(issue_code = 'persisted_fact_mode_conflict') FROM _run_event_issues
+  UNION ALL
+  SELECT 'unconnected_business_space', COUNTIF(issue_code = 'unconnected_business_space')
+  FROM _run_event_issues
   UNION ALL
   SELECT 'unsupported_event_family', COUNTIF(
     issue_code = 'unsupported_event_family'
@@ -661,13 +661,13 @@ WITH valid_trace_contract_registrations AS (
     IFNULL(q.record_origin, '') NOT IN ('firestore_history', 'legacy_audit_history')
     AND a.event_id IS NULL
   )
-  FROM questions q LEFT JOIN answers a USING (request_id)
+  FROM questions q LEFT JOIN answers a USING (request_id, user_id, roster_id, conversation_id, space_key)
   UNION ALL
   SELECT 'answer_without_question', COUNTIF(
     IFNULL(a.record_origin, '') NOT IN ('firestore_history', 'legacy_audit_history')
     AND q.request_id IS NULL
   )
-  FROM answers a LEFT JOIN question_links q USING (request_id)
+  FROM answers a LEFT JOIN question_links q USING (request_id, user_id, roster_id, conversation_id, space_key)
   UNION ALL
   SELECT 'invalid_current_terminal_contract', COUNTIF(
     IFNULL(a.record_origin, '') NOT IN ('firestore_history', 'legacy_audit_history')
@@ -727,6 +727,8 @@ WITH valid_trace_contract_registrations AS (
         'source_event_missing_correlation',
         'source_event_invalid_timestamp',
         'source_event_ambiguous_roster',
+        'unconnected_business_space',
+        'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict',
         'unsupported_event_family',
         'source_question_without_roster',
         'source_answer_without_roster'

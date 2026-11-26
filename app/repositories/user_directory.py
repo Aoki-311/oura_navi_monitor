@@ -26,6 +26,7 @@ _USER_DOCUMENT_FIELDS = frozenset(
         "role",
         "department",
         "mr_experience",
+        "hire_year",
         "team",
         "label_ids",
         "is_active",

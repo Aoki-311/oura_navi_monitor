@@ -22,7 +22,7 @@ from google.cloud import bigquery, firestore
 from google.oauth2 import service_account
 
 from app.contracts.admin import normalize_email
-from app.domain.analysis_scopes import AnalysisScope
+from app.domain.production_chat import matches_chat_source, production_roots, resolve_root, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
     CITATION_SCHEMA, CONVERSATION_SCHEMA, NO_INTERNAL_RETRY,
@@ -71,8 +71,8 @@ def select_users(directory: Any, roster_ids: list[str]) -> list[dict[str, Any]]:
     users = []
     for roster_id in sorted(roster_ids):
         record = selected[roster_id]
-        if not record.identity_eligible or not record.projection_eligible or not record.evaluation.membership.includes(AnalysisScope.USER_MAP):
-            raise ValueError("a selected roster row is ambiguous or outside user analysis")
+        if not record.identity_eligible:
+            raise ValueError("a selected roster row has an ambiguous or invalid identity")
         if not record.value.get("chat_user_id") or not record.value.get("user_id"):
             raise ValueError("all selected users must already have verified bound identities")
         users.append(record.value)
@@ -99,21 +99,28 @@ def event_selection(value: Any) -> dict[str, list[str]]:
 
 
 def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], start: datetime, end: datetime,
-                     selection: dict[str, list[str]] | None = None) -> HistoryRows:
+                     selection: dict[str, list[str]] | None = None, source_space: str = "lcs") -> HistoryRows:
+    roots = production_roots(settings)
+    if source_space not in roots:
+        raise ValueError("production chat source pending")
     rows = HistoryRows()
     selected_ids = {family: set(ids) for family, ids in selection.items()} if selection is not None else None
     def included(family: str, row: dict[str, Any]) -> bool:
         return selected_ids is None or row["event_id"] in selected_ids[family]
     read_args = {"retry": NO_INTERNAL_RETRY, "timeout": settings.monitor_firestore_read_timeout_seconds}
     for user in users:
-        root = client.collection(settings.monitor_firestore_chat_collection).document(user["chat_user_id"])
-        snapshot = root.get(**read_args)
-        if not snapshot.exists:
-            raise ValueError("selected chat root is missing")
-        check_root(user, snapshot.to_dict() or {})
+        state, root = resolve_root(client.collection(roots[source_space]), user, alternate=getattr(settings, "misw_logs_enabled", False),
+                                   read_args=read_args)
+        if state != "ready":
+            raise ValueError("selected chat root is missing or does not match its verified roster identity")
         # Intentionally no updatedAt filter: dormant users' old conversations
         # are precisely what the incremental refresh cannot discover.
         for document in list(root.collection("conversations").stream(**read_args)):
+            source = document.to_dict() or {}
+            if not matches_chat_source(source, source_space):
+                raise ValueError("foreign business space in selected production root")
+            attempts = ([item.to_dict() or {} for item in document.reference.collection("message_attempts").stream(**read_args)]
+                        if source.get("attemptContractVersion") else [])
             messages = [{**(item.to_dict() or {}), "id": item.id}
                         for item in document.reference.collection("messages").stream(**read_args)]
             if not messages:
@@ -121,13 +128,13 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
             context = dict(roster_id=user["roster_id"], user_id=user["user_id"],
                            conversation_id=document.id, messages=messages, timezone_name=settings.monitor_timezone)
             questions, answers = compile_conversation_history(
-                **context, conversation=document.to_dict() or {}, telemetry=TelemetryIndex(), issues=rows.issues)
+                **context, conversation=source, attempts=attempts, legacy_window=getattr(settings, "lcs_exclusive_window", None), telemetry=TelemetryIndex(), issues=rows.issues)
             rows.questions.extend(row for row in questions if start <= row["question_ts"] < end and included("questions", row))
             rows.answers.extend(row for row in answers if start <= row["answer_ts"] < end and included("answers", row))
-            conversation = project_conversation(**context, conversation=document.to_dict() or {})
+            conversation = project_conversation(**context, conversation=source, legacy_window=getattr(settings, "lcs_exclusive_window", None))
             if start <= conversation["last_active_at"] < end and included("conversations", conversation):
                 rows.conversations.append(conversation)
-            rows.citations.extend(row for row in project_citations(**context) if start <= row["answer_ts"] < end and included("citations", row))
+            rows.citations.extend(row for row in project_citations(**context, space_id=conversation["space_id"]) if start <= row["answer_ts"] < end and included("citations", row))
             if sum(len(getattr(rows, name)) for name in FAMILIES) > MAX_ROWS:
                 raise ValueError("history recovery exceeds the 10000-row bound; use smaller selections")
     if selected_ids is not None:
@@ -141,6 +148,8 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
 
 
 def _keys(family: str, row: dict[str, Any]) -> set[tuple[Any, ...]]:
+    if row.get("space_id") not in (None, "", "lcs", "misw", "unattributed"):
+        raise ValueError("foreign business space in selected history")
     keys = {("event", row["event_id"])}
     user_id = row.get("user_id")
     if family in {"questions", "answers"}:
@@ -152,7 +161,8 @@ def _keys(family: str, row: dict[str, Any]) -> set[tuple[Any, ...]]:
         keys.add(("conversation", user_id, row["conversation_id"]))
     elif row.get("message_id"):
         keys.add(("citation", user_id, row["message_id"], row.get("citation_order"), row.get("document_key")))
-    return keys
+    namespace = "misw" if row.get("space_id") == "misw" else "lcs"
+    return {(namespace, *key) for key in keys}
 
 
 def missing_rows(family: str, expected: list[dict[str, Any]], existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -235,11 +245,15 @@ def resolve_trace_linked_answers(
     for answer in answers:
         request_id = str(answer.get("request_id") or "")
         trace_id = str(answer.get("trace_id") or "").strip()
-        if not request_id.startswith("history:") or not trace_id:
+        space = "misw" if answer.get("space_id") == "misw" else "lcs"
+        fallback_prefix = "misw:history:" if space == "misw" else "history:"
+        trace_request = scoped_id(trace_id, space)
+        if not request_id.startswith(fallback_prefix) or not trace_id:
             resolved.append(answer)
             continue
         matches = [row for row in references
-                   if row.get("trace_id") == trace_id or row.get("request_id") == trace_id]
+                   if (row.get("space_id") == "misw") == (space == "misw")
+                   and (row.get("trace_id") == trace_id or row.get("request_id") == trace_request)]
         if not matches:
             resolved.append(answer)
             continue
@@ -257,12 +271,12 @@ def resolve_trace_linked_answers(
                 raise ValueError("trace-linked answer conflicts with its canonical question identity")
             resolved.append(answer)
             continue
-        if (question.get("trace_id") != trace_id or question.get("request_id") != trace_id
+        if (question.get("trace_id") != trace_id or question.get("request_id") != trace_request
             or not question.get("event_id")
             or any(not answer.get(field) or question.get(field) != answer.get(field)
                    for field in ("user_id", "roster_id", "conversation_id", "message_id"))):
             raise ValueError("trace-linked answer conflicts with its canonical question identity")
-        replacement = {**answer, "event_id": f"answer:{trace_id}", "request_id": trace_id}
+        replacement = {**answer, "event_id": f"answer:{trace_request}", "request_id": trace_request}
         resolved.append(replacement)
         proofs.append({"sourceAnswerEventId": answer["event_id"],
                        "sourceAnswerRequestId": request_id,
@@ -272,7 +286,10 @@ def resolve_trace_linked_answers(
 
 
 class RosterHistoryBackfill:
-    def __init__(self, settings: Any, *, bigquery_client: Any, firestore_client: Any):
+    def __init__(self, settings: Any, *, bigquery_client: Any, firestore_client: Any, source_space: str = "lcs"):
+        if source_space not in production_roots(settings):
+            raise ValueError("production chat source pending")
+        self.source_space = source_space
         self.settings, self.bigquery, self.firestore = settings, bigquery_client, firestore_client
         self.dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         self.directory = UserDirectoryRepository(settings, client=firestore_client)
@@ -300,19 +317,24 @@ class RosterHistoryBackfill:
         if active:
             raise ValueError("canonical BigQuery writers are still in flight")
 
+    def _source_filter(self) -> str:
+        return ("space_id = 'misw'" if self.source_space == "misw" else
+                "COALESCE(space_id, 'unattributed') IN ('lcs', 'unattributed')")
+
     def answer_reference_questions(self, answers: list[dict[str, Any]], coverage_start: date,
                                    coverage_end: date) -> list[dict[str, Any]]:
         traces = sorted({str(row.get("trace_id") or "").strip() for row in answers
-                         if str(row.get("request_id") or "").startswith("history:")
+                         if str(row.get("request_id") or "").startswith("misw:history:" if self.source_space == "misw" else "history:")
                          and str(row.get("trace_id") or "").strip()})
         if not traces:
             return []
         # Deliberately global across owners: filtering by the selected user
         # would hide a conflicting use of a trace/request by another identity.
-        return self.query(f"""SELECT event_id, request_id, trace_id, user_id, roster_id,
+        return self.query(f"""SELECT event_id, request_id, trace_id, user_id, roster_id, space_id,
           conversation_id, message_id, question_ts, question_date
           FROM `{self.dataset}.question_events`
           WHERE question_date BETWEEN @coverage_start AND @coverage_end
+                AND {self._source_filter()}
             AND (trace_id IN UNNEST(@answer_traces) OR request_id IN UNNEST(@answer_traces))""", [
                 bigquery.ScalarQueryParameter("coverage_start", "DATE", coverage_start),
                 bigquery.ScalarQueryParameter("coverage_end", "DATE", coverage_end),
@@ -321,7 +343,7 @@ class RosterHistoryBackfill:
 
     def existing(self, family: str, users: list[dict[str, Any]], expected: list[dict[str, Any]], coverage_start: date, coverage_end: date) -> list[dict[str, Any]]:
         table, partition, _schema = FAMILIES[family]
-        columns = "event_id, user_id, roster_id"
+        columns = "event_id, user_id, roster_id, space_id"
         columns += ", message_id, request_id, conversation_id, trace_id" if family in {"questions", "answers"} else (
             ", conversation_id, last_active_at, user_message_count, assistant_message_count" if family == "conversations"
             else ", message_id, citation_order, document_key")
@@ -339,6 +361,7 @@ class RosterHistoryBackfill:
                 str(row.get("trace_id") or "").strip() for row in expected if str(row.get("trace_id") or "").strip()})))
         return self.query(f"""SELECT {columns}, {partition} FROM `{self.dataset}.{table}`
           WHERE {partition} BETWEEN @coverage_start AND @coverage_end
+          AND {self._source_filter()}
           AND (user_id IN UNNEST(@users) OR event_id IN UNNEST(@events){request_clause})""", parameters)
 
     def plan(self, roster_ids: list[str], start: datetime, end: datetime, selection: dict[str, list[str]] | None = None) -> dict[str, Any]:
@@ -350,7 +373,7 @@ class RosterHistoryBackfill:
         users = select_users(self.directory, roster_ids)
         if selection is not None:
             selection = event_selection(selection)
-        rows = compile_selected(self.settings, self.firestore, users, start, end, selection)
+        rows = compile_selected(self.settings, self.firestore, users, start, end, selection, self.source_space)
         # Include all current canonical partitions, not merely the requested
         # source window, to catch a conversation already saved on another day.
         coverage_start = analytics_start.astimezone(zone).date()
@@ -381,7 +404,7 @@ class RosterHistoryBackfill:
         material = {
             "contract": "monitor.roster-history.v1", "dataset": self.dataset,
             "firestoreDatabase": self.settings.monitor_firestore_database,
-            "chatCollection": self.settings.monitor_firestore_chat_collection,
+            "chatCollection": production_roots(self.settings)[self.source_space], "space": self.source_space,
             "start": start, "end": end, "publication": self.publication(),
             "bindings": [{key: user.get(key) for key in binding_fields} for user in users],
             "coverageStart": coverage_start, "coverageEnd": coverage_end,
@@ -399,6 +422,9 @@ class RosterHistoryBackfill:
                 "answerTraceLinks": answer_trace_links,
                 "rows": rows, "missing": missing,
                 "summary": {"selectedUsers": len(users), "start": start.isoformat(), "end": end.isoformat(),
+                            "perUser": {rid: {name: {"source": sum(row["roster_id"] == rid for row in getattr(rows, name)),
+                                                      "missing": sum(row["roster_id"] == rid for row in missing[name])}
+                                              for name in FAMILIES} for rid in sorted(roster_ids)},
                             "traceLinkedAnswers": len(answer_trace_links),
                             "source": {name: len(getattr(rows, name)) for name in FAMILIES},
                             "missing": {name: len(value) for name, value in missing.items()}}}
@@ -424,6 +450,18 @@ ASSERT (SELECT COUNT(*) = 1 FROM `{self.dataset}.pipeline_state`
             names = ["history_partition_date"] + [f"history_{family}" for family in FAMILIES]
             for name in names:
                 statement = statement.replace(f"@{name}", f"@{name}{suffix}")
+            for family, (table, date_key, _) in FAMILIES.items():
+                owner = ["user_id", "roster_id"]
+                owner += ["message_id"] if family == "citations" else ["conversation_id"]
+                contradictions = " OR ".join(
+                    f"(NULLIF(target.{key}, '') IS NOT NULL AND NULLIF(source.{key}, '') IS NOT NULL AND target.{key} != source.{key})"
+                    for key in owner)
+                sql.append(f"""ASSERT NOT EXISTS (
+                  SELECT 1 FROM `{self.dataset}.{table}` target
+                  JOIN UNNEST(@history_{family}{suffix}) source USING (event_id)
+                  WHERE target.{date_key} = @history_partition_date{suffix}
+                  AND ({contradictions} OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw'))
+                ) AS 'history identity changed after preview';""")
             sql.append(statement)
             parameters.append(bigquery.ScalarQueryParameter("history_partition_date" + suffix, "DATE", partition))
             parameters.extend(struct_array_parameter(f"history_{family}{suffix}", schema, values[family])
@@ -469,6 +507,7 @@ def verify_freeze(path: Path, settings: Any, region: str, credential_file: str) 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--space", choices=("lcs", "misw"), default="lcs")
     parser.add_argument("--roster-id", action="append", required=True)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
@@ -487,7 +526,7 @@ def main() -> int:
     credential_file = str(approved_credential_path(args.credential_file))
     credentials = service_account.Credentials.from_service_account_file(credential_file)
     settings = get_settings()
-    job = RosterHistoryBackfill(settings, bigquery_client=bigquery.Client(project=settings.monitor_project_id, credentials=credentials),
+    job = RosterHistoryBackfill(settings, source_space=args.space, bigquery_client=bigquery.Client(project=settings.monitor_project_id, credentials=credentials),
                                firestore_client=firestore.Client(project=settings.monitor_project_id, database=settings.monitor_firestore_database, credentials=credentials))
     start, end = timestamp(args.start), timestamp(args.end)
     selection = event_selection(json.loads(args.event_manifest.read_text(encoding="utf-8"))) if args.event_manifest else None

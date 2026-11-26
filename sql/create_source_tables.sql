@@ -41,6 +41,7 @@ SELECT
   JSON_VALUE(event_payload, '$.message_id') AS message_id,
   JSON_VALUE(event_payload, '$.user_id') AS user_id,
   JSON_VALUE(event_payload, '$.mode') AS mode,
+  JSON_VALUE(event_payload, '$.space_id') AS space_id,
   JSON_VALUE(event_payload, '$.device_class') AS device_class,
   JSON_VALUE(event_payload, '$.endpoint_class') AS endpoint_class,
   JSON_VALUE(event_payload, '$.revision_name') AS revision_name,

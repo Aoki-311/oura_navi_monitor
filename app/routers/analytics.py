@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.contracts.analytics import EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserDetailResponse, UsersResponse
+from pydantic import ValidationError
+
+from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserDetailResponse, UsersResponse
 from app.domain.analysis_scopes import SummaryCohort
 from app.dependencies import get_analytics_service
 from app.security.auth import AdminIdentity, require_admin
@@ -121,6 +123,13 @@ def regions(
         raise _snapshot_conflict(exc) from exc
 
 
+def user_filters(filters: str = Query(default="{}", max_length=12000)) -> UserFilters:
+    try:
+        return UserFilters.model_validate_json(filters)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="一覧の絞り込み条件が不正です。") from exc
+
+
 @router.get("/users", response_model=UsersResponse)
 def users(
     days: int = Query(default=30, ge=1, le=365),
@@ -131,14 +140,15 @@ def users(
     q: str = Query(default="", max_length=120),
     area_key: str = Query(default="", max_length=80),
     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
-    sort: str = Query(default="last_desc", pattern="^(last_desc|name_asc|messages_desc|success_desc)$"),
+    sort: str = Query(default="last_desc", pattern=USER_SORT_PATTERN),
+    filters: UserFilters = Depends(user_filters),
     _admin: AdminIdentity = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> dict:
     window = analytics_window(settings=settings, days=days, preset=preset, start=start, end=end, as_of=as_of)
     try:
-        return service.users(q=q, area_key=area_key, activity=activity, sort=sort, window=window)
+        return service.users(q=q, area_key=area_key, activity=activity, sort=sort, filters=filters, window=window)
     except AnalyticsSnapshotConflictError as exc:
         raise _snapshot_conflict(exc) from exc
 
@@ -154,7 +164,8 @@ def overview_users(
     q: str = Query(default="", max_length=120),
     area_key: str = Query(default="", max_length=80),
     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
-    sort: str = Query(default="last_desc", pattern="^(last_desc|name_asc|messages_desc|success_desc)$"),
+    sort: str = Query(default="last_desc", pattern=USER_SORT_PATTERN),
+    filters: UserFilters = Depends(user_filters),
     _admin: AdminIdentity = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     service: AnalyticsService = Depends(get_analytics_service),
@@ -167,6 +178,7 @@ def overview_users(
             area_key=area_key,
             activity=activity,
             sort=sort,
+            filters=filters,
             window=window,
         )
     except AnalyticsSnapshotConflictError as exc:

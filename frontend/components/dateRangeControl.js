@@ -80,12 +80,19 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
   const short = (date) => date.replaceAll("-", "/");
   const position = () => {
     if (!popup.matches(":popover-open")) return;
+    const viewport = window.visualViewport;
+    const x = viewport?.offsetLeft || 0;
+    const y = viewport?.offsetTop || 0;
+    const width = viewport?.width || window.innerWidth;
+    const height = viewport?.height || window.innerHeight;
+    popup.style.maxWidth = `${Math.max(0, width - 24)}px`;
+    popup.style.maxHeight = `${Math.max(0, height - 24)}px`;
     const anchor = trigger.getBoundingClientRect();
     const box = popup.getBoundingClientRect();
     const below = anchor.bottom + 8;
-    const top = below + box.height <= window.innerHeight - 12 ? below : anchor.top - box.height - 8;
-    popup.style.left = `${Math.max(12, Math.min(anchor.right - box.width, window.innerWidth - box.width - 12))}px`;
-    popup.style.top = `${Math.max(12, Math.min(top, window.innerHeight - box.height - 12))}px`;
+    const top = below + box.height <= y + height - 12 ? below : anchor.top - box.height - 8;
+    popup.style.left = `${Math.max(x + 12, Math.min(anchor.right - box.width, x + width - box.width - 12))}px`;
+    popup.style.top = `${Math.max(y + 12, Math.min(top, y + height - box.height - 12))}px`;
   };
   const paintRange = () => {
     const start = form.elements.start.value;
@@ -146,6 +153,10 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
   popup.addEventListener("beforetoggle", (event) => {
     const open = event.newState === "open";
     trigger.setAttribute("aria-expanded", String(open));
+    if (open) {
+      popup.style.removeProperty("top");
+      popup.style.removeProperty("left");
+    }
     if (!restoringPopover) reset();
     if (open) window.requestAnimationFrame(() => {
       if (!controller.signal.aborted && popup.matches(":popover-open")) {
@@ -154,6 +165,9 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
       }
     });
   }, { signal: controller.signal });
+  popup.addEventListener("toggle", position, { signal: controller.signal });
+  window.visualViewport?.addEventListener("resize", position, { signal: controller.signal });
+  window.visualViewport?.addEventListener("scroll", position, { signal: controller.signal });
   window.addEventListener("resize", position, { signal: controller.signal });
   window.addEventListener("scroll", position, { capture: true, signal: controller.signal });
   form.querySelectorAll("[data-range-preset]").forEach((button) => button.addEventListener("click", () => {

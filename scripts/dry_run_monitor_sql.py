@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 from app.jobs.project_firestore import (
     CITATION_SCHEMA,
     CONVERSATION_SCHEMA,
+    TRUSTED_ROSTER_IDENTITY_SCHEMA,
     USER_SCOPE_SCHEMA,
     struct_array_parameter,
 )
@@ -55,6 +56,9 @@ def _publish_parameters(settings) -> list[Any]:
     window_end = datetime.now(timezone.utc)
     today = date.today()
     return [
+        bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", settings.monitor_lcs_exclusive_start),
+        bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", settings.monitor_lcs_exclusive_end),
+        bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", settings.misw_logs_enabled),
         bigquery.ScalarQueryParameter("run_id", "STRING", "dry-run"),
         bigquery.ScalarQueryParameter("lease_id", "STRING", "dry-run-lease"),
         bigquery.ScalarQueryParameter("expected_watermark", "TIMESTAMP", None),
@@ -74,6 +78,7 @@ def _publish_parameters(settings) -> list[Any]:
             "user_map_content_fingerprint", "STRING", "dry-run-user-map-content"
         ),
         struct_array_parameter("user_scope_rows", USER_SCOPE_SCHEMA, []),
+        struct_array_parameter("trusted_roster_identities", TRUSTED_ROSTER_IDENTITY_SCHEMA, []),
         struct_array_parameter("conversation_rows", CONVERSATION_SCHEMA, []),
         struct_array_parameter("citation_rows", CITATION_SCHEMA, []),
         bigquery.ScalarQueryParameter("conversation_partition_start", "DATE", today),

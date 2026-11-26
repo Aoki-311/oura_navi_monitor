@@ -1,7 +1,15 @@
 export const SUMMARY_ROLES = Object.freeze(["社員MR", "本社MR", "コントラクトMR"]);
 
 export function canonicalDepartment(value) {
-  return value === "DM専任" ? "MR(DM)" : value;
+  const normalized = String(value || "").normalize("NFKC");
+  const hq = /^本社\((DM|HCS|MisW|ヘルスケア|セールスマーケ)\)$/.exec(normalized);
+  if (hq) return `${hq[1]}本社`;
+  return normalized === "DM専任" ? "MR(DM)" : normalized;
+}
+
+export function displayDepartment(value) {
+  const key = canonicalDepartment(value);
+  return key?.endsWith("本社") ? `本社（${key.slice(0, -2)}）` : key.replaceAll("(", "（").replaceAll(")", "）");
 }
 
 export function isSummaryRole(value) {

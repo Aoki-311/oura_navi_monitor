@@ -1358,3 +1358,23 @@ def test_activity_level_covers_all_four_segments_and_the_fourteen_day_boundary(
         end=period_end,
         timezone_name="Asia/Tokyo",
     ) == expected
+
+
+def test_current_mode_denominator_excludes_standard_missing_and_invalid_modes():
+    now = datetime.now(timezone.utc)
+    events = [
+        {"roster_id": "field_1", "valid_question": True, "question_ts": now - timedelta(hours=1),
+         "question_date": now.date().isoformat(), "mode": mode}
+        for mode in ("internal", "internal", "websearch", "standard", "unknown", "unexpected")
+    ]
+    service = AnalyticsService(analytics=_Analytics(events), pipeline=_Pipeline(), directory=_Directory(), settings=Settings())
+    overview = service.overview(window=_window(now))
+    detail = service.user_detail("field_1", window=_window(now))
+    assert overview["modeDistribution"] == detail["modes"]
+    modes = {row["key"]: row for row in detail["modes"]}
+    assert set(modes) == {"internal", "websearch", "standard"}
+    assert modes["standard"]["count"] == 1 and modes["standard"]["rate"] is None
+    assert modes["websearch"]["rate"] == pytest.approx(1 / 3, abs=.0001)
+    assert modes["internal"]["rate"] == pytest.approx(2 / 3, abs=.0001)
+    assert detail["modeMeasurement"]["measuredCount"] == 4
+    assert detail["modeMeasurement"]["totalCount"] == 6
