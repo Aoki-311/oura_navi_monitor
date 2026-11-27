@@ -10,5 +10,6 @@ export function exportJobModel(payload) {
   if (!expiresAt || Number.isNaN(expiresAtMs) || expiresAtMs <= Date.now()) throw new Error("CSV有効期限が不正です。");
   const expectedDownloadUrl = `/api/export/jobs/${encodeURIComponent(jobId)}/download`;
   if (payload.downloadUrl !== expectedDownloadUrl) throw new Error("CSVのダウンロード先が不正です。");
-  return { jobId, status: "ready", filename, rowCount: payload.rowCount, expiresAt, downloadUrl: expectedDownloadUrl };
+  return { jobId, status: "ready", filename, rowCount: payload.rowCount, expiresAt, downloadUrl: expectedDownloadUrl,
+    emptyNotice: typeof payload.emptyNotice === "string" ? payload.emptyNotice : "" };
 }

@@ -112,6 +112,11 @@ export function modeChart(canvas, rows) {
   });
 }
 
+export function deviceChart(canvas, rows, summary) {
+  const colors = { desktop: palette.blue, mobile: palette.green, tablet: palette.amber };
+  return doughnutChart(canvas, rows, { summary, colors: rows.map((row) => colors[row.key] || palette.slate) });
+}
+
 export function doughnutChart(canvas, rows, {
   summary = "構成比の円グラフ",
   colors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet, palette.cyan],

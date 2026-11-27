@@ -34,7 +34,7 @@ test("a later user-window mismatch preserves the committed Summary body and disa
   await installApiMocks(page, {
     requests,
     overviewUsersByQuery: {
-      "window-mismatch": {
+      "roster_00000000000000000009": {
         ...otherWindow,
         users: [{ ...overviewUsers.users[0], area: "異なる期間のユーザー" }],
       },
@@ -47,7 +47,7 @@ test("a later user-window mismatch preserves the committed Summary body and disa
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#exportButton")).toBeEnabled();
 
-  await page.locator("#overviewUserSearch").fill("window-mismatch");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000009");
 
   await expect(page.locator("[data-freshness-banner]")).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");

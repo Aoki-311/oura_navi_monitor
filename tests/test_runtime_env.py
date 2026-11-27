@@ -9,6 +9,21 @@ import pytest
 from scripts.render_runtime_env import news_usage_environment, render_refresh_env
 
 
+def test_candidate_browser_mounts_native_download_dashboard():
+    import posixpath
+    root = Path(__file__).resolve().parents[1]
+    build = (root / "cloudbuild.yaml").read_text().split("id: candidate-browser-contract", 1)[1].split("  - id:", 1)[0]
+    mounts = {source: (target, mode) for source, target, mode in
+              re.findall(r"-v /workspace/([a-z0-9]+):([^ :]+)(:ro)?", build)}
+    working_dir = re.search(r"-w ([^ ]+)", build).group(1)
+    assert working_dir == mounts["e2e"][0]
+    fixture = (root / "e2e/tests/export-download-server.js").read_text()
+    relative = re.search(r'path.resolve\(__dirname, "([^"]+)"\)', fixture).group(1)
+    assets = posixpath.normpath(posixpath.join(working_dir, "tests", relative))
+    assert mounts["frontend"] == (assets, ":ro")
+    assert (root / "frontend/index.html").is_file()
+
+
 def test_release_configuration_removes_the_legacy_identity_secret_binding() -> None:
     root = Path(__file__).resolve().parents[1]
     cloudbuild = (root / "cloudbuild.yaml").read_text(encoding="utf-8")

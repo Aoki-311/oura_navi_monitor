@@ -16,7 +16,7 @@ async function verify() {
   const errors = [], journal = [];
   page.on("pageerror", err => errors.push(err.message));
   page.on("response", res => { if (res.status() >= 400) errors.push([res.status(), res.url()]); });
-  const endpoint = "/api/admin/users/local-01/history-replays";
+  const endpoint = "/api/admin/users/roster_11111111111111111111/history-replays";
   async function result(response) {
     assert(response.ok(), response.status() + " " + await response.text());
     return response.json();
@@ -61,7 +61,7 @@ async function verify() {
   }
   try {
     await page.goto("/dashboard?page=management");
-    await page.locator('[data-edit-user="local-01"]:visible').click();
+    await page.locator('[data-edit-user="roster_11111111111111111111"]:visible').click();
     await page.locator("#historyReplays > summary").click();
     for (const available of [false, true, true]) {
       await runRange("chat", available);
@@ -86,8 +86,8 @@ async function verify() {
     assert.equal(journal[5].snapshot.newsCount, 2);
     assert.deepEqual(journal[6].snapshot.facts, full.facts);
     assert.deepEqual(full.facts, [["r0","unattributed","outside"],["r1","lcs","t1"],["r2","lcs","t1"],["r3","lcs","t2"]]);
-    const endpoints = ["/api/analytics/overview", "/api/analytics/users/local-01", "/api/analytics/overview/users",
-      "/api/news-usage/overview", "/api/news-usage/users/local-01"];
+    const endpoints = ["/api/analytics/overview", "/api/analytics/users/roster_11111111111111111111", "/api/analytics/overview/users",
+      "/api/news-usage/overview", "/api/news-usage/users/roster_11111111111111111111"];
     const period = "?preset=all";
     const [overview, detail, people, newsOverview, newsDetail] = await Promise.all(endpoints.map(async u =>
       result(await context.request.get(u + period))));
@@ -104,16 +104,16 @@ async function verify() {
     }
     for (const n of [newsOverview, newsDetail]) assert.equal(n.totals.contentClicks, 2);
     for (const kind of ["summary", "user"]) {
-      await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=local-01" : ""));
+      await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=roster_11111111111111111111" : ""));
       await expect(page.locator("[data-question-attempts]").first()).toHaveText(/初回質問 2件.*回答試行 4件.*対応未確認 1件/);
       const rows = await download("#exportButton", "range-" + kind + ".csv");
       if (kind === "summary") {
         assert.equal(rows.length, 1);
-        for (const [k,v] of Object.entries({"roster_id":"local-01","期間内質問数":"2","回答試行数":"4","質問との対応未確認":"1",
+        for (const [k,v] of Object.entries({"roster_id":"roster_11111111111111111111","期間内質問数":"2","回答試行数":"4","質問との対応未確認":"1",
           "回答成功率":"66.7%","計測済み件数":"3","対象件数":"4","P95応答時間（ミリ秒）":"3000"}))
           assert.equal(rows[0][k],v,k);
         const news = await download("[data-news-export]", "range-news.csv");
-        assert.equal(news.find(r => r.record_type === "user" && r.key === "local-01").actions, "2");
+        assert.equal(news.find(r => r.record_type === "user" && r.key === "roster_11111111111111111111").actions, "2");
       } else {
         const values = Object.fromEntries(rows.map(row => [row["項目"], row["値"]]));
         for (const [k,v] of Object.entries({"質問数":"2","回答試行数":"4","質問との対応未確認":"1",

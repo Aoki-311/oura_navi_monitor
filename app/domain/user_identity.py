@@ -6,6 +6,11 @@ from collections.abc import Callable
 from app.contracts.admin import normalize_email
 
 
+# Public analytics searches use only complete generated personnel numbers.
+ROSTER_LINK_PATTERN = r"^roster_(?:[a-f0-9]{20}|[0-9]{1,19})$"
+ROSTER_SEARCH_PATTERN = r"^(?:roster_[a-f0-9]{20})?$"
+
+
 def roster_id_for_email(email: str) -> str:
     normalized = normalize_email(email)
     return "roster_" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]

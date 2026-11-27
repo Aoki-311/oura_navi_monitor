@@ -2,6 +2,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from datetime import timedelta
 import hashlib
 import json
 import os
@@ -23,9 +24,11 @@ from app.routers.rag_versions import service as materials_service
 from app.services.rag_commands import Commands
 from app.services.rag_versions import VersionService
 from app.settings import Settings, get_settings
+from e2e.local_iap import install_local_iap
 
 LIB = LIBRARIES["lcs-common-knowledge_1779621304899"]
 OLD, NEW = "local-annual-2025", "local-annual-2026"
+OTHER_OLD, OTHER_NEW = "local-second-2025", "local-second-2026"
 PREFIX = "gs://lcs_rag_source/"
 LINK = "https://365terumo.sharepoint.com/sites/Teams-00482/Shared%20Documents/lcs-rag-data/"
 
@@ -36,7 +39,7 @@ def synthetic_document(doc_id, registry_ref):
     uri = PREFIX + path
     details = {"title": title, "url": LINK + quote(path), "rag_alias": "rag3", "source_scope": LIB.folder,
                "product_scope_label": "共通知識", "document_linkage_scope": "theme_only"}
-    if doc_id == NEW:
+    if doc_id in {NEW, OTHER_NEW}:
         details["source_ownership"] = {
             "schema_version": "source_ownership_v1", "registry_ref": registry_ref,
             "provenance": {"source_id": doc_id, "doc_id": doc_id, "chunk_id": "", "title": title, "uri": uri,
@@ -59,14 +62,18 @@ def response(status, body, url):
 
 class LocalServices:
     """Never forwards HTTP. Unexpected hosts, resources or mutations fail the acceptance run."""
-    def __init__(self, registry_ref, ledger):
+    def __init__(self, registry_ref, ledger, *, restore_case=False):
         self.ledger = ledger
+        self.restore_case = restore_case
         self.objects = {}
         self.docs = {}
         self.ops = {}
         self.events = []
-        self.source = {i: synthetic_document(i, registry_ref) for i in (OLD, NEW)}
+        ids = (OLD, NEW, OTHER_OLD, OTHER_NEW) if restore_case else (OLD, NEW)
+        self.source = {i: synthetic_document(i, registry_ref) for i in ids}
         self.docs[OLD] = deepcopy(self.source[OLD])
+        if restore_case:
+            self.docs[OTHER_OLD] = deepcopy(self.source[OTHER_OLD])
         self.docs["keep-other-id"] = {"id": "keep-other-id"}
         for doc_id, row in self.source.items():
             self.objects[row["content"]["uri"]] = ("Synthetic PDF for " + doc_id).encode()
@@ -74,6 +81,11 @@ class LocalServices:
         invalid = deepcopy(self.source[NEW])
         invalid["structData"]["source_ownership"]["provenance"]["source_id"] = "another-id"
         self.objects[PREFIX + "manifests/wrong-owner.jsonl"] = json.dumps(invalid).encode()
+        if restore_case:
+            shared = deepcopy(self.source[NEW])
+            shared["id"] = OTHER_NEW
+            shared["structData"]["source_ownership"]["provenance"].update(source_id=OTHER_NEW, doc_id=OTHER_NEW)
+            self.objects[PREFIX + "manifests/shared-original.jsonl"] = json.dumps(shared).encode()
         self.save()
 
     def save(self):
@@ -95,7 +107,7 @@ class LocalServices:
         if parts.hostname == "us-central1-run.googleapis.com":
             assert method == "GET"
             # A simulated reader upgrade immediately after DELETE cannot invalidate a saved run.
-            image = READER_IMAGE if OLD in self.docs else "unreviewed-next-image"
+            image = READER_IMAGE if self.restore_case or OLD in self.docs else "unreviewed-next-image"
             self.events.append({"method": "reader", "beforeDelete": OLD in self.docs})
             self.save()
             name = parts.path.rsplit("/", 1)[-1]
@@ -121,17 +133,20 @@ class LocalServices:
             doc_id = path[len(base) + 1:]
             if method == "GET":
                 return response(200 if doc_id in self.docs else 404, self.docs.get(doc_id, {}), url)
-            assert method == "DELETE" and doc_id == OLD, (method, path)
+            assert method == "DELETE" and (doc_id == OLD or self.restore_case and (
+                doc_id == OTHER_OLD or doc_id == NEW and self.docs.get(OLD) == self.source[OLD])), (method, path)
             self.events.append({"method": "delete", "id": doc_id})
             self.docs.pop(doc_id, None)
             self.save()
             return response(200, {}, url)
         if path == base + ":import":
             assert method == "POST" and json["reconciliationMode"] == "INCREMENTAL"
-            assert json["inlineSource"]["documents"] == [self.source[NEW]]
+            docs = json["inlineSource"]["documents"]
+            doc_id = docs[0]["id"]
+            assert docs == [self.source[doc_id]] and (doc_id == NEW or self.restore_case and doc_id in {OLD, OTHER_NEW})
             name = branch + "/operations/local-" + str(len(self.ops) + 1)
             self.ops[name] = {"name": name, "done": False}
-            self.events.append({"method": "import", "id": NEW, "name": name})
+            self.events.append({"method": "import", "id": doc_id, "name": name})
             self.save()
             return response(200, self.ops[name], url)
         if path == branch + "/operations" and method == "GET":
@@ -142,11 +157,15 @@ class LocalServices:
                     return response(200, self.ops[path], url)
                 if not self.ops[path].get("done"):
                     self.events.append({"method": "failed-operation", "id": NEW})
+                    if self.restore_case:
+                        self.docs[NEW] = deepcopy(self.source[NEW])
                 # HTTP succeeded, but the single document failed in the background job.
                 self.ops[path].update(done=True, metadata={"failureCount": "1"},
                                       response={"errorSamples": [{"code": 13, "message": "synthetic import failure"}]})
             else:
-                self.docs[NEW] = deepcopy(self.source[NEW])
+                doc_id = next(e["id"] for e in self.events if e.get("name") == path)
+                if not (self.restore_case and path.endswith("local-2")):
+                    self.docs[doc_id] = deepcopy(self.source[doc_id])
                 self.ops[path].update(done=True, metadata={"successCount": "1"}, response={})
             self.save()
             return response(200, self.ops[path], url)
@@ -188,15 +207,18 @@ def main():
     if host.split(":")[0] != "127.0.0.1":
         raise ValueError("This fixture requires a loopback emulator")
     settings = Settings(_env_file=None, monitor_admin_allowlist="admin@example.invalid", monitor_allow_unverified_local=True)
+    install_local_iap(app, settings)
     client = firestore.Client(project=f"demo-monitor-materials-{os.getpid()}", credentials=AnonymousCredentials())
     journal = VersionJournal(db=client)
     registry_ref = production_registry().snapshot.model_dump(mode="json")
-    fake = LocalServices(registry_ref, Path(os.environ["MONITOR_FIXTURE_LEDGER"]))
+    restore_case = os.environ.get("MONITOR_FIXTURE_RESTORE") == "1"
+    fake = LocalServices(registry_ref, Path(os.environ["MONITOR_FIXTURE_LEDGER"]), restore_case=restore_case)
 
     class FixtureLibrary(VertexLibrary):
         http = fake
 
-    worker = VersionService(journal, FixtureLibrary)
+    window = timedelta(milliseconds=300) if restore_case else timedelta(minutes=15)
+    worker = VersionService(journal, FixtureLibrary, restore_visibility_window=window)
     executor = ThreadPoolExecutor(max_workers=2)
     commands = Commands(journal=journal, wake=lambda: executor.submit(commands.drain, svc=worker))
     app.dependency_overrides.update({get_settings: lambda: settings, materials_service: lambda: commands})

@@ -102,7 +102,7 @@ async function verify(browser, state, port) {
       usage: await daily(page, "usage", throughDay), news: await daily(page, "newsTrend", throughDay) };
     if (!stale) await page.locator('[data-module="usage"]').screenshot({path: path.join(out, "daily-partial.png")});
     const csv = await download(page, "#exportButton", state + "-overview.csv");
-    const person = csv.find(row => row.roster_id === "local-01");
+    const person = csv.find(row => row.roster_id === "roster_11111111111111111111");
     assert.equal(person["更新状態"], label);
     assert(person["途中集計日"].includes(throughDay));
     for (const [mode, n] of Object.entries({ "社内モード": 5, "社外モード": 7, "旧・標準": 1, "モード判定不可": 1 })) {
@@ -110,7 +110,7 @@ async function verify(browser, state, port) {
     }
     const news = await download(page, "[data-news-export]", state + "-news.csv");
     assert(news.length && news.every(row => row.freshness === state && row.partial_dates.includes(throughDay)));
-    await page.goto("/dashboard?page=user&roster=local-01&preset=last_7d");
+    await page.goto("/dashboard?page=user&roster=roster_11111111111111111111&preset=last_7d");
     await daily(page, "trend", throughDay);
     const personal = await download(page, "#exportButton", state + "-personal.csv");
     assert.equal(personal.find(row => row["項目"] === "更新状態")["値"], label);

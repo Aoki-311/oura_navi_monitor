@@ -239,7 +239,7 @@ class _Exports:
     def get(self, job_id):
         return self.jobs.get(job_id)
 
-    def delete(self, job_id):
+    def delete(self, job_id, *, expected=None):
         self.jobs.pop(job_id, None)
 
     @staticmethod
@@ -404,7 +404,7 @@ def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:
             json={
                 "kind": "overview_users",
                 "preset": "last_7d",
-                "q": "different",
+                "q": "roster_0123456789abcdef0123",
                 "expectedPublishedRunId": "run-1",
                 "expectedRosterFingerprint": "roster-fingerprint-1",
                 "expectedScopePolicyVersion": "summary_department_v2",
@@ -543,3 +543,23 @@ def test_export_fails_closed_when_content_diagnostics_are_missing_or_invalid() -
         assert exports.jobs == {}
     finally:
         app.dependency_overrides.clear()
+
+
+def test_custom_export_range_uses_inclusive_jst_date_and_empty_csv_stays_machine_readable():
+    from datetime import timedelta
+    from app.routers.export import _job_response, _report_filename, _csv_text
+    from app.time_window import resolve_time_window
+
+    settings = _settings().model_copy(update={"monitor_analytics_start_at": ""})
+    window = resolve_time_window(settings=settings, days=7, preset="", start="2026-08-16T15:00:00Z",
+                                 end="2026-08-18T15:00:00Z", as_of="2026-08-20T00:00:00Z",
+                                 require_current_as_of=False)
+    filename = _report_filename("monitor_summary_all", window, row_count=0, data_through="2026-08-18T14:11:03Z")
+    assert filename == "monitor_summary_all_2026-08-17_2026-08-18_0rows_asof-20260818T231103_JST.csv"
+    job = {"job_id": "empty", "filename": filename, "row_count": 0,
+           "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+           "snapshot_metadata": {"window_start": "2026-08-16T15:00:00Z", "window_end": "2026-08-18T15:00:00Z",
+                                 "data_through": "2026-08-18T14:11:03Z"}}
+    assert "対象者は0件" in _job_response(job)["emptyNotice"]
+    assert "2026-08-18 23:11:03" in _job_response(job)["emptyNotice"]
+    assert list(csv.DictReader(io.StringIO(_csv_text(["roster_id"], []).lstrip("\ufeff")))) == []

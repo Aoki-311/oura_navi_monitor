@@ -11,6 +11,7 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest
+from app.domain.rag_diagnostics import exception_diagnostic
 from app.repositories.rag_versions import COMPLETE, VersionJournal
 from app.services.rag_versions import VersionService, public
 
@@ -44,7 +45,7 @@ def run_work(svc, item):
                               command_id=item["commandId"], token=item["claimToken"],
                               allow_new=item.get("registrationProtocol") == 1)
         return {"state": "done", "result": result}
-    if kind != "advance" or original["action"] == "cancel" or (
+    if kind != "advance" or original["action"] in {"cancel", "park", "recall"} or (
         original["action"] == "next" and original["stage"] == "prepared"
     ):
         return {"state": "done", "result": execute(svc, kind, original, actor)}
@@ -65,7 +66,7 @@ def run_work(svc, item):
     stop_at = item.get("monitorUntil") or (datetime.now(timezone.utc) + MAX_MONITORING)
     while True:
         try:
-            result = execute(svc, "advance", cursor, actor)
+            result = execute(svc, "advance", cursor, actor, origin_revision=original["revision"])
         except VersionPending:
             # A pending backend operation can be observed without re-authorizing
             # deletion or retrying a previously failed import on its own.
@@ -107,13 +108,15 @@ class Commands:
     def activity(self, actor):
         """Recover registered runs and this administrator's outstanding commands across browsers."""
         runs = []
+        parked = []
         for library in LIBRARIES:
+            parked.extend(self.journal.parked(library))
             job = self.journal.current(library)
             if job:
                 stage = job.get("stage") if isinstance(job, dict) else None
                 if not isinstance(stage, str):
                     stage = "unknown"
-                if stage not in COMPLETE:
+                if stage not in COMPLETE and stage != "parked":
                     runs.append({"library": library, "stage": stage})
 
         commands = []
@@ -131,17 +134,14 @@ class Commands:
             library = request.get("library")
             if isinstance(library, str) and library in LIBRARIES:
                 commands.append({"library": library, "commandId": doc.id, "kind": kind})
-        return {"runs": runs, "commands": commands}
+        return {"runs": runs, "commands": commands, "parked": parked}
 
     def enqueue(self, kind, body, actor, key):
         ref = self.docs.document(digest([actor, key])[:32])
         record = {"kind": kind, "body": body, "actor": actor, "state": "queued",
                   "createdAt": firestore.SERVER_TIMESTAMP}
         try:
-            if kind == "register":
-                self.journal.enqueue_registration(ref, record)
-            else:
-                ref.create(record)
+            self.journal.enqueue_command(ref, record)
         except AlreadyExists:
             previous = ref.get().to_dict() or {}
             if (previous.get("kind"), previous.get("body"), previous.get("actor")) != (kind, body, actor):
@@ -149,29 +149,41 @@ class Commands:
             return {"commandId": ref.id, "state": previous["state"]}
         # The command survives a failed/ambiguous Jobs.run response.
         result = {"commandId": ref.id, "state": "queued"}
+        diagnostic = self._wake(ref)
+        if diagnostic:
+            result.update(wakePending=True, wakeDiagnostic=diagnostic)
+        return result
+
+    def _wake(self, ref):
         try:
             self.wake()
-        except Exception:
-            result["wakePending"] = True
-        return result
+        except Exception as exc:
+            diagnostic = exception_diagnostic(exc)
+            # A run may already be processing despite a lost dispatch response.
+            # Keep this separate from the worker's result and terminal status.
+            ref.update({"wakeDiagnostic": diagnostic})
+            return diagnostic
 
     def status(self, command_id, actor):
         item = self.docs.document(command_id).get().to_dict() or {}
         if not item or item.get("actor") != actor:
             raise UnknownCommand("この操作は見つかりません")
         state = item.get("state")
-        result = {k: item[k] for k in ("state", "result", "detail") if k in item}
+        result = {k: item[k] for k in ("state", "result", "detail", "diagnostic") if k in item}
         if state in {"queued", "running"}:
             lease = item.get("leaseUntil")
             result["canResume"] = state == "queued" or (
                 isinstance(lease, datetime) and lease.tzinfo is not None and lease <= datetime.now(timezone.utc)
             )
+            if result["canResume"] and item.get("wakeDiagnostic"):
+                result["wakeDiagnostic"] = item["wakeDiagnostic"]
         return result
 
     def wake_again(self, command_id, actor):
         status = self.status(command_id, actor)
         if status.get("canResume"):
-            self.wake()
+            self._wake(self.docs.document(command_id))
+            return self.status(command_id, actor)
         return status
 
     def run(self, ref, svc):
@@ -187,7 +199,7 @@ class Commands:
                 return None
             item.setdefault("monitorUntil", now + MAX_MONITORING)
             update = {"state": "running", "token": token, "leaseUntil": now + timedelta(minutes=12),
-                      "monitorUntil": item["monitorUntil"]}
+                      "monitorUntil": item["monitorUntil"], "wakeDiagnostic": firestore.DELETE_FIELD}
             if item["kind"] == "register":
                 if item["state"] == "queued":
                     update["registrationProtocol"] = item["registrationProtocol"] = 1
@@ -202,10 +214,11 @@ class Commands:
         try:
             record = run_work(svc, item)
         except VersionConflict as exc:
-            record = {"state": "error", "detail": str(exc)}
-        except Exception:
-            logging.getLogger(__name__).exception("RAG command %s failed", ref.id)
-            record = {"state": "error", "detail": "クラウドの応答を確認できません。現在の段階を再読込してください"}
+            record = {"state": "error", "detail": str(exc), "diagnostic": exception_diagnostic(exc)}
+        except Exception as exc:
+            diagnostic = exception_diagnostic(exc)
+            logging.getLogger(__name__).error("RAG command %s failed: %s", ref.id, diagnostic)
+            record = {"state": "error", "detail": "現在の段階を再読込してください。", "diagnostic": diagnostic}
 
         @firestore.transactional
         def finish(tx):
@@ -217,12 +230,7 @@ class Commands:
             tx.update(ref, update)
             return True
         if finish(self.journal.db.transaction()) and record["state"] == "queued":
-            try:
-                self.wake()
-            except Exception:
-                # The next invocation or an authenticated browser's resume can
-                # reclaim the saved cursor even if Jobs.run was not acknowledged.
-                logging.getLogger(__name__).exception("RAG continuation is queued for %s", ref.id)
+            self._wake(ref)
 
     def drain(self, svc=None):
         if svc is None:
@@ -236,11 +244,12 @@ class Commands:
             self.run(doc.reference, svc)
 
 
-def execute(svc, kind, body, actor):
+def execute(svc, kind, body, actor, *, origin_revision=None):
     if kind == "preview":
         return public(svc.preview(Replacement.model_validate(body)))
     if kind == "register":
         return svc.register(Replacement.model_validate(body["request"]), body["digest"], actor)
     if kind == "advance":
-        return svc.advance(body["library"], body["digest"], body["runId"], actor, body["action"], body["stage"], body.get("revision"))
+        return svc.advance(body["library"], body["digest"], body["runId"], actor, body["action"], body["stage"],
+                           body.get("revision"), origin_revision=origin_revision)
     raise VersionConflict("未対応の操作です")

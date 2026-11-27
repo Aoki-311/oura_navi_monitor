@@ -23,6 +23,9 @@ class MemoryDocs:
 
             def get(self):
                 return SimpleNamespace(to_dict=lambda: records.get(key))
+
+            def update(self, value):
+                records[key].update(value)
         return Doc()
 
 
@@ -31,11 +34,14 @@ def test_ambiguous_job_dispatch_survives_reload_and_duplicate_submit():
     def wake():
         hits.append(True)
         raise ConnectionError("lost response")
-    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs))
+    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs),
+                              enqueue_command=lambda ref, value: ref.create(value))
     commands = Commands(journal=journal, wake=wake)
     key = "example-command-0001"
     first = commands.enqueue("preview", {"old":"a"}, "one", key)
     assert first["wakePending"]
+    assert first["wakeDiagnostic"] == {"category": "temporary"}
+    assert commands.status(first["commandId"], "one")["wakeDiagnostic"] == first["wakeDiagnostic"]
     retry = commands.enqueue("preview", {"old":"a"}, "one", key)
     assert first["commandId"] == retry["commandId"]
     assert len(hits) == len(docs.records) == 1

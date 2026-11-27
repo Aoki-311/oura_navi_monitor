@@ -795,3 +795,23 @@ def test_reused_unbound_email_does_not_overwrite_the_original_archive():
     assert fresh["roster_id"] != original["roster_id"]
     assert directory.get_user(original["roster_id"])["email"] == "new@example.com"
     assert directory.get_user(fresh["roster_id"])["email"] == "old@example.com"
+
+
+def test_unknown_field_branch_is_visible_for_repair_and_cannot_be_published() -> None:
+    from app.domain.roster_records import read_canonical_roster
+    from app.services.user_management import area_key_for
+
+    fields = dict(area="関東A", workplace="新湯", department="MR(DM)")
+    with pytest.raises(ManagementError, match="支店"):
+        area_key_for(**fields)
+    row = read_canonical_roster(dict(roster_id="old", name="利用者", email="old@example.invalid",
+                                     area_key="関東A", role="社員MR", is_active=True, **fields))
+    assert "unknown_branch" in row.issues and not row.analytics_eligible
+    assert row.identity_eligible
+    assert area_key_for(area="関東A", workplace=" 新 潟支店 ", department="MR(HCS)") == "関東A"
+    assert area_key_for(area="九州", workplace="沖縄支店", department="MR(ブロック)") == "九州"
+    assert area_key_for(area="本社", workplace="虎ノ門", department="本社（DM）") == "本社・虎ノ門"
+    with pytest.raises(ManagementError, match="支店"):
+        area_key_for(area="本社", workplace="虎ノ門", department="MR(DM)")
+    invalid_hq = read_canonical_roster({**row.value, "area": "本社", "area_key": "本社・虎ノ門", "workplace": "虎ノ門"})
+    assert "unknown_branch" in invalid_hq.issues and not invalid_hq.analytics_eligible

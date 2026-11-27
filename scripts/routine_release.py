@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Staged, reader-first updates of an existing Monitor installation.
+"""Software releases and explicitly selected one-time roster migrations.
 
 This is not the initial migration workflow. No DTS, IAM, schema, source,
 measurement boundary or Scheduler configuration is changed here. Every cloud
@@ -29,7 +29,7 @@ from scripts.credential_preflight import approved_credential_path
 from scripts.configure_history_scheduler import NAME as HISTORY_SCHEDULER, URI as HISTORY_URI, validate_trigger
 from scripts.promotion_release_lock import (
     acquire_release_lock, release_release_lock, service_lock_document_id,
-    _expected_lock, _matches_exact_lock,
+    _expected_lock, _matches_exact_lock, _validated_tombstone_disposition,
 )
 from scripts.release_operation_lock import (
     acquire_operation_lock, release_operation_lock, operation_lock_document_id,
@@ -43,10 +43,15 @@ from scripts.verify_service_access_contract import (
 )
 from scripts.validate_refresh_job import validate_refresh_job, validate_refresh_execution
 from scripts.render_runtime_env import news_usage_environment
+from scripts.release_workloads import (RAG_JOB, RAG_ACCOUNT, rag_deploy_arguments,
+                                      verify_rag_job, verify_web_environment, validate_web_values, verify_ingress, read_iap_backend, has_rag_command_fence)
 
 PROTOCOL = "monitor.routine-update.v1"
 STAGES = ("freeze", "promote-reader", "update-job", "sync-roster", "refresh",
           "verify-v3", "restore-schedulers", "complete")
+SOFTWARE_PROTOCOL = "monitor.software-release.v1"
+SOFTWARE_STAGES = ("freeze", "update-rag-job", "promote-reader", "update-job",
+                   "verify-readers", "restore-schedulers", "complete")
 PROJECT = "lcs-developer-483404"
 REGION = "us-central1"
 SERVICE = "oura-navi-monitor"
@@ -95,7 +100,8 @@ def file_digest(path: str | Path) -> str:
 
 def verify_operator_source(sha: str) -> None:
     """Local imports must implement the image's rules, not an unreviewed tree."""
-    paths = ["app", "sql", "deploy/cloudrun.env.yaml", "scripts/import_monitor_users.py",
+    paths = ["app", "sql", "deploy", "cloudbuild.yaml", "scripts/routine_release.py",
+             "scripts/release_workloads.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
              "scripts/validate_refresh_job.py", "scripts/credential_preflight.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",
@@ -140,9 +146,13 @@ def manifest_contract(value: dict) -> dict:
                 "jobServiceAccount", "previousRevision", "schedulerAccounts",
                 "legacyTransferResource", "workbook", "workbookSha256", "actor",
                 "expectedRoster", "legacyDependencyEvidence", "legacyDependencyEvidenceSha256"}
+    software = value.get("protocol") == SOFTWARE_PROTOCOL
+    if software:
+        required -= {"expectedRoster", "workbook", "workbookSha256"}
+        required |= {"ragJob", "ragServiceAccount", "iapAudience", "exportBucket"}
     if set(value) != required:
         raise ValueError("manifest fields differ from the routine release contract")
-    for key, expected in {"protocol": PROTOCOL, "project": PROJECT, "region": REGION,
+    for key, expected in {"protocol": SOFTWARE_PROTOCOL if software else PROTOCOL, "project": PROJECT, "region": REGION,
                           "service": SERVICE, "job": JOB}.items():
         if value[key] != expected:
             raise ValueError(f"unsupported manifest {key}")
@@ -168,13 +178,18 @@ def manifest_contract(value: dict) -> dict:
         raise ValueError("explicit previous production revision required")
     if not re.fullmatch(rf"projects/({PROJECT}|{value['projectNumber']})/locations/us/transferConfigs/[^/\s]+", value["legacyTransferResource"]):
         raise ValueError("exact existing US legacy transfer resource required")
-    workbook = Path(value["workbook"])
-    if not workbook.is_absolute() or not workbook.is_file() or file_digest(workbook) != value["workbookSha256"]:
-        raise ValueError("workbook bytes differ from the approved manifest")
-    if set(value["expectedRoster"]) != {"total", "active", "inactive", "deleted", "global", "userMap"}:
-        raise ValueError("complete expected roster counts required")
-    if any(type(number) is not int or number < 0 for number in value["expectedRoster"].values()):
-        raise ValueError("roster counts must be nonnegative integers")
+    if software:
+        if value["ragJob"] != RAG_JOB or value["ragServiceAccount"] != RAG_ACCOUNT:
+            raise ValueError("dedicated document Job identity mismatch")
+        validate_web_values(value["iapAudience"], value["exportBucket"], value["projectNumber"])
+    else:
+        workbook = Path(value["workbook"])
+        if not workbook.is_absolute() or not workbook.is_file() or file_digest(workbook) != value["workbookSha256"]:
+            raise ValueError("workbook bytes differ from the approved manifest")
+        if set(value["expectedRoster"]) != {"total", "active", "inactive", "deleted", "global", "userMap"}:
+            raise ValueError("complete expected roster counts required")
+        if any(type(number) is not int or number < 0 for number in value["expectedRoster"].values()):
+            raise ValueError("roster counts must be nonnegative integers")
     dependency = Path(value["legacyDependencyEvidence"])
     if not dependency.is_absolute() or not dependency.is_file() or file_digest(dependency) != value["legacyDependencyEvidenceSha256"]:
         raise ValueError("reviewed legacy dependency evidence is missing or changed")
@@ -193,7 +208,7 @@ def service_config(service: dict) -> dict:
 
 
 def job_spec(job: dict, *, omit_image: bool = False) -> dict:
-    spec = copy.deepcopy(job["spec"])
+    spec = copy.deepcopy(job["spec"]) if job else None
     def clean(value: Any) -> None:
         if isinstance(value, dict):
             if omit_image and "containers" in value:
@@ -277,6 +292,15 @@ def validate_schedulers(rows: list[dict], manifest: dict) -> dict[str, dict]:
     return selected
 
 
+def require_idle_rag(activity: dict, *, rollback: bool = False) -> None:
+    checks = ["pendingCommands", "unfinishedExecutions", "leasedLibraries"]
+    if rollback:
+        checks += ["openReplacements", "pausedRuns", "reservedResources"]
+    blocked = [key for key in checks if activity[key]]
+    if blocked:
+        raise Pending("document writers must finish before proceeding: " + ", ".join(blocked))
+
+
 def validate_quiescence(inventory: dict) -> None:
     if any(row.get("state") != "PAUSED" for row in inventory["schedulers"].values()):
         raise Pending("all actual refresh triggers must be paused")
@@ -301,7 +325,7 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
     if any(receipt.get(key) != value for key, value in expected.items()):
         raise ValueError("acceptance receipt belongs to a different exact candidate/stage")
     service_status = inventory["service"].get("status", {})
-    origins = [row.get("url") for row in service_status.get("traffic", []) if row.get("tag") == "candidate"] if stage == "candidate-v2" else [service_status.get("url")]
+    origins = [row.get("url") for row in service_status.get("traffic", []) if row.get("tag") == "candidate"] if stage in {"candidate-v2", "candidate-software"} else [service_status.get("url")]
     if len(origins) != 1 or not origins[0] or receipt.get("origin") != origins[0]:
         raise ValueError("acceptance origin is not the live candidate/production URL for this stage")
     age = datetime.now(timezone.utc) - stamp(receipt.get("capturedAt"))
@@ -319,7 +343,10 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
             or str(identity.get("email", "")).lower() not in admins
             or str(identity.get("email", "")).endswith(".gserviceaccount.com")):
         raise ValueError("real authenticated IAP administrator identity is required")
-    for kind in ("apiEvidence", "browserEvidence"):
+    artifacts = ["apiEvidence", "browserEvidence"]
+    if manifest["protocol"] == SOFTWARE_PROTOCOL:
+        artifacts.append("denialEvidence")
+    for kind in artifacts:
         artifact = receipt.get(kind, {})
         source = Path(artifact.get("path", ""))
         if not source.is_absolute() or not source.is_file() or file_digest(source) != artifact.get("sha256"):
@@ -328,6 +355,12 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
     for key in ("overview", "regions", "users", "userDetail", "news", "newsCsv", "management"):
         if statuses.get(key) != 200:
             raise ValueError(f"real acceptance missing successful {key}")
+    if manifest["protocol"] == SOFTWARE_PROTOCOL:
+        if stage == "candidate-software" and inventory["legacyRagRevisions"] and receipt.get("legacyRagIntakePaused") is not True:
+            raise ValueError("confirm old document writer intake is paused for this release")
+        denied = receipt.get("deniedRequests", {})
+        if denied.get("ordinaryEmployee") != 403 or denied.get("unauthenticated") not in {401, 403, "google-sign-in"}:
+            raise ValueError("require non-admin and unauthenticated denial evidence on this exact origin")
     for source, key in (("published", "chatPublishedRunId"), ("news_usage", "newsPublishedRunId")):
         if receipt.get(key) != inventory["pipeline"][source].get("published_run_id"):
             raise ValueError("acceptance publication changed; capture a new read-only receipt")
@@ -356,11 +389,16 @@ class Cloud:
         session = AuthorizedSession(self.credentials)
         checks = [(f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}:testIamPermissions", list(PERMISSIONS)),
                   (f"https://iam.googleapis.com/v1/projects/-/serviceAccounts/{self.m['jobServiceAccount']}:testIamPermissions", ["iam.serviceAccounts.actAs"])]
+        if self.m["protocol"] == SOFTWARE_PROTOCOL:
+            checks += [(f"https://iam.googleapis.com/v1/projects/-/serviceAccounts/{RAG_ACCOUNT}:testIamPermissions", ["iam.serviceAccounts.actAs"])]
+            checks[0][1].append("run.jobs.list")
+            if self.rag_job() is None:
+                checks[0][1].append("run.jobs.create")
         for url, required in checks:
             response = session.post(url, json={"permissions": required}, timeout=30)
             if response.status_code != 200 or set(required) - set(response.json().get("permissions", [])):
                 raise ValueError("required routine release permissions missing; do not freeze writers")
-        return {"checkedAt": now(), "principal": self.credentials.service_account_email, "permissions": list(PERMISSIONS) + ["iam.serviceAccounts.actAs"]}
+        return {"checkedAt": now(), "principal": self.credentials.service_account_email, "permissions": sorted({permission for _, required in checks for permission in required})}
 
     def command(self, args: list[str], *, timeout: int = 60) -> Any:
         try:
@@ -393,6 +431,67 @@ class Cloud:
             maximum_bytes_billed=1_073_741_824, use_query_cache=False)).result(timeout=60)
         return [dict(row.items()) for row in result]
 
+    def rag_job(self) -> dict | None:
+        # A denied describe must never be interpreted as permission to create.
+        jobs = self.gcloud("run", "jobs", "list", f"--region={REGION}",
+                           f"--filter=metadata.name={RAG_JOB}")
+        names = [row.get("metadata", {}).get("name") for row in jobs]
+        if not names:
+            return None
+        if names != [RAG_JOB]:
+            raise ValueError("unexpected dedicated Job inventory")
+        return self.gcloud("run", "jobs", "describe", RAG_JOB, f"--region={REGION}")
+
+    def legacy_rag_revisions(self, service: dict, candidate: dict) -> list[str]:
+        routable = [item for item in service["status"]["traffic"] if item.get("tag") or item.get("percent")]
+        if not routable or any(not item.get("revisionName") for item in routable):
+            raise ValueError("cannot identify every live or tagged document ingress revision")
+        legacy = []
+        for name in sorted({item["revisionName"] for item in routable}):
+            revision = candidate if name == self.m["revision"] else self.gcloud("run", "revisions", "describe", name, f"--region={REGION}")
+            if not has_rag_command_fence(revision):
+                legacy.append(name)
+        return legacy
+
+    def rag_activity(self, *, job_exists: bool, rollback: bool = False) -> dict:
+        """Read receipt state only. Never claim, wake, or cancel document work."""
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        from app.domain.rag_versions import LIBRARIES
+        from app.repositories.rag_versions import COMPLETE
+        commands = self.fs.collection("monitor_rag_commands")
+        pending = commands.where(filter=FieldFilter("state", "in", ["queued", "running"]))
+        inventory = {"pendingCommands": bool(list(pending.select([]).limit(1).stream())), "leasedLibraries": []}
+        if rollback:
+            inventory.update(openReplacements=[], pausedRuns=[], reservedResources=[])
+        roots = self.fs.collection("monitor_rag_replacements")
+        for library in LIBRARIES:
+            root = roots.document(library)
+            row = root.get(field_paths=["leaseUntil", "token", "job.stage"]).to_dict() or {}
+            deadline = row.get("leaseUntil")
+            if (deadline and deadline > datetime.now(timezone.utc)) or (row.get("token") and not deadline):
+                inventory["leasedLibraries"].append(library)
+            if rollback:
+                if row.get("job") is not None and row["job"].get("stage") not in COMPLETE:
+                    inventory["openReplacements"].append(library)
+                for child, key in [("paused", "pausedRuns"), ("reserved_resources", "reservedResources")]:
+                    if list(root.collection(child).select([]).limit(1).stream()):
+                        inventory[key].append(library)
+        # The execution listing is scoped to the dedicated Job. Include queued executions
+        # that have not started and avoid hiding an old writer behind a numeric limit.
+        executions = self.gcloud("run", "jobs", "executions", "list", f"--job={RAG_JOB}", f"--region={REGION}") if job_exists else []
+        inventory["unfinishedExecutions"] = sum(not row.get("status", {}).get("completionTime") for row in executions)
+        return inventory
+
+    def verify_writer_contract(self) -> dict:
+        from app.settings import Settings
+        from scripts.dry_run_monitor_sql import writer_dry_runs
+        from scripts.verify_monitor_data_contract import verify_storage_contract
+        news = news_usage_environment()
+        settings = Settings(_env_file=None, monitor_project_id=PROJECT, monitor_bq_dataset=DATASET,
+                            monitor_bq_location="US", **{key.lower(): value for key, value in news.items()})
+        schema = verify_storage_contract(self.bq, f"{PROJECT}.{DATASET}", include_news=True)
+        return {"schema": schema, "writerDryRuns": writer_dry_runs(self.bq, settings)}
+
     def inventory(self) -> dict:
         service = self.gcloud("run", "services", "describe", SERVICE, f"--region={REGION}")
         revision = self.gcloud("run", "revisions", "describe", self.m["revision"], f"--region={REGION}")
@@ -403,7 +502,14 @@ class Cloud:
         transfer = self.command(["bq", f"--project_id={PROJECT}", "--location=US", "show", "--transfer_config", "--format=prettyjson", self.m["legacyTransferResource"]])
         definitions = self.dependency_definitions()
         validate_legacy_dependencies(self.m, transfer, definitions)
+        software = {}
+        if self.m["protocol"] == SOFTWARE_PROTOCOL:
+            rag = self.rag_job()
+            software = {"ragJob": rag, "ragWork": self.rag_activity(job_exists=rag is not None),
+                        "legacyRagRevisions": self.legacy_rag_revisions(service, revision),
+                        "iapBackend": read_iap_backend(self.gcloud, self.m["iapAudience"])}
         return {
+            **software,
             "capturedAt": now(), "service": service, "revision": revision,
             "iam": self.gcloud("run", "services", "get-iam-policy", SERVICE, f"--region={REGION}"),
             "job": self.gcloud("run", "jobs", "describe", JOB, f"--region={REGION}"),
@@ -512,7 +618,13 @@ def own_locks(cloud: Cloud, state: dict, *, acquire: bool = False, recover: bool
         snapshot = cloud.fs.collection("monitor_release_locks").document(locator(identity)).get()
         if snapshot.exists:
             observed = snapshot.to_dict()
-            if not matches_fn(observed, expected_fn(identity)):
+            expected = expected_fn(identity)
+            if (acquire and identity is service
+                    and _validated_tombstone_disposition(observed, expected_owner=expected) == "aborted_pre"):
+                # The CAS owner checks again and rejects reusing the retired intent.
+                acquire_fn(cloud.fs, identity)
+                continue
+            if not matches_fn(observed, expected):
                 raise ValueError("release lock belongs to a different intent")
             if acquire and not recover:
                 raise ValueError("release intent is already active; explicit recovery required")
@@ -528,6 +640,13 @@ def check_invariant(state: dict, live: dict, *, reader_promoted: bool, new_job: 
                        target_revision=m["revision"], image=m["image"], git_sha=m["gitSha"],
                        build_id=m["buildId"], service_account=m["webServiceAccount"])
     require_reconciled_ready(live["revision"], label="target revision")
+    if m["protocol"] == SOFTWARE_PROTOCOL:
+        verify_web_environment(live["revision"], m)
+        verify_ingress(live["service"], live["iam"], m["iapAudience"], live.get("iapBackend"))
+        if "update-rag-job" in state["completedStages"]:
+            verify_rag_job(live["ragJob"], m["image"])
+        elif state.get("pendingStage") != "update-rag-job" and job_spec(live.get("ragJob") or {}, omit_image=False) != job_spec(base.get("ragJob") or {}, omit_image=False):
+            raise ValueError("dedicated document Job changed outside its release stage")
     expected = [{"revisionName": m["revision"] if reader_promoted else m["previousRevision"], "percent": 100}]
     if allocation(live["service"]) != expected:
         raise ValueError("production allocation drift; refusing traffic mutation or rollback")
@@ -573,14 +692,17 @@ def prepare(manifest: dict, cloud: Cloud, directory: Path) -> dict:
                      candidate_tag="candidate", expected_news_environment=news_usage_environment())
     if live["schedulers"][SCHEDULER]["state"] != "ENABLED" or live["schedulers"][LEGACY_SCHEDULER]["state"] != "PAUSED":
         raise ValueError("routine release requires the established canonical Scheduler and paused legacy trigger")
-    state = {"protocol": PROTOCOL, "manifest": manifest, "manifestSha256": digest(manifest),
+    state = {"protocol": manifest["protocol"], "manifest": manifest, "manifestSha256": digest(manifest),
              "baseline": live, "createdAt": now(), "completedStages": [], "pendingStage": None,
              "evidenceDir": str(directory.resolve()), "build": build,
              "controllerCodeSha256": file_digest(__file__)}
     state["intentSha256"] = digest({key: state[key] for key in ("protocol", "manifestSha256", "baseline", "createdAt")})
     check_invariant(state, live, reader_promoted=False, new_job=False)
-    state["initialRoster"] = cloud.roster_summary()
-    state["initialLabelsSha256"] = digest(cloud.directory().list_labels(include_inactive=True))
+    if manifest["protocol"] == SOFTWARE_PROTOCOL:
+        state["writerContract"] = cloud.verify_writer_contract()
+    else:
+        state["initialRoster"] = cloud.roster_summary()
+        state["initialLabelsSha256"] = digest(cloud.directory().list_labels(include_inactive=True))
     state["permissionPreflight"] = cloud.permission_preflight()
     write_new(directory / "routine-state.json", state)
     return state
@@ -591,7 +713,9 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
     done = state["completedStages"]
     if stage in done:
         raise ValueError("stage already complete; do not repeat its mutations")
-    if stage != STAGES[len(done)]:
+    software = m["protocol"] == SOFTWARE_PROTOCOL
+    stages = SOFTWARE_STAGES if software else STAGES
+    if stage != stages[len(done)]:
         raise ValueError("stage is out of order")
     if state.get("pendingStage") and (state["pendingStage"] != stage or not args.recover):
         raise ValueError("interrupted stage requires explicit --recover")
@@ -615,11 +739,16 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         own_locks(cloud, state, releasing=bool(stage == "complete" and args.recover and state.get("finalVerifiedAt")))
     if stage not in {"freeze", "complete", "restore-schedulers"}:
         validate_quiescence(live)
+    if software and stage != "freeze" and not (stage == "complete" and state.get("finalVerifiedAt")):
+        require_idle_rag(live["ragWork"])
     if "sync-roster" in done:
         if (cloud.roster_summary() != m["expectedRoster"] or cloud.roster_fingerprint() != state.get("syncedRosterSha256")
                 or digest(cloud.directory().list_labels(include_inactive=True)) != state["initialLabelsSha256"]):
             raise ValueError("roster metadata or labels changed after the approved sync")
     acceptance_stage = {"freeze": "candidate-v2", "promote-reader": "candidate-v2", "update-job": "production-v2", "verify-v3": "production-v3"}.get(stage)
+    if software:
+        acceptance_stage = {"freeze": "candidate-software", "promote-reader": "candidate-software",
+                            "update-job": "production-software", "verify-readers": "production-software"}.get(stage)
     if acceptance_stage:
         if not args.acceptance_receipt:
             raise ValueError("this stage requires a fresh real API/browser acceptance receipt")
@@ -644,6 +773,8 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         state.setdefault("acceptance", {})[acceptance_stage] = load(args.acceptance_receipt)
         save_state(path, state)
     if stage == "freeze":
+        if software:
+            state["writerContract"] = cloud.verify_writer_contract()
         state["permissionPreflight"] = cloud.permission_preflight()
         save_state(path, state)
         own_locks(cloud, state, acquire=True, recover=args.recover)
@@ -659,6 +790,27 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
                 cloud.gcloud("scheduler", "jobs", "pause", name, f"--location={REGION}")
         live = cloud.inventory()
         validate_quiescence(live)
+        if software:
+            require_idle_rag(live["ragWork"])
+    elif stage == "update-rag-job":
+        prior = live.get("ragJob")
+        if prior is None and state["baseline"].get("ragJob") is not None:
+            raise ValueError("existing document Job disappeared outside this release")
+        if job_spec(prior or {}) != job_spec(state["baseline"].get("ragJob") or {}) and not args.recover:
+            raise ValueError("dedicated document Job changed before update")
+        accepted = False
+        if args.recover and prior:
+            try:
+                verify_rag_job(prior, m["image"])
+                accepted = True
+            except ValueError:
+                if job_spec(prior, omit_image=False) != job_spec(state["baseline"].get("ragJob") or {}, omit_image=False):
+                    raise ValueError("dedicated Job differs from both baseline and target")
+        if not accepted:
+            cloud.gcloud(*rag_deploy_arguments(prior is None, m["image"]))
+        live = cloud.inventory()
+        require_idle_rag(live["ragWork"])
+        state["ragJobReceipt"] = verify_rag_job(live["ragJob"], m["image"])
     elif stage == "promote-reader":
         if not promoted:
             cloud.gcloud("run", "services", "update-traffic", SERVICE, f"--region={REGION}", f"--to-revisions={m['revision']}=100")
@@ -694,6 +846,8 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         validate_publication_proof(proof, m, live, start=state["stageStartedAt"], trigger="manual", creator=m["actor"])
         state["refreshExecutionReadback"] = proof
         state["dataReceipt"] = cloud.validate_data()
+    elif stage == "verify-readers":
+        state["dataReceipt"] = cloud.validate_data()
     elif stage == "verify-v3":
         if cloud.roster_summary() != m["expectedRoster"]:
             raise ValueError("roster changed after sync")
@@ -710,7 +864,7 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         for name, original in state["baseline"]["schedulers"].items():
             if original["state"] == "PAUSED" and live["schedulers"][name]["state"] != "PAUSED":
                 raise ValueError("an originally paused Scheduler was enabled")
-        if cloud.roster_summary() != m["expectedRoster"]:
+        if not software and cloud.roster_summary() != m["expectedRoster"]:
             raise ValueError("roster changed before Scheduler restoration")
         state["dataReceipt"] = cloud.validate_data()
         # Persist before the first resume; a timeout may mean it succeeded.
@@ -730,11 +884,16 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         # Implemented below using the existing Scheduler provenance owner.
         state["naturalProof"] = validate_natural(cloud, state, live, load(args.natural_evidence))
         state["dataReceipt"] = cloud.validate_data()
-        if cloud.roster_summary() != m["expectedRoster"]:
+        if not software and cloud.roster_summary() != m["expectedRoster"]:
             raise ValueError("final roster differs from the approved plan")
         for name, original in state["baseline"]["schedulers"].items():
             if live["schedulers"][name]["state"] != original["state"]:
                 raise ValueError("final Scheduler state drift")
+        if software and not state.get("finalVerifiedAt"):
+            if live["legacyRagRevisions"]:
+                raise Pending("legacy document ingress is still routable: " + ", ".join(live["legacyRagRevisions"]))
+            state["finalRagDrain"] = cloud.rag_activity(job_exists=live["ragJob"] is not None)
+            require_idle_rag(state["finalRagDrain"])
         state["finalVerifiedAt"] = now()
         save_state(path, state)
         service, refresh = identities(state)
@@ -851,26 +1010,46 @@ def validate_natural(cloud: Cloud, state: dict, inventory: dict, evidence: dict)
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    plan = sub.add_parser("plan")
+    plan = sub.add_parser("plan", aliases=["roster-migration-plan"])
     plan.add_argument("--manifest", required=True, type=Path)
     plan.add_argument("--evidence-dir", required=True, type=Path)
-    step = sub.add_parser("step")
-    step.add_argument("--state", required=True, type=Path)
-    step.add_argument("--stage", required=True, choices=STAGES)
-    step.add_argument("--apply", action="store_true")
-    step.add_argument("--confirm", default="")
-    step.add_argument("--recover", action="store_true")
-    step.add_argument("--acceptance-receipt", type=Path)
-    step.add_argument("--expected-sync-digest", default="")
-    step.add_argument("--execution-name", default="")
-    step.add_argument("--natural-evidence", type=Path)
-    for command in (plan, step):
-        command.add_argument("--credential-file", required=True)
+    plan.add_argument("--credential-file", required=True)
+    for action, stages in (("step", SOFTWARE_STAGES), ("roster-migration-step", STAGES)):
+        step = sub.add_parser(action)
+        step.add_argument("--state", required=True, type=Path)
+        step.add_argument("--stage", required=True, choices=stages)
+        step.add_argument("--apply", action="store_true")
+        step.add_argument("--confirm", default="")
+        step.add_argument("--recover", action="store_true")
+        step.add_argument("--acceptance-receipt", type=Path)
+        step.add_argument("--natural-evidence", type=Path)
+        step.add_argument("--credential-file", required=True)
+        if action == "roster-migration-step":
+            step.add_argument("--expected-sync-digest", default="")
+            step.add_argument("--execution-name", default="")
+    rollback = sub.add_parser("rag-rollback-check", help="read-only compatibility check before a reservation-unaware rollback")
+    rollback.add_argument("--manifest", required=True, type=Path)
+    rollback.add_argument("--credential-file", required=True)
+    rollback.add_argument("--evidence-dir", required=True, type=Path)
     args = parser.parse_args()
-    if args.action == "plan":
+    if args.action == "rag-rollback-check":
+        manifest = load(args.manifest)
+        if manifest.get("protocol") != SOFTWARE_PROTOCOL or not args.evidence_dir.is_dir():
+            raise ValueError("require the software release manifest and existing evidence directory")
+        manifest_contract(manifest)
+        verify_operator_source(manifest["gitSha"])
+        cloud = Cloud(manifest, args.credential_file, args.evidence_dir)
+        activity = cloud.rag_activity(job_exists=cloud.rag_job() is not None, rollback=True)
+        print(json.dumps({"capturedAt": now(), "ragWork": activity}))
+        require_idle_rag(activity, rollback=True)
+        return 0
+    protocol = PROTOCOL if args.action.startswith("roster-migration-") else SOFTWARE_PROTOCOL
+    if args.action in {"plan", "roster-migration-plan"}:
         if not args.evidence_dir.is_dir():
             raise ValueError("use the already prepared external evidence directory")
         manifest = manifest_contract(load(args.manifest))
+        if manifest["protocol"] != protocol:
+            raise ValueError("release manifest belongs to a different workflow")
         state = prepare(manifest, Cloud(manifest, args.credential_file, args.evidence_dir), args.evidence_dir)
         print(json.dumps({"mode": "plan", "state": str(args.evidence_dir / 'routine-state.json'), "nextStage": "freeze", "requiredConfirmation": confirmation(state, "freeze")}))
         return 0
@@ -878,7 +1057,7 @@ def main() -> int:
     with path.with_suffix(".process-lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = load(path)
-        if state.get("protocol") != PROTOCOL or digest(state["manifest"]) != state.get("manifestSha256"):
+        if state.get("protocol") != protocol or state["manifest"].get("protocol") != protocol or digest(state["manifest"]) != state.get("manifestSha256"):
             raise ValueError("routine state integrity failed")
         expected_intent = digest({key: state[key] for key in ("protocol", "manifestSha256", "baseline", "createdAt")})
         if state.get("intentSha256") != expected_intent:

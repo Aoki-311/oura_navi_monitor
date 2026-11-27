@@ -4,13 +4,22 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import re
+import sys
+from pathlib import Path
 from typing import Any, Callable
 
 from google.cloud import firestore
 from google.oauth2 import service_account
+
+if not __package__:  # Also run by absolute path from an operator's checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.release_scope import (
+    INTENT_DISPOSITIONS, LOCK_CONTRACT_VERSION, LOCK_IDENTITY_FIELDS as _LOCK_IDENTITY_FIELDS,
+    LOCK_TOMBSTONE_STATE, service_lock_document_id,
+    validated_tombstone_disposition as _validated_tombstone_disposition,
+)
 
 try:
     from scripts.credential_preflight import approved_credential_path
@@ -22,31 +31,8 @@ except ModuleNotFoundError:  # Direct execution from scripts/.
     from promotion_receipt_state import read_release_lock_contract
 
 
-LOCK_CONTRACT_VERSION = "monitor.promotion-lock.v1"
-LOCK_TOMBSTONE_STATE = "retired"
-INTENT_DISPOSITIONS = frozenset(("aborted_pre", "authorized_post_recovery"))
-_LOCK_IDENTITY_FIELDS = (
-    "contractVersion",
-    "project",
-    "region",
-    "service",
-    "targetRevision",
-    "intentPayloadSha256",
-    "staticContractSha256",
-    "firestoreDatabase",
-    "releaseLockCollection",
-)
-
-
 class ReleaseLockConflict(ValueError):
     """Another exact promotion intent owns the service lock."""
-
-
-def service_lock_document_id(identity: dict[str, str]) -> str:
-    owner = "|".join(
-        (identity["project"], identity["region"], identity["service"])
-    )
-    return hashlib.sha256(owner.encode("utf-8")).hexdigest()
 
 
 def _expected_lock(identity: dict[str, str]) -> dict[str, str]:
@@ -74,42 +60,6 @@ def _matches_exact_lock(observed: Any, expected: dict[str, str]) -> bool:
         and observed.get("acquiredAt") is not None
         and all(observed.get(key) == value for key, value in expected.items())
     )
-
-
-def _validated_tombstone_disposition(
-    observed: Any,
-    *,
-    expected_owner: dict[str, str],
-) -> str | None:
-    if not isinstance(observed, dict) or observed.get("lockState") != LOCK_TOMBSTONE_STATE:
-        return None
-    allowed = set(_LOCK_IDENTITY_FIELDS) | {"lockState", "disposition", "releasedAt"}
-    if set(observed) - allowed:
-        return None
-    if "releasedAt" not in observed or observed.get("releasedAt") is None:
-        return None
-    for key in (
-        "contractVersion",
-        "project",
-        "region",
-        "service",
-        "firestoreDatabase",
-        "releaseLockCollection",
-    ):
-        if observed.get(key) != expected_owner.get(key):
-            return None
-    if not isinstance(observed.get("targetRevision"), str) or not observed.get(
-        "targetRevision"
-    ):
-        return None
-    if not all(
-        isinstance(observed.get(key), str)
-        and re.fullmatch(r"[0-9a-f]{64}", observed[key])
-        for key in ("intentPayloadSha256", "staticContractSha256")
-    ):
-        return None
-    disposition = observed.get("disposition")
-    return disposition if disposition in INTENT_DISPOSITIONS else None
 
 
 def _tombstone_matches_identity(

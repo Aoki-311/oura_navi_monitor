@@ -17,6 +17,7 @@ from app.domain.analysis_scopes import (
     Department,
     SCOPE_POLICY_VERSION,
     SUMMARY_ROLES,
+    field_department,
     membership_for,
 )
 from app.domain.management_errors import ManagementError, revision_text
@@ -96,10 +97,12 @@ def canonical_area(value: str) -> str:
     return area
 
 
-def area_key_for(*, area: str, workplace: str) -> str:
+def area_key_for(*, area: str, workplace: str, department: object) -> str:
     normalized_area = canonical_area(area)
     normalized_workplace = normalize_roster_text(workplace)
     if normalized_area == HEADQUARTERS_AREA:
+        if field_department(department):
+            raise ManagementError("unknown_branch", "現場MRの勤務地は管理対象の支店から選択してください")
         if normalized_workplace != HEADQUARTERS_WORKPLACE:
             raise ManagementError(
                 "invalid_roster_value",
@@ -107,6 +110,8 @@ def area_key_for(*, area: str, workplace: str) -> str:
             )
         return HEADQUARTERS_AREA_KEY
     branch_area = BRANCH_AREAS.get(branch_key(normalized_workplace))
+    if field_department(department) and not branch_area:
+        raise ManagementError("unknown_branch", "管理対象の支店を選択してください")
     if branch_area and branch_area != normalized_area:
         raise ManagementError("invalid_roster_value", f"勤務地の業務エリアは{branch_area}です")
     return normalized_area
@@ -353,7 +358,7 @@ class UserManagementService:
             "email": email,
             "area": area,
             "workplace": workplace,
-            "area_key": area_key_for(area=area, workplace=workplace),
+            "area_key": area_key_for(area=area, workplace=workplace, department=department),
             "role": normalize_roster_text(payload.role),
             "department": department.value,
             "hire_year": payload.hire_year,
@@ -443,7 +448,7 @@ class UserManagementService:
             canonical = read_canonical_roster(current).value
             updated["area"] = canonical["area"]
             updated["workplace"] = canonical["workplace"]
-        updated["area_key"] = area_key_for(area=updated["area"], workplace=updated["workplace"])
+        updated["area_key"] = area_key_for(area=updated["area"], workplace=updated["workplace"], department=updated["department"])
         department = Department(updated["department"])
         updated["department"] = department.value
         if department not in (Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD):

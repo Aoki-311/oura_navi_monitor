@@ -9,6 +9,12 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import requests
+from google.auth.exceptions import GoogleAuthError
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -18,7 +24,9 @@ from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
 from app.dependencies import get_analytics_service, get_export_job_repository
+from app.repositories.export_files import ExportStorageUnavailable
 from app.repositories.export_jobs import ExportJobRepository
+from app.domain.user_identity import ROSTER_SEARCH_PATTERN
 from app.security.auth import AdminIdentity, require_admin
 from app.services.analytics_service import (
     AnalyticsService,
@@ -36,7 +44,7 @@ class ExportJobRequest(BaseModel):
     kind: Literal["overview_users", "user_detail"]
     rosterId: str = Field(default="", max_length=80)
     preset: str = Field(default="")
-    q: str = Field(default="", max_length=120)
+    q: str = Field(default="", pattern=ROSTER_SEARCH_PATTERN)
     cohort: Literal["all", "dm", "hcs", "block"] = "all"
     areaKey: str = Field(default="", max_length=80)
     activity: str = Field(default="", pattern="^(|high|middle|low|dormant)$")
@@ -67,6 +75,7 @@ class ExportJobResponse(BaseModel):
     rowCount: int
     expiresAt: str
     downloadUrl: str
+    emptyNotice: str = ""
 
 
 _FRESHNESS_LABELS = {"fresh": "更新済み", "stale": "更新遅延", "unknown": "更新状態不明"}
@@ -96,7 +105,7 @@ def _csv_text(headers: list[str], rows: list[list[object]]) -> str:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow([_csv_cell(value) for value in headers])
-    writer.writerows([[_csv_cell(value) for value in row] for row in rows])
+    writer.writerows([_csv_cell(value) for value in row] for row in rows)
     return "\ufeff" + stream.getvalue()
 
 
@@ -109,6 +118,19 @@ def _safe_filename(value: str) -> str:
     cleaned = re.sub(r"[^0-9A-Za-z_.\-\u3040-\u30ff\u3400-\u9fff]+", "_", normalized)
     cleaned = cleaned.strip("._")
     return (cleaned or "monitor_export")[:160] + ("" if cleaned.endswith(".csv") else ".csv")
+
+
+def _report_filename(prefix, window, *, row_count: int, data_through: str | None) -> str:
+    # Windows have an exclusive end; a 00:00 end belongs to the preceding report day.
+    jst = ZoneInfo("Asia/Tokyo")
+    start = window.start_utc.astimezone(jst).date()
+    end = (window.end_utc - timedelta(microseconds=1)).astimezone(jst).date()
+    suffix = ""
+    if not row_count:
+        through = datetime.fromisoformat(data_through.replace("Z", "+00:00")) if data_through else None
+        cutoff = through.astimezone(jst).strftime("%Y%m%dT%H%M%S") if through else "unknown"
+        suffix = f"_0rows_asof-{cutoff}"
+    return _safe_filename(f"{prefix}_{start}_{end}{suffix}_JST.csv")
 
 
 def _measurement_fields(
@@ -216,7 +238,6 @@ def _create_content(
     service: AnalyticsService,
     settings: Settings,
 ) -> tuple[str, str, int, dict[str, str]]:
-    generated_at = datetime.now(timezone.utc)
     if request.kind == "overview_users":
         try:
             window = resolve_time_window(
@@ -296,9 +317,8 @@ def _create_content(
             ]
             for item in payload.users
         ]
-        stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
         return (
-            _safe_filename(f"monitor_summary_{request.cohort}_{request.preset or 'custom'}_{stamp}.csv"),
+            _report_filename(f"monitor_summary_{request.cohort}", window, row_count=len(rows), data_through=through),
             _csv_text([
                 "roster_id", "社員名", "メール", "役割", "部門", "エリア", "勤務地", "分析ラベル",
                 "最終利用", "期間内利用日数", "期間内質問数", "回答成功率", "measurement_state",
@@ -436,9 +456,8 @@ def _create_content(
                 add(section, row.label or row.key, row.count)
         add_measurement(section, "計測範囲", "", measurement)
     add("除外事項", "会話本文", "通常の分析CSVには含めません")
-    stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
     return (
-        _safe_filename(f"monitor_user_{request.rosterId}_{request.preset or 'custom'}_{stamp}.csv"),
+        _report_filename(f"monitor_user_{request.rosterId}", window, row_count=len(rows), data_through=payload.freshness.dataThrough),
         _csv_text([
             "セクション", "項目", "値", "measurement_state", "計測状態",
             "measurement_reason", "計測理由", "計測済み件数", "対象件数", "補足",
@@ -469,10 +488,25 @@ def _job_response(job: dict[str, object]) -> dict[str, object]:
     expires_at = job["expires_at"]
     if not isinstance(expires_at, datetime):
         raise RuntimeError("export job has an invalid expiration")
+    notice = ""
+    if int(job["row_count"]) == 0:
+        metadata = job.get("snapshot_metadata") or {}
+        jst = ZoneInfo("Asia/Tokyo")
+        def local_text(key, *, end=False):
+            raw = metadata.get(key)
+            if not raw:
+                return "不明"
+            at = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if end:
+                at -= timedelta(microseconds=1)
+            return at.astimezone(jst).strftime("%Y-%m-%d %H:%M:%S")
+        notice = (f"対象者は0件です。期間 {local_text('window_start')} ～ {local_text('window_end', end=True)}、"
+                  f"データ反映時点 {local_text('data_through')}（日本時間）。CSVには見出し行のみを出力しました。")
     return {
         "jobId": job_id,
         "status": "ready",
         "filename": str(job["filename"]),
+        "emptyNotice": notice,
         "rowCount": int(job["row_count"]),
         "expiresAt": expires_at.isoformat(),
         "downloadUrl": f"/api/export/jobs/{job_id}/download",
@@ -487,7 +521,7 @@ def create_export_job(
     repository: ExportJobRepository = Depends(get_export_job_repository),
     settings: Settings = Depends(get_settings),
 ) -> dict:
-    repository.cleanup_expired()
+    repository.cleanup_expired(limit=10)
     owner = admin.email.strip().lower()
     request_hash = hashlib.sha256(
         json.dumps(
@@ -528,21 +562,23 @@ def create_export_job(
             },
         ) from exc
     now = datetime.now(timezone.utc)
-    job = repository.put_idempotent(
-        {
-            "job_id": job_id,
-            "status": "ready",
-            "filename": filename,
-            "content": content,
-            "row_count": row_count,
-            "created_by": owner,
-            "created_at": now,
-            "expires_at": now + timedelta(hours=1),
-            "kind": request.kind,
-            "request_hash": request_hash,
-            "snapshot_metadata": snapshot_metadata,
-        }
-    )
+    job_data = {
+        "job_id": job_id,
+        "status": "ready",
+        "filename": filename,
+        "content": content,
+        "row_count": row_count,
+        "created_by": owner,
+        "created_at": now,
+        "expires_at": now + timedelta(hours=1),
+        "kind": request.kind,
+        "request_hash": request_hash,
+        "snapshot_metadata": snapshot_metadata,
+    }
+    try:
+        job = repository.put_idempotent(job_data)
+    except (ExportStorageUnavailable, GoogleAuthError, requests.RequestException) as exc:
+        raise HTTPException(503, "CSVを保管できませんでした。保存先の設定と権限を確認してください。") from exc
     if job.get("created_by") != owner or job.get("request_hash") != request_hash:
         raise HTTPException(
             status_code=409,
@@ -573,17 +609,27 @@ def get_export_job(job_id: str, admin: AdminIdentity = Depends(require_admin), r
 @router.get("/jobs/{job_id}/download")
 def download_export_job(job_id: str, admin: AdminIdentity = Depends(require_admin), repository: ExportJobRepository = Depends(get_export_job_repository)) -> Response:
     job = _owned_job(job_id, admin=admin, repository=repository)
-    return Response(
-        content=str(job["content"]), media_type="text/csv; charset=utf-8",
-        headers={
-            "Content-Disposition": (
-                "attachment; filename=monitor_export.csv; "
-                f"filename*=UTF-8''{quote(str(job['filename']))}"
-            ),
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {
+        "Content-Disposition": (
+            "attachment; filename=monitor_export.csv; "
+            f"filename*=UTF-8''{quote(str(job['filename']))}"
+        ),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if "content" in job:  # Files created by the preceding release remain downloadable until expiry.
+        return Response(content=job["content"], media_type="text/csv; charset=utf-8", headers=headers)
+    try:
+        source = repository.files.open(job["file"])
+    except (requests.RequestException, GoogleAuthError, ExportStorageUnavailable) as exc:
+        raise HTTPException(503, "保存済みCSVを取得できません。時間をおいて再実行してください。") from exc
+    def chunks():
+        try:
+            yield from source.iter_content(chunk_size=128 * 1024)
+        finally:
+            source.close()
+    return StreamingResponse(chunks(), media_type="text/csv; charset=utf-8", headers=headers,
+                             background=BackgroundTask(source.close))
 
 
 @router.delete("/jobs/{job_id}", status_code=204)
@@ -592,6 +638,6 @@ def delete_export_job(
     admin: AdminIdentity = Depends(require_admin),
     repository: ExportJobRepository = Depends(get_export_job_repository),
 ) -> Response:
-    _owned_job(job_id, admin=admin, repository=repository)
-    repository.delete(job_id)
+    job = _owned_job(job_id, admin=admin, repository=repository)
+    repository.delete(job_id, expected=job)
     return Response(status_code=204)

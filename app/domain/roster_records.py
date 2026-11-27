@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from app.domain.identity_reconciliation import history_emails
-from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership
+from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership, field_department
 from app.domain.roster_values import (
     CANONICAL_AREAS, BRANCH_AREAS, display_workplace,
     HEADQUARTERS_AREA,
@@ -131,8 +131,12 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         expected_area_key = source["area"]
         if source["area"] == HEADQUARTERS_AREA:
             expected_area_key = HEADQUARTERS_AREA_KEY
+            if field_department(source.get("department")):
+                issues.append("unknown_branch")
             if source["workplace"] != HEADQUARTERS_WORKPLACE:
                 issues.append("invalid_headquarters_workplace")
+        elif workplace and field_department(source.get("department")) and workplace not in BRANCH_AREAS:
+            issues.append("unknown_branch")
         if source["area_key"] and source["area_key"] != expected_area_key:
             issues.append("invalid_area_key")
 
@@ -230,6 +234,7 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         "invalid_area",
         "invalid_area_key",
         "invalid_headquarters_workplace",
+        "unknown_branch",
         "invalid_department",
         "invalid_is_active",
         "invalid_is_deleted",

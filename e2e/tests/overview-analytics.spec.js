@@ -269,7 +269,7 @@ test("an expired filter anchor refreshes all Summary modules with one new anchor
   expect(committedAnchor).toBeTruthy();
 
   await page.clock.setFixedTime(new Date(Date.parse(committedAnchor) + 5 * 60 * 1000));
-  await page.locator("#overviewUserSearch").fill("expired-anchor");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000001");
   await expect.poll(() => observedRequests.filter((row) => row.path === "/api/analytics/overview").length).toBe(2);
   await expect.poll(() => observedRequests.filter((row) => row.path === "/api/analytics/regions").length).toBe(2);
   await expect.poll(() => observedRequests.filter((row) => row.path === "/api/analytics/overview/users").length).toBe(2);
@@ -282,7 +282,7 @@ test("an expired filter anchor refreshes all Summary modules with one new anchor
   expect(refreshedAnchors[0]).not.toBe(committedAnchor);
   expect(new URLSearchParams(
     refreshedRequests.find((row) => row.path === "/api/analytics/overview/users").search,
-  ).get("q")).toBe("expired-anchor");
+  ).get("q")).toBe("roster_00000000000000000001");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
@@ -313,7 +313,7 @@ test("a failed expired-anchor transaction keeps the committed Summary and disabl
 
   failRegions = true;
   await page.clock.setFixedTime(new Date(Date.parse(committedAnchor) + 5 * 60 * 1000));
-  await page.locator("#overviewUserSearch").fill("expired-failure");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000002");
   await expect(page.locator("[data-freshness-banner] [data-overview-refresh-error]")).toHaveText(
     "最新データを取得できませんでした。表示中の内容を保持しています。",
   );
@@ -769,7 +769,7 @@ test("a persistent mismatch on a later refresh preserves the previously committe
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
 
-  await page.locator("#overviewUserSearch").fill("persistent");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000003");
   await expect(page.locator("[data-freshness-banner]")).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator('[data-module="kpis"]')).not.toContainText("999");
@@ -786,7 +786,7 @@ test("a complete-to-legacy user refresh transition runs the full transaction and
   await installApiMocks(page, {
     requests,
     overviewUsersByQuery: {
-      "new-to-legacy": {
+      "roster_00000000000000000004": {
         ...legacyReceipt,
         users: [{ ...overviewUsers.users[0], area: "混在した旧形式ユーザー" }],
       },
@@ -796,7 +796,7 @@ test("a complete-to-legacy user refresh transition runs the full transaction and
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#exportButton")).toBeEnabled();
 
-  await page.locator("#overviewUserSearch").fill("new-to-legacy");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000004");
   await expect(page.locator("[data-freshness-banner]")).toContainText("データを更新できませんでした");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("混在した旧形式ユーザー");
@@ -831,7 +831,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
       json: {
         ...regions,
         regions: [{
-          areaKey: "slow-a", area: "遅いA地域", rosterUsers: 1,
+          areaKey: "roster_00000000000000000005", area: "遅いA地域", rosterUsers: 1,
           activeUsers: 1, questions: 999, adoptionRate: 1, returnRate: 1,
         }],
       },
@@ -841,7 +841,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
   let slowAUserCalls = 0;
   await page.route(/\/api\/analytics\/overview\/users(?:\?.*)?$/, async (route) => {
     const query = new URL(route.request().url()).searchParams.get("q") || "";
-    if (query === "slow-a") {
+    if (query === "roster_00000000000000000005") {
       slowAUserCalls += 1;
       if (slowAUserCalls === 1) {
         slowFullStarted = true;
@@ -864,7 +864,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
       completedSlowResponses += 1;
       return undefined;
     }
-    if (query === "fast-b") {
+    if (query === "roster_00000000000000000006") {
       return route.fulfill({
         json: {
           ...overviewUsers,
@@ -877,10 +877,10 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
 
   await page.goto("/dashboard");
   await page.locator("#japanMap").evaluate((element) => { element.dataset.raceCommittedMap = "kept"; });
-  await page.locator("#overviewUserSearch").fill("slow-a");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000005");
   await expect.poll(() => pendingSlowResponses).toBe(3);
 
-  await page.locator("#overviewUserSearch").fill("fast-b");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000006");
   await expect(page.locator("#overviewUsers")).toContainText("高速Bユーザー");
   await expect(page.locator("#exportButton")).toBeEnabled();
 
@@ -901,7 +901,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
   expect(requests.filter((row) => (
     row.method === "POST" && row.path === "/api/export/jobs"
   )).at(-1)?.body).toMatchObject({
-    q: "fast-b",
+    q: "roster_00000000000000000006",
     expectedPublishedRunId: "run-20260823-01",
     expectedRosterFingerprint: "roster-fingerprint-1",
     expectedContentFingerprint: "content-fingerprint-1",
@@ -1020,7 +1020,7 @@ test("a failed filtered-user refresh keeps committed rows with one stable inline
   await installApiMocks(page);
   await page.route(/\/api\/analytics\/overview\/users(?:\?.*)?$/, async (route) => {
     const query = new URL(route.request().url()).searchParams.get("q") || "";
-    if (query !== "refresh-failure") return route.fallback();
+    if (query !== "roster_00000000000000000007") return route.fallback();
     return route.fulfill({
       status: 503,
       json: { detail: { code: "source_unavailable", message: "filtered users unavailable" } },
@@ -1030,7 +1030,7 @@ test("a failed filtered-user refresh keeps committed rows with one stable inline
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#exportButton")).toBeEnabled();
 
-  await page.locator("#overviewUserSearch").fill("refresh-failure");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000007");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator('[data-module="users"] [data-user-refresh-error]')).toHaveText(
     "ユーザー一覧を更新できませんでした。表示中の内容を保持しています。",
@@ -1465,8 +1465,8 @@ test("local pagination cannot cancel an in-flight user filter refresh", async ({
   await installApiMocks(page, {
     requests,
     usersOverride: { users: makeAnalyticsUsers(80) },
-    overviewUsersDelayByQuery: { delayed: 700 },
-    overviewUsersByQuery: { delayed: { users: filteredUsers } },
+    overviewUsersDelayByQuery: { "roster_00000000000000000008": 700 },
+    overviewUsersByQuery: { "roster_00000000000000000008": { users: filteredUsers } },
   });
   await page.goto("/dashboard");
   await expect(page.locator('[data-module="users"]')).toContainText("1–15 / 80名");
@@ -1474,9 +1474,9 @@ test("local pagination cannot cancel an in-flight user filter refresh", async ({
   const filteredRequest = page.waitForRequest((request) => {
     const url = new URL(request.url());
     return url.pathname === "/api/analytics/overview/users"
-      && url.searchParams.get("q") === "delayed";
+      && url.searchParams.get("q") === "roster_00000000000000000008";
   });
-  await page.locator("#overviewUserSearch").fill("delayed");
+  await page.locator("#overviewUserSearch").fill("roster_00000000000000000008");
   await filteredRequest;
   await page.getByRole("button", { name: "次のページ" }).click();
 
@@ -1485,7 +1485,7 @@ test("local pagination cannot cancel an in-flight user filter refresh", async ({
   await expect(page.locator("#exportButton")).toBeEnabled();
   expect(new URLSearchParams(
     requests.filter((row) => row.path === "/api/analytics/overview/users").at(-1).search,
-  ).get("q")).toBe("delayed");
+  ).get("q")).toBe("roster_00000000000000000008");
 });
 
 test("historical not-measured completion is not presented as a global zero", async ({ page }) => {

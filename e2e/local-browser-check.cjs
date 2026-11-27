@@ -30,7 +30,7 @@ async function main() {
     await expect(page.locator("#userSearch")).toHaveValue("");
     assert(!page.url().includes("legacy-marker"));
     const searchStart = traffic.length;
-    for (const term of ["試験社員甲", "local-01@example.invalid"]) {
+    for (const term of ["試験社員甲", "roster_11111111111111111111@example.invalid"]) {
       await page.locator("#userSearch").fill(term);
       await expect(page.locator(".desktopTable tbody tr")).toHaveCount(1);
       assert(!decodeURIComponent(page.url()).includes(term));
@@ -43,11 +43,11 @@ async function main() {
     await expect(page.locator("#userSearch")).toHaveValue("");
     await page.reload();
     await expect(page.locator("#userSearch")).toHaveValue("");
-    assert(!traffic.slice(searchStart).some((r) => /management_q|試験社員甲|local-01@example.invalid/.test(decodeURIComponent(r.url + " " + r.referer))));
+    assert(!traffic.slice(searchStart).some((r) => /management_q|試験社員甲|roster_11111111111111111111@example.invalid/.test(decodeURIComponent(r.url + " " + r.referer))));
     await page.locator('[data-edit-user="merge-owner"]').first().click();
     await expect(page.locator("#resolveIdentity")).toBeVisible();
     await expect(page.locator("section[role=status]").filter({ has: page.locator("#resolveIdentity") })).toContainText("merge-duplicate");
-    await page.goto("/dashboard?page=user&roster=local-01");
+    await page.goto("/dashboard?page=user&roster=roster_11111111111111111111");
     const messages = page.locator("#messageList .messageBubble p");
     await expect(messages).toHaveText(["Q1 edited", "A1 for edited Q1"]);
     await page.screenshot({ path: path.join(dir, "selected-messages.png") });
@@ -56,9 +56,9 @@ async function main() {
     for (const kind of ["summary", "user"]) {
       for (const preset of ["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]) {
         const params = new URLSearchParams({ preset });
-        if (kind === "user") { params.set("page", "user"); params.set("roster", "local-01"); }
+        if (kind === "user") { params.set("page", "user"); params.set("roster", "roster_11111111111111111111"); }
         else if (preset === "last_30d") params.set("overview_sort", "id_desc");
-        else params.set("overview_q", "local-01");
+        else params.set("overview_q", "roster_11111111111111111111");
         if (preset === "custom") { params.set("start", past); params.set("end", past); }
         await page.goto("/dashboard?" + params);
         const button = page.locator("#exportButton");
@@ -80,13 +80,13 @@ async function main() {
         const rows = JSON.parse(execFileSync("python3", ["-B", "-c", parseScript, path.join(dir, filename)], { encoding: "utf8" }));
         assert.equal(rows.length, job.rowCount);
         if (kind === "summary") {
-          const ids = preset === "last_30d" ? ["local-02", "local-01"] : ["local-01"];
+          const ids = preset === "last_30d" ? ["local-02", "roster_11111111111111111111"] : ["roster_11111111111111111111"];
           assert.deepEqual(rows.map((r) => r.roster_id), ids);
-          const employee = rows.find((row) => row.roster_id === "local-01");
+          const employee = rows.find((row) => row.roster_id === "roster_11111111111111111111");
           assert.equal(employee["期間内質問数"], preset === "custom" ? "0" : "1");
           assert.equal(rows[0]["公開Run"], "browser-local");
         } else {
-          assert(rows.some((r) => r["項目"] === "利用者番号" && r["値"] === "local-01"));
+          assert(rows.some((r) => r["項目"] === "利用者番号" && r["値"] === "roster_11111111111111111111"));
           assert(!bytes.toString("utf8").includes("Q1 edited"));
         }
         const digest = createHash("sha256").update(bytes).digest("hex");

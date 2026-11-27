@@ -27,11 +27,11 @@ def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
 
     stages = {libraries[0]: {"stage": "completed"}, libraries[1]: {"stage": "import_failed"}}
     docs = SimpleNamespace(where=where)
-    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get)
+    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get, parked=lambda _: [])
     svc = Commands(journal=journal)
     assert svc.activity(owner) == {
         "runs": [{"library": libraries[1], "stage": "import_failed"}],
-        "commands": [
+        "parked": [], "commands": [
             {"library": libraries[1], "commandId": "advance", "kind": "advance"},
             {"library": libraries[0], "commandId": "register", "kind": "register"},
         ],

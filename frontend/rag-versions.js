@@ -6,6 +6,7 @@ let job = null;
 let busy = false;
 let currentKnown = false;
 let activeRuns = new Set();
+let parkedRuns = [];
 let canResume = false;
 let pollTimer;
 const catalog = new Map();
@@ -21,6 +22,7 @@ const descriptions = {
   restore_start: "旧版の復旧インポートを開始します。",
   restoring: "旧版のインポート処理を確認します。",
   restore_failed: "旧版の復旧インポートに失敗しました。保管した同じ旧版で再試行できます。",
+  parked: "旧版の復旧を保留しました。登録した文書 ID と原文は予約済みです。同じライブラリの別資料を処理できます。",
   verify_old: "復旧した旧版の検索結果を確認します。",
   remove_new: "旧版の復旧後、新版の索引を取り除きます。",
   await_old_citation: "復旧した旧版の索引と引用先を最終確認します。",
@@ -88,20 +90,49 @@ async function http(path, body, key = "") {
 }
 
 const terminal = new Set(["completed", "restored", "cancelled"]);
+const parkable = new Set(["restore_failed","verify_old","remove_new","await_old_citation","restore_start"]);
+const completedSteps = {
+  deleting: "削除前の照合・復旧用コピーの保管", deleted: "旧版の削除",
+  importing: "新版インポートの受付", verify_new: "新版インポート後の索引確認に移行",
+  restore_start: "旧版復旧の受付", restoring: "旧版インポートの受付",
+  verify_old: "旧版インポート後の索引確認に移行", remove_new: "復旧した旧版の検索確認",
+  completed: "新版への換版", restored: "旧版の復旧", cancelled: "換版の取消",
+};
+function diagnosticText(info) {
+  if (!info) return "";
+  const labels = {
+    waiting: "索引の反映または進行中の処理を待っています。",
+    permission: "実行アカウントの権限を確認してから、同じ処理を再開してください。",
+    temporary: "一時的なサービス障害です。時間をおいて同じ処理を再試行してください。",
+    material: "原文・manifest・索引の内容や登録条件を確認してください。",
+    source_missing: "旧版の原文がありません。復旧用の保管コピーから再試行してください。",
+    index_timeout: "旧版の索引を確認できません。新版の削除を保留しています。旧版の復旧を再試行してください。",
+    review: "クラウドの処理結果を特定できません。処理番号と文書 ID を確認してください。",
+  };
+  return [labels[info.category], info.httpStatus && "HTTP " + info.httpStatus,
+    info.codes?.length && "RPC " + info.codes.join(", "),
+    Number.isInteger(info.failureCount) && "失敗件数（報告値） " + info.failureCount,
+    Number.isInteger(info.sampleCount) && "エラー例 " + info.sampleCount + " 件"].filter(Boolean).join(" ／ ");
+}
 function render() {
   const stage = job?.stage;
   const pending = receipt("pending");
   const locked = busy || pending || !currentKnown || !library();
-  const active = job && !terminal.has(stage);
+  const active = job && !terminal.has(stage) && stage !== "parked";
   for (const option of form.elements.library.options) {
-    option.textContent = catalog.get(option.value) + (activeRuns.has(option.value) ? "（処理中）" : "");
+    const hasParked = parkedRuns.some(item => item.library === option.value);
+    option.textContent = catalog.get(option.value) + (activeRuns.has(option.value) ? "（処理中）" : hasParked ? "（保留あり）" : "");
   }
   byId("libraryTarget").textContent = library() ? "データストア ID：" + library() : "";
   byId("details").dataset.stage = stage || "";
   byId("details").textContent = job ? [
     descriptions[stage] || "処理段階を確認できません。再読込してください。",
     "旧 ID " + job.request.old_id + " → 新 ID " + job.request.new_id,
-    ownershipInfo(job), job.operation, !versioned(job) && reloadVersion,
+    ownershipInfo(job), job.operation && "クラウド処理番号 " + job.operation,
+    completedSteps[job.lastCompletedStep] && "直近の完了操作　" + completedSteps[job.lastCompletedStep],
+    job.restoreObservation && "旧版の索引確認 " + job.restoreObservation.checks + " 回　最終確認 " +
+      new Date(job.restoreObservation.checkedAt).toLocaleString("ja-JP", {timeZone: "Asia/Tokyo"}) + " JST",
+    diagnosticText(job.diagnostic), !versioned(job) && reloadVersion,
   ].filter(Boolean).join("\n") : !library() ? "対象ライブラリを確認してください。" :
     !currentKnown ? "登録状況を確認中です。接続できない場合は再読込してください。" : "このライブラリの登録済み処理はありません。";
   byId("previewReceipt").hidden = !preview;
@@ -119,6 +150,23 @@ function render() {
   byId("next").disabled = actionLocked || !nextLabels[stage];
   byId("restore").disabled = actionLocked || !["deleting","deleted","import_failed","verify_new","await_citation"].includes(stage);
   byId("cancel").disabled = actionLocked || stage !== "prepared";
+  byId("park").hidden = !parkable.has(stage);
+  byId("park").disabled = actionLocked || !parkable.has(stage);
+  const held = parkedRuns.filter(item => item.library === library());
+  byId("parkedSection").hidden = !held.length;
+  byId("parkedRuns").replaceChildren(...held.map(item => {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "保留中の復旧を再開";
+    button.disabled = Boolean(locked || active);
+    button.onclick = () => run(() => submit("/" + encodeURIComponent(item.library), {
+      action:"recall", digest:item.id, runId:item.runId, stage:"parked", revision:item.revision,
+    }, "advance"));
+    const info = [item.oldId + " → " + item.newId, diagnosticText(item.diagnostic), item.operation];
+    li.append(info.filter(Boolean).join(" ／ ") + "　", button);
+    return li;
+  }));
   byId("reload").disabled = busy;
   byId("resumeCommand").hidden = !pending || !canResume;
   byId("resumeCommand").disabled = busy;
@@ -162,7 +210,7 @@ function accept(result, kind, restoreForm) {
     if (job.monitoringPaused) {
       byId("notice").textContent = "自動確認の時間に達しました。現在の段階は保存されています。下の操作ボタンで同じ換版の確認を続けてください。";
     }
-    if (terminal.has(job.stage)) activeRuns.delete(library());
+    if (terminal.has(job.stage) || job.stage === "parked") activeRuns.delete(library());
     else activeRuns.add(library());
   }
 }
@@ -184,7 +232,8 @@ async function finish(pending, {restoreForm = false, resume = false, observeOnly
       canResume = false;
       if (status.state === "error") {
         await readCurrent();
-        throw new Error(status.detail || "処理に失敗しました。現在の段階を確認してください。");
+        throw new Error([diagnosticText(status.diagnostic), status.detail].filter(Boolean).join(" ") ||
+          "処理に失敗しました。現在の段階を確認してください。");
       }
       accept(status.result, pending.kind, restoreForm);
       return;
@@ -195,9 +244,9 @@ async function finish(pending, {restoreForm = false, resume = false, observeOnly
       await http(path + "/resume", {});
       continue;
     }
-    byId("notice").textContent = canResume
+    byId("notice").textContent = diagnosticText(status.wakeDiagnostic) || (canResume
       ? "登録済みの処理は実行待ちです。「再読込」で状況を確認するか、同じ処理を再開してください。"
-      : "資料管理 Job が処理中です。ページを閉じても処理は続きます。";
+      : "資料管理 Job が処理中です。ページを閉じても処理は続きます。");
     if (observeOnly || attempt === 5) return;
     await new Promise(resolve => setTimeout(resolve, 1500));
   }
@@ -223,7 +272,7 @@ async function submit(path, body, kind) {
     remember("pending", pending);
     if (result.wakePending) {
       canResume = true;
-      throw new Error("Job の起動を確認できません。「登録済みの処理を再開」で同じ操作を続けてください。");
+      throw new Error([diagnosticText(result.wakeDiagnostic), "Job の起動を確認できません。「登録済みの処理を再開」で同じ操作を続けてください。"].filter(Boolean).join(" "));
     }
   } catch (error) {
     if (error.status >= 400 && error.status < 500) remember("pending", null);
@@ -241,7 +290,7 @@ async function readCurrent() {
   job = null;
   job = await http("/" + encodeURIComponent(library()));
   currentKnown = true;
-  if (job && !terminal.has(job.stage)) activeRuns.add(library());
+  if (job && !terminal.has(job.stage) && job.stage !== "parked") activeRuns.add(library());
   else activeRuns.delete(library());
 }
 
@@ -249,10 +298,11 @@ async function reload(resume = false, chooseActive = false) {
   currentKnown = false;
   job = null;
   const activity = await http("/activity");
+  parkedRuns = activity.parked || [];
   activeRuns = new Set(activity.runs.map(item => item.library));
   for (const item of activity.commands) activeRuns.add(item.library);
   if (chooseActive && !activeRuns.has(library())) {
-    const active = [...catalog.keys()].find(key => activeRuns.has(key));
+    const active = [...catalog.keys()].find(key => activeRuns.has(key)) || parkedRuns[0]?.library;
     if (active) form.elements.library.value = active;
   }
   let pending = receipt("pending");
@@ -308,7 +358,7 @@ byId("register").onclick = () => run(async () => {
 });
 byId("reload").onclick = () => run(() => library() ? reload() : initialize());
 byId("resumeCommand").onclick = () => run(() => reload(true));
-for (const action of ["next", "restore", "cancel"]) byId(action).onclick = () => run(async () => {
+for (const action of ["next", "restore", "cancel", "park"]) byId(action).onclick = () => run(async () => {
   if (!job?.runId) return;
   if (!versioned(job)) throw new Error(reloadVersion);
   if (["deleting","remove_new"].includes(job.stage) && action === "next") {
@@ -316,6 +366,7 @@ for (const action of ["next", "restore", "cancel"]) byId(action).onclick = () =>
     if (!window.confirm(`${descriptions[job.stage]}\n対象：${job.request.library}\n文書 ID：${target}\n実行しますか？`)) return;
   }
   if (action === "restore" && !window.confirm("旧版を復旧しますか？")) return;
+  if (action === "park" && !window.confirm("この復旧の文書 ID と原文を予約し、他の資料を処理できるようにしますか？")) return;
   const body = {action, digest: job.id, stage: job.stage, runId: job.runId, revision: job.revision};
   await submit("/" + encodeURIComponent(job.request.library), body, "advance");
 });

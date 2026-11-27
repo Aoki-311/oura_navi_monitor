@@ -115,7 +115,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "role",
         "department",
         "mr_experience",
-        "hire_year",
+        "hire_year", "email_verified_since", "roster_export_scope_json",
         "label_ids_json",
         "labels_json",
         "global_scope_enabled",
@@ -126,6 +126,26 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
     },
 }
 REQUIRED_SOURCE_VIEWS = {"monitor_event_source", "http_request_source"}
+SOURCE_COLUMNS = {
+    "monitor_event_source": {
+        **dict.fromkeys(("insert_id", "event_id", "event_family", "monitor_contract_version", "cloud_trace",
+                         "cloud_span_id", "trace_id", "request_id", "conversation_id", "turn_id", "message_id",
+                         "user_id", "mode", "space_id", "device_class", "endpoint_class", "revision_name",
+                         "git_sha", "build_id", "payload_json"), "STRING"),
+        "source_ts": "TIMESTAMP", "event_ts": "TIMESTAMP", "legacy_lcs_proven": "BOOL",
+    },
+    "http_request_source": {
+        **dict.fromkeys(("insert_id", "method", "request_url", "request_path", "endpoint_class", "latency_text",
+                         "cloud_trace", "cloud_span_id", "revision_name"), "STRING"),
+        "source_ts": "TIMESTAMP", "business_ask": "BOOL", "status": "INT64",
+    },
+    "news_usage_event_source": {
+        **dict.fromkeys(("insert_id", "event_id", "event_family", "monitor_contract_version", "user_id",
+                         "actor_email_hash", "source_service", "claimed_service_name", "revision_name",
+                         "git_sha", "build_id", "payload_json"), "STRING"),
+        "source_ts": "TIMESTAMP", "event_ts": "TIMESTAMP", "received_at": "TIMESTAMP", "metadata_issues_json": "JSON",
+    },
+}
 NEWS_USAGE_TABLE_COLUMNS = {
     "pipeline_state": {"roster_snapshot_run_id", "measurement_start_at", "source_service"},
     "news_usage_events": {
@@ -252,6 +272,98 @@ def _read_api_routine(
     }
 
 
+def declared_column_types() -> dict[str, dict[str, str]]:
+    """Read the flat CREATE/ADD column definitions from the versioned migration SQL."""
+    tables = {}
+    sql_dir = Path(__file__).resolve().parents[1] / "sql"
+    for filename in ("create_fact_tables.sql", "create_aggregates.sql", "create_news_usage_tables.sql"):
+        sql = re.sub(r"--[^\n]*", "", (sql_dir / filename).read_text())
+        for statement in sql.split(";"):
+            header = re.match(r"\s*(CREATE TABLE IF NOT EXISTS|ALTER TABLE) `\$\{PROJECT_ID\}\.\$\{DATASET_ID\}\.(\w+)`", statement)
+            if not header:
+                continue
+            columns = tables.setdefault(header[2], {})
+            declaration = statement[header.end():].strip()
+            if header[1].startswith("CREATE"):
+                definition, separator, _ = declaration.partition("\n)")
+                if not separator or not definition.startswith("("):
+                    raise ValueError(f"unrecognized column declaration in {filename}: {header[2]}")
+                fields = [item.strip().split() for item in definition[1:].split(",")]
+            else:
+                fields = re.findall(r"ADD COLUMN IF NOT EXISTS\s+(\w+)\s+(ARRAY<\w+>|\w+)", declaration)
+            for field, sql_type, *_ in fields:
+                if columns.setdefault(field, sql_type) != sql_type:
+                    raise ValueError(f"inconsistent declaration for {header[2]}.{field}")
+    return tables
+
+
+def field_type(field):
+    observed = field.field_type.upper()
+    observed = {"BOOLEAN": "BOOL", "INTEGER": "INT64", "FLOAT": "FLOAT64"}.get(observed, observed)
+    return f"ARRAY<{observed}>" if getattr(field, "mode", "") == "REPEATED" else observed
+
+
+def verify_storage_contract(client, dataset_ref: str, *, include_news: bool):
+    expected_types = declared_column_types()
+    verified_tables: dict[str, list[str]] = {}
+    required_tables = {name: set(columns) for name, columns in REQUIRED_TABLE_COLUMNS.items()}
+    required_views = set(REQUIRED_SOURCE_VIEWS)
+    if include_news:
+        for name, columns in NEWS_USAGE_TABLE_COLUMNS.items():
+            required_tables.setdefault(name, set()).update(columns)
+        required_views.update(NEWS_USAGE_VIEWS)
+    for name, fields in expected_types.items():
+        if name.startswith("news_usage_") and not include_news:
+            continue
+        selected = set(fields)
+        if name == "pipeline_state" and not include_news:
+            selected -= NEWS_USAGE_TABLE_COLUMNS["pipeline_state"]
+        required_tables.setdefault(name, set()).update(selected)
+    for table_name, required_columns in sorted(required_tables.items()):
+        table = client.get_table(f"{dataset_ref}.{table_name}")
+        if str(getattr(table, "table_type", "") or "").upper() != "TABLE":
+            raise ValueError(f"{table_name} is not a base table")
+        actual_columns = {
+            str(getattr(field, "name", "") or "") for field in table.schema
+        }
+        missing = sorted(required_columns - actual_columns)
+        if missing:
+            raise ValueError(
+                f"{table_name} is missing required columns: {','.join(missing)}"
+            )
+        fields = {field.name: field for field in table.schema}
+        for column in required_columns:
+            expected = expected_types[table_name][column]
+            field = fields[column]
+            observed = field_type(field)
+            if observed != expected:
+                raise ValueError(f"{table_name}.{column} type mismatch: expected {expected}, got {observed}")
+            if (column in {"space_id", "user_message_id", "persistence_evidence", "hire_year", "email_verified_since", "roster_export_scope_json"}
+                    and getattr(field, "mode", "") == "REQUIRED"):
+                raise ValueError(f"{table_name}.{column} must allow legacy rows without a value")
+        verified_tables[table_name] = sorted(required_columns)
+
+    verified_views: list[str] = []
+    for view_name in sorted(required_views):
+        view = client.get_table(f"{dataset_ref}.{view_name}")
+        if str(getattr(view, "table_type", "") or "").upper() != "VIEW":
+            raise ValueError(f"{view_name} is not a view")
+        actual = {field.name: field_type(field) for field in view.schema}
+        for column, expected in SOURCE_COLUMNS.get(view_name, {}).items():
+            if actual.get(column) != expected:
+                raise ValueError(f"{view_name}.{column} type mismatch: expected {expected}, got {actual.get(column)}")
+        verified_views.append(view_name)
+
+    verified_routines: list[str] = []
+    for routine_name in sorted(REQUIRED_API_ROUTINES):
+        routine = client.get_routine(f"{dataset_ref}.{routine_name}")
+        if _routine_type(getattr(routine, "type_", "")) != "TABLE_VALUED_FUNCTION":
+            raise ValueError(f"{routine_name} is not a table-valued function")
+        verified_routines.append(routine_name)
+
+    return {"tables": verified_tables, "views": verified_views, "routines": verified_routines}
+
+
 def verify_data_contract(
     client: Any,
     *,
@@ -270,44 +382,10 @@ def verify_data_contract(
             f"dataset location mismatch: expected {location}, got {actual_location}"
         )
 
-    verified_tables: dict[str, list[str]] = {}
-    required_tables = {name: set(columns) for name, columns in REQUIRED_TABLE_COLUMNS.items()}
-    required_views = set(REQUIRED_SOURCE_VIEWS)
-    if expected_news_environment:
-        for name, columns in NEWS_USAGE_TABLE_COLUMNS.items():
-            required_tables.setdefault(name, set()).update(columns)
-        required_views.update(NEWS_USAGE_VIEWS)
-    for table_name, required_columns in sorted(required_tables.items()):
-        table = client.get_table(f"{dataset_ref}.{table_name}")
-        if str(getattr(table, "table_type", "") or "").upper() != "TABLE":
-            raise ValueError(f"{table_name} is not a base table")
-        actual_columns = {
-            str(getattr(field, "name", "") or "") for field in table.schema
-        }
-        missing = sorted(required_columns - actual_columns)
-        if missing:
-            raise ValueError(
-                f"{table_name} is missing required columns: {','.join(missing)}"
-            )
-        verified_tables[table_name] = sorted(required_columns)
-
-    verified_views: list[str] = []
-    for view_name in sorted(required_views):
-        view = client.get_table(f"{dataset_ref}.{view_name}")
-        if str(getattr(view, "table_type", "") or "").upper() != "VIEW":
-            raise ValueError(f"{view_name} is not a view")
-        if view_name == "monitor_event_source":
-            fields = {column.name: column.field_type for column in view.schema}
-            if fields.get("space_id") != "STRING" or fields.get("legacy_lcs_proven") not in {"BOOL", "BOOLEAN"}:
-                raise ValueError("monitor_event_source lacks reviewed space attribution fields")
-        verified_views.append(view_name)
-
-    verified_routines: list[str] = []
-    for routine_name in sorted(REQUIRED_API_ROUTINES):
-        routine = client.get_routine(f"{dataset_ref}.{routine_name}")
-        if _routine_type(getattr(routine, "type_", "")) != "TABLE_VALUED_FUNCTION":
-            raise ValueError(f"{routine_name} is not a table-valued function")
-        verified_routines.append(routine_name)
+    storage = verify_storage_contract(client, dataset_ref, include_news=bool(expected_news_environment))
+    verified_tables = storage["tables"]
+    verified_views = storage["views"]
+    verified_routines = storage["routines"]
 
     rows = list(
         client.query(

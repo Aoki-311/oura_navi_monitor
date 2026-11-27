@@ -113,7 +113,7 @@ test("selecting a user gives immediate feedback and back restores chooser search
   release();
   await expect(page).toHaveURL(/roster=roster_23/);
   await page.getByRole("button", { name: "ユーザー一覧に戻る" }).click();
-  await expect(page.locator("#userSearch")).toHaveValue("roster_");
+  await expect(page.locator("#userSearch")).toHaveValue("");
   await expect(page.locator("#userChooserPagination")).toContainText("16–30 / 80名");
   await expect(page.locator("[data-pending-user]")).toHaveCount(0);
 });

@@ -13,7 +13,9 @@ from google.auth.transport.requests import AuthorizedSession
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
-from app.domain.rag_versions import SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, single_document
+from app.domain.rag_versions import SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document
+from app.domain.rag_diagnostics import rpc_diagnostic
+from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id, validated_tombstone_disposition
 
 
 class VertexLibrary:
@@ -154,12 +156,18 @@ class VertexLibrary:
         path = self.library.resource + "/branches/0/operations/" + tail[1]
         op = self._api("GET", path)
         if op is None:
-            return "missing"
+            return "missing", {"category": "review"}
         if not op.get("done"):
-            return "waiting"
-        if op.get("error") or (op.get("response") or {}).get("errorSamples") or int((op.get("metadata") or {}).get("failureCount", 0)):
-            return "failed"
-        return "done"
+            return "waiting", None
+        samples = (op.get("response") or {}).get("errorSamples") or []
+        reported = (op.get("metadata") or {}).get("failureCount")
+        failed = int(reported) if reported is not None else None
+        if op.get("error") or samples or failed:
+            errors = [op["error"], *samples] if op.get("error") else samples
+            diagnostic = rpc_diagnostic(errors, failed)
+            diagnostic["sampleCount"] = len(samples)
+            return "failed", diagnostic
+        return "done", None
 
     def imports_pending(self):
         seen = set()
@@ -246,6 +254,29 @@ class VertexLibrary:
 
 
 COMPLETE = {"completed", "restored", "cancelled"}
+FREE_SLOT = COMPLETE | {"parked"}
+PARKABLE = {"restore_failed", "verify_old", "remove_new", "await_old_citation", "restore_start"}
+
+
+def reservation_keys(job):
+    """The document IDs and literal GCS object paths that a frozen plan can touch."""
+    try:
+        req = job["request"]
+        resources = {("id", req["old_id"]), ("id", req["new_id"]),
+                     ("object", req["old_manifest"]), ("object", req["new_manifest"])}
+        for version in ("old", "new"):
+            row = job[version]["row"]
+            if row["id"] != req[version + "_id"]:
+                raise ValueError
+            resources.add(("object", row["content"]["uri"]))
+        for key in ("recoveryUri", "newRecoveryUri"):
+            if job.get(key):
+                resources.add(("object", job[key]))
+        if not all(isinstance(value, str) and value for _, value in resources):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise VersionConflict("旧記録の文書 ID または原文が特定できません。換版の保留には資料の照合が必要です") from exc
+    return sorted(digest([kind, value]) for kind, value in resources)
 
 
 class VersionJournal:
@@ -257,23 +288,101 @@ class VersionJournal:
         doc = self.libraries.document(library).get().to_dict() or {}
         return doc.get("job")
 
+    def parked(self, library):
+        return [doc.to_dict() for doc in self.libraries.document(library).collection("paused").stream()]
+
+    @staticmethod
+    def _reservations(tx, root, job):
+        refs = [root.collection("reserved_resources").document(key) for key in reservation_keys(job)]
+        return [(ref, (ref.get(transaction=tx).to_dict() or {}).get("runId")) for ref in refs]
+
+    def move_recovery(self, library, job_id, run_id, actor, action, stage, revision):
+        """Move a verified run between the active slot and its durable document reservations."""
+        root = self.libraries.document(library)
+        entry = root.collection("jobs").document(run_id)
+        paused = root.collection("paused").document(run_id)
+
+        @firestore.transactional
+        def move(tx):
+            state = root.get(transaction=tx).to_dict() or {}
+            current = state.get("job") or {}
+            archived = entry.get(transaction=tx).to_dict() or {}
+            job = archived.get("job") or (current if current.get("runId") == run_id else {})
+            if job.get("runId") != run_id or job.get("id") != job_id or job["request"]["library"] != library:
+                raise VersionConflict("元の換版記録を確認してください")
+            if job.get("stage") != stage or job.get("revision", 0) != revision:
+                return job
+            if digest({key: job[key] for key in ("request", "old", "new")}) != job_id:
+                raise VersionConflict("登録済みの換版内容と一致しません")
+            if state.get("leaseUntil") and state["leaseUntil"] > datetime.now(timezone.utc):
+                raise VersionPending("実行中の処理が終わってから再試行してください")
+            locks = self._reservations(tx, root, job)
+            if action == "park":
+                if stage not in PARKABLE or current.get("runId") != run_id:
+                    raise VersionConflict("現在の旧版復旧を確認してから保留してください")
+                if any(owner and owner != run_id for _, owner in locks):
+                    raise VersionConflict("文書 ID または原文が別の保留中の換版と重なっています")
+                job.update(stage="parked", resumeStage=stage, revision=revision + 1)
+                for ref, _ in locks:
+                    tx.set(ref, {"runId": run_id})
+                req = job["request"]
+                tx.set(paused, {"id": job_id, "runId": run_id, "revision": job["revision"], "library": library,
+                                "oldId": req["old_id"], "newId": req["new_id"], "resumeStage": stage,
+                                "diagnostic": job.get("diagnostic"), "operation": job.get("operation")})
+            else:
+                if stage != "parked" or job.get("resumeStage") not in PARKABLE:
+                    raise VersionConflict("保留した旧版復旧を選択してください")
+                if current and current.get("stage") not in FREE_SLOT:
+                    raise VersionConflict("このライブラリの別の換版が進行中です。完了または保留してから再開してください")
+                if any(owner != run_id for _, owner in locks):
+                    raise VersionConflict("保留資料の予約と実行番号が一致しません。状態を確認してください")
+                job.update(stage=job.pop("resumeStage"), revision=revision + 1)
+                for ref, _ in locks:
+                    tx.delete(ref)
+                tx.delete(paused)
+            # A queued cursor and a worker reclaiming an expired command keep the
+            # revision of the original operator action. Never let them adopt a
+            # new revision across a suspension, even when the stage name repeats.
+            job["recoveryFenceRevision"] = job["revision"]
+            # Replacing the root also fences any worker whose lease expired.
+            tx.set(root, {"job": job})
+            if archived:
+                tx.update(entry, {"job": job})
+            else:
+                tx.create(entry, {"job": job})
+            tx.set(entry.collection("events").document(uuid4().hex), {
+                "actor": actor, "at": firestore.SERVER_TIMESTAMP, "from": stage, "to": job["stage"],
+                "action": action, "operation": job.get("operation"),
+            })
+            return job
+        return move(self.db.transaction())
+
     def create(self, job, actor):
         return self.registration(job["request"], job["id"], actor, candidate=job)
 
-    def enqueue_registration(self, ref, record):
-        body = record["body"]
-        root = self.libraries.document(body["request"]["library"])
+    def enqueue_command(self, ref, record):
+        owner = MONITOR_RELEASE_OWNER
+        lock_ref = self.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner))
 
         @firestore.transactional
         def enqueue(tx):
             if ref.get(transaction=tx).to_dict() is not None:
-                raise AlreadyExists("Registration receipt exists")
-            current = (root.get(transaction=tx).to_dict() or {}).get("job")
-            fields = {**record, "registrationBaseline": current["runId"] if current else ""}
-            if current and current["stage"] not in COMPLETE:
-                if (current["id"], current["request"]) != (body["digest"], body["request"]):
-                    raise VersionConflict("このライブラリには処理中の換版があります")
-                fields["registrationRunId"] = current["runId"]
+                raise AlreadyExists("Command receipt exists")
+            # Commit the command against the same serializable read that saw the
+            # writer unfrozen. A release that wins the race blocks every new kind.
+            lock = lock_ref.get(transaction=tx).to_dict()
+            if lock is not None and validated_tombstone_disposition(lock, expected_owner=owner) != "aborted_pre":
+                raise VersionConflict("Monitor のリリース中は新しい資料操作を登録できません。完了後に再試行してください")
+            fields = dict(record)
+            if record["kind"] == "register":
+                body = record["body"]
+                root = self.libraries.document(body["request"]["library"])
+                current = (root.get(transaction=tx).to_dict() or {}).get("job")
+                fields["registrationBaseline"] = current["runId"] if current else ""
+                if current and current["stage"] not in FREE_SLOT:
+                    if (current["id"], current["request"]) != (body["digest"], body["request"]):
+                        raise VersionConflict("このライブラリには処理中の換版があります")
+                    fields["registrationRunId"] = current["runId"]
             tx.create(ref, fields)
         enqueue(self.db.transaction())
 
@@ -310,13 +419,15 @@ class VersionJournal:
                           (current["runId"] if current else "") != receipt["registrationBaseline"])
             if superseded and (not current or current.get("registrationPredecessor") != receipt["registrationBaseline"]):
                 raise VersionConflict("登録後に別の換版が行われました。現在の処理を再読込してください")
-            if superseded or (current and current["stage"] not in COMPLETE):
+            if superseded or (current and current["stage"] not in FREE_SLOT):
                 if (current["id"], current["request"]) != (expected, request):
                     raise VersionConflict("このライブラリには処理中の換版があります")
                 selected = current
             elif candidate is None:
                 return None
             else:
+                if any(owner for _, owner in self._reservations(tx, root, candidate)):
+                    raise VersionConflict("この文書 ID または原文は保留中の換版が使用しています")
                 selected = {**candidate, "registrationPredecessor": current["runId"] if current else ""}
                 tx.set(root, {"job": selected})
                 tx.create(jobs.document(selected["runId"]), {"job": selected, "createdBy": actor})
@@ -325,7 +436,7 @@ class VersionJournal:
             return selected
         return bind(self.db.transaction())
 
-    def advance(self, library, job_id, run_id, actor, step):
+    def advance(self, library, job_id, run_id, actor, step, origin_revision):
         root = self.libraries.document(library)
         token = uuid4().hex
         now = datetime.now(timezone.utc)
@@ -336,6 +447,8 @@ class VersionJournal:
             job = state.get("job") or {}
             if (job.get("id"), job.get("runId")) != (job_id, run_id):
                 raise VersionConflict("換版が見つかりません。画面を更新してください")
+            if not job.get("recoveryFenceRevision", 0) <= origin_revision <= job.get("revision", 0):
+                raise VersionConflict("保留・再開前の操作は終了しました。現在の換版を再読込してください")
             if state.get("leaseUntil") and state["leaseUntil"] > now:
                 raise VersionPending("別の操作を実行中です")
             tx.update(root, {"token": token, "leaseUntil": now + timedelta(minutes=10)})
@@ -367,6 +480,7 @@ class VersionJournal:
             tx.set(entry.collection("events").document(token), {
                 "actor": actor, "at": firestore.SERVER_TIMESTAMP, "from": before,
                 "to": job["stage"], "operation": job.get("operation"),
+                "diagnostic": job.get("diagnostic"),
                 "error": type(error).__name__ if error else None,
             })
         finish(self.db.transaction())

@@ -5,7 +5,8 @@ from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 
 import uvicorn
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
+from e2e.local_iap import install_local_iap
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
@@ -81,27 +82,24 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
         def user_detail_events(self, *, roster_id, **kwargs):
             return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
 
+    if os.environ.get("MONITOR_LOCAL_BULK_CSV") == "1":
+        from e2e.export_storage_fixture import seed_export_roster
+        settings.monitor_admin_allowlist += ",second@example.invalid"
+        seed_export_roster(directory.get_user(rows[0]["roster_id"]),
+                           client.collection(settings.monitor_firestore_user_collection), client)
     facts = LocalFacts(rows)
     if history_fixture:
         history_fixture.attach(app, facts)
     analytics = AnalyticsService(analytics=facts, pipeline=Publication(), directory=directory, settings=settings)
-    exports = ExportJobRepository(settings, client=client)
+    from e2e.export_storage_fixture import local_export_files
+    exports = ExportJobRepository(settings, client=client, files=local_export_files())
     history_repository = ConversationHistoryRepository(settings, client=client)
     management = UserManagementService(directory=directory)
     news = NewsUsageService(repository=news_repository if with_news else NewsUsageRepository(settings), settings=settings)
     def offline_materials():
         raise HTTPException(404, "Material operations are outside this local fixture")
 
-    # Native browser downloads use cookies. DevTools-injected HTTP headers are
-    # not part of the browser's separate download request. Stand in for the IAP
-    # proxy on this loopback test server, upstream of the real admin dependency.
-    @app.middleware("http")
-    async def local_identity_proxy(request: Request, call_next):
-        if request.cookies.get("demo_monitor_session") == "local-admin":
-            request.scope["headers"] = [
-                (k, v) for k, v in request.scope["headers"] if k != b"x-goog-authenticated-user-email"
-            ] + [(b"x-goog-authenticated-user-email", b"accounts.google.com:admin@example.invalid")]
-        return await call_next(request)
+    install_local_iap(app, settings)
 
     app.dependency_overrides.update({
         get_settings: lambda: settings, get_user_directory_repository: lambda: directory,
@@ -113,7 +111,7 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
 
 
 def first_batch_fixture(settings, directory, client, now):
-    for rid, name in [("local-01", "試験社員甲"), ("local-02", "試験社員乙")]:
+    for rid, name in [("roster_11111111111111111111", "試験社員甲"), ("local-02", "試験社員乙")]:
         client.collection(settings.monitor_firestore_user_collection).document(rid).set({
             "roster_id": rid, "name": name, "email": f"{rid}@example.invalid",
             "area": "関西", "area_key": "関西", "workplace": "大阪", "role": "社員MR",
@@ -138,7 +136,7 @@ def first_batch_fixture(settings, directory, client, now):
         "identityVerified": True, "subject": "subject-merge", "userEmail": "binding-new@example.invalid",
     })
     FirestoreProjector(settings, firestore_client=client, directory=directory).resolve_chat_identities()
-    chat = client.collection("chat_users").document("local-01").collection("conversations").document("edited")
+    chat = client.collection("chat_users").document("roster_11111111111111111111").collection("conversations").document("edited")
     chat.set({"title": "編集と再生成", "createdAt": now, "updatedAt": now, "messageCount": 2,
               "spaceId": "lcs", "attemptContractVersion": 1})
     history = [
@@ -163,11 +161,16 @@ def first_batch_fixture(settings, directory, client, now):
     jst = timezone(timedelta(hours=9))
     midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
     timestamp = max(midnight, now - timedelta(seconds=90))
-    return [{"roster_id": "local-01", "valid_question": True, "question_ts": timestamp,
+    return [{"roster_id": "roster_11111111111111111111", "valid_question": True, "question_ts": timestamp,
                          "question_date": timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
                          "space_id": "lcs", "conversation_id": "edited", "turn_id": "t1", "request_id": "r1",
                          "mode": "internal", "device_class": "desktop"}]
 
 
 if __name__ == "__main__":
-    uvicorn.run(local_app(replay=os.environ.get("MONITOR_LOCAL_REPLAY") == "1", presentation=os.environ.get("MONITOR_LOCAL_PRESENTATION", "")), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))
+    uvicorn.run(
+        local_app(replay=os.environ.get("MONITOR_LOCAL_REPLAY") == "1",
+                  presentation=os.environ.get("MONITOR_LOCAL_PRESENTATION", "")),
+        host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")),
+        access_log=os.environ.get("MONITOR_LOCAL_ACCESS_LOG", "1") != "0",
+    )

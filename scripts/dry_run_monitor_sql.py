@@ -199,6 +199,31 @@ def _dry_run(client, settings, *, label: str, sql: str, parameters: list[Any]):
         }
 
 
+def writer_dry_runs(client, settings):
+    """Check the actual Chat and News writers without submitting any mutations."""
+    from app.jobs.news_usage_ingestion import render_news_usage_sql
+    chat = _publish_parameters(settings)
+    params = {p.name: p for p in chat}
+    news = [*ReplayBatch("news").parameters(), *(params[k] for k in (
+        "raw_replay_end", "raw_scan_start", "run_id", "lease_id", "expected_watermark",
+        "window_start", "window_end", "event_future_tolerance_minutes", "scope_policy_version",
+        "global_roster_fingerprint", "global_content_fingerprint", "user_map_roster_fingerprint",
+        "user_map_content_fingerprint"))]
+    news.extend([
+        bigquery.ScalarQueryParameter("source_service", "STRING", settings.monitor_news_usage_source_service),
+        bigquery.ScalarQueryParameter("measurement_start", "TIMESTAMP", settings.monitor_news_usage_start_at),
+        bigquery.ScalarQueryParameter("roster_snapshot_run_id", "STRING", "dry-run"),
+    ])
+    receipts = [_dry_run(client, settings, label=name, sql=sql, parameters=parameters)
+                for name, sql, parameters in (
+                    ("chat", render_publish_sql(settings), chat),
+                    ("news", render_news_usage_sql("publish_news_usage.sql", settings), news))]
+    failures = [item for item in receipts if item["status"] != "passed"]
+    if failures:
+        raise ValueError("writer SQL preflight failed: " + json.dumps(failures))
+    return receipts
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read-only BigQuery validation for the canonical Monitor SQL"

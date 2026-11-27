@@ -1,5 +1,8 @@
 steps:
   - id: precheck-files
+    env:
+      - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
+      - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: python:3.12-slim
     entrypoint: bash
     args:
@@ -14,6 +17,8 @@ steps:
           echo 'A configured Monitor runtime service account is required' >&2
           exit 2
         }
+        python scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
+          --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --output /workspace/monitor-web-env.yaml
         test -f deploy/cloudrun.env.yaml
         test -f app/main.py
         test -f requirements.txt
@@ -79,9 +84,9 @@ steps:
           bash -lc "for attempt in \$(seq 1 60); do curl -fsS http://$${container}:8080/api/health >/dev/null && exit 0; sleep 1; done; exit 1"
         docker run --rm --network "$${network}" \
           -e MONITOR_E2E_BASE_URL="http://$${container}:8080" \
-          -v /workspace/e2e:/work -w /work \
+          -v /workspace/e2e:/candidate/e2e -v /workspace/frontend:/candidate/frontend:ro -w /candidate/e2e \
           mcr.microsoft.com/playwright:v1.58.2-noble \
-          bash -lc 'npm ci --no-audit --no-fund && npm test'
+          bash -lc 'test -r ../frontend/index.html && npm ci --no-audit --no-fund && npm test'
 
   - id: docker-push
     name: gcr.io/cloud-builders/docker
@@ -149,13 +154,16 @@ steps:
           --no-traffic \
           --tag candidate \
           --revision-suffix "$${revision_suffix}" \
-          --env-vars-file deploy/cloudrun.env.yaml \
+          --env-vars-file /workspace/monitor-web-env.yaml \
           --remove-secrets=MONITOR_IDENTITY_HMAC_KEY \
           --labels "managed-by=cloud-build,repo=oura-navi-monitor,git-sha=${COMMIT_SHA}"
         printf '%s\n' "$${candidate_revision}" > /workspace/monitor-candidate-revision.txt
         printf 'candidate_image=%s\n' "$${immutable_image}"
 
   - id: verify-candidate
+    env:
+      - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
+      - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
     args:
@@ -194,8 +202,13 @@ steps:
           --candidate-tag candidate \
           --max-attempts 30 \
           --poll-seconds 2
+        bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
+          --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --verify-revision "$${revision_json}" \
+          --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
 
 substitutions:
+  _MONITOR_IAP_AUDIENCE: ""
+  _MONITOR_EXPORT_BUCKET: ""
   _SERVICE_NAME: oura-navi-monitor
   _REGION: us-central1
   _RUNTIME_SERVICE_ACCOUNT: lcs-agent@lcs-developer-483404.iam.gserviceaccount.com

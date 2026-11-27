@@ -1,3 +1,7 @@
+import time
+
+from app.security.auth import iap_keys
+from e2e.local_iap import AUDIENCE, LocalIapKeys
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -8,34 +12,28 @@ def _settings(**updates):
     return get_settings().model_copy(update=updates)
 
 
-def test_iap_authenticated_email_header_is_required_and_allowlisted() -> None:
+def test_signed_iap_is_required_and_allowlisted() -> None:
+    keys = LocalIapKeys()
+    app.dependency_overrides[iap_keys] = lambda: keys
     app.dependency_overrides[get_settings] = lambda: _settings(
-        monitor_admin_allowlist="admin@example.com",
+        monitor_admin_allowlist="admin@example.com", monitor_iap_audience=AUDIENCE,
         monitor_allow_unverified_local=False,
     )
     client = TestClient(app)
     try:
-        assert client.get("/dashboard").status_code == 401
-        assert client.get(
-            "/dashboard",
-            headers={"x-monitor-admin-email": "admin@example.com"},
-        ).status_code == 401
-        assert client.get(
-            "/dashboard",
-            headers={
-                "x-goog-authenticated-user-email": (
-                    "accounts.google.com:other@example.com"
-                )
-            },
-        ).status_code == 403
-        dashboard = client.get(
-            "/dashboard",
-            headers={
-                "x-goog-authenticated-user-email": (
-                    "accounts.google.com:ADMIN@EXAMPLE.COM"
-                )
-            },
-        )
+        for path in ("/dashboard", "/dashboard/materials", "/api/analytics/overview", "/api/admin/users",
+                     "/api/admin/rag-versions", "/api/export/jobs/test/download"):
+            assert client.get(path, headers={"x-goog-authenticated-user-email": "admin@example.com"}).status_code == 401
+        assert client.get("/dashboard", headers={"x-monitor-admin-email": "admin@example.com"}).status_code == 401
+        for changes in ({"aud": "/other"}, {"iss": "other"}, {"exp": int(time.time()) - 100}, {"sub": ""}):
+            assertion = keys.assertion("admin@example.com", **changes)
+            assert client.get("/dashboard", headers={"x-goog-iap-jwt-assertion": assertion}).status_code == 401
+        other = keys.assertion("other@example.com")
+        assert client.get("/dashboard", headers={"x-goog-iap-jwt-assertion": other,
+                          "x-goog-authenticated-user-email": "admin@example.com"}).status_code == 403
+        invalid = LocalIapKeys().assertion("admin@example.com")
+        assert client.get("/dashboard", headers={"x-goog-iap-jwt-assertion": invalid}).status_code == 401
+        dashboard = client.get("/dashboard", headers={"x-goog-iap-jwt-assertion": keys.assertion("ADMIN@example.com")})
         assert dashboard.status_code == 200
         assert dashboard.headers["cache-control"] == "no-cache, no-store, must-revalidate"
         asset = client.get("/dashboard-assets/app.js")
@@ -67,7 +65,7 @@ def test_empty_admin_allowlist_fails_closed() -> None:
         app.dependency_overrides.clear()
 
 
-def test_local_admin_header_requires_explicit_local_mode() -> None:
+def test_local_admin_header_requires_explicit_local_mode(monkeypatch) -> None:
     client = TestClient(app)
     try:
         app.dependency_overrides[get_settings] = lambda: _settings(
@@ -87,5 +85,10 @@ def test_local_admin_header_requires_explicit_local_mode() -> None:
             "/dashboard",
             headers={"x-monitor-admin-email": "admin@example.com"},
         ).status_code == 200
+        monkeypatch.setenv("K_SERVICE", "monitor")
+        assert client.get(
+            "/dashboard",
+            headers={"x-monitor-admin-email": "admin@example.com"},
+        ).status_code == 401
     finally:
         app.dependency_overrides.clear()

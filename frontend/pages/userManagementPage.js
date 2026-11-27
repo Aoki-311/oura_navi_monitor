@@ -707,6 +707,8 @@ export class UserManagementPage {
     const updateDepartmentFields = () => {
       const department = form.elements.department.value;
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
+      const locations = isMr ? Object.keys(this.metadata.branchAreas) : this.metadata.workplaces;
+      form.querySelector("#workplaceOptions").replaceChildren(...locations.map((value) => new Option(value)));
       const role = form.elements.role.value;
       form.querySelector("#employmentType").textContent = !isMr ? "-"
         : ["社員MR", "本社MR"].includes(role) ? "社員" : role === "コントラクトMR" ? "コントラクト" : role ? "要確認" : "未設定";
@@ -725,8 +727,18 @@ export class UserManagementPage {
       is_active: form.elements.is_active.checked,
     });
     const scopeInputKey = () => JSON.stringify(scopeInput());
+    const workplaceIssue = () => {
+      const { department, area, workplace } = form.elements;
+      const office = normalizeManagementText(workplace.value).replace(/\s/g, "").replace(/支店$/, "");
+      const field = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department.value);
+      if (area.value === "本社" && !field) return office === "虎ノ門" ? "" : "本社の勤務地（虎ノ門）";
+      if (!field) return "";
+      const expected = this.metadata.branchAreas[office];
+      return expected === area.value ? "" : "勤務地（管理対象の支店とエリア）";
+    };
     const repairFields = () => [
       this.metadata.areas.includes(form.elements.area.value) ? "" : "エリア",
+      workplaceIssue(),
       String(form.elements.role.value || "").trim() ? "" : "役割",
       this.metadata.departments.includes(form.elements.department.value) ? "" : "部門",
     ].filter(Boolean);
@@ -783,8 +795,8 @@ export class UserManagementPage {
       if (Object.hasOwn(this.metadata.branchAreas, office)) {
         form.elements.workplace.value = office;
         form.elements.area.value = this.metadata.branchAreas[office];
-        updateScopeImpact();
       }
+      updateScopeImpact();
     });
     form.elements.is_active.addEventListener("change", updateScopeImpact);
     host.querySelector("#closeDrawer").addEventListener("click", lifecycle.close);

@@ -43,7 +43,7 @@ class Confirm(BaseModel):
 class Action(BaseModel):
     runId: str = Field(pattern="^[a-f0-9]{32}$")
     digest: str = Field(pattern="^[a-f0-9]{64}$")
-    action: Literal["next", "restore", "cancel"]
+    action: Literal["next", "restore", "cancel", "park", "recall"]
     stage: str = Field(min_length=1, max_length=32)
     revision: int | None = Field(default=None, ge=0, strict=True)
 

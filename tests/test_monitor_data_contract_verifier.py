@@ -10,7 +10,7 @@ from scripts.verify_monitor_data_contract import (
     API_READ_MAXIMUM_BYTES,
     REQUIRED_API_OUTPUT_COLUMNS,
     verify_data_contract,
-    _verify_news_usage_contract,
+    _verify_news_usage_contract, declared_column_types, SOURCE_COLUMNS,
 )
 
 
@@ -49,63 +49,15 @@ class _Client:
     def get_table(self, reference):
         name = str(reference).rsplit(".", 1)[-1]
         source_views = {"monitor_event_source", "http_request_source"}
-        columns = {
-            "monitor_event_source": {"space_id", "legacy_lcs_proven"},
-            "pipeline_state": {
-                "source", "data_through", "published_run_id", "status",
-                "scope_policy_version", "global_roster_fingerprint",
-                "global_content_fingerprint", "user_map_roster_fingerprint",
-                "user_map_content_fingerprint",
-                "lease_run_id", "lease_acquired_at", "lease_expires_at", "updated_at",
-            },
-            "pipeline_runs": {
-                "run_id", "execution_id", "trigger_source", "started_at", "finished_at",
-                "window_start", "window_end", "source", "status", "error_code",
-            },
-            "pipeline_quality_events": {
-                "run_id", "check_name", "disposition", "failure_count", "passed", "observed_at",
-            },
-            "pipeline_event_issues": {
-                "source_event_hash", "issue_code", "disposition", "last_run_id",
-                "resolution_status", "last_observed_at",
-            },
-            "pipeline_run_event_manifest": {
-                "run_id", "source_event_hash", "event_key_hash", "event_family",
-                "disposition", "observed_at",
-            },
-            "citation_events": {"space_id"},
-            "answer_action_events": {"space_id"},
-            "demand_events": {"space_id"},
-            "conversation_events": {"space_id"},
-            "question_events": {
-                "space_id", "is_followup", "receipt_failure", "history_identity_pending", "user_message_id",
-                "event_id", "analytics_contract_version", "classification_reason_codes",
-                "product_resolution_status", "product_resolution_reason_codes",
-                "record_origin", "measurement_profile",
-            },
-            "answer_events": {
-                "space_id", "latency_evidence", "persistence_evidence", "history_identity_pending",
-                "event_id", "analytics_contract_version", "classification_reason_codes",
-                "product_resolution_status", "product_resolution_reason_codes",
-                "record_origin", "measurement_profile", "measurement_available",
-                "complete_delivery",
-            },
-            "user_scope": {
-                "snapshot_run_id", "snapshot_created_at", "roster_id", "name",
-                "email", "area", "area_key", "workplace", "role", "department",
-                "mr_experience", "hire_year", "label_ids_json", "labels_json",
-                "global_scope_enabled", "user_map_scope_enabled",
-                "roster_diagnostic_fingerprint", "global_label_catalog_status",
-                "user_map_label_catalog_status",
-            },
-        }
-        selected = set(columns.get(name, set()))
-        selected.discard(self.missing_column)
-        return SimpleNamespace(
-            table_type="VIEW" if name in source_views else "TABLE",
-            schema=[SimpleNamespace(name=value, field_type="BOOLEAN" if value == "legacy_lcs_proven" else "STRING")
-                    for value in sorted(selected)],
-        )
+        columns = {} if name.startswith("news_usage_") else declared_column_types().get(name, {})
+        if name in source_views:
+            columns = SOURCE_COLUMNS[name]
+        schema = [
+            SimpleNamespace(name=key, field_type=typ.removeprefix("ARRAY<").removesuffix(">"),
+                            mode="REPEATED" if typ.startswith("ARRAY<") else "NULLABLE")
+            for key, typ in columns.items() if key != self.missing_column
+        ]
+        return SimpleNamespace(table_type="VIEW" if name in source_views else "TABLE", schema=schema)
 
     @staticmethod
     def get_routine(_reference):

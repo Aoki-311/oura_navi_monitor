@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserDetailResponse, UsersResponse
 from app.domain.analysis_scopes import SummaryCohort
 from app.dependencies import get_analytics_service
+from app.domain.user_identity import ROSTER_SEARCH_PATTERN
 from app.security.auth import AdminIdentity, require_admin
 from app.services.analytics_service import (
     AnalyticsService,
@@ -137,7 +138,7 @@ def users(
     start: str = Query(default=""),
     end: str = Query(default=""),
     as_of: str = Query(default="", max_length=80),
-    q: str = Query(default="", max_length=120),
+    q: str = Query(default="", pattern=ROSTER_SEARCH_PATTERN),
     area_key: str = Query(default="", max_length=80),
     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
     sort: str = Query(default="last_desc", pattern=USER_SORT_PATTERN),
@@ -161,7 +162,7 @@ def overview_users(
     start: str = Query(default=""),
     end: str = Query(default=""),
     as_of: str = Query(default="", max_length=80),
-    q: str = Query(default="", max_length=120),
+    q: str = Query(default="", pattern=ROSTER_SEARCH_PATTERN),
     area_key: str = Query(default="", max_length=80),
     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
     sort: str = Query(default="last_desc", pattern=USER_SORT_PATTERN),

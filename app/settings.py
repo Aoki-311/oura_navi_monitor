@@ -28,8 +28,10 @@ class Settings(BaseSettings):
     monitor_firestore_user_collection: str = Field(default="monitor_users")
     monitor_firestore_label_collection: str = Field(default="monitor_labels")
     monitor_firestore_admin_change_collection: str = Field(default="monitor_admin_changes")
+    monitor_export_bucket: str = Field(default="", pattern=r"^(?:[a-z0-9][a-z0-9._-]{1,61}[a-z0-9])?$")
     monitor_firestore_export_collection: str = Field(default="monitor_export_jobs")
     monitor_firestore_unique_claim_collection: str = Field(default="monitor_unique_claims")
+    monitor_iap_audience: str = Field(default="")
     monitor_admin_allowlist: str = Field(default="")
     monitor_allow_unverified_local: bool = Field(default=False)
     monitor_cors_allowed_origins: str = Field(default="")
@@ -57,6 +59,8 @@ class Settings(BaseSettings):
                 or self.monitor_firestore_database != "lcs-user-data"
                 or self.monitor_firestore_chat_collection != "chat_users"):
             raise ValueError("Monitor requires the production lcs-rag-app chat source")
+        if self.monitor_export_bucket in {"lcs_rag_source", "misw_rag_source"}:
+            raise ValueError("CSV exports require a private bucket separate from the RAG sources")
         root, evidence = self.monitor_misw_chat_collection, self.monitor_misw_source_evidence.strip()
         if bool(root) != bool(evidence):
             raise ValueError("MisW requires a verified production chat root and receipt reference")

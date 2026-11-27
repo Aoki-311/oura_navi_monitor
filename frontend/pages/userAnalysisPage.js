@@ -1,4 +1,4 @@
-import { chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { validRosterInput, chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import {
   getTraceMessages, getUserConversations, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
   timeRangeQuery,
@@ -7,7 +7,7 @@ import {
   conversationsModel, messageModel, userComparisonsModel, userDetailEnvelope,
   userNeedsModel, userProfileModel, userSummaryModel, userTrendModel, usersModel,
 } from "../adapters/usersAdapter.js";
-import { barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, modeChart, trendChart } from "../components/charts.js";
+import { barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, trendChart } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
 import { MODE_LABELS } from "../viewModels/labels.js";
@@ -402,7 +402,7 @@ export class UserAnalysisPage {
   }
 
   renderChooserShell() {
-    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="利用者番号"></label><label>並び順<select id="chooserSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-chooser-facets></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
+    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="利用者番号"><small data-roster-hint aria-live="polite"></small></label><label>並び順<select id="chooserSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-chooser-facets></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
   }
 
   async fetchChooserModel(asOf = this.analysisAsOf, preset = { preset: this.preset, start: this.start, end: this.end }) {
@@ -429,12 +429,17 @@ export class UserAnalysisPage {
     };
     const search = this.root.querySelector("#userSearch");
     const sort = this.root.querySelector("#chooserSort");
-    search.addEventListener("input", () => { this.userQuery = search.value; update(); });
+    search.addEventListener("input", () => {
+      if (!validRosterInput(search, { localPrefix: true })) return;
+      this.userQuery = search.value.trim().toLowerCase();
+      update();
+    });
     sort.addEventListener("change", () => { this.sort = sort.value; update(); });
     const bindFacets = () => renderFacets(this.root.querySelector("[data-chooser-facets]"), options, this.filters, (filters, clear) => {
       this.filters = filters;
       if (clear) {
         this.userQuery = search.value = "";
+        validRosterInput(search);
         this.sort = sort.value = "id_asc";
       }
       bindFacets();
@@ -658,7 +663,7 @@ export class UserAnalysisPage {
       ["#personalProducts", (canvas) => barChart(canvas, model.products || [], { horizontal: true, label: "質問数", color: "#7f88ff", summary: "よく質問する製品" })],
       ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories || [], { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の質問数" })],
       ["#personalModes", (canvas) => modeChart(canvas, model.modes)],
-      ["#personalDevices", (canvas) => doughnutChart(canvas, model.devices || [], { summary: "利用デバイスの構成" })],
+      ["#personalDevices", (canvas) => deviceChart(canvas, model.devices || [], "利用デバイスの構成")],
     ];
     charts.forEach(([selector, create]) => {
       const canvas = body.querySelector(selector);

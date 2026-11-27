@@ -15,9 +15,11 @@ fi
   echo 'Cloud SDK must report an absolute executable Python path' >&2
   exit 2
 }
-if ! "${cloud_sdk_python}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 2)'; then
-  echo 'Cloud SDK Python 3.10 or newer is required' >&2
-  exit 2
-fi
-
-exec "${cloud_sdk_python}" "$@"
+probe_status=0
+"${cloud_sdk_python}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 2)' || probe_status=$?
+case "$probe_status" in
+  0) exec "${cloud_sdk_python}" "$@" ;;
+  126|127) echo 'Cloud SDK must report an absolute executable Python path' >&2 ;;
+  *) echo 'Cloud SDK Python 3.10 or newer is required' >&2 ;;
+esac
+exit 2

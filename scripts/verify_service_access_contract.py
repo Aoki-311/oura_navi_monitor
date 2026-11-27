@@ -10,6 +10,7 @@ from typing import Any
 
 
 ACCESS_ANNOTATIONS = (
+    "run.googleapis.com/iap-enabled",
     "run.googleapis.com/ingress",
     "run.googleapis.com/custom-audiences",
     "run.googleapis.com/invoker-iam-disabled",
@@ -35,6 +36,7 @@ def _access(service: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("service access configuration has an invalid shape")
     return {
         "annotations": {key: annotations.get(key) for key in ACCESS_ANNOTATIONS},
+        "iapEnabled": service.get("iapEnabled", spec.get("iapEnabled")),
         "ingress": service.get("ingress", spec.get("ingress")),
         "customAudiences": service.get(
             "customAudiences", spec.get("customAudiences")

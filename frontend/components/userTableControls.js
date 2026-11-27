@@ -11,6 +11,23 @@ export const userColumns = {
   activity: ["活性度", "activity"],
 };
 
+// Only a complete immutable personnel number may leave the input element.
+export function analyticsRosterId(value) {
+  const id = String(value || "").trim().toLowerCase();
+  return /^roster_[a-f0-9]{20}$/.test(id) ? id : "";
+}
+
+export function validRosterInput(input, { localPrefix = false } = {}) {
+  const value = input.value.trim().toLowerCase();
+  const valid = !value || Boolean(analyticsRosterId(value)) || (localPrefix && /^roster_[a-f0-9]{0,20}$/.test(value));
+  const message = valid ? "" : "利用者番号をすべて入力してください。";
+  input.setCustomValidity(message);
+  input.setAttribute("aria-invalid", String(!valid));
+  const hint = input.closest("label")?.querySelector("[data-roster-hint]");
+  if (hint) hint.textContent = message;
+  return valid;
+}
+
 export function userSort(value, fallback = "id_asc") {
   if (value === "name_asc") return "id_asc";
   const [key, direction, extra] = String(value || "").split("_");

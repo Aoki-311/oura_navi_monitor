@@ -1,6 +1,12 @@
 import { requestDateRange } from "../components/dateRangeControl.js";
 
 const DEFAULT_TIMEOUT_MS = 18000;
+const FULL_PERIOD_REPORT_TIMEOUT_MS = 120000;
+
+function reportTimeout(path, params) {
+  const report = path.startsWith("/api/analytics/") || path.startsWith("/api/news-usage/");
+  return report && params?.preset === "all" ? FULL_PERIOD_REPORT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+}
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "request_failed" } = {}) {
@@ -76,12 +82,12 @@ async function responseDetail(response) {
   }
 }
 
-async function requestJson(method, path, { params = {}, body, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+async function requestJson(method, path, { params = {}, body, signal, timeoutMs } = {}) {
   const url = new URL(path, window.location.origin);
   Object.entries(params || {}).forEach(([key, value]) => {
     if (value !== undefined && value !== null && String(value) !== "") url.searchParams.set(key, String(value));
   });
-  const request = requestSignal(signal, Number(timeoutMs || DEFAULT_TIMEOUT_MS));
+  const request = requestSignal(signal, timeoutMs ?? reportTimeout(path, params));
   try {
     const response = await fetch(url.toString(), {
       method,
@@ -107,7 +113,7 @@ async function requestJson(method, path, { params = {}, body, signal, timeoutMs 
   }
 }
 
-async function requestBlob(path, { params = {}, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+async function requestBlob(path, { params = {}, signal, timeoutMs } = {}) {
   const url = new URL(path, window.location.origin);
   Object.entries(params || {}).forEach(([key, value]) => {
     if (value !== undefined && value !== null && String(value) !== "") url.searchParams.set(key, String(value));
@@ -116,7 +122,7 @@ async function requestBlob(path, { params = {}, signal, timeoutMs = DEFAULT_TIME
   if (url.origin !== window.location.origin || !allowedPath) {
     throw new ApiError("CSVのダウンロード先が不正です。", { code: "invalid_download_url" });
   }
-  const request = requestSignal(signal, Number(timeoutMs || DEFAULT_TIMEOUT_MS));
+  const request = requestSignal(signal, timeoutMs ?? reportTimeout(path, params));
   try {
     const response = await fetch(url.toString(), {
       method: "GET",
@@ -167,7 +173,7 @@ export const getRegions = (params = {}, options = {}) => requestJson("GET", "/ap
 export const getUserDetail = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/analytics/users/${encodeURIComponent(rosterId)}`, { params, ...options });
 export const getUserConversations = (params = {}, options = {}) => requestJson("GET", "/api/trace/conversations", { params, ...options });
 export const getTraceMessages = (params = {}, options = {}) => requestJson("GET", "/api/trace/messages", { params, ...options });
-export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, ...options });
+export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, timeoutMs: 150000, ...options });
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
 export const getManagedUsers = (params = {}, options = {}) => requestJson("GET", "/api/admin/users", { params, ...options });
 export const getPersonDataStatus = (options = {}) => requestJson("GET", "/api/admin/person-data-status", options);

@@ -215,7 +215,9 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
   installMapViewport(container, svg, () => { tooltip.hidden = true; });
   container.querySelectorAll("[data-area-key]").forEach((shape) => {
     const key = shape.dataset.areaKey;
-    const row = byKey.get(key);
+    const headquarters = key === "本社・虎ノ門";
+    const emptyText = headquarters ? "本部は集計対象外です。" : "データなし";
+    const row = headquarters ? null : byKey.get(key);
     const rate = row?.adoptionRate == null ? 0 : Math.max(0, Math.min(1, Number(row.adoptionRate)));
     const intensity = row ? .12 + .88 * rate : .06;
     const prefecture = shape.dataset.prefectureName || "";
@@ -226,7 +228,7 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
     shape.setAttribute("aria-pressed", String(key === selectedAreaKey));
     shape.setAttribute("aria-label", row
       ? `${prefecture ? `${prefecture}、` : ""}${row.area}エリア合計、期間内アクティブ${displayCount(row.activeUsers)}人、質問${displayCount(row.questions)}件、利用率${displayRate(row.adoptionRate)}、再訪率${displayRate(row.returnRate)}`
-      : `${prefecture ? `${prefecture}、` : ""}${key}、データなし`);
+      : `${prefecture ? `${prefecture}、` : ""}${key}、${emptyText}`);
     const show = (event) => {
       if (container.classList.contains("isDragging")) {
         tooltip.hidden = true;
@@ -235,7 +237,7 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
       tooltip.hidden = false;
       tooltip.innerHTML = row
         ? `<strong>${escapeHtml(row.area)}エリア合計</strong>${prefecture ? `<small>${escapeHtml(prefecture)}</small>` : ""}<span>期間内アクティブ ${displayCount(row.activeUsers)}人</span><span>対象者 ${displayCount(row.rosterUsers)}人</span><span>質問 ${displayCount(row.questions)}件</span><span>利用率 ${displayRate(row.adoptionRate)}</span><span>再訪率 ${displayRate(row.returnRate)}</span>`
-        : `<strong>${escapeHtml(key)}</strong><span>データなし</span>`;
+        : `<strong>${escapeHtml(key)}</strong><span>${emptyText}</span>`;
       const bounds = container.getBoundingClientRect();
       const shapeBounds = shape.getBoundingClientRect();
       const pointerX = Number.isFinite(event?.clientX) && event.clientX > 0 ? event.clientX : shapeBounds.left + shapeBounds.width / 2;
@@ -248,11 +250,12 @@ export async function renderJapanMap(container, regions, { selectedAreaKey = "",
     shape.addEventListener("focus", show);
     shape.addEventListener("mouseleave", () => { tooltip.hidden = true; });
     shape.addEventListener("blur", () => { tooltip.hidden = true; });
-    shape.addEventListener("click", () => onSelect?.(key));
+    shape.addEventListener("click", (event) => headquarters ? show(event) : onSelect?.(key));
     shape.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        onSelect?.(key);
+        if (headquarters) show(event);
+        else onSelect?.(key);
       }
     });
   });

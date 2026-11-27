@@ -34,13 +34,13 @@ async function verify() {
   };
   try {
     const data = await Promise.all([
-      "/api/analytics/overview", "/api/analytics/users/local-01", "/api/analytics/overview/users",
-      "/api/news-usage/overview", "/api/news-usage/users/local-01",
+      "/api/analytics/overview", "/api/analytics/users/roster_11111111111111111111", "/api/analytics/overview/users",
+      "/api/news-usage/overview", "/api/news-usage/users/roster_11111111111111111111",
     ].map(fetchJson));
     const [overview, detail, people, newsOverview, newsDetail] = data;
     assert.equal(people.users.length, 1);
     const row = people.users[0];
-    assert.equal(row.rosterId, "local-01");
+    assert.equal(row.rosterId, "roster_11111111111111111111");
     for (const metric of [overview.kpis, detail.summary, row]) {
       assert.equal(metric.questions ?? metric.userMessageCountInPeriod, 8);
       assert.equal(metric.answerAttempts, 11);
@@ -62,7 +62,7 @@ async function verify() {
     assert.equal(newsOverview.totals.contentClicks, 2);
     assert.equal(newsDetail.totals.contentClicks, 2);
     for (const kind of ["summary", "user"]) {
-      await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=local-01" : ""));
+      await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=roster_11111111111111111111" : ""));
       await expect(page.locator("[data-question-attempts]").first()).toHaveText(
         /初回質問 8件.*回答試行 11件.*対応未確認 1件/, { timeout: 25000 });
       await expect(page.locator("body")).toContainText(/90(?:\.0)?%/);
@@ -70,13 +70,13 @@ async function verify() {
       if (kind === "summary") {
         assert.equal(rows.length, 1);
         const s = rows[0];
-        const expected = { "roster_id": "local-01", "期間内質問数": "8", "回答試行数": "11", "質問との対応未確認": "1",
+        const expected = { "roster_id": "roster_11111111111111111111", "期間内質問数": "8", "回答試行数": "11", "質問との対応未確認": "1",
           "回答成功率": "90.0%", "計測済み件数": "10", "対象件数": "11", "P95応答時間（ミリ秒）": "10000", "応答時間の計測件数": "10",
           "初回質問・社内モード": "6", "初回質問・社外モード": "1", "初回質問・旧・標準": "1", "初回質問・モード判定不可": "0",
           "回答試行・社内モード": "6", "回答試行・社外モード": "3", "回答試行・旧・標準": "1", "回答試行・モード判定不可": "1" };
         for (const [key, value] of Object.entries(expected)) assert.equal(s[key], value, key);
         const news = await downloadRows("[data-news-export]", "news-replayed.csv");
-        assert.equal(news.find(r => r.record_type === "user" && r.key === "local-01").actions, "2");
+        assert.equal(news.find(r => r.record_type === "user" && r.key === "roster_11111111111111111111").actions, "2");
       } else {
         const values = Object.fromEntries(rows.map(r => [r["項目"], r["値"]]));
         for (const [k, v] of Object.entries({ "質問数": "8", "回答試行数": "11", "質問との対応未確認": "1",
@@ -87,7 +87,7 @@ async function verify() {
     await page.goto("/dashboard?page=management");
     await page.locator("#personDataDiagnostics summary").click();
     await page.locator("#loadPersonDataStatus").click();
-    const person = page.locator("#personDataResult tbody tr").filter({ hasText: "local-01" });
+    const person = page.locator("#personDataResult tbody tr").filter({ hasText: "roster_11111111111111111111" });
     for (const text of ["本人連携済み", "MISW: 記録元・公開待ち", "NEWS: 公開済み", "原ログ"]) {
       await expect(person).toContainText(text);
     }

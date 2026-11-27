@@ -12,6 +12,7 @@ from app.settings import Settings
 class _Snapshot:
     def __init__(self, reference: "_DocumentReference") -> None:
         self.reference = reference
+        self.update_time = None
 
     @property
     def exists(self) -> bool:
@@ -34,7 +35,7 @@ class _DocumentReference:
     def set(self, payload: dict[str, Any]) -> None:
         self.store[self.document_id] = dict(payload)
 
-    def delete(self) -> None:
+    def delete(self, *, option=None) -> None:
         self.store.pop(self.document_id, None)
 
 
@@ -58,6 +59,10 @@ class _Client:
 
     def collection(self, _name: str) -> _Collection:
         return _Collection(self.store)
+
+    @staticmethod
+    def write_option(**kwargs):
+        return kwargs
 
     @staticmethod
     def transaction() -> _Transaction:
@@ -127,7 +132,7 @@ def test_expiration_scan_cannot_delete_a_job_recreated_during_cleanup():
 
         def stream(self):
             expired_snapshots = [
-                SimpleNamespace(reference=Reference(key), update_time=generation)
+                SimpleNamespace(reference=Reference(key), update_time=generation, to_dict=lambda: {})
                 for key, generation in generations.items()
             ]
             generations["replaced"] = 2
@@ -136,3 +141,41 @@ def test_expiration_scan_cannot_delete_a_job_recreated_during_cleanup():
     client = SimpleNamespace(collection=lambda _: Query(), write_option=lambda last_update_time: last_update_time)
     assert ExportJobRepository(Settings(), client=client).cleanup_expired() == 1
     assert generations == {"replaced": 2}
+
+
+def test_content_is_separate_and_a_competing_upload_cannot_overwrite_the_winner():
+    class Files:
+        def __init__(self):
+            self.objects = {}
+            self.sequence = 0
+
+        def write(self, job_id, data):
+            self.sequence += 1
+            name = f"{job_id}/{self.sequence}"
+            self.objects[name] = data
+            return {"name": name, "generation": str(self.sequence), "size": len(data)}
+
+        def delete(self, file):
+            self.objects.pop(file["name"])
+
+    files = Files()
+    client = _Client()
+    repo = ExportJobRepository(Settings(), client=client, files=files)
+    initial = {"job_id": "export_test", "content": "初", "expires_at": datetime.now(timezone.utc) + timedelta(hours=1)}
+    saved = repo.put_idempotent(initial)
+    assert "content" not in repo.get("export_test")
+    assert saved["file"]["size"] == len("初".encode())
+    assert repo.put_idempotent({**initial, "content": "競合"}) == saved
+    assert list(files.objects.values()) == ["初".encode()]
+    repo.delete("export_test")
+    assert files.objects == {}
+    assert repo.get("export_test") is None
+
+
+def test_storage_misconfiguration_is_local_to_file_operations():
+    from app.repositories.export_files import ExportFiles, ExportStorageUnavailable
+
+    with pytest.raises(ValueError):
+        Settings(monitor_export_bucket="misw_rag_source")
+    with pytest.raises(ExportStorageUnavailable):
+        ExportFiles("").write("export_test", b"test")

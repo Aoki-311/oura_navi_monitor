@@ -165,7 +165,7 @@ def load_roster_plan(
                 "email": payload.email,
                 "area": payload.area,
                 "workplace": payload.workplace,
-                "area_key": area_key_for(area=payload.area, workplace=payload.workplace),
+                "area_key": area_key_for(area=payload.area, workplace=payload.workplace, department=department),
                 "role": payload.role,
                 "department": department.value,
                 "mr_experience": payload.mr_experience or "-",
@@ -371,7 +371,7 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
     for current in existing:
         candidate = {**current, **updates_by_id.get(current["roster_id"], {})}
         if current["roster_id"] in updates_by_id:
-            candidate["area_key"] = area_key_for(area=candidate["area"], workplace=candidate["workplace"])
+            candidate["area_key"] = area_key_for(area=candidate["area"], workplace=candidate["workplace"], department=candidate["department"])
         candidates.append(candidate)
     candidates.extend(creates)
     records = read_canonical_roster_collection(candidates)

@@ -72,7 +72,7 @@ class Cloud:
     def operation(self, name):
         if self.result == "done":
             self.docs[self.pending["id"]] = self.pending
-        return self.result
+        return self.result, {"category": "review"} if self.result in {"failed", "missing"} else None
 
     def imports_pending(self):
         return False
@@ -89,7 +89,7 @@ class Journal:
         self.job = job
         return job
 
-    def advance(self, _, job_id, run_id, actor, step):
+    def advance(self, _, job_id, run_id, actor, step, origin_revision):
         assert run_id == self.job["runId"]
         assert self.job["id"] == job_id
         step(self.job, lambda: None)
@@ -358,6 +358,65 @@ def test_retry_old_restore_after_failed_operation(flow):
     assert cloud.submitted == ["old", "old"] and cloud.deleted == ["old"]
 
 
+@pytest.mark.parametrize("missing_document", [True, False])
+def test_restore_observation_survives_worker_restart_and_retry(flow, missing_document):
+    from datetime import timedelta
+    svc, cloud, journal = flow
+    assert step(flow) == "deleting"
+    assert step(flow) == "deleted"
+    cloud.docs["new"] = row("new")
+    assert step(flow, "restore") == "restore_start"
+    assert step(flow) == "restoring"
+    assert step(flow) == "verify_old"
+    if missing_document:
+        cloud.docs.pop("old")
+    cloud.search = False
+    assert step(flow) == "verify_old"
+    assert journal.job["diagnostic"]["category"] == "waiting"
+    journal.job["restoreObservation"]["startedAt"] -= timedelta(minutes=16)
+    restarted = (VersionService(journal, svc.gateway), cloud, journal)
+    assert step(restarted) == "restore_failed"
+    assert journal.job["restoreObservation"]["checks"] == 2
+    assert journal.job["diagnostic"]["category"] == "index_timeout"
+    assert cloud.docs["new"] == row("new") and cloud.deleted == ["old"]
+    assert step(restarted) == "restoring"
+    cloud.search = True
+    assert step(restarted) == "verify_old"
+    assert step(restarted) == "remove_new"
+    assert step(restarted) == "restored"
+    assert cloud.submitted == ["old", "old"] and cloud.deleted == ["old", "new"]
+
+
+def test_recover_missing_original_independently_of_visibility_window(flow, monkeypatch):
+    _, cloud, journal = flow
+    assert step(flow) == "deleting"
+    assert step(flow) == "deleted"
+    cloud.docs["new"] = row("new")
+    assert step(flow, "restore") == "restore_start"
+    assert step(flow) == "restoring"
+    assert step(flow) == "verify_old"
+    monkeypatch.setattr(cloud, "existing_asset", lambda uri: None)
+    assert step(flow) == "restore_failed"
+    assert cloud.deleted == ["old"] and journal.job["diagnostic"]["category"] == "source_missing"
+
+
+@pytest.mark.parametrize(("status", "category"), [(400, "material"), (403, "permission"),
+                                                   (429, "temporary"), (503, "temporary")])
+def test_redacted_cloud_diagnostic_is_persisted(flow, status, category, monkeypatch):
+    import requests
+    from app.services.rag_versions import public
+    _, cloud, journal = flow
+    def cloud_error(_):
+        response = requests.Response()
+        response.status_code = status
+        response.url = "https://example.invalid/private-material-name"
+        response.raise_for_status()
+    monkeypatch.setattr(cloud, "document", cloud_error)
+    with pytest.raises(requests.HTTPError):
+        step(flow)
+    assert public(journal.job)["diagnostic"] == {"category": category, "httpStatus": status}
+
+
 def test_confirmed_index_error_allows_same_frozen_manifest_retry(flow):
     _, cloud, journal = flow
     for _ in range(4):
@@ -400,10 +459,12 @@ def test_vertex_operation_scope_and_one_row_error_samples():
         with pytest.raises(VersionConflict):
             gateway.operation(foreign + "import-documents-123")
     assert not calls
-    assert gateway.operation(base.replace("lcs-general", "944550244370") + "import-documents-123") == "failed"
+    assert gateway.operation(base.replace("lcs-general", "944550244370") + "import-documents-123") == (
+        "failed", {"category": "permission", "codes": [7], "sampleCount": 1})
     assert calls == [base + "import-documents-123"]
     gateway._api = lambda *_: {"done": True, "metadata": {"failureCount": "1"}, "response": {}}
-    assert gateway.operation(base + "import-documents-123") == "failed"
+    assert gateway.operation(base + "import-documents-123") == (
+        "failed", {"category": "review", "codes": [], "failureCount": 1, "sampleCount": 0})
 
 
 def test_chunk_search_matches_actual_document_and_checks_remaining_pages():

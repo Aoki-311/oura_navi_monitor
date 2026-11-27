@@ -24,20 +24,20 @@ async function downloadText(download) {
 test("summary CSV is anchored to the visible run and the browser can save and retry the same job", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
-  await page.goto("/dashboard?overview_q=roster_1&overview_activity=high&overview_sort=id_asc");
+  await page.goto("/dashboard?overview_q=roster_11111111111111111111&overview_activity=high&overview_sort=id_asc");
   const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
   const downloadPromise = page.waitForEvent("download");
   await button.click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("monitor-job_1.csv");
-  expect(await downloadText(download)).toContain('"roster_1","high","id_asc"');
+  expect(await downloadText(download)).toContain('"roster_11111111111111111111","high","id_asc"');
   await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました（1行）");
 
   const create = requests.find((row) => row.method === "POST" && row.path === "/api/export/jobs");
   expect(create.body).toMatchObject({
     kind: "overview_users",
-    q: "roster_1",
+    q: "roster_11111111111111111111",
     activity: "high",
     sort: "id_asc",
     expectedPublishedRunId: "run-20260823-01",
@@ -63,29 +63,29 @@ test("summary CSV waits until the latest filter transaction is visible", async (
   const requests = [];
   await installApiMocks(page, {
     requests,
-    overviewUsersDelayByQuery: { "roster_1": 500 },
+    overviewUsersDelayByQuery: { "roster_11111111111111111111": 500 },
   });
   await page.goto("/dashboard");
   const button = page.locator("#exportButton");
   await expect(button).toBeEnabled();
 
-  await page.locator("#overviewUserSearch").fill("roster_1");
+  await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
   await expect(button).toBeDisabled();
   await expect(button).toBeEnabled();
 
   const downloadPromise = page.waitForEvent("download");
   await button.click();
   const download = await downloadPromise;
-  expect(await downloadText(download)).toContain('"roster_1","","last_desc"');
+  expect(await downloadText(download)).toContain('"roster_11111111111111111111","","last_desc"');
   const create = exportCreates(requests).at(-1);
-  expect(create.body.q).toBe("roster_1");
+  expect(create.body.q).toBe("roster_11111111111111111111");
 });
 
 for (const scenario of [
   {
     name: "search",
-    mutate: (page) => page.locator("#overviewUserSearch").fill("roster_1"),
-    assertRequest: (body) => expect(body.q).toBe("roster_1"),
+    mutate: (page) => page.locator("#overviewUserSearch").fill("roster_11111111111111111111"),
+    assertRequest: (body) => expect(body.q).toBe("roster_11111111111111111111"),
   },
   {
     name: "activity",
@@ -141,7 +141,7 @@ test("changing filters hides the completed download from the previous context", 
   await button.click();
   await saved;
   await expect(page.locator("#exportDownload")).toBeVisible();
-  await page.locator("#overviewUserSearch").fill("roster_1");
+  await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
   await expect(page.locator("#exportDownload")).toBeHidden();
   await expect(button).toBeEnabled();
   expect(exportDeletes(requests)).toHaveLength(0);
@@ -151,10 +151,10 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
   const requests = [];
   await installApiMocks(page, {
     requests,
-    overviewUsersDelayByQuery: { A: 800, B: 50 },
+    overviewUsersDelayByQuery: { "roster_aaaaaaaaaaaaaaaaaaaa": 800, "roster_bbbbbbbbbbbbbbbbbbbb": 50 },
     overviewUsersByQuery: {
-      A: { users: [{ ...overviewUsers.users[0], area: "検索 A" }] },
-      B: { users: [{ ...overviewUsers.users[0], area: "検索 B" }] },
+      "roster_aaaaaaaaaaaaaaaaaaaa": { users: [{ ...overviewUsers.users[0], area: "検索 A" }] },
+      "roster_bbbbbbbbbbbbbbbbbbbb": { users: [{ ...overviewUsers.users[0], area: "検索 B" }] },
     },
   });
   await page.goto("/dashboard");
@@ -164,15 +164,15 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
 
   const requestA = page.waitForRequest((request) => (
     new URL(request.url()).pathname === "/api/analytics/overview/users"
-    && new URL(request.url()).searchParams.get("q") === "A"
+    && new URL(request.url()).searchParams.get("q") === "roster_aaaaaaaaaaaaaaaaaaaa"
   ));
-  await search.fill("A");
+  await search.fill("roster_aaaaaaaaaaaaaaaaaaaa");
   await requestA;
   const requestB = page.waitForRequest((request) => (
     new URL(request.url()).pathname === "/api/analytics/overview/users"
-    && new URL(request.url()).searchParams.get("q") === "B"
+    && new URL(request.url()).searchParams.get("q") === "roster_bbbbbbbbbbbbbbbbbbbb"
   ));
-  await search.fill("B");
+  await search.fill("roster_bbbbbbbbbbbbbbbbbbbb");
   await requestB;
   await expect(button).toBeEnabled();
   await expect(page.locator("#overviewUsers")).toContainText("検索 B");
@@ -185,9 +185,9 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
   await button.click();
   const download = await downloadPromise;
   const create = exportCreates(requests).at(-1);
-  expect(create.body.q).toBe("B");
+  expect(create.body.q).toBe("roster_bbbbbbbbbbbbbbbbbbbb");
   expect(create.body.expectedContentFingerprint).toBe("content-fingerprint-1");
-  expect(await downloadText(download)).toContain('"B","","last_desc"');
+  expect(await downloadText(download)).toContain('"roster_bbbbbbbbbbbbbbbbbbbb","","last_desc"');
 });
 
 for (const scenario of [
@@ -262,14 +262,14 @@ test("same export context reuses its idempotency key but a changed context gets 
   expect(retryCreates).toHaveLength(2);
   expect(retryCreates[1].body.idempotencyKey).toBe(retryCreates[0].body.idempotencyKey);
 
-  await page.locator("#overviewUserSearch").fill("roster_1");
+  await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
   await expect(button).toBeEnabled();
   const changedDownloadPromise = page.waitForEvent("download");
   await button.click();
   const changedDownload = await changedDownloadPromise;
   const changedCreate = exportCreates(requests).at(-1);
   expect(changedCreate.body.idempotencyKey).not.toBe(retryCreates[0].body.idempotencyKey);
-  expect(await downloadText(changedDownload)).toContain('"roster_1","","last_desc"');
+  expect(await downloadText(changedDownload)).toContain('"roster_11111111111111111111","","last_desc"');
 });
 
 test("user CSV stays disabled when personal analytics fails even if conversations remain", async ({ page }) => {
@@ -307,14 +307,12 @@ test("a failed native transfer leaves a same-job retry", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, exportDownloadFailures: 1 });
   await page.goto("/dashboard");
-  let saved = "";
-  page.on("download", async (download) => {
-    if (!await download.failure()) saved = await downloadText(download);
-  });
   await page.locator("#exportButton").click();
   await expect.poll(() => exportDownloads(requests).length).toBe(1);
   await expect(page.locator("#exportDownload")).toBeVisible();
+  const retry = page.waitForEvent("download", download => download.failure().then(error => error === null));
   await page.locator("#exportDownload").click();
-  await expect.poll(() => saved).toContain('"job_1"');
+  const downloaded = await retry;
+  expect(await downloadText(downloaded)).toContain('"job_1"');
   expect(exportCreates(requests)).toHaveLength(1);
 });

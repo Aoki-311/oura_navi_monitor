@@ -11,9 +11,11 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
 from app.repositories.rag_versions import VersionJournal
+from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id
+from app.domain.rag_versions import VersionConflict, digest
 from app.services.rag_commands import Commands
 from app.services.rag_versions import VersionService
-from test_rag_versions import Cloud, LIB, REQ
+from test_rag_versions import Cloud, LIB, REQ, row
 
 
 @pytest.fixture
@@ -38,10 +40,172 @@ def journal(monkeypatch):
         child = lambda key: ref(path + "/" + key)
         return SimpleNamespace(id=path.split("/")[-1], document=child, collection=child,
                                get=lambda **_: SimpleNamespace(to_dict=lambda: deepcopy(store.get(path))),
-                               create=create, set=lambda data: store.__setitem__(path, deepcopy(data)), update=update)
+                               create=create, set=lambda data: store.__setitem__(path, deepcopy(data)), update=update,
+                               delete=lambda: store.pop(path, None))
     tx = SimpleNamespace(**{name: (lambda doc, data, op=name: getattr(doc, op)(data)) for name in ("create", "set", "update")})
+    tx.delete = lambda doc: doc.delete()
     monkeypatch.setattr(firestore, "transactional", lambda fn: fn)
     return VersionJournal(db=SimpleNamespace(collection=ref, transaction=lambda: tx))
+
+
+def test_release_freeze_preserves_existing_receipts_and_blocks_every_new_command(journal):
+    owner = MONITOR_RELEASE_OWNER
+    identity = {**owner, "targetRevision": "local-candidate", "intentPayloadSha256": "a" * 64,
+                "staticContractSha256": "b" * 64}
+    lock = journal.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner))
+    service = VersionService(journal, lambda _: Cloud())
+    wakes = []
+    commands = Commands(journal, wake=lambda: wakes.append(True))
+    plan = service.preview(REQ)["id"]
+    payload = {"request": REQ.model_dump(), "digest": plan}
+    first = commands.enqueue("register", payload, "operator", "already-accepted")
+    lock.set({**identity, "acquiredAt": datetime.now(timezone.utc)})
+    assert commands.enqueue("register", payload, "operator", "already-accepted") == first
+    with pytest.raises(VersionConflict, match="異なる入力"):
+        commands.enqueue("register", {**payload, "digest": "0" * 64}, "operator", "already-accepted")
+    for kind, body in (("register", payload), ("preview", REQ.model_dump()), ("advance", {"library": LIB.id})):
+        with pytest.raises(VersionConflict, match="リリース中"):
+            commands.enqueue(kind, body, "operator", "new-" + kind)
+        assert commands.docs.document(digest(["operator", "new-" + kind])[:32]).get().to_dict() is None
+    assert len(wakes) == 1
+    commands.run(commands.docs.document(first["commandId"]), service)
+    assert commands.status(first["commandId"], "operator")["result"]["stage"] == "prepared"
+    for invalid in ({}, {"lockState": "retired"},
+                    {**identity, "lockState": "retired", "releasedAt": datetime.now(timezone.utc),
+                     "disposition": "authorized_post_recovery"}):
+        lock.set(invalid)
+        with pytest.raises(VersionConflict, match="リリース中"):
+            commands.enqueue("preview", REQ.model_dump(), "operator", "new-preview")
+    lock.set({**identity, "lockState": "retired", "releasedAt": datetime.now(timezone.utc),
+              "disposition": "aborted_pre"})
+    assert commands.enqueue("preview", REQ.model_dump(), "operator", "after-retired")["state"] == "queued"
+    lock.delete()
+    assert commands.enqueue("preview", REQ.model_dump(), "operator", "after-release")["state"] == "queued"
+
+
+@pytest.mark.skipif(os.environ.get("MONITOR_RAG_TEST_EMULATOR") != "1", reason="Firestore transaction contention")
+def test_actual_promotion_lock_and_material_enqueue_have_a_serial_order(journal):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from scripts.promotion_release_lock import acquire_release_lock
+    owner = MONITOR_RELEASE_OWNER
+    identity = {**owner, "targetRevision": "local-candidate", "intentPayloadSha256": "a" * 64,
+                "staticContractSha256": "b" * 64}
+    lock = journal.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner))
+    barrier = Barrier(2)
+    commands = Commands(journal, wake=lambda: None)
+    def compete(action):
+        barrier.wait(timeout=10)
+        return action()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        publish = pool.submit(compete, lambda: acquire_release_lock(journal.db, identity))
+        submit = pool.submit(compete, lambda: commands.enqueue("preview", REQ.model_dump(), "operator", "race"))
+        assert publish.result() == "acquired"
+        try:
+            result = submit.result()
+        except VersionConflict as exc:
+            assert "リリース中" in str(exc)
+            assert commands.docs.document(digest(["operator", "race"])[:32]).get().to_dict() is None
+        else:
+            # Use Firestore commit metadata. A SERVER_TIMESTAMP transform is
+            # evaluated at request time, before a contended commit may finish.
+            receipt_commit = commands.docs.document(result["commandId"]).get().update_time
+            assert receipt_commit <= lock.get().update_time
+    with pytest.raises(VersionConflict, match="リリース中"):
+        commands.enqueue("preview", REQ.model_dump(), "operator", "new-after-race")
+
+
+def test_park_preserves_frozen_keys_across_other_work_and_stale_redelivery(journal):
+    cloud = Cloud()
+    service = VersionService(journal, lambda _: cloud)
+    original = service.preview(REQ)
+    original.update(runId=uuid4().hex, stage="restore_failed")
+    # A pre-upgrade job has neither reservations nor a suspension marker.
+    journal.create(original, "initial")
+
+    def move(job, action, stage, revision):
+        return service.advance(LIB.id, job["id"], job["runId"], "operator", action, stage, revision)
+
+    held = move(original, "park", "restore_failed", 0)
+    assert held["stage"] == "parked" and held["revision"] == 1
+    cloud.docs["other-old"] = row("other-old")
+    other_req = REQ.model_copy(update={"old_id": "other-old", "new_id": "other-new",
+        "old_manifest": "gs://lcs_rag_source/manifests/other-old.jsonl",
+        "new_manifest": "gs://lcs_rag_source/manifests/other-new.jsonl"})
+    candidate = service.preview(other_req)
+    for field in ("id", "original", "manifest"):
+        collision = deepcopy(candidate)
+        if field == "id":
+            collision["new"]["row"]["id"] = collision["request"]["new_id"] = original["request"]["old_id"]
+        elif field == "original":
+            collision["new"]["row"]["content"]["uri"] = original["old"]["row"]["content"]["uri"]
+        else:
+            collision["request"]["new_manifest"] = original["request"]["old_manifest"]
+        collision["id"] = digest({k: collision[k] for k in ("request", "old", "new")})
+        collision["runId"] = uuid4().hex
+        with pytest.raises(VersionConflict, match="保留中"):
+            journal.create(collision, "collision")
+        assert journal.current(LIB.id)["runId"] == original["runId"]
+    other = service.register(other_req, candidate["id"], "second")
+    assert other["runId"] != original["runId"]
+    assert move(original, "park", "restore_failed", 0)["revision"] == 1
+    with pytest.raises(VersionConflict, match="別の換版"):
+        move(original, "recall", "parked", 1)
+    assert journal.current(LIB.id)["runId"] == other["runId"]
+    move(other, "cancel", "prepared", 0)
+    resumed = move(held, "recall", "parked", 1)
+    assert (resumed["stage"], resumed["revision"]) == ("restore_failed", 2)
+    assert move(held, "recall", "parked", 1)["revision"] == 2
+    assert move(resumed, "park", "restore_failed", 2)["revision"] == 3
+    assert move(held, "recall", "parked", 1)["stage"] == "parked"
+    if os.environ.get("MONITOR_RAG_TEST_EMULATOR") == "1":
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+
+        def compete(operation):
+            barrier.wait(timeout=15)
+            try:
+                return operation()["runId"]
+            except VersionConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            recall = pool.submit(compete, lambda: move(held, "recall", "parked", 3))
+            register = pool.submit(compete, lambda: service.register(other_req, candidate["id"], "other"))
+            winners = [run for run in (recall.result(), register.result()) if run]
+        assert winners == [journal.current(LIB.id)["runId"]]
+
+
+def test_suspended_rollback_commands_never_adopt_a_later_revision(journal):
+    cloud = Cloud()
+    service = VersionService(journal, lambda _: cloud)
+    job = service.preview(REQ)
+    job.update(runId=uuid4().hex, stage="remove_new", revision=3)
+    journal.create(job, "operator")
+    # Both documents exist and removing the new one would otherwise be possible.
+    cloud.docs[REQ.new_id] = job["new"]["row"]
+    commands = Commands(journal, wake=lambda: None)
+    original = {"library": LIB.id, "runId": job["runId"], "digest": job["id"], "action": "next",
+                "stage": "remove_new", "revision": 3}
+    refs = []
+    for state in ("queued", "running"):
+        ref = commands.docs.document("old-" + state)
+        ref.create({"actor": "operator", "body": original, "kind": "advance", "state": state,
+                    "cursor": original, "leaseUntil": datetime.now(timezone.utc) - timedelta(minutes=1)})
+        refs.append(ref)
+    held = service.advance(LIB.id, job["id"], job["runId"], "operator", "park", "remove_new", 3)
+    resumed = service.advance(LIB.id, job["id"], job["runId"], "operator", "recall", "parked", held["revision"])
+    assert resumed["stage"] == "remove_new" and resumed["revision"] == 5
+    for ref in refs:
+        commands.run(ref, service)
+        status = commands.status(ref.id, "operator")
+        assert status["state"] == "error" and "保留・再開前" in status["detail"]
+    # Fence even if a poll picked up a newer cursor between observation and claim.
+    with pytest.raises(VersionConflict, match="保留・再開前"):
+        service.advance(LIB.id, job["id"], job["runId"], "operator", "next", "remove_new", 5, origin_revision=3)
+    assert journal.current(LIB.id)["revision"] == 5
+    assert sorted(cloud.docs) == sorted((REQ.old_id, REQ.new_id))
 
 
 def test_registration_redelivery_reads_its_archived_run_after_cancellation_and_new_registration(journal):

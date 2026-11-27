@@ -1,4 +1,4 @@
-import { parseFilters, userSort } from "./components/userTableControls.js";
+import { analyticsRosterId, parseFilters, userSort } from "./components/userTableControls.js";
 import { createExportJob, deleteExportJob, isCancellation } from "./api/client.js";
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
@@ -37,14 +37,25 @@ let historyIndex = Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])
   ? window.history.state[HISTORY_INDEX_KEY]
   : 0;
 let renderedHistoryIndex = historyIndex;
-function removeLegacyManagementSearch() {
-  const url = new URL(window.location.href);
-  if (url.searchParams.has("management_q")) {
-    url.searchParams.delete("management_q");
-    window.history.replaceState(window.history.state, "", url);
-  }
+// Nonstandard legacy keys selected from an authenticated list remain usable
+// inside this tab; external links cannot introduce them into a detail request.
+const selectedInTab = new Map();
+function linkableRoster(value) {
+  return /^roster_(?:[a-f0-9]{20}|[0-9]{1,19})$/.test(String(value || ""));
 }
-removeLegacyManagementSearch();
+function cleanDashboardSearch() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("management_q");
+  if (!linkableRoster(url.searchParams.get("roster"))) url.searchParams.delete("roster");
+  for (const key of ["overview_q", "user_q"]) {
+    if (!url.searchParams.has(key)) continue;
+    const value = analyticsRosterId(url.searchParams.get(key));
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
+  if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+}
+cleanDashboardSearch();
 let renderedUrl = window.location.href;
 let restoringHistory = false;
 if (!Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])) {
@@ -73,19 +84,19 @@ function stateFromUrl() {
   return {
     page,
     cohort: validCohorts.has(params.get("cohort")) ? params.get("cohort") : "all",
-    roster: page === "user" || page === "management" ? (params.get("roster") || "") : "",
+    roster: page === "user" || page === "management" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
     area: page === "overview" ? (params.get("area") || "") : "",
     ...mainRange,
     environmentRange: readRange("env_", mainRange),
     trendRange: readRange("trend_", mainRange),
-    overviewQuery: params.get("overview_q") || "",
+    overviewQuery: analyticsRosterId(params.get("overview_q")),
     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
     overviewSort: userSort(params.get("overview_sort"), "last_desc"),
     overviewFilters: parseFilters(params.get("overview_filters")),
     userFilters: parseFilters(params.get("user_filters")),
     userSort: userSort(params.get("user_sort")),
     overviewPage: pageNumber("overview_page"),
-    userQuery: params.get("user_q") || "",
+    userQuery: analyticsRosterId(params.get("user_q")),
     userPage: pageNumber("user_page"),
     managementStatus: validManagementStatuses.has(params.get("management_status") || "all") ? (params.get("management_status") || "all") : "all",
     managementRole: params.get("management_role") || "",
@@ -101,7 +112,7 @@ function dashboardUrl(state) {
   const params = new URLSearchParams();
   if (state.page !== "overview") params.set("page", state.page);
   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
-  if (state.roster && (state.page === "user" || state.page === "management")) params.set("roster", state.roster);
+  if (linkableRoster(state.roster) && (state.page === "user" || state.page === "management")) params.set("roster", state.roster);
   if (state.area && state.page === "overview") params.set("area", state.area);
   const writeRange = (prefix, range, inherited) => {
     if (!range) return;
@@ -117,14 +128,14 @@ function dashboardUrl(state) {
   writeRange("env_", state.environmentRange, state);
   writeRange("trend_", state.trendRange, state);
   const optional = {
-    overview_q: state.overviewQuery,
+    overview_q: analyticsRosterId(state.overviewQuery),
     overview_filters: Object.keys(state.overviewFilters || {}).length ? JSON.stringify(state.overviewFilters) : "",
     user_filters: Object.keys(state.userFilters || {}).length ? JSON.stringify(state.userFilters) : "",
     user_sort: state.userSort !== "id_asc" ? state.userSort : "",
     overview_activity: state.overviewActivity,
     overview_sort: state.overviewSort !== "last_desc" ? state.overviewSort : "",
     overview_page: state.overviewPage > 1 ? state.overviewPage : "",
-    user_q: state.userQuery,
+    user_q: analyticsRosterId(state.userQuery),
     user_page: state.userPage > 1 ? state.userPage : "",
     management_status: state.managementStatus !== "all" ? state.managementStatus : "",
     management_role: state.managementRole,
@@ -140,6 +151,9 @@ function dashboardUrl(state) {
 }
 
 function writeState(state, { replace = false } = {}) {
+  const entry = replace ? historyIndex : historyIndex + 1;
+  if (state.roster && !linkableRoster(state.roster)) selectedInTab.set(entry, state.roster);
+  else selectedInTab.delete(entry);
   if (replace) {
     window.history.replaceState(
       { ...(window.history.state || {}), [HISTORY_INDEX_KEY]: historyIndex },
@@ -553,7 +567,7 @@ document.querySelector("#managementRefreshButton").addEventListener("click", () 
   if (canLeaveCurrentPage()) void render({ forceAnalyticsRefresh: true });
 });
 window.addEventListener("popstate", (event) => {
-  removeLegacyManagementSearch();
+  cleanDashboardSearch();
   const targetIndex = Number.isInteger(event.state?.[HISTORY_INDEX_KEY])
     ? event.state[HISTORY_INDEX_KEY]
     : null;
@@ -618,6 +632,8 @@ document.addEventListener("click", (event) => {
 checkCalendarDay();
 
 exportButton.addEventListener("click", async () => {
+  const invalidSearch = root.querySelector("input[aria-invalid=true][type=search]");
+  if (invalidSearch) { invalidSearch.reportValidity(); return; }
   const state = stateFromUrl();
   if (state.page === "management") return;
   if (state.page === "user" && !state.roster) { toast("先にユーザーを選択してください。", "error"); return; }
@@ -670,7 +686,7 @@ exportButton.addEventListener("click", async () => {
     }, Math.max(0, Date.parse(job.expiresAt) - Date.now()));
     transaction.phase = "committed";
     exportDownload.click();
-    exportStatus.textContent = `CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${snapshot.exportNotice || ""}`;
+    exportStatus.textContent = `CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${job.emptyNotice}${snapshot.exportNotice || ""}`;
     toast(`CSVのダウンロードを開始しました（${job.rowCount}行）。`, "success");
   } catch (error) {
     if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {

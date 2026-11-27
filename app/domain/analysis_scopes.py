@@ -40,12 +40,15 @@ def display_department(value: object) -> str:
     return key.replace("(", "（").replace(")", "）")
 
 
-def employment_type(role: object, department: object) -> str:
+def field_department(value: object) -> bool:
     try:
-        field = Department(department) in _SUMMARY_DEPARTMENTS
+        return Department(value) in _SUMMARY_DEPARTMENTS
     except ValueError:
-        field = False
-    if field:
+        return False
+
+
+def employment_type(role: object, department: object) -> str:
+    if field_department(department):
         role = normalize_role(role)
         return {"社員MR": "社員", "本社MR": "社員", "コントラクトMR": "コントラクト", "": "未設定"}.get(role, "要確認")
     return "-"

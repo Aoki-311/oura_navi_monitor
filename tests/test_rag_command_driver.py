@@ -16,7 +16,7 @@ class ScriptedService:
         assert library == "library"
         return self.job
 
-    def advance(self, library, digest, run, actor, action, stage, revision):
+    def advance(self, library, digest, run, actor, action, stage, revision, *, origin_revision=None):
         assert (library, digest, run, actor) == ("library", "plan", "run", "admin")
         assert (stage, revision) == (self.job["stage"], self.job["revision"])
         expected, outcome = next(self.transitions)

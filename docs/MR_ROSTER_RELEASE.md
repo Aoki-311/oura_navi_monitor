@@ -1,8 +1,40 @@
 # Monitor 日常更新与用户名单发布
 
-日常更新使用 [`scripts/routine_release.py`](../scripts/routine_release.py)。先让生产
-Web 能读取当前及新版快照，再更新任务、同步名单并发布新版数据。本文件是操作说明，
-不是已完成发布的凭据；代码、本地测试、构建、数据写入与真实页面验收分别记录。
+## 软件发布
+
+默认 CLI 入口是 `python scripts/routine_release.py plan` 和 `step`。发布 manifest 的协议为 `monitor.software-release.v1`。保留精确项目、区域、构建、镜像、候选 revision、上一版本、Web 和刷新 Job 身份、调度器、操作人及 DTS 依赖证明。另填 `ragJob=oura-navi-monitor-rag-versions`、`ragServiceAccount=oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`、`iapAudience`、`exportBucket`。软件发布清单只接收这一协议的字段。Excel、名单计数和同步操作属于下节的一次性入口。每步仍绑定上一步 checkpoint、精确确认、读回和恢复状态。
+
+Cloud Build 必须提供真实入口实际使用的 `_MONITOR_IAP_AUDIENCE` 及专用、私有的导出桶 `_MONITOR_EXPORT_BUCKET`。Web 运行账号需要导出前缀的对象创建、读取和删除权限。上线前核实桶的匿名访问、生命周期、导出的到期授权和 IAM。这些设置由发布人提供。构建生成并读回 Web 专用环境；两个 Job 不需要 Web 登录受众。
+
+1. 先用兼容的 DDL、来源视图和表函数准备数据库。软件计划与 freeze 都会检查现有表的写入列类型并对 Chat 和 News 的实际发布 SQL 提交 BigQuery dry run。该平台对多语句脚本采用部分验证，最终仍需用自然刷新证明真实事务可完成。
+2. `freeze` 保存并暂停现有调度器，须有 `candidate-software` 的真实管理员 API 与浏览器回执。随后 `update-rag-job` 按目标镜像创建或更新独立资料 Job，核对启动命令、环境、并发及身份；该阶段不会唤起实际资料处理。发布人需要目标 Job 创建（首次）或更新权限、对应运行账号的 actAs 权限。
+3. `promote-reader` 验证候选并切换网页，`update-job` 按 `production-software` 回执更新小时刷新 Job；`verify-readers` 用同类回执核对当前发布的 Chat 和 News 数据。新旧版本兼容当前 v3 快照。
+4. `restore-schedulers` 恢复原调度状态，`complete` 核验一次原定调度自然产生的真实运行。软件发布不会调用名单导入、手工刷新或 IAP 政策写入。日常运行的原有身份绑定和审计写入有独立的业务来源。
+5. 在获得线上确认后，可通过专用资料 Job 的参数覆盖运行 `-m,app.jobs.rag_versions,--preflight`。该模式回读生产问答读端、四库以及 Firestore 任务记录，验证运行身份和续跑权限；不会领取队列或改索引。另以真实 Web 身份验证启动 Job 的权限。回滚前核对原网页、两个 Job 的镜像、原调度状态和当前索引任务；数据库使用向后兼容迁移。
+
+### 入口与中断时的检查
+
+软件发布再次检查 IAP 的实际开启状态。对于 Cloud Run 原生 IAP，核对服务和候选标签共用的 IAP 配置；对于外部 IAP，逐项读取对应 Backend Service、Serverless NEG 及其所指的 Monitor 服务，同时检查受限的 ingress 和 Invoker。候选及正式地址各提供成功的管理员浏览器／API 凭据、普通员工被拒绝、未登录被拒或跳转至 Google 登录的凭据。验收 JSON 的 `deniedRequests` 记录 `ordinaryEmployee: 403`、`unauthenticated: 401|403|"google-sign-in"`。另提供 `denialEvidence.path` 和 `denialEvidence.sha256` 供复核。记录必须对应本次 origin、镜像及发布快照。继承 IAM 的有效访问和真实员工入口均在获准上线后的该次验收核对。
+
+故障时从本次目录的 `routine-state.json` 读取 `pendingStage` 和 `baseline`。先核对当前 Web 指向、两个 Job 版本和调度器原状态，再以同一阶段的确认串加 `--recover`。发布器能认出目标 Web 已切换、刷新 Job 已更新、资料 Job 已创建／更新的准确状态；如果现场既不符合原状态也不符合目标，保留当前回执并停止。资料 Job 已存在但尚未 Ready 时等待读回就绪，避免重复创建。发布本身不领取换版任务。需要业务回退时先确认旧网页和旧刷新镜像能读取当前 schema 与已发布快照，使用基线中的不可变 revision、Job 配置和原调度状态逐项恢复；首次创建的资料 Job 先保持空闲。若生产已有资料任务运行，先查该任务的状态。该流程没有自动删除 Job、恢复旧名单或回滚索引的操作。
+
+### 资料写入窗口与旧版本回退
+
+发布器读回每个带流量或带标签的 Web revision，核对由带事务保护的代码构建写入的 `MONITOR_RAG_COMMAND_FENCE=service-lock-v1`。仍有旧入口时，在候选验收回执中登记 `legacyRagIntakePaused: true`。首次升级前，由发布人通知有资料维护权限的管理员暂停提交新命令，覆盖稳定网址、旧标签页和直接调用资料接口的自动化。旧 Web 不识别新版的事务锁。这项人工暂停从 `freeze` 前持续到 `complete` 读回完成。如果 `complete` 时还有可访问的旧标签，发布器保持冻结。发布人先将这些旧入口退役或指向受保护的 revision，再继续解锁。全部入口均受保护的普通后续发布无需人工暂停。新版 Web 通过 Firestore 同一事务核对发布锁并登记资料命令，已登记命令继续由原 worker 完成。发布锁保留期间资料入口会暂时拒绝新命令，其他 Monitor 页面仍可使用。
+
+`freeze` 拿锁后读回全体管理员的排队、运行命令、各生产库活动租约和独立资料 Job 所有未终结的执行（含已派发、尚未启动）。`update-rag-job` 在换镜像前后重新核对，读端切换与最终解锁前再次核对。首次确认 Job 尚不存在时仍检查 Firestore，跳过不存在的 Job 执行端点。若此时已有积压命令，先核实并恢复原有兼容的处理路径。存在旧 writer 时阶段返回等待，待已有命令正常完成后按保存的阶段恢复；管理员可重唤醒已登记的命令。换 Job 镜像本身不会停止已在运行的旧容器。旧标签或其他客户端仍可向旧网页发起写入时，不得继续首次切换。
+
+回退至不能识别 `paused` 及 `reserved_resources` 的旧网页或旧 Job 前，先安排同样的人工写入窗口。在当前版本下逐项取回暂停的操作，完成换版、正式恢复或使用业务允许的取消操作；保留运行和预约记录直至流程自行清理。如软件发布已持有锁，新提交的取回命令也会被阻止。先按当前阶段恢复兼容版本的发布，或由发布负责人另行安排兼容修复版本的恢复窗口，再由该版本完成资料操作；保留发布锁与原预约作为现场状态。检查旧镜像兼容性时运行：
+
+```sh
+python scripts/routine_release.py rag-rollback-check --manifest '<本次软件发布 manifest>' --credential-file '<已批准凭据>' --evidence-dir '<本次已存在的证据目录>'
+```
+
+仅当退出码为 0 且输出中各库没有活动换版、暂停记录、资源预约、执行、命令或租约，才可按记录回退。保存带时间的输出，保持人工停写直到目标网页与 Job 的摘要核对完成。任一项尚在或读权限不足时继续使用当前版本处理。此检查只读取记录；真实回退由发布人单独执行。
+
+## 一次性名单迁移
+
+仅做人员变更时，`scripts/import_monitor_users.py --compare-current --sync` 生成一次性差异预览，按确认的 digest 与人员流程处理。历史上同时迁移读端的旧名单协议 `monitor.routine-update.v1` 只由 `roster-migration-plan` 和 `roster-migration-step` 接收。以下历史工作簿和目标人数仅供这次迁移复核。
 
 本轮来源为 `260811_OurANavi開発・運営業務チェックリスト_最終版_20261117.xlsx`
 中的 `OurA-Naviユーザー管理` 和 `DMエリア追加 支店別対象管轄エリア `。
@@ -38,7 +70,7 @@ Web 能读取当前及新版快照，再更新任务、同步名单并发布新�
 セールスマーケ本社进入用户地图及个人分析，MisW本社和管理员仅保留在用户管理。
 最终以新计划的 `resultingRosterCounts` / `resultingScopeCounts` 和写后读回为准。
 
-全体サマリー提供 `全体 / DM / HCS / ブロック` 四个页签。全体比例按合并后的
+以下是旧版迁移记录。当前本地版按核实后的支店归区，新潟归関東A，沖縄在地图可见并归九州。历史迁移清单记录的全体サマリー提供 `全体 / DM / HCS / ブロック` 四个页签。旧版全体比例按合并后的
 分子、分母重算，不能相加各组百分比。四个页签共用エリア地理划分；冲绳没有图形，
 用户仍计入九州及所属人群。勤務地为新潟的 4 名 HCS 按名单 A 列计入北海道東北，
 新潟县图形归関東A。支店管辖细分不产生独立县级统计，也不把人数重复分摊到各县。
@@ -53,7 +85,7 @@ Web 能读取当前及新版快照，再更新任务、同步名单并发布新�
 3. 生成只读基线与 `routine-state.json`：
 
    ```bash
-   "$PY" scripts/routine_release.py plan \
+   "$PY" scripts/routine_release.py roster-migration-plan \
      --manifest '<RELEASE_JSON>' --evidence-dir '<EVIDENCE_DIR>' \
      --credential-file '<APPROVED_CREDENTIAL_PATH>'
    ```
@@ -89,14 +121,14 @@ Web 能读取当前及新版快照，再更新任务、同步名单并发布新�
 执行前再次读取这些状态；旧计划不是对当前云端状态的保证。两条发布链由同一个
 `oura-navi-monitor-refresh` Job 执行，不是两个独立 Job。
 
-## 2. 按阶段执行日常更新
+## 2. 按阶段执行一次性名单迁移
 
 每一步默认只输出计划。先核对输出，再以同一状态文件和参数添加
 `--apply --confirm '<EXACT_CONFIRMATION_FROM_PLAN>'` 执行；确认串使用脚本本次
 输出值，不能自造或复用其他阶段的值。例如冻结阶段的只读命令为：
 
 ```bash
-"$PY" scripts/routine_release.py step \
+"$PY" scripts/routine_release.py roster-migration-step \
   --state '<EVIDENCE_DIR>/routine-state.json' --stage freeze \
   --acceptance-receipt '<CANDIDATE_V2_ACCEPTANCE_JSON>' \
   --credential-file '<APPROVED_CREDENTIAL_PATH>'
@@ -163,7 +195,7 @@ DTS 写入，也不会在本流程中修改 DTS。
 ## 3. 名单同步与读回
 
 冻结后必须重新读取线上状态，不能复用构建前的 `syncDigest`。底层同步工具仍可用于
-独立只读比对；日常发布的写入由 `sync-roster` 阶段统一记录：
+独立只读比对；一次性名单迁移的写入由 `sync-roster` 阶段统一记录：
 
 ```bash
 PYTHONPATH=. "$PY" scripts/import_monitor_users.py '<LATEST_WORKBOOK_XLSX>' \

@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest, ownership_status
-from app.repositories.rag_versions import COMPLETE, VertexLibrary
+from app.repositories.rag_versions import COMPLETE, FREE_SLOT, VertexLibrary
 
 
 def matches(document, row):
@@ -12,7 +13,8 @@ def matches(document, row):
 def public(job):
     if not job:
         return None
-    result = {key: job[key] for key in ("id", "runId", "request", "stage", "operation") if key in job}
+    result = {key: job[key] for key in ("id", "runId", "request", "stage", "operation", "diagnostic",
+                                        "lastCompletedStep", "restoreObservation") if key in job}
     result["revision"] = job.get("revision", 0)
     result["ownership"] = {}
     # Old Monitor jobs were registered without an ownership check. Keep their
@@ -33,9 +35,10 @@ def plan_inputs(job):
 
 
 class VersionService:
-    def __init__(self, journal, gateway=VertexLibrary):
+    def __init__(self, journal, gateway=VertexLibrary, *, restore_visibility_window=timedelta(minutes=15)):
         self.journal = journal
         self.gateway = gateway
+        self.restore_visibility_window = restore_visibility_window
 
     def preview(self, req):
         cloud = self.gateway(LIBRARIES[req.library])
@@ -59,7 +62,7 @@ class VersionService:
                 return public(current)
         else:
             current = self.journal.current(req.library)
-            if current and current["stage"] not in COMPLETE and current["id"] == expected and current["request"] == request:
+            if current and current["stage"] not in FREE_SLOT and current["id"] == expected and current["request"] == request:
                 return public(current)
         job = self.preview(req)
         if job["id"] != expected:
@@ -70,11 +73,19 @@ class VersionService:
                                                     token=token, allow_new=allow_new, candidate=job))
         return public(self.journal.create(job, actor))
 
-    def advance(self, library, job_id, run_id, actor, action, expected_stage, revision=None):
+    def advance(self, library, job_id, run_id, actor, action, expected_stage, revision=None, *, origin_revision=None):
         if type(revision) is not int or revision < 0:
             raise VersionConflict("保存済みの段階番号を再読込してから操作してください")
-        if library not in LIBRARIES or action not in {"next", "restore", "cancel"}:
+        if origin_revision is None:
+            origin_revision = revision
+        if type(origin_revision) is not int or not 0 <= origin_revision <= revision:
+            raise VersionConflict("元の操作の段階番号を再確認してください")
+        if library not in LIBRARIES or action not in {"next", "restore", "cancel", "park", "recall"}:
             raise VersionConflict("対象外のライブラリまたは未対応の操作です")
+        if action in {"park", "recall"}:
+            return public(self.journal.move_recovery(library, job_id, run_id, actor, action, expected_stage, revision))
+        if expected_stage == "parked":
+            raise VersionConflict("保留中の換版を再開してください")
 
         def apply(job, renew):
             before = job["stage"]
@@ -82,10 +93,17 @@ class VersionService:
                 raise VersionConflict("登録した換版計画と一致しません")
             if before != expected_stage or revision != job.get("revision", 0):
                 return
-            self._step(job, action, renew)
+            job.pop("diagnostic", None)
+            try:
+                self._step(job, action, renew)
+            except Exception as exc:
+                job["diagnostic"] = exception_diagnostic(exc)
+                raise
             if job["stage"] != before:
                 job["revision"] = job.get("revision", 0) + 1
-        return public(self.journal.advance(library, job_id, run_id, actor, apply))
+                if not job.get("diagnostic"):
+                    job["lastCompletedStep"] = job["stage"]
+        return public(self.journal.advance(library, job_id, run_id, actor, apply, origin_revision))
 
     @staticmethod
     def _backup(cloud, job, which, renew):
@@ -174,16 +192,20 @@ class VersionService:
             # A timeout may have hidden a successful submit; indexing can take
             # longer than the LRO. Resubmit only after a confirmed failure.
             index_error = (existing.get("indexStatus") or {}).get("errorSamples")
-            if job.get("failedImport") != which or (not index_error and cloud.searchable(row)):
+            indexing = (existing.get("indexStatus") or {}).get("pendingMessage")
+            if job.get("failedImport") != which or (not index_error and not indexing and cloud.searchable(row)):
                 job["stage"] = "verify_" + which
+                if which == "old":
+                    job.pop("restoreObservation", None)
                 return
         renew()
         job["operation"] = cloud.submit(row)
+        if which == "old":
+            job.pop("restoreObservation", None)
         job.pop("failedImport", None)
         job["stage"] = "importing" if which == "new" else "restoring"
 
-    @staticmethod
-    def _ready(cloud, job, which):
+    def _ready(self, cloud, job, which):
         row = job[which]["row"]
         # Search can span several pages. Check the object and exact GET again
         # after that search, before relying on the result for cleanup.
@@ -191,11 +213,13 @@ class VersionService:
         expected = job.get(which + "ImportSource")
         if expected is None:
             expected = (job.get("recoveredSource") if which == "old" else None) or job[which]["original"]
-        if which == "old" and job["stage"] in {"remove_new", "await_old_citation"}:
-            if cloud.existing_asset(row["content"]["uri"]) != expected:
+        if which == "old":
+            source = cloud.existing_asset(row["content"]["uri"])
+            if source != expected:
                 # The same recovery plan can reinstate a missing original; a
                 # differently occupied path is never overwritten.
                 job["stage"] = "restore_failed"
+                job["diagnostic"] = {"category": "source_missing" if source is None else "material"}
                 return False
         elif cloud.asset(row["content"]["uri"]) != expected:
             raise VersionConflict("索引照合時の原文世代がインポート時と一致しません")
@@ -203,15 +227,33 @@ class VersionService:
         if indexed is None:
             if which == "old" and job["stage"] in {"remove_new", "await_old_citation"}:
                 job["stage"] = "restore_failed"
-            return False
+                job["diagnostic"] = {"category": "index_timeout"}
+                return False
+            return self._wait_for_index(job, which)
         if not matches(indexed, row):
             raise VersionConflict("索引の文書と登録した manifest が一致しません")
         status = indexed.get("indexStatus") or {}
         if status.get("errorSamples"):
             job["failedImport"] = which
+            job["diagnostic"] = rpc_diagnostic(status["errorSamples"], 1)
             job["stage"] = "import_failed" if which == "new" else "restore_failed"
             return False
-        return visible and not status.get("pendingMessage")
+        if visible and not status.get("pendingMessage"):
+            return True
+        return self._wait_for_index(job, which)
+
+    def _wait_for_index(self, job, which):
+        job["diagnostic"] = {"category": "waiting"}
+        if which == "old":
+            # This window belongs to the run, not a worker process or a browser.
+            now = datetime.now(timezone.utc)
+            observation = job.setdefault("restoreObservation", {"startedAt": now, "checks": 0})
+            observation.update(checkedAt=now, checks=observation["checks"] + 1)
+            if now - observation["startedAt"] >= self.restore_visibility_window:
+                job["diagnostic"] = {"category": "index_timeout"}
+                job["stage"] = "restore_failed"
+                job["failedImport"] = "old"
+        return False
 
     def _verify(self, cloud, job, which):
         if which == "old":
@@ -247,10 +289,11 @@ class VersionService:
         elif stage in {"deleted", "import_failed", "restore_start", "restore_failed"}:
             self._import(cloud, job, "old" if stage in {"restore_start", "restore_failed"} else "new", renew)
         elif stage in {"importing", "restoring"}:
-            result = cloud.operation(job["operation"])
+            result, diagnostic = cloud.operation(job["operation"])
             if result == "done":
                 job["stage"] = "verify_new" if stage == "importing" else "verify_old"
             elif result in {"failed", "missing"}:
+                job["diagnostic"] = diagnostic
                 if result == "failed":
                     job["failedImport"] = "new" if stage == "importing" else "old"
                 job["stage"] = "import_failed" if stage == "importing" else "restore_failed"

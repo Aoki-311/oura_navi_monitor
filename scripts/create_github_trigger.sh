@@ -8,6 +8,8 @@ REPO_OWNER="Aoki-311"
 REPO_NAME="oura_navi_monitor"
 BRANCH_PATTERN="^main$"
 SERVICE_ACCOUNT=""
+IAP_AUDIENCE=""
+EXPORT_BUCKET=""
 APPLY="false"
 CREDENTIAL_FILE=""
 
@@ -20,6 +22,8 @@ while [[ $# -gt 0 ]]; do
     --repo-name) REPO_NAME="$2"; shift 2 ;;
     --branch-pattern) BRANCH_PATTERN="$2"; shift 2 ;;
     --service-account) SERVICE_ACCOUNT="$2"; shift 2 ;;
+    --iap-audience) IAP_AUDIENCE="$2"; shift 2 ;;
+    --export-bucket) EXPORT_BUCKET="$2"; shift 2 ;;
     --credential-file) CREDENTIAL_FILE="$2"; shift 2 ;;
     --apply) APPLY="true"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -44,6 +48,11 @@ if [[ "${APPLY}" != "true" ]]; then
   exit 0
 fi
 
+if [[ ! "${IAP_AUDIENCE}" =~ ^/projects/[1-9][0-9]*/(global/backendServices/[1-9][0-9]*|locations/us-central1/services/oura-navi-monitor)$ ]] ||
+   [[ ! "${EXPORT_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ || "${EXPORT_BUCKET}" == "lcs_rag_source" || "${EXPORT_BUCKET}" == "misw_rag_source" ]]; then
+  echo "--iap-audience and --export-bucket are required for candidate Web configuration" >&2
+  exit 2
+fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python3 "${ROOT_DIR}/scripts/credential_preflight.py" \
   --credential-file "${CREDENTIAL_FILE}"
@@ -70,6 +79,7 @@ common_args=(
   --included-files="${INCLUDED_FILES}"
   --ignored-files="${IGNORED_FILES}"
   --service-account="${SERVICE_ACCOUNT}"
+  --substitutions="_MONITOR_IAP_AUDIENCE=${IAP_AUDIENCE},_MONITOR_EXPORT_BUCKET=${EXPORT_BUCKET}"
   --include-logs-with-status
   --require-approval
 )

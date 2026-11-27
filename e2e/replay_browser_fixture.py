@@ -20,7 +20,7 @@ from app.repositories.news_usage_repository import NewsUsageConfiguration
 from test_news_usage_service import _event
 
 
-RID = "local-01"
+RID = "roster_11111111111111111111"
 SUBJECT = "subject-synthetic"
 ROOT = "synthetic-chat-root"
 

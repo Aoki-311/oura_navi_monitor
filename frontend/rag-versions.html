@@ -17,5 +17,6 @@
 <label>登録した内容の照合番号（planDigest）<input id="currentDigest" readonly></label>
 <label>実行番号（runId）<input id="currentRunId" readonly></label></div><p id="notice" role="status" aria-live="polite"></p>
 <button id="reload">再読込</button><button id="resumeCommand" hidden>登録済みの処理を再開</button><button id="next" disabled>次の段階へ</button>
-<button id="restore" disabled>旧版を復旧</button><button id="cancel" disabled>登録を取り消す</button></section>
+<button id="restore" disabled>旧版を復旧</button><button id="park" hidden>復旧を保留して他の資料を処理</button><button id="cancel" disabled>登録を取り消す</button>
+<section id="parkedSection" hidden><h3>保留中の旧版復旧</h3><ul id="parkedRuns"></ul></section></section>
 </main></body></html>

@@ -211,7 +211,7 @@ test("a pending chooser refresh commits the latest local search and page", async
   expect(await page.evaluate(() => ({
     query: new URL(window.location.href).searchParams.get("user_q"),
     page: new URL(window.location.href).searchParams.get("user_page"),
-  }))).toEqual({ query: "roster_", page: "2" });
+  }))).toEqual({ query: null, page: "2" });
 });
 
 test("a pending chooser refresh cannot overwrite a newer roster selection", async ({ page }) => {

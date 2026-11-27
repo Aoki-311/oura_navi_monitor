@@ -1,4 +1,4 @@
-import { filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { analyticsRosterId, validRosterInput, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
@@ -9,7 +9,7 @@ import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.j
 import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
 import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
 import {
-  barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, modeChart, stackedChart, usageTrendChart,
+  barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, stackedChart, usageTrendChart,
 } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
@@ -996,7 +996,7 @@ export class OverviewPage {
       : moduleMessage("時間帯別質問を確認できません。", "error");
     body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}${modeCoverage(model.modeMeasurement, model.modeDistribution)}${model.attemptModeMeasurement ? `<h4>回答試行モード</h4>${modeCoverage(model.attemptModeMeasurement, model.attemptModes, "試行")}` : ""}</article></div>`;
     if (body.querySelector("#hourChart")) barChart(body.querySelector("#hourChart"), model.hourlyQuestions, { label: "質問数", summary: "時間帯別の質問数" });
-    if (body.querySelector("#deviceChart")) doughnutChart(body.querySelector("#deviceChart"), model.deviceDistribution, { summary: "デバイス別の利用構成" });
+    if (body.querySelector("#deviceChart")) deviceChart(body.querySelector("#deviceChart"), model.deviceDistribution, "デバイス別の利用構成");
     if (body.querySelector("#modeChart")) modeChart(body.querySelector("#modeChart"), model.modeDistribution);
   }
 
@@ -1062,9 +1062,10 @@ export class OverviewPage {
 
   installUserControls() {
     const body = this.body("users");
-    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="利用者番号"></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-user-facets></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
+    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="利用者番号"><small data-roster-hint aria-live="polite"></small></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-user-facets></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
     body.querySelector("#overviewUserSearch").addEventListener("input", (event) => {
-      this.updateUserCollection({ query: event.target.value, page: 1 });
+      if (!validRosterInput(event.target)) return;
+      this.updateUserCollection({ query: analyticsRosterId(event.target.value), page: 1 });
       this.setAnalyticsSnapshot(null);
       window.clearTimeout(this.userSearchTimer);
       this.userSearchTimer = window.setTimeout(() => this.refreshUsers(), 250);
