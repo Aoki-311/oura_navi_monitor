@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
@@ -271,7 +273,11 @@ def news_usage_report_csv(
                 "message": "表示後に公開データが更新されました。再読込してからCSVを作成してください。",
             },
         )
-    filename = f"news-usage-{cohort.value}-{report['windowStart'][:10]}-{report['windowEnd'][:10]}.csv"
+    tz = ZoneInfo(report["windowTimezone"])
+    first_day = datetime.fromisoformat(report["windowStart"].replace("Z", "+00:00")).astimezone(tz).date()
+    end = datetime.fromisoformat(report["windowEnd"].replace("Z", "+00:00"))
+    last_day = (end - timedelta(microseconds=1)).astimezone(tz).date()
+    filename = f"news-usage-{cohort.value}-{first_day}-{last_day}.csv"
     return Response(
         content=service.csv_bytes(report),
         media_type="text/csv; charset=utf-8",

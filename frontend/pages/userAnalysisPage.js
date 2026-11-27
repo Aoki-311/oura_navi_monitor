@@ -7,12 +7,13 @@ import {
   conversationsModel, messageModel, userComparisonsModel, userDetailEnvelope,
   userNeedsModel, userProfileModel, userSummaryModel, userTrendModel, usersModel,
 } from "../adapters/usersAdapter.js";
-import { barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, trendChart } from "../components/charts.js";
+import { barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, modeChart, trendChart } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
+import { MODE_LABELS } from "../viewModels/labels.js";
 import { normalizeDateRange, requestDateRange } from "../components/dateRangeControl.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
-import { renderFreshnessBanner } from "../components/freshnessBanner.js";
+import { renderFreshnessBanner, PublicationWarnings } from "../components/freshnessBanner.js";
 import { displayCount, displayDateTime, displayMeasuredDuration, displayMeasuredRate } from "../viewModels/formatters.js";
 
 const DETAIL_MODULES = ["profile", "summary", "trend", "needs"];
@@ -41,6 +42,7 @@ export class UserAnalysisPage {
     this.end = state.end;
     this.chooserScrollTop = 0;
     this.newsRequest = null;
+    this.warnings = new PublicationWarnings(signal);
     this.analysisAsOf = analyticsAsOf || new Date().toISOString();
     this.userQuery = state.userQuery;
     this.filters = state.userFilters || {};
@@ -293,6 +295,12 @@ export class UserAnalysisPage {
           if (previousNews?.dataset.loaded === "true") stageRoot.querySelector('[data-module="news"]')?.replaceWith(previousNews);
         }
         liveRoot.replaceChildren(...stageRoot.childNodes);
+        const shown = committedRosterId ? detailResult.value?.envelope : chooserResult.value;
+        if (shown) {
+          this.warnings.show("chat", liveRoot.querySelector("[data-freshness-banner]"),
+            shown.freshness, shown.analyticsQuality, shown.metadataIssues);
+        } else this.warnings.clear("chat");
+        if (!committedRosterId || committedRosterId !== previous.rosterId) this.warnings.clear("news");
         destroyChartCanvases(previouslyCommittedCanvases);
         publishSnapshot(stagedSnapshot);
         this.hasCommittedView = true;
@@ -555,6 +563,7 @@ export class UserAnalysisPage {
       const model = newsUsageDashboardModel(await getNewsUsageUser(rosterId, requestDateRange(range, asOf), { signal: controller.signal }), { scope: "user_map", rosterId });
       if (!current()) return;
       if (!model.available) {
+        this.warnings.clear("news");
         const messages = { not_enabled: "利用状況の計測はまだ始まっていません。", before_measurement: "選択した期間は計測開始前です。", unavailable: "利用状況を取得できませんでした。" };
         target.innerHTML = moduleMessage(messages[model.state.availability], model.state.availability === "unavailable" ? "error" : "empty");
         panel.dataset.loaded = "false";
@@ -566,7 +575,7 @@ export class UserAnalysisPage {
       const card = (key, label, count, rows) => `<article class="newsKpiCard" tabindex="0" data-news-kpi="${key}" aria-label="${escapeHtml(label)} ${displayCount(count)}回"><span>${escapeHtml(label)}</span><strong>${displayCount(count)}<small>回</small></strong><span class="newsKpiHint">内訳</span><div class="newsHoverDetails" role="tooltip">${breakdown(rows)}</div></article>`;
       target.innerHTML = `<div class="newsKpiGrid">${card("tabViews", "ニュース・学会の訪問", values.tabViews, [["ニュース", values.newsTabViews], ["学会情報", values.societyTabViews]])}${card("newsContentClicks", "ニュースの閲覧・原文クリック", values.newsContentClicks, [["国内", values.newsDomesticClicks], ["海外", values.newsOverseasClicks], ...(values.newsUnknownGeographyClicks > 0 ? [["未分類", values.newsUnknownGeographyClicks]] : [])])}${card("societyContentClicks", "学会情報の閲覧・原文クリック", values.societyContentClicks, model.societyCategories.map((row) => [row.label, row.clicks]))}</div>`;
       if (model.issues.societyCategories) target.insertAdjacentHTML("beforeend", moduleMessage("学会の内訳：" + model.issues.societyCategories, "error"));
-      if (model.state.freshness === "stale" || model.state.freshnessState === "stale") target.insertAdjacentHTML("beforeend", moduleMessage("更新が遅れています。直近の操作はまだ含まれていない場合があります。"));
+      this.warnings.showNews(target, model.state);
       panel.dataset.loaded = "true";
     } catch (error) {
       if (!current() || isCancellation(error)) return;
@@ -648,7 +657,7 @@ export class UserAnalysisPage {
     const charts = [
       ["#personalProducts", (canvas) => barChart(canvas, model.products || [], { horizontal: true, label: "質問数", color: "#7f88ff", summary: "よく質問する製品" })],
       ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories || [], { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の質問数" })],
-      ["#personalModes", (canvas) => doughnutChart(canvas, (model.modes || []).filter((row) => ["internal","websearch"].includes(row.key)), { summary: "利用モードの構成" })],
+      ["#personalModes", (canvas) => modeChart(canvas, model.modes)],
       ["#personalDevices", (canvas) => doughnutChart(canvas, model.devices || [], { summary: "利用デバイスの構成" })],
     ];
     charts.forEach(([selector, create]) => {
@@ -786,10 +795,15 @@ export class UserAnalysisPage {
         this.messageCursor = "";
         return;
       }
-      const modeLabels = { internal: "社内", websearch: "社外", standard: "旧・標準" };
-      const unknownLabels = { conflicting: "記録の不一致", invalid: "記録値が不正", missing: "判定根拠なし" };
-      const messageMode = (row) => row.role !== "user" ? "" :
-        `<small>モード ${modeLabels[row.mode] || unknownLabels[row.modeStatus] || "判定根拠なし"}${row.modeStatus === "recovered" ? "（履歴から復元）" : ""}</small>`;
+      const unknownReasons = { conflicting: "記録の不一致", invalid: "記録値が不正", missing: "判定根拠なし" };
+      const messageMode = (row) => {
+        if (row.role !== "user") return "";
+        const known = row.mode !== "unknown" && Object.hasOwn(MODE_LABELS, row.mode);
+        const label = known ? MODE_LABELS[row.mode] : MODE_LABELS.unknown;
+        const source = known ? (row.modeStatus === "recovered" ? "履歴から復元" : "")
+          : (Object.hasOwn(unknownReasons, row.modeStatus) ? unknownReasons[row.modeStatus] : unknownReasons.missing);
+        return `<small>${label}${source ? `（${source}）` : ""}</small>`;
+      };
       const statusLabels = {
         cancelled: "キャンセル", canceled: "キャンセル", failed: "失敗", error: "失敗",
         interrupted: "中断", streaming: "生成中", pending: "待機中",

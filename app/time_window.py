@@ -66,6 +66,17 @@ class MetricsTimeWindow:
         return self.bucket_minutes >= 1440
 
 
+def partial_local_days(start: datetime, end: datetime, timezone_name: str) -> list[str]:
+    """Local days for which the half-open measured interval covers only part of the day."""
+    if end <= start:
+        return []
+    tz = ZoneInfo(timezone_name)
+    return sorted({
+        local.date().isoformat() for local in (start.astimezone(tz), end.astimezone(tz))
+        if local.time() != datetime.min.time()
+    })
+
+
 def _parse_iso_datetime(raw: str, *, tz: ZoneInfo) -> datetime:
     value = str(raw or "").strip()
     if not value:

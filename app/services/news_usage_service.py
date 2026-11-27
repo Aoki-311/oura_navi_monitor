@@ -26,7 +26,7 @@ from app.repositories.news_usage_repository import (
     NewsUsageConfiguration,
     NewsUsageRepositoryError,
 )
-from app.time_window import MetricsTimeWindow
+from app.time_window import MetricsTimeWindow, partial_local_days
 
 
 EVENT_NAMES = frozenset(
@@ -848,17 +848,12 @@ class NewsUsageService:
         for item in rows:
             rows_by_date[_event_date(item)].append(item)
         output = []
+        partial_days = partial_local_days(effective_start, effective_end, local.key)
         current = first
         while current <= last:
             key = current.isoformat()
             day_rows = rows_by_date.get(key, [])
             active = [item for item in day_rows if _is_active_event(item)]
-            local_start = datetime.combine(current, datetime.min.time(), tzinfo=local)
-            local_end = local_start + timedelta(days=1)
-            is_partial = (
-                effective_start > local_start.astimezone(timezone.utc)
-                or effective_end < local_end.astimezone(timezone.utc)
-            )
             output.append(
                 {
                     "date": key,
@@ -890,7 +885,7 @@ class NewsUsageService:
                         and _text(item.get("trigger")) == "manual"
                         for item in day_rows
                     ),
-                    "isPartial": is_partial,
+                    "isPartial": key in partial_days,
                 }
             )
             current += timedelta(days=1)
@@ -949,11 +944,12 @@ class NewsUsageService:
                       newsUnknownGeographyClicks=0)
         days: dict[str, dict[str, Any]] = {}
         local = ZoneInfo("Asia/Tokyo")
+        partial_days = partial_local_days(start, end, local.key)
         day = start.astimezone(local).date()
         last = (end - timedelta(microseconds=1)).astimezone(local).date()
         while end > start and day <= last:
             key = day.isoformat()
-            days[key] = {"date": key, **{field: 0 for field in metrics}}
+            days[key] = {"date": key, "isPartial": key in partial_days, **{field: 0 for field in metrics}}
             day += timedelta(days=1)
 
         def news_category(key: str, label: str) -> dict[str, Any]:
@@ -1040,7 +1036,7 @@ class NewsUsageService:
             "state": {
                 "availability": "available",
                 "usage": "has_usage" if has_usage else "no_usage",
-                "freshness": NewsUsageService._freshness(data_through, now=now),
+                **NewsUsageService._freshness(data_through, now=now),
                 "historyCoverage": "partial" if window.start_utc < measurement_start else "full",
                 "publicationCoverage": "full" if data_through >= window.end_utc else "partial",
                 "reasonCode": "complete" if has_usage else "no_usage",
@@ -1172,7 +1168,7 @@ class NewsUsageService:
             )
             payload["state"].update(
                 {
-                    "freshness": self._freshness(data_through, now=now),
+                    **self._freshness(data_through, now=now),
                     "dataThrough": _iso(data_through),
                     "publishedAt": _iso(publication["updated_at"]),
                 }
@@ -1273,7 +1269,6 @@ class NewsUsageService:
             window=window,
             publication_data_through=data_through,
         )
-        freshness = self._freshness(data_through, now=now)
         publication_coverage = (
             "full" if data_through >= window.end_utc else "partial"
         )
@@ -1301,7 +1296,7 @@ class NewsUsageService:
             "state": {
                 "availability": "available",
                 "usage": usage,
-                "freshness": freshness,
+                **self._freshness(data_through, now=now),
                 "historyCoverage": history_coverage,
                 "publicationCoverage": publication_coverage,
                 "reasonCode": "complete" if active else "no_usage",
@@ -1341,14 +1336,10 @@ class NewsUsageService:
         return report
 
     @staticmethod
-    def _freshness(data_through: datetime, *, now: datetime | None) -> str:
-        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        return (
-            "fresh"
-            if (current - data_through).total_seconds()
-            <= REFRESH_POLICY.freshness_stale_after_minutes * 60
-            else "stale"
-        )
+    def _freshness(data_through: datetime, *, now: datetime | None) -> dict[str, str]:
+        current = now or datetime.now(timezone.utc)
+        deadline = REFRESH_POLICY.fresh_until(data_through)
+        return {"freshness": "fresh" if current <= deadline else "stale", "freshUntil": _iso(deadline)}
 
     def _aggregate(
         self,
@@ -1571,6 +1562,9 @@ class NewsUsageService:
             "outbound_clicks",
             "active_days",
             "last_active_at",
+            "freshness",
+            "data_through",
+            "partial_dates",
         )
         rows: list[dict[str, Any]] = []
         for item in report.get("organizations", {}).get("users", []):
@@ -1640,10 +1634,17 @@ class NewsUsageService:
                     "outbound_clicks": item.get("outboundClicks"),
                 }
             )
+        state = report.get("state", {})
+        coverage = {
+            "freshness": state.get("freshness", "unknown"),
+            "data_through": state.get("dataThrough", ""),
+            "partial_dates": "; ".join(day["date"] for day in report.get("trend", []) if day.get("isPartial")),
+        }
         stream = io.StringIO(newline="")
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
+            row.update(coverage)
             writer.writerow(
                 {
                     column: safe_csv_cell(row.get(column, ""))

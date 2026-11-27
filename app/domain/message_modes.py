@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable, Mapping
 
-VALID_MODES = frozenset({"internal", "websearch", "standard"})
+MODE_LABELS = {"internal": "社内モード", "websearch": "社外モード", "standard": "旧・標準"}
+UNKNOWN_MODE_LABEL = "モード判定不可"
+VALID_MODES = frozenset(MODE_LABELS)
 
 
 def _text(value: object) -> str:

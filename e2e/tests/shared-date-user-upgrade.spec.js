@@ -80,7 +80,7 @@ test("personal News cards expose visits, domestic-overseas and society breakdown
   await expect(page.locator('[data-module="summary"]')).toContainText("期間内質問数");
   await expect(page.locator('[data-module="summary"] [data-module="news"] .newsKpiCard')).toHaveCount(3);
   await expect(page.locator('[data-module="summary"]')).not.toContainText("18/20件");
-  await expect(page.locator("main")).not.toContainText(/\d+\s*\/\s*\d+.*計測|部分記録|一部計測|途中集計/);
+  await expect(page.locator("main")).not.toContainText(/\d+\s*\/\s*\d+.*計測|部分記録|一部計測/);
   await expect(page.locator("[data-module=needs]")).toContainText("社内・社外の割合の分母");
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");
 });

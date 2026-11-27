@@ -22,5 +22,13 @@ export const ACTIVITY_DEFINITIONS = Object.freeze({
   dormant: "直近14日に有効な質問が0回",
 });
 
-export const MODE_LABELS = Object.freeze({ internal: "社内モード", websearch: "Web検索モード", unknown: "不明" });
+export const MODE_LABELS = Object.freeze({
+  internal: "社内モード", websearch: "社外モード", standard: "旧・標準", unknown: "モード判定不可",
+});
+
+export function currentModeRows(rows) {
+  return ["internal", "websearch"].map((key) => ({
+    key, label: MODE_LABELS[key], count: rows.find((row) => row.key === key)?.count ?? 0,
+  }));
+}
 export const DEVICE_LABELS = Object.freeze({ desktop: "PC", mobile: "モバイル", unknown: "不明" });

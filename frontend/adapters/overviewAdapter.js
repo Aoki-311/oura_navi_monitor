@@ -88,7 +88,7 @@ export function coverageModel(value, label = "計測範囲") {
 export function freshnessModel(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("データ更新情報を確認できません。");
   if (!["fresh", "stale", "unknown"].includes(value.state) || typeof value.dataThrough !== "string") throw new Error("データ更新情報を確認できません。");
-  return { state: value.state, dataThrough: value.dataThrough, publishedAt: value.publishedAt || "" };
+  return { state: value.state, dataThrough: value.dataThrough, publishedAt: value.publishedAt || "", freshUntil: value.freshUntil || "" };
 }
 
 export function analyticsQualityModel(value) {

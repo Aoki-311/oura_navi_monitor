@@ -53,7 +53,7 @@ test("historical mode and device gaps are explained without fake unknown charts"
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("反映済み");
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("2026/08/23");
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("3時間ごと");
-  await expect(page.locator('[data-module="trend"]')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="trend"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
   await expect(page.locator('[data-module="trend"]')).not.toContainText("反映済み時刻");
   const needs = page.locator('[data-module="needs"]');
   await expect(needs).toContainText("モード");

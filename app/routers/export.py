@@ -14,7 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.analysis_scopes import display_department
-from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, UserDetailResponse, UsersResponse
+from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
+from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.repositories.export_jobs import ExportJobRepository
@@ -24,7 +25,7 @@ from app.services.analytics_service import (
     AnalyticsSnapshotConflictError,
 )
 from app.settings import Settings, get_settings
-from app.time_window import TimeWindowValidationError, resolve_time_window
+from app.time_window import TimeWindowValidationError, partial_local_days, resolve_time_window
 
 router = APIRouter(prefix="/api/export", tags=["export"])
 
@@ -67,6 +68,8 @@ class ExportJobResponse(BaseModel):
     expiresAt: str
     downloadUrl: str
 
+
+_FRESHNESS_LABELS = {"fresh": "更新済み", "stale": "更新遅延", "unknown": "更新状態不明"}
 
 _MEASUREMENT_LABELS = {
     "measured": "計測済み",
@@ -257,6 +260,11 @@ def _create_content(
                     "message": "対象の所属が一致しません。再読込してからCSVを作成してください。",
                 },
             )
+        through = payload.freshness.dataThrough
+        partial_days = ""
+        if through and payload.freshness.state != "unknown":
+            end = min(window.end_utc, datetime.fromisoformat(through.replace("Z", "+00:00")))
+            partial_days = "; ".join(partial_local_days(window.start_utc, end, window.timezone))
         rows = [
             [
                 item.rosterId, item.name, item.email, item.role, display_department(item.department),
@@ -281,8 +289,9 @@ def _create_content(
                 item.answerAttempts, item.unlinkedAttempts,
                 item.p95Latency.valueMs if item.p95Latency else None,
                 item.p95Latency.measuredCount if item.p95Latency else None,
-                *(sum(row.count for row in rows if row.key == mode)
-                  for rows in (item.modes, item.attemptModes) for mode in ("internal", "websearch", "standard")),
+                *_mode_counts(item.modes, item.userMessageCountInPeriod),
+                *_mode_counts(item.attemptModes, item.answerAttempts),
+                _FRESHNESS_LABELS[payload.freshness.state], partial_days,
                 *([payload.contentDiagnostics.rosterIsolatedCount] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ]
             for item in payload.users
@@ -297,7 +306,9 @@ def _create_content(
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
                 "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR", "雇用区分", "入社年度",
                 "回答試行数", "質問との対応未確認", "P95応答時間（ミリ秒）", "応答時間の計測件数",
-                "初回質問・社内", "初回質問・社外", "初回質問・旧標準", "回答試行・社内", "回答試行・社外", "回答試行・旧標準",
+                *(f"{section}・{label}" for section in ("初回質問", "回答試行")
+                  for label in (*MODE_LABELS.values(), UNKNOWN_MODE_LABEL)),
+                "更新状態", "途中集計日",
                 *(["公開名簿の隔離件数（適格者のみ集計）"] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ], rows),
             len(rows),
@@ -373,6 +384,7 @@ def _create_content(
         raise HTTPException(status_code=409, detail="表示中の利用者とCSVの利用者が一致しません。")
     if payload.contentDiagnostics.rosterIsolatedCount:
         add("除外事項", "公開名簿の隔離件数", payload.contentDiagnostics.rosterIsolatedCount, "対象・比較とも適格な名簿行のみを集計")
+    add("集計情報", "更新状態", _FRESHNESS_LABELS[payload.freshness.state])
     add("集計情報", "データ反映時点", payload.freshness.dataThrough)
     add("集計情報", "公開Run", payload.publishedRunId)
     add("集計情報", "対象ポリシー", payload.scopePolicyVersion)
@@ -394,9 +406,10 @@ def _create_content(
         add("比較", f"{label}・平均利用日", comparison.averageActiveDays)
         add_measurement("比較", f"{label}・平均回答成功率", _percent(comparison.averageCompleteDelivery.value), comparison.averageCompleteDelivery)
     for trend in payload.trend:
-        add("利用推移", f"{trend.date}・質問数", trend.questions, "途中集計" if trend.isPartial else "")
-        add("利用推移", f"{trend.date}・回答試行数", trend.answerAttempts)
-        add_measurement("利用推移", f"{trend.date}・回答成功率", _percent(trend.completeDelivery.value), trend.completeDelivery)
+        note = "途中集計" if trend.isPartial else ""
+        add("利用推移", f"{trend.date}・質問数", trend.questions, note)
+        add("利用推移", f"{trend.date}・回答試行数", trend.answerAttempts, note)
+        add_measurement("利用推移", f"{trend.date}・回答成功率", _percent(trend.completeDelivery.value), trend.completeDelivery, note)
     for row in payload.products:
         add("製品ニーズ", row.label, row.count)
     add_measurement("製品ニーズ", "製品判定", _percent(payload.productResolution.resolutionRate), payload.productResolution)
@@ -408,15 +421,19 @@ def _create_content(
           if payload.attemptModeMeasurement else ()),
         ("デバイス", payload.devices, payload.deviceMeasurement),
     ):
-        for row in values:
-            add(section, row.label or row.key, row.count)
-        if section == "利用モード":
-            current = [row for row in values if row.key in ("internal", "websearch")]
-            denominator = sum(row.count for row in current)
+        if section in ("利用モード", "回答試行モード"):
+            counts = {row.key: row.count for row in values}
+            denominator = counts.get("internal", 0) + counts.get("websearch", 0)
+            for key, label in MODE_LABELS.items():
+                add(section, label, counts.get(key, 0))
+            add(section, UNKNOWN_MODE_LABEL, measurement.totalCount - measurement.measuredCount)
             add(section, "社内・社外の割合の分母", denominator)
-            add(section, "判定できない質問", measurement.totalCount - measurement.measuredCount)
-            for row in current:
-                add(section, f"{row.label}の割合", _percent(row.rate), f"分母 {denominator}件")
+            for key in ("internal", "websearch"):
+                rate = counts.get(key, 0) / denominator if denominator else None
+                add(section, f"{MODE_LABELS[key]}の割合", _percent(rate), f"分母 {denominator}件")
+        else:
+            for row in values:
+                add(section, row.label or row.key, row.count)
         add_measurement(section, "計測範囲", "", measurement)
     add("除外事項", "会話本文", "通常の分析CSVには含めません")
     stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
@@ -438,6 +455,13 @@ def _create_content(
             "window_timezone": payload.windowTimezone,
         },
     )
+
+
+def _mode_counts(rows: list[DistributionRow], total: int | None) -> list[int | None]:
+    counts = {row.key: row.count for row in rows}
+    known = [counts.get(key, 0) for key in MODE_LABELS]
+    unknown = total - sum(known) if total is not None else None
+    return [*known, unknown]
 
 
 def _job_response(job: dict[str, object]) -> dict[str, object]:

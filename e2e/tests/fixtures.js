@@ -140,7 +140,7 @@ const newsUsage = {
   publishedRunId: "news_pub_1", rosterFingerprint: "roster_fixture", contentFingerprint: "news_fixture", scopePolicyVersion: "summary_department_v2",
   state: { availability: "available", freshness: "fresh" },
   totals: { tabViews: 10, newsTabViews: 6, societyTabViews: 4, contentClicks: 14, newsContentClicks: 9, societyContentClicks: 5, newsDomesticClicks: 6, newsOverseasClicks: 3, newsUnknownGeographyClicks: 0 },
-  trend: [{ date: "2026-08-23", tabViews: 10, newsTabViews: 6, societyTabViews: 4, contentClicks: 14, newsContentClicks: 9, societyContentClicks: 5 }],
+  trend: [{ date: "2026-08-23", isPartial: true, tabViews: 10, newsTabViews: 6, societyTabViews: 4, contentClicks: 14, newsContentClicks: 9, societyContentClicks: 5 }],
   newsCategories: [{ key: "regulatory_safety", label: "規制・安全", clicks: 9, domesticClicks: 6, overseasClicks: 3, unknownGeographyClicks: 0 }],
   societyCategories: [{ key: "糖尿病関連", label: "糖尿病関連", clicks: 5, sources: [{ key: "jds", label: "日本糖尿病学会", clicks: 5 }] }],
 };

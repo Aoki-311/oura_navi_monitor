@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from zoneinfo import ZoneInfo
 
-from app.time_window import TimeWindowValidationError, resolve_time_window
+from app.time_window import TimeWindowValidationError, partial_local_days, resolve_time_window
 
 
 @dataclass
@@ -16,6 +16,15 @@ class _FakeSettings:
 
 
 class TimeWindowResolveTest(unittest.TestCase):
+    def test_partial_day_boundaries_follow_japan_time_and_exclusive_end(self) -> None:
+        def days(start, end):
+            return partial_local_days(datetime.fromisoformat(start), datetime.fromisoformat(end), "Asia/Tokyo")
+
+        self.assertEqual(days("2026-11-25T15:00:00+00:00", "2026-11-26T15:00:00+00:00"), [])
+        self.assertEqual(days("2026-11-25T15:00:00+00:00", "2026-11-26T05:12:00+00:00"), ["2026-11-26"])
+        self.assertEqual(days("2026-11-25T18:00:00+00:00", "2026-11-27T03:00:00+00:00"), ["2026-11-26", "2026-11-27"])
+        self.assertEqual(days("2026-11-26T07:00:00+00:00", "2026-11-26T06:00:00+00:00"), [])
+
     def test_preset_today_resolves(self) -> None:
         settings = _FakeSettings()
         window = resolve_time_window(

@@ -1,11 +1,10 @@
-import { managedChart, chartOptions, chartPalette, doughnutChart } from "./charts.js";
+import { dailyChart, managedChart, chartOptions, chartPalette, doughnutChart } from "./charts.js";
 
 const number = (value) => new Intl.NumberFormat("ja-JP").format(value);
 
 export function newsDashboardTrendChart(canvas, rows) {
-  return managedChart(canvas, {
+  return dailyChart(canvas, rows, {
     data: {
-      labels: rows.map((row) => row.date),
       datasets: [
         { type: "bar", label: "Tab訪問", data: rows.map((row) => row.tabViews), backgroundColor: "rgba(79,124,255,.72)", borderRadius: 6, borderSkipped: false },
         { type: "line", label: "コンテンツクリック", data: rows.map((row) => row.contentClicks), borderColor: chartPalette.cyan, pointBackgroundColor: chartPalette.cyan, borderWidth: 2, tension: .25, pointRadius: 4 },

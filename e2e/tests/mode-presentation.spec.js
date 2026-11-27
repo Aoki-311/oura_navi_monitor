@@ -1,0 +1,72 @@
+const { test, expect } = require("@playwright/test");
+const { installApiMocks } = require("./fixtures");
+
+const cases = [
+  { name: "external leads", values: { websearch: 6, internal: 2, standard: 3 }, missing: 1 },
+  { name: "tied", values: { websearch: 2, internal: 2 }, missing: 0 },
+  { name: "external only", values: { websearch: 1 }, missing: 0 },
+  { name: "legacy and unknown only", values: { standard: 3 }, missing: 2 },
+];
+
+for (const { name, values, missing } of cases) {
+  test(`mode charts, legends and tables keep their meaning when ${name}`, async ({ page }) => {
+    const measuredCount = Object.values(values).reduce((sum, n) => sum + n, 0);
+    const totalCount = measuredCount + missing;
+    const modeMeasurement = { measuredCount, totalCount, measurementState: missing ? "partial" : "measured",
+      measurementReason: missing ? "historical_unavailable" : "complete" };
+    const rows = Object.entries(values).map(([key, count]) => ({
+      key, count, rate: key === "standard" ? null : count / ((values.internal || 0) + (values.websearch || 0)),
+      label: key === "websearch" ? "Web検索モード" : key,
+    }));
+    const modeData = { modeMeasurement, attemptModeMeasurement: modeMeasurement, attemptModes: rows };
+    await installApiMocks(page, { overviewOverride: { modeDistribution: rows, ...modeData }, detailOverride: { modes: rows, ...modeData } });
+    for (const [url, selector] of [["/dashboard", "modeChart"], ["/dashboard?page=user&roster=roster_1", "personalModes"]]) {
+      await page.goto(url);
+      const panel = page.locator("article").filter({ has: page.getByRole("heading", { name: "初回質問モード", exact: true }) }).last();
+      await expect(panel).toContainText(`モード判定不可 ${missing}件`);
+      await expect(panel).toContainText(`旧・標準 ${values.standard || 0}件`);
+      await expect(panel).not.toContainText("Web検索モード");
+      const canvas = page.locator("#" + selector);
+      if (!values.internal && !values.websearch) {
+        await expect(panel).toContainText("社内モード・社外モードに該当する質問はありません");
+        await expect(canvas).toHaveCount(0);
+        continue;
+      }
+      await expect(canvas).toBeVisible();
+      const legend = await canvas.evaluate(element => {
+        const chart = window.Chart.getChart(element);
+        return chart.legend.legendItems.map(({ text, fillStyle, index }) => ({
+          text, fillStyle, count: chart.data.datasets[0].data[index],
+        }));
+      });
+      expect(legend).toEqual([
+        {text: "社内モード", fillStyle: "#2db77c", count: values.internal || 0},
+        {text: "社外モード", fillStyle: "#4f7cff", count: values.websearch || 0},
+      ]);
+      const table = canvas.locator("..").locator(".chartDataTable");
+      await expect(table.locator("tbody tr").first()).toContainText("社内モード");
+      await expect(table.locator("tbody tr").last()).toContainText("社外モード");
+    }
+  });
+}
+
+test("conversation mode labels retain the reason when history is incomplete", async ({ page }) => {
+  await installApiMocks(page);
+  const examples = [
+    ["internal", "recorded", "社内モード"],
+    ["websearch", "recovered", "社外モード（履歴から復元）"],
+    ["standard", "recorded", "旧・標準"],
+    ["unknown", "conflicting", "モード判定不可（記録の不一致）"],
+    ["unknown", "missing", "モード判定不可（判定根拠なし）"],
+    ["unknown", "invalid", "モード判定不可（記録値が不正）"],
+  ];
+  await page.route("**/api/trace/messages?**", route => route.fulfill({
+    json: { status: "ready", page: { nextCursor: "" },
+      messages: examples.map(([mode, modeStatus], i) => ({
+        messageId: String(i), role: "user", mode, modeStatus, content: String(i),
+      })) },
+  }));
+  await page.goto("/dashboard?page=user&roster=roster_1");
+  const labels = page.locator("#messageList .messageBubble header small");
+  await expect(labels).toHaveText(examples.map(([, , label]) => label));
+});

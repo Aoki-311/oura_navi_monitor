@@ -2,7 +2,7 @@ const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { applyPreset } = require("./date-range-helpers");
 const {
-  installApiMocks, makeAnalyticsUsers, overview, overviewUsers, regions,
+  installApiMocks, makeAnalyticsUsers, overview, overviewUsers, regions, newsUsage,
 } = require("./fixtures");
 
 
@@ -32,7 +32,7 @@ test("overview renders seven analytics modules and preserves charts after refres
   await page.goto("/dashboard");
   for (const title of ["主要KPI", "利用環境・モード", "利用推移", "活性度分布", "ユーザー一覧", "日本利用マップ", "製品ニーズ"]) await expect(page.locator("main")).toContainText(title);
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
-  await expect(page.locator('[data-module="usage"]')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="usage"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
   await expect(page.locator('[data-module="usage"]')).not.toContainText("反映済み時刻");
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("反映済み");
@@ -439,7 +439,7 @@ test("an initial adapter failure stays inside its module and cannot publish an e
   await page.goto("/dashboard");
 
   await expect(page.locator('[data-module="kpis"]')).toContainText("主要KPIを表示できません");
-  await expect(page.locator('[data-module="usage"]')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="usage"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#exportButton")).toBeDisabled();
@@ -1189,13 +1189,76 @@ test("stale freshness metadata never hides otherwise available data", async ({ p
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("反映済み");
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("2026/08/20");
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("[data-publication-status]")).toContainText("更新が遅れています");
+  await expect(page.locator("[data-publication-freshness]")).toBeVisible();
+  await expect(page.locator("[data-publication-freshness]")).toContainText("更新が遅れています");
   await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:00");
   await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:05");
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toContainText("関西");
 });
+
+test("a displayed publication warns when its server freshness deadline passes", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-08-23T01:00:00Z") });
+  const before = { ...overview.freshness, state: "fresh", freshUntil: "2026-08-23T01:05:00Z" };
+  await installApiMocks(page, { overviewOverride: { freshness: before } });
+  await page.goto("/dashboard");
+  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
+  const warning = page.locator("[data-publication-freshness]");
+  await expect(warning).toBeHidden();
+  await page.clock.fastForward(301_000);
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText("更新が遅れています");
+  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
+});
+
+test("independently dated usage panels keep their own expiry when the main snapshot advances", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-08-23T01:00:00Z") });
+  const first = { state: "fresh", dataThrough: "2026-08-22T23:03:00Z", freshUntil: "2026-08-23T01:03:00Z" };
+  const later = { state: "fresh", dataThrough: "2026-08-22T23:10:00Z", freshUntil: "2026-08-23T01:10:00Z" };
+  const requests = [];
+  await installApiMocks(page, { overviewOverride: { freshness: first },
+    overviewByPreset: { last_14d: { freshness: later } }, requests });
+  await page.goto("/dashboard");
+  await expect(page.locator("#usageChart")).toBeVisible();
+  await expect(page.locator("[data-module-freshness]")).toHaveCount(0);
+  const trendRequests = () => requests.filter((r) => r.path === "/api/analytics/trend").length;
+  const initial = trendRequests();
+  await applyPeriod(page, "last_14d");
+  await expect(page.locator('[data-module-freshness="usage"]')).toBeAttached();
+  expect(trendRequests()).toBe(initial);
+  await page.clock.fastForward(181_000);
+  await expect(page.locator("[data-publication-freshness]")).toBeHidden();
+  await expect(page.locator('[data-module-freshness="environment"]')).toBeVisible();
+  await expect(page.locator('[data-module-freshness="usage"]')).toContainText("更新が遅れています");
+  await expect(page.locator("#usageChart")).toBeVisible();
+});
+
+for (const [view, path, chatSelector] of [
+  ["overview", "/dashboard", "[data-publication-freshness]"],
+  ["personal", "/dashboard?page=user&roster=roster_1", "[data-freshness-banner]"],
+]) {
+  test(`${view} News expires independently of the displayed Chat publication`, async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-08-23T01:00:00Z") });
+    const chat = { ...overview.freshness, freshUntil: "2026-08-23T01:10:00Z" };
+    await installApiMocks(page, {
+      overviewOverride: { freshness: chat }, detailOverride: { freshness: chat },
+      newsUsageOverride: { state: { ...newsUsage.state, freshUntil: "2026-08-23T01:03:00Z" } },
+    });
+    await page.goto(path);
+    const news = page.locator("[data-news-freshness]");
+    const primary = page.locator(chatSelector);
+    await expect(news).toHaveCount(1);
+    await expect(news).toBeHidden();
+    await page.clock.fastForward(181_000);
+    await expect(news).toBeVisible();
+    await expect(news).toContainText("更新が遅れています");
+    await expect(primary).toBeHidden();
+    await page.clock.fastForward(420_000);
+    await expect(primary).toBeVisible();
+    await expect(primary).toContainText("更新が遅れています");
+  });
+}
 
 test("malformed update metadata is isolated and never erases valid overview modules", async ({ page }) => {
   await installApiMocks(page, {
@@ -1210,7 +1273,7 @@ test("malformed update metadata is isolated and never erases valid overview modu
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
-  await expect(page.locator('[data-module="usage"]')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="usage"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
   await expect(page.locator('[data-module="products"]')).toContainText("テルフュージョン");
 });
 
@@ -1274,7 +1337,7 @@ test("one broken KPI field cannot erase valid sibling KPI cards", async ({ page 
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator('[data-module="kpis"]')).toContainText("91.0%");
   await expect(page.locator('[data-module="kpis"]')).toContainText("計測情報なし");
-  await expect(page.locator('[data-module="usage"]')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="usage"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
 });
 
 test("unavailable pipeline diagnostics are explicit while published facts remain visible", async ({ page }) => {

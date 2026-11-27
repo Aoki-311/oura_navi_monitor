@@ -8,7 +8,7 @@ function newsPayload() {
     windowStart: "2026-09-01T15:00:00Z", windowEnd: "2026-09-06T15:00:00Z",
     publishedRunId: "news-1", rosterFingerprint: "roster-1", state: { availability: "available" },
     totals: { tabViews: 7, newsTabViews: 4, societyTabViews: 3, contentClicks: 12, newsContentClicks: 8, societyContentClicks: 4, newsDomesticClicks: 5, newsOverseasClicks: 2, newsUnknownGeographyClicks: 1 },
-    trend: [{ date: "2026-09-05", tabViews: 7, newsTabViews: 4, societyTabViews: 3, contentClicks: 12, newsContentClicks: 8, societyContentClicks: 4 }],
+    trend: [{ date: "2026-09-05", isPartial: true, tabViews: 7, newsTabViews: 4, societyTabViews: 3, contentClicks: 12, newsContentClicks: 8, societyContentClicks: 4 }],
     newsCategories: [{ key: "regulatory_safety", label: "規制・安全", clicks: 8, domesticClicks: 5, overseasClicks: 2, unknownGeographyClicks: 1 }],
     societyCategories: [{ key: "糖尿病関連", label: "糖尿病関連", clicks: 4, sources: [{ key: "jds", label: "日本糖尿病学会", clicks: 3 }, { key: "jaden", label: "日本糖尿病教育・看護学会", clicks: 1 }] }],
   };
@@ -31,7 +31,7 @@ test("overview integrates four news charts with measured totals and useful hover
   expect(positions[1]).toBeGreaterThan(positions[0]);
   await expect(page.locator('.mainNav [data-page="newsusage"]')).toHaveCount(0);
   await expect(page.locator('main')).not.toContainText("公開済み");
-  await expect(page.locator('main')).not.toContainText("途中集計");
+  await expect(page.locator('[data-module="newsTrend"] [data-partial-days]')).toHaveText("途中集計：2026-09-05（日本時間）");
   await expect(page.locator('main .measurementBadge')).toHaveCount(0);
   const charts = await page.evaluate(() => {
     const get = (name) => window.Chart.getChart(document.querySelector(`[data-module="${name}"] canvas`));

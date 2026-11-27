@@ -1,4 +1,5 @@
 import { escapeHtml } from "./dom.js";
+import { currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
 import { compareNullable } from "./collection.js";
 
 const facets = { area: "エリア", role: "役割", employmentType: "雇用区分", hireYear: "入社年度" };
@@ -81,10 +82,10 @@ export function questionAttempts(metrics) {
 }
 
 export function modeCoverage(measurement, rows, unit = "質問") {
-  if (!measurement) return "";
-  const known = (rows || []).filter((row) => ["internal", "websearch"].includes(row.key));
+  if (!measurement || !Array.isArray(rows)) return "";
+  const known = currentModeRows(rows);
   const denominator = known.reduce((total, row) => total + row.count, 0);
   const counts = known.map((row) => `${row.label} ${row.count}件（${denominator ? (row.count * 100 / denominator).toFixed(1) + "%" : "－"}）`).join(" / ");
-  const legacy = (rows || []).find((row) => row.key === "standard")?.count || 0;
-  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / 旧・標準 ${legacy}件 / 判定できない${unit} ${measurement.totalCount - measurement.measuredCount}件（全${measurement.totalCount}件）</p>`;
+  const legacy = rows.find((row) => row.key === "standard")?.count || 0;
+  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / ${MODE_LABELS.standard} ${legacy}件 / ${MODE_LABELS.unknown} ${measurement.totalCount - measurement.measuredCount}件（${unit}全${measurement.totalCount}件）</p>`;
 }

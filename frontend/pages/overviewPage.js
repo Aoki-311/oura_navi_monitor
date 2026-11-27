@@ -1,18 +1,19 @@
 import { filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
-  activityModel, environmentModel, kpisModel, overviewEnvelope,
+  activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
   productsModel, regionsModel, taskModel, usageTrendModel,
 } from "../adapters/overviewAdapter.js";
 import { usersModel } from "../adapters/usersAdapter.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
 import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
-import { renderDateRangeControl, bindDateRangeControl, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
+import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
 import {
-  barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, stackedChart, usageTrendChart,
+  barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, modeChart, stackedChart, usageTrendChart,
 } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
+import { PublicationWarnings } from "../components/freshnessBanner.js";
 import { renderJapanMap } from "../components/japanMap.js";
 import { renderProductMatrix } from "../components/productMatrix.js";
 import {
@@ -72,6 +73,7 @@ export class OverviewPage {
     this.snapshotTransactionGeneration = 0;
     this.operationGeneration = 0;
     this.userSearchTimer = 0;
+    this.warnings = new PublicationWarnings(signal);
     this.userRefreshError = "";
     this.overviewRefreshError = "";
     this.committedAsOf = "";
@@ -218,6 +220,7 @@ export class OverviewPage {
       </div>
       <div id="overviewSummaryPanels" role="tabpanel" aria-label="${COHORT_LABELS[this.cohort]}の全体サマリー">
       <div class="moduleRefreshError" data-freshness-banner hidden></div>
+      <div class="freshnessBanner" data-publication-freshness role="status" hidden></div>
       <p data-publication-status role="status" hidden></p>
       <section class="panel priorityPanel" data-module="kpis"><div class="panelHead"><div><p class="sectionIndex">01</p><h3>主要KPI</h3></div><small>${COHORT_LABELS[this.cohort]}</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="panel" data-module="environment"><div class="panelHead"><div><p class="sectionIndex">02</p><h3>利用環境・モード</h3></div></div><div class="moduleDateControls" data-module-date="environment">${renderDateRangeControl("environment-period", this.moduleRanges.environment, { compact: true })}</div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
@@ -290,6 +293,10 @@ export class OverviewPage {
       const model = name === "environment" ? environmentModel(raw)
         : name === "usage" ? { usage: usageTrendModel(raw), tasks: taskModel(raw) }
         : { ...newsUsageDashboardModel(raw), areaKey, cohort };
+      if (name !== "news") {
+        try { model.freshness = freshnessModel(raw.freshness); }
+        catch { model.freshness = null; }
+      }
       if (deferCommit) return { model, range, request };
       this.moduleModels.set(name, model);
       this.moduleErrors.delete(name);
@@ -321,7 +328,28 @@ export class OverviewPage {
     for (const name of ["environment", "usage", "news"]) this.renderAuxiliaryModule(name);
   }
 
+  renderModuleFreshness(name) {
+    const body = this.body(name);
+    if (!body) return;
+    this.warnings.clear(name);
+    body.querySelector("[data-module-freshness]")?.remove();
+    const model = this.moduleModels.get(name);
+    const own = model?.freshness;
+    const main = this.overviewFreshness;
+    // One banner covers matching Chat snapshots. A panel with its own date
+    // controls may retain older facts after the main snapshot is refreshed.
+    if (!model || (own?.state === main?.state && own?.dataThrough === main?.dataThrough
+        && own?.freshUntil === main?.freshUntil)) return;
+    const warning = document.createElement("div");
+    warning.className = "freshnessBanner";
+    warning.dataset.moduleFreshness = name;
+    warning.setAttribute("role", "status");
+    body.prepend(warning);
+    this.warnings.show(name, warning, own);
+  }
+
   renderAuxiliaryModule(name) {
+    if (name === "news") this.warnings.clear("news");
     const model = this.moduleModels.get(name);
     const error = this.moduleErrors.get(name);
     for (const part of this.moduleNames(name)) {
@@ -347,6 +375,7 @@ export class OverviewPage {
         for (const part of this.moduleNames(name)) this.body(part)?.insertAdjacentHTML("beforeend", moduleMessage(error, "error"));
       }
     }
+    if (name !== "news") this.renderModuleFreshness(name);
     if (this.moduleRequests.get(name)?.pending) {
       for (const part of this.moduleNames(name)) setBusy(this.root.querySelector(`[data-module="${part}"]`), true);
     }
@@ -373,6 +402,7 @@ export class OverviewPage {
     render("newsCategories", model.newsCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
     render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
     const panel = this.body("newsTrend");
+    this.warnings.showNews(panel, model.state);
     panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span> <a data-news-download hidden>CSVをもう一度ダウンロード</a>');
     const button = panel.querySelector("[data-news-export]");
     const status = panel.querySelector("[data-news-export-status]");
@@ -389,7 +419,7 @@ export class OverviewPage {
         const anchor = panel.querySelector("[data-news-download]");
         if (anchor.hasAttribute("href")) URL.revokeObjectURL(anchor.href);
         anchor.href = url;
-        anchor.download = `news-usage-${model.cohort}-${model.windowStart.slice(0,10)}-${model.windowEnd.slice(0,10)}.csv`;
+        anchor.download = `news-usage-${model.cohort}-${jstDate(model.windowStart)}-${jstDate(Date.parse(model.windowEnd) - 1)}.csv`;
         anchor.hidden = false;
         anchor.click();
         const release = () => {
@@ -805,7 +835,6 @@ export class OverviewPage {
       } else {
         notes.push("集計の対象時刻を確認できません。");
       }
-      if (freshness?.state === "stale") notes.push("更新が遅れています。");
       if (source?.state === "blocked") notes.push("最新の更新が失敗したため、前回の集計を表示しています。");
       if (source?.quarantinedEventCount > 0) notes.push(`取込時に除外されたイベントは ${source.quarantinedEventCount}件です。`);
       if (source?.diagnosticsStatus === "unavailable") notes.push("取込状態を確認できません。");
@@ -867,11 +896,15 @@ export class OverviewPage {
       const restorePopovers = [...this.moduleDateControls.values()]
         .map((control) => control?.preserveOpenPopover());
       liveRoot.replaceChildren(...stageRoot.childNodes);
+      this.overviewFreshness = freshness;
+      this.warnings.show("chat", liveRoot.querySelector("[data-publication-freshness]"), freshness, publication?.analyticsQuality);
       // These modules own their requests, dates, and charts independently.
       // Carry their existing panels through the main snapshot commit.
       for (const { name, panel } of auxiliaryPanels) {
         liveRoot.querySelector(`[data-module="${name}"]`).replaceWith(panel);
       }
+      this.renderModuleFreshness("environment");
+      this.renderModuleFreshness("usage");
       restorePopovers.forEach((restore) => restore?.());
       // replaceChildren is the atomic DOM commit point. Only after it succeeds
       // may the prior chart instances be released.
@@ -964,7 +997,7 @@ export class OverviewPage {
     body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}${modeCoverage(model.modeMeasurement, model.modeDistribution)}${model.attemptModeMeasurement ? `<h4>回答試行モード</h4>${modeCoverage(model.attemptModeMeasurement, model.attemptModes, "試行")}` : ""}</article></div>`;
     if (body.querySelector("#hourChart")) barChart(body.querySelector("#hourChart"), model.hourlyQuestions, { label: "質問数", summary: "時間帯別の質問数" });
     if (body.querySelector("#deviceChart")) doughnutChart(body.querySelector("#deviceChart"), model.deviceDistribution, { summary: "デバイス別の利用構成" });
-    if (body.querySelector("#modeChart")) doughnutChart(body.querySelector("#modeChart"), model.modeDistribution.filter((row) => ["internal","websearch"].includes(row.key)), { summary: "利用モード別の構成" });
+    if (body.querySelector("#modeChart")) modeChart(body.querySelector("#modeChart"), model.modeDistribution);
   }
 
   renderUsage(model) {

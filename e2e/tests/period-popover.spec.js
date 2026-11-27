@@ -334,7 +334,7 @@ test("a delayed main period apply preserves a newer module date in the URL and a
   await expect(page.locator("#pageRoot")).toHaveAttribute("aria-busy", "false");
   await expect(page).toHaveURL(/preset=today/);
   await expect(page).toHaveURL(/env_preset=last_14d/);
-  await expect(page).toHaveURL(/env_start=2026-08-24&env_end=2026-09-06/);
+  expect(new URL(page.url()).searchParams.has("env_start")).toBe(false);
   await expect(page.locator("#environment-period [data-applied-range]")).toHaveText("2026/08/24 — 2026/09/06");
   await page.reload();
   await expect(page.locator("#deviceChart")).toBeVisible();
@@ -367,3 +367,79 @@ for (const width of [1440, 390]) {
     }
   });
 }
+
+test.describe("relative dates across Tokyo midnight", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+
+  test("a saved 今日 URL rolls its dashboard, News and independent periods; fixed dates survive", async ({ page }) => {
+    const requests = [];
+    await page.clock.install({ time: new Date("2026-09-06T14:58:00Z") });
+    await installApiMocks(page, { requests });
+    const link = "/dashboard?preset=today&start=2026-08-23&end=2026-08-23&env_preset=custom&env_start=2026-08-01&env_end=2026-08-03&trend_start=2026-08-17&trend_end=2026-08-23";
+    await page.goto(link);
+    const label = (id) => page.locator(`#${id} [data-applied-range]`);
+    await expect(label("mainPeriod")).toHaveText("2026/09/06");
+    await expect(label("usage-period")).toHaveText("2026/08/31 — 2026/09/06");
+    await expect(label("environment-period")).toHaveText("2026/08/01 — 2026/08/03");
+    await expect(page.locator("#exportButton")).toBeEnabled();
+    let url = new URL(page.url());
+    expect(url.searchParams.has("start")).toBe(false);
+    expect(url.searchParams.get("trend_preset")).toBe("last_7d");
+    expect(url.searchParams.has("trend_start")).toBe(false);
+    const first = requests.length;
+    await page.clock.fastForward(125000);
+    await expect(label("mainPeriod")).toHaveText("2026/09/07");
+    await expect(label("usage-period")).toHaveText("2026/09/01 — 2026/09/07");
+    await expect(label("environment-period")).toHaveText("2026/08/01 — 2026/08/03");
+    await expect(page.locator("#exportButton")).toBeEnabled();
+    const query = (path) => new URLSearchParams(requests.slice(first).find((row) => row.path === path)?.search || "");
+    for (const path of ["/api/analytics/overview", "/api/news-usage/overview"]) {
+      expect(query(path).get("start")).toBe("2026-09-07T00:00:00+09:00");
+      expect(query(path).get("end")).toBe("2026-09-08T00:00:00+09:00");
+    }
+    expect(query("/api/analytics/trend").get("start")).toBe("2026-09-01T00:00:00+09:00");
+    expect(query("/api/analytics/environment").get("start")).toBe("2026-08-01T00:00:00+09:00");
+    await page.goto(link);
+    await expect(label("mainPeriod")).toHaveText("2026/09/07");
+  });
+
+  test("a failed first load of the new day cannot retain yesterday's figures or CSV receipt", async ({ page }) => {
+    let offline = false;
+    await page.clock.install({ time: new Date("2026-09-06T14:58:00Z") });
+    await installApiMocks(page);
+    await page.route(/\/api\/analytics\/overview(?:\?.*)?$/, (route) => offline
+      ? route.fulfill({ status: 503, json: { detail: "unavailable" } }) : route.fallback());
+    await page.goto("/dashboard?preset=today");
+    await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+    await expect(page.locator("#exportButton")).toBeEnabled();
+    offline = true;
+    await page.clock.fastForward(125000);
+    await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/09/07");
+    await expect(page.locator("#pageRoot")).toHaveAttribute("aria-busy", "false");
+    await expect(page.locator("#kpis .kpiCard")).toHaveCount(0);
+    await expect(page.locator("#exportButton")).toBeDisabled();
+    await expect(page.locator("#exportDownload")).toBeHidden();
+  });
+
+  test("a personal 今日 link ignores legacy dates on reopening and refreshes the personal News after resume", async ({ page }) => {
+    const requests = [];
+    await page.clock.setFixedTime(new Date("2026-09-06T14:58:00Z"));
+    await installApiMocks(page, { requests });
+    const link = "/dashboard?page=user&roster=roster_1&preset=today&start=2026-08-23&end=2026-08-23";
+    await page.goto(link);
+    await expect(page.locator('[data-news-kpi="tabViews"]')).toBeVisible();
+    await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/09/06");
+    const first = requests.length;
+    await page.clock.setFixedTime(new Date("2026-09-06T15:01:00Z"));
+    await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+    await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/09/07");
+    await expect(page.locator('[data-news-kpi="tabViews"]')).toBeVisible();
+    for (const path of ["/api/analytics/users/roster_1", "/api/news-usage/users/roster_1"]) {
+      const params = new URLSearchParams(requests.slice(first).find((row) => row.path === path)?.search || "");
+      expect(params.get("start")).toBe("2026-09-07T00:00:00+09:00");
+      expect(params.get("end")).toBe("2026-09-08T00:00:00+09:00");
+    }
+    await page.goto(link);
+    await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/09/07");
+  });
+});

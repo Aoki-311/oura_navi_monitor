@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from app.contracts.analytics import UserFilters
 from app.domain.export_scope import export_scope_confirmed
 from app.domain.roster_values import display_workplace
-from app.domain.message_modes import VALID_MODES
+from app.domain.message_modes import MODE_LABELS, VALID_MODES
 from app.domain.analytics_tasks import analytics_task, analytics_task_label
 from app.domain.analytics_snapshot import content_fingerprint, roster_fingerprint
 from app.domain.analysis_scopes import (
@@ -36,7 +36,7 @@ from app.domain.published_roster import (
 )
 from app.settings import Settings
 from app.refresh_policy import REFRESH_POLICY
-from app.time_window import MetricsTimeWindow
+from app.time_window import MetricsTimeWindow, partial_local_days
 
 
 LOGGER = logging.getLogger(__name__)
@@ -264,7 +264,7 @@ def _distribution(counter: Counter[str], labels: dict[str, str] | None = None) -
 
 
 def _mode_distribution(counts: Counter[str]) -> list[dict[str, Any]]:
-    rows = _distribution(counts, {"internal": "社内モード", "websearch": "社外モード", "standard": "旧・標準"})
+    rows = _distribution(counts, MODE_LABELS)
     current_questions = counts["internal"] + counts["websearch"]
     for row in rows:
         row["rate"] = _rate(row["count"], current_questions) if row["key"] != "standard" else None
@@ -368,25 +368,10 @@ def _visible_hour_axis(
     )
 
 
-def _partial_published_date(
-    window: MetricsTimeWindow,
-    *,
-    data_through: datetime | None,
-) -> str:
+def _partial_published_days(window: MetricsTimeWindow, data_through: datetime | None) -> list[str]:
     if data_through is None:
-        return ""
-    published_end = data_through.astimezone(timezone.utc)
-    if published_end >= window.end_utc or published_end <= window.start_utc:
-        return ""
-    local_end = published_end.astimezone(ZoneInfo(window.timezone))
-    if (
-        local_end.hour == 0
-        and local_end.minute == 0
-        and local_end.second == 0
-        and local_end.microsecond == 0
-    ):
-        return ""
-    return local_end.date().isoformat()
+        return []
+    return partial_local_days(window.start_utc, min(window.end_utc, data_through), window.timezone)
 
 
 def _return_rate(days_by_user: dict[str, set[str]], *, window: MetricsTimeWindow) -> float | None:
@@ -547,7 +532,7 @@ def _usage_axes(
         if mode := _measured_dimension(item, "mode"):
             modes[mode] += 1
             mode_measured += 1
-    partial_date = _partial_published_date(window, data_through=data_through)
+    partial_days = _partial_published_days(window, data_through=data_through)
     return {
         "hourlyQuestions": [
             {"hour": hour, "count": hourly.get(hour, 0)}
@@ -564,7 +549,7 @@ def _usage_axes(
             unmeasured_rows=[item for item in events if _measured_dimension(item, "mode") is None],
         ),
         "usageTrend": [
-            {"date": day, "activeUsers": len(date_users[day]), "questions": date_questions[day], "isPartial": day == partial_date}
+            {"date": day, "activeUsers": len(date_users[day]), "questions": date_questions[day], "isPartial": day in partial_days}
             for day in _visible_date_axis(window, data_through=data_through, observed_dates=set(date_users))
         ],
         "requestTasks": _distribution(tasks, {key: analytics_task_label(key) for key in tasks}),
@@ -705,13 +690,10 @@ class AnalyticsService:
         now = datetime.now(timezone.utc)
         if value is None:
             return {"state": "unknown", "dataThrough": ""}
-        state = (
-            "fresh"
-            if (now - value).total_seconds() <= REFRESH_POLICY.freshness_stale_after_minutes * 60
-            else "stale"
-        )
+        fresh_until = REFRESH_POLICY.fresh_until(value)
         return {
-            "state": state,
+            "state": "fresh" if now <= fresh_until else "stale",
+            "freshUntil": fresh_until.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
             "dataThrough": value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
             "publishedAt": published_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if published_at else "",
         }
@@ -1595,7 +1577,7 @@ class AnalyticsService:
             "area": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, field="area"),
             "role": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, field="role"),
         }
-        partial_date = _partial_published_date(
+        partial_days = _partial_published_days(
             window,
             data_through=data_through,
         )
@@ -1643,7 +1625,7 @@ class AnalyticsService:
                     "completeDelivery": _complete_delivery_measurement(
                         day_rows.get(day, [])
                     ),
-                    "isPartial": day == partial_date,
+                    "isPartial": day in partial_days,
                 }
                 for day in _visible_date_axis(
                     window,

@@ -24,6 +24,7 @@ class DataFreshness(AnalyticsModel):
     state: Literal["fresh", "stale", "unknown"]
     dataThrough: str
     publishedAt: str = ""
+    freshUntil: str = ""
 
 
 class RateMeasurement(AnalyticsModel):

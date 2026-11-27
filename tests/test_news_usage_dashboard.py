@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from csv import DictReader
 from dataclasses import replace
 from datetime import datetime, timezone
+from io import StringIO
 
 import pytest
 
@@ -39,6 +41,22 @@ def news_event(name, minute, *, link_kind="primary", **values):
         "channel": "news", "content_event_type": "regulatory_safety",
         "link_kind": link_kind, **values,
     }
+
+
+def test_dashboard_and_export_share_partial_day_when_period_ends_midday():
+    source = repository([news_event("tab_view", 1)])
+    window = replace(_window(), end_utc=datetime(2026, 9, 4, tzinfo=timezone.utc))
+    service = _service(source)
+    dashboard = service.dashboard(window=window, now=NOW)
+    assert [(day["date"], day["isPartial"]) for day in dashboard["trend"]] == [
+        ("2026-09-02", False), ("2026-09-03", False), ("2026-09-04", True),
+    ]
+    report = _service(repository([news_event("tab_view", 1)])).report(window=window, now=NOW)
+    rows = list(DictReader(StringIO(service.csv_bytes(report).decode("utf-8-sig"))))
+    assert dashboard["state"]["freshUntil"] == "2026-09-06T02:00:00Z"
+    assert rows and all(row["partial_dates"] == "2026-09-04" for row in rows)
+    assert all(row["data_through"] == dashboard["state"]["dataThrough"] for row in rows)
+    assert all(row["freshness"] == dashboard["state"]["freshness"] for row in rows)
 
 
 def test_repeated_article_details_plus_primary_links_are_five_clicks():

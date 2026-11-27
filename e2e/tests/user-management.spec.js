@@ -268,7 +268,8 @@ test("a user save is a hard leave barrier until its verified response and readba
   releaseReadback();
   await expect(page.locator(".drawer")).toHaveCount(0);
   await page.getByRole("button", { name: "全体サマリー" }).click();
-  await expect(page).toHaveURL((url) => url.pathname === "/dashboard" && !url.searchParams.has("page") && url.searchParams.has("start") && url.searchParams.has("end"));
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard" && !url.search);
+  await expect(page.locator("#mainPeriod [data-range-trigger-label]")).toHaveText("過去7日");
 });
 
 test("a committed user write with a failed readback can only retry the GET verification", async ({ page }) => {

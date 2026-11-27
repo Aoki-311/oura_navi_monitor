@@ -274,6 +274,7 @@ def test_news_usage_csv_requires_the_displayed_snapshot() -> None:
     assert conflict.json()["detail"]["code"] == "snapshot_changed"
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/csv")
+    assert response.headers["content-disposition"] == 'attachment; filename="news-usage-all-2026-09-02-2026-09-04.csv"'
     assert response.content.startswith("\ufeffrecord_type".encode())
     assert b"user" in response.content
     assert b"actor_email_hash" not in response.content

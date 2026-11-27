@@ -13,6 +13,7 @@ from app.dependencies import get_analytics_repository, get_analytics_service, ge
 from app.dependencies import get_user_directory_repository, get_user_management_service
 from app.main import app
 from app.jobs.project_firestore import FirestoreProjector
+from app.refresh_policy import REFRESH_POLICY
 from app.repositories.conversation_history import ConversationHistoryRepository
 from app.repositories.export_jobs import ExportJobRepository
 from app.repositories.news_usage_repository import NewsUsageRepository
@@ -25,18 +26,28 @@ from app.settings import Settings, get_settings
 from test_analytics_service import AnalyticsService, _Analytics  # PYTHONPATH=.:tests
 
 
-def local_app(*, replay=False):
+def local_app(*, replay=False, presentation=""):
     endpoint = os.environ["FIRESTORE_EMULATOR_HOST"].split(":")
     if len(endpoint) != 2 or not ip_address(endpoint[0]).is_loopback or not endpoint[1].isdigit():
         raise ValueError("A local Firestore emulator is required")
-    client = firestore.Client(project=f"demo-monitor-replay-{os.getpid()}" if replay else "demo-monitor-browser", credentials=AnonymousCredentials())
-    settings = Settings(_env_file=None, monitor_news_usage_source_service="lcs-rag-app" if replay else "",
-                        monitor_news_usage_start_at=(datetime.now(timezone.utc) - timedelta(days=6)).isoformat() if replay else "",
+    if presentation not in {"", "fresh", "stale"} or (replay and presentation):
+        raise ValueError("Select one local fixture")
+    with_news = bool(replay or presentation)
+    project = f"demo-monitor-fixture-{os.getpid()}" if with_news else "demo-monitor-browser"
+    client = firestore.Client(project=project, credentials=AnonymousCredentials())
+    settings = Settings(_env_file=None, monitor_news_usage_source_service="lcs-rag-app" if with_news else "",
+                        monitor_news_usage_start_at=(datetime.now(timezone.utc) - timedelta(days=6)).isoformat() if with_news else "",
                         monitor_analytics_start_at=(datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),
                         monitor_admin_allowlist="admin@example.invalid", monitor_allow_unverified_local=True)
     directory = UserDirectoryRepository(settings, client=client)
     now = datetime.now(timezone.utc)
-    if replay:
+    age = timedelta(minutes=REFRESH_POLICY.freshness_stale_after_minutes + 30) if presentation == "stale" else timedelta()
+    watermark = now - age
+    if presentation:
+        from e2e.presentation_fixture import presentation_facts
+        seed = first_batch_fixture(settings, directory, client, now)[0]
+        rows, news_repository = presentation_facts(seed, directory.get_user(seed["roster_id"]), now, watermark)
+    elif replay:
         from e2e.replay_browser_fixture import replay_facts
         rows, news_repository = replay_facts(settings, directory, client, now)
     else:
@@ -44,14 +55,14 @@ def local_app(*, replay=False):
 
     class Publication:
         def publication_snapshot(self):
-            return {"published_run_id": "browser-local", "data_through": now, "updated_at": now, "latest_run_status": "succeeded"}
+            return {"published_run_id": "browser-local", "data_through": watermark, "updated_at": watermark, "latest_run_status": "succeeded"}
 
     class LocalFacts(_Analytics):
         def published_person_activity(self, family):
             if family == "chat":
                 counts = Counter((row["roster_id"], row.get("space_id") or "unattributed")
                                  for row in self.rows if row.get("valid_question", True))
-            elif replay:
+            elif with_news:
                 counts = Counter((row["roster_id"], "news") for row in news_repository.events.values())
             else:
                 return "", {}, set()
@@ -70,7 +81,7 @@ def local_app(*, replay=False):
     exports = ExportJobRepository(settings, client=client)
     history_repository = ConversationHistoryRepository(settings, client=client)
     management = UserManagementService(directory=directory)
-    news = NewsUsageService(repository=news_repository if replay else NewsUsageRepository(settings), settings=settings)
+    news = NewsUsageService(repository=news_repository if with_news else NewsUsageRepository(settings), settings=settings)
     def offline_materials():
         raise HTTPException(404, "Material operations are outside this local fixture")
 
@@ -152,4 +163,4 @@ def first_batch_fixture(settings, directory, client, now):
 
 
 if __name__ == "__main__":
-    uvicorn.run(local_app(replay=os.environ.get("MONITOR_LOCAL_REPLAY") == "1"), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))
+    uvicorn.run(local_app(replay=os.environ.get("MONITOR_LOCAL_REPLAY") == "1", presentation=os.environ.get("MONITOR_LOCAL_PRESENTATION", "")), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))

@@ -32,6 +32,9 @@ class RefreshPolicy:
     lease_ttl_minutes: int = 45
     job_timeout_minutes: int = 30
 
+    def fresh_until(self, data_through: datetime) -> datetime:
+        return data_through + timedelta(minutes=self.freshness_stale_after_minutes)
+
     def __post_init__(self) -> None:
         if self.cadence_minutes <= 0 or 1440 % self.cadence_minutes != 0:
             raise ValueError("refresh cadence must divide one day")

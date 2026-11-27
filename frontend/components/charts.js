@@ -1,4 +1,5 @@
 import { escapeHtml, moduleMessage } from "./dom.js";
+import { currentModeRows } from "../viewModels/labels.js";
 
 const instances = new Map();
 
@@ -99,24 +100,56 @@ export function barChart(canvas, rows, { label = "件数", horizontal = false, c
   }, { summary, headers: ["項目", label], rows: rows.map((row) => [row.label, row.count]) });
 }
 
-export function doughnutChart(canvas, rows, { summary = "構成比の円グラフ" } = {}) {
+export function modeChart(canvas, rows) {
+  const current = currentModeRows(rows);
+  if (!current.some((row) => row.count > 0)) {
+    return showChartMessage(canvas, "社内モード・社外モードに該当する質問はありません。");
+  }
+  const colors = { internal: palette.green, websearch: palette.blue };
+  return doughnutChart(canvas, current, {
+    summary: "初回質問の社内モード・社外モードの構成",
+    colors: current.map((row) => colors[row.key]),
+  });
+}
+
+export function doughnutChart(canvas, rows, {
+  summary = "構成比の円グラフ",
+  colors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet, palette.cyan],
+} = {}) {
   if (noRows(canvas, rows) || rows.every((row) => Number(row.count) === 0)) return showChartMessage(canvas, "この期間のデータはありません。");
   return chart(canvas, {
     type: "doughnut",
     data: {
       labels: rows.map((row) => row.label),
-      datasets: [{ data: rows.map((row) => row.count), backgroundColor: [palette.green, palette.blue, palette.amber, palette.slate, palette.violet, palette.cyan], borderWidth: 0 }],
+      datasets: [{ data: rows.map((row) => row.count), backgroundColor: colors, borderWidth: 0 }],
     },
     options: { responsive: true, maintainAspectRatio: false, cutout: "70%", plugins: baseOptions.plugins, animation: baseOptions.animation },
     plugins: [centerTotalPlugin],
   }, { summary, headers: ["項目", "件数"], rows: rows.map((row) => [row.label, row.count]) });
 }
 
+// Chart labels also supply tooltip titles. The visible caption remains readable
+// on narrow screens and long ranges where Chart.js skips some axis ticks.
+export function dailyChart(canvas, rows, config, table) {
+  const partial = rows.filter((row) => row.isPartial).map((row) => row.date);
+  const box = canvas.parentElement;
+  if (box.previousElementSibling?.matches("[data-partial-days]")) box.previousElementSibling.remove();
+  if (partial.length) {
+    const caption = document.createElement("p");
+    caption.className = "measurementNote";
+    caption.dataset.partialDays = "";
+    caption.textContent = `途中集計：${partial.join("、")}（日本時間）`;
+    box.before(caption);
+  }
+  const labels = rows.map((row) => row.isPartial ? `${row.date}（途中集計）` : row.date);
+  config.data.labels = labels;
+  return chart(canvas, config, { ...table, rows: table.rows.map((row, i) => [labels[i], ...row.slice(1)]) });
+}
+
 export function trendChart(canvas, rows) {
   if (noRows(canvas, rows)) return null;
-  return chart(canvas, {
+  return dailyChart(canvas, rows, {
     data: {
-      labels: rows.map((row) => row.date),
       datasets: [
         { type: "bar", label: "質問数", data: rows.map((row) => row.questions), backgroundColor: "rgba(79,124,255,.76)", borderRadius: 6, borderSkipped: false, yAxisID: "y" },
         { type: "line", label: "回答成功率", data: rows.map((row) => row.completeDelivery?.value == null ? null : row.completeDelivery.value * 100), borderColor: palette.cyan, backgroundColor: "rgba(39,217,210,.12)", tension: .34, pointRadius: 3, yAxisID: "y1" },
@@ -136,9 +169,8 @@ export function trendChart(canvas, rows) {
 
 export function usageTrendChart(canvas, rows) {
   if (noRows(canvas, rows)) return null;
-  return chart(canvas, {
+  return dailyChart(canvas, rows, {
     data: {
-      labels: rows.map((row) => row.date),
       datasets: [
         { type: "bar", label: "質問数", data: rows.map((row) => row.questions), backgroundColor: "rgba(79,124,255,.72)", borderRadius: 6, borderSkipped: false, yAxisID: "y" },
         { type: "line", label: "利用人数", data: rows.map((row) => row.activeUsers), borderColor: palette.cyan, tension: .3, pointRadius: 3, yAxisID: "y1" },
@@ -150,9 +182,8 @@ export function usageTrendChart(canvas, rows) {
 
 export function newsUsageTrendChart(canvas, rows) {
   if (noRows(canvas, rows)) return null;
-  return chart(canvas, {
+  return dailyChart(canvas, rows, {
     data: {
-      labels: rows.map((row) => row.date),
       datasets: [
         { type: "bar", label: "記事詳細", data: rows.map((row) => row.detailViews), backgroundColor: "rgba(79,124,255,.72)", borderRadius: 6, borderSkipped: false, yAxisID: "y" },
         { type: "line", label: "利用人数", data: rows.map((row) => row.activeUsers), borderColor: palette.cyan, tension: .3, pointRadius: 3, yAxisID: "y1" },
@@ -163,7 +194,7 @@ export function newsUsageTrendChart(canvas, rows) {
   }, {
     summary: "日別の記事詳細、外部リンク、利用人数",
     headers: ["日付", "記事詳細", "外部リンク", "利用人数", "公開範囲"],
-    rows: rows.map((row) => [row.date, row.detailViews, row.outboundClicks, row.activeUsers, row.isPartial ? "一部" : "完了"]),
+    rows: rows.map((row) => [row.date, row.detailViews, row.outboundClicks, row.activeUsers, row.isPartial ? "途中集計" : "終日"]),
   });
 }
 

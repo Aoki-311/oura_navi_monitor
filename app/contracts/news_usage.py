@@ -15,6 +15,7 @@ class NewsUsageReportState(NewsUsageModel):
     ]
     usage: Literal["has_usage", "no_usage", "not_measured"]
     freshness: Literal["fresh", "stale", "unknown"]
+    freshUntil: str = ""
     historyCoverage: Literal["full", "partial", "none"]
     publicationCoverage: Literal["full", "partial", "none"]
     reasonCode: str
@@ -225,6 +226,7 @@ class NewsUsageDashboardTotals(NewsUsageModel):
 
 class NewsUsageDashboardDay(NewsUsageModel):
     date: str
+    isPartial: bool
     tabViews: int = Field(ge=0)
     newsTabViews: int = Field(ge=0)
     societyTabViews: int = Field(ge=0)

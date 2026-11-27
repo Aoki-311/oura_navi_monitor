@@ -56,7 +56,7 @@ test("conversation pagination retries the same cursor and shows each question's 
     return route.fulfill({ json: { status: "ready", conversations: [{ ...conversations.conversations[0], conversationId: "older-chat", title: "過去の会話" }], page: { nextCursor: "" } } });
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
-  await expect(page.locator("#messageList")).toContainText("モード 社内");
+  await expect(page.locator("#messageList")).toContainText("社内モード");
   await page.getByRole("button", { name: "過去の会話をさらに読み込む" }).click();
   await expect(page.locator("#messageList")).toContainText("製品の仕様");
   await page.getByRole("button", { name: "会話一覧を再試行" }).click();
@@ -77,7 +77,7 @@ test("News has a distinct CSV with its own displayed period, population and regi
   await page.goto("/dashboard?cohort=hcs&area=関西");
   const downloaded = page.waitForEvent("download");
   await page.locator("[data-news-export]").click();
-  expect((await downloaded).suggestedFilename()).toContain("news-usage-hcs");
+  expect((await downloaded).suggestedFilename()).toBe("news-usage-hcs-2026-08-17-2026-08-23.csv");
   expect(query.get("start")).toBe(newsUsage.windowStart);
   expect(query.get("end")).toBe(newsUsage.windowEnd);
   expect(query.get("expected_published_run_id")).toBe(newsUsage.publishedRunId);

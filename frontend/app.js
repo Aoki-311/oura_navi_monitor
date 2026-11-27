@@ -3,7 +3,7 @@ import { createExportJob, deleteExportJob, isCancellation } from "./api/client.j
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
 import { OverviewPage } from "./pages/overviewPage.js";
-import { bindDateRangeControl, normalizeDateRange, renderDateRangeControl } from "./components/dateRangeControl.js";
+import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeControl } from "./components/dateRangeControl.js";
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
@@ -58,11 +58,17 @@ if (!Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])) {
 function stateFromUrl() {
   const params = new URLSearchParams(window.location.search);
   const page = ["overview", "user", "management"].includes(params.get("page")) ? params.get("page") : "overview";
-  const selectedPreset = validPresets.has(params.get("preset")) ? params.get("preset") : "last_7d";
-  const mainRange = normalizeDateRange({ preset: selectedPreset, start: params.get("start"), end: params.get("end") });
-  const moduleRange = (prefix) => ["preset", "start", "end"].some((key) => params.has(`${prefix}_${key}`))
-    ? normalizeDateRange({ preset: params.get(`${prefix}_preset`), start: params.get(`${prefix}_start`), end: params.get(`${prefix}_end`) })
-    : { ...mainRange };
+  const asOf = new Date().toISOString();
+  const readRange = (prefix, fallback) => {
+    const keys = ["preset", "start", "end"].map((key) => prefix + key);
+    if (fallback && !keys.some((key) => params.has(key))) return { ...fallback };
+    const [rawPreset, start, end] = keys.map((key) => params.get(key));
+    const preset = validPresets.has(rawPreset) ? rawPreset : "last_7d";
+    // Old bookmarks include the dates computed when the dashboard was saved.
+    // A relative preset must be resolved on the day the bookmark is opened.
+    return normalizeDateRange(preset === "custom" ? { preset, start, end } : { preset }, asOf);
+  };
+  const mainRange = readRange("");
   const pageNumber = (key) => Math.max(1, Number.parseInt(params.get(key) || "1", 10) || 1);
   return {
     page,
@@ -70,8 +76,8 @@ function stateFromUrl() {
     roster: page === "user" || page === "management" ? (params.get("roster") || "") : "",
     area: page === "overview" ? (params.get("area") || "") : "",
     ...mainRange,
-    environmentRange: moduleRange("env"),
-    trendRange: moduleRange("trend"),
+    environmentRange: readRange("env_", mainRange),
+    trendRange: readRange("trend_", mainRange),
     overviewQuery: params.get("overview_q") || "",
     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
     overviewSort: userSort(params.get("overview_sort"), "last_desc"),
@@ -97,15 +103,19 @@ function dashboardUrl(state) {
   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
   if (state.roster && (state.page === "user" || state.page === "management")) params.set("roster", state.roster);
   if (state.area && state.page === "overview") params.set("area", state.area);
-  if (state.preset !== "last_7d") params.set("preset", state.preset);
-  if (state.start) params.set("start", state.start);
-  if (state.end) params.set("end", state.end);
-  for (const [prefix, range] of [["env", state.environmentRange], ["trend", state.trendRange]]) {
-    if (!range) continue;
-    if (range.preset !== "last_7d") params.set(`${prefix}_preset`, range.preset);
-    if (range.start) params.set(`${prefix}_start`, range.start);
-    if (range.end) params.set(`${prefix}_end`, range.end);
-  }
+  const writeRange = (prefix, range, inherited) => {
+    if (!range) return;
+    const fixed = range.preset === "custom";
+    if (range.preset === inherited.preset && (!fixed || (range.start === inherited.start && range.end === inherited.end))) return;
+    params.set(prefix + "preset", range.preset);
+    if (fixed) {
+      params.set(prefix + "start", range.start);
+      params.set(prefix + "end", range.end);
+    }
+  };
+  writeRange("", state, { preset: "last_7d" });
+  writeRange("env_", state.environmentRange, state);
+  writeRange("trend_", state.trendRange, state);
   const optional = {
     overview_q: state.overviewQuery,
     overview_filters: Object.keys(state.overviewFilters || {}).length ? JSON.stringify(state.overviewFilters) : "",
@@ -577,6 +587,35 @@ window.addEventListener("beforeunload", (event) => {
 window.addEventListener("pageshow", (event) => {
   if (event.persisted && activePage?.name === "management") activePage.instance.clearRestoredSearch();
 });
+
+let displayedCalendarDay = jstDate();
+let midnightTimer;
+function checkCalendarDay() {
+  window.clearTimeout(midnightTimer);
+  const now = Date.now();
+  const today = jstDate(now);
+  const nextMidnight = Date.parse(today + "T00:00:00+09:00") + 86_400_000;
+  // A window ending at exactly 00:00:00 would have zero duration.
+  midnightTimer = window.setTimeout(checkCalendarDay, nextMidnight - now + 1);
+  if (displayedCalendarDay === today) return false;
+  displayedCalendarDay = today;
+  if (stateFromUrl().page === "management") return false;
+  // Drop the previous day's charts, News links and export receipt together.
+  // Even if the new day's request fails, no old values are labelled as 今日.
+  renderController?.abort();
+  void render();
+  return true;
+}
+window.addEventListener("pageshow", checkCalendarDay);
+window.addEventListener("focus", checkCalendarDay);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkCalendarDay(); });
+document.addEventListener("click", (event) => {
+  if (event.target.closest?.("#exportButton, #exportDownload, [data-news-export], [data-news-download]") && checkCalendarDay()) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+checkCalendarDay();
 
 exportButton.addEventListener("click", async () => {
   const state = stateFromUrl();

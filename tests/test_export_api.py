@@ -158,7 +158,7 @@ class _Analytics:
             "taskMeasurement": measured,
             "questionCategories": [{"key": "product_information", "label": "製品情報・仕様", "count": 2, "rate": 1.0}],
             "questionCategoryMeasurement": measured,
-            "modes": [{"key": "internal", "label": "社内モード", "count": 2, "rate": 1.0}],
+            "modes": [{"key": "websearch", "label": "Web検索モード", "count": 2, "rate": 1.0}],
             "modeMeasurement": measured,
             "devices": [{"key": "desktop", "label": "PC", "count": 2, "rate": 1.0}],
             "deviceMeasurement": measured,
@@ -256,6 +256,26 @@ def _settings():
     )
 
 
+def test_summary_export_with_unknown_watermark_does_not_claim_a_partial_day() -> None:
+    from app.routers.export import ExportJobRequest, _create_content
+
+    class MissingWatermark(_Analytics):
+        def overview_users(self, **kwargs):
+            payload = super().overview_users(**kwargs)
+            payload["freshness"] = {"state": "unknown", "dataThrough": ""}
+            return payload
+
+    request = ExportJobRequest(
+        kind="overview_users", preset="last_7d", expectedPublishedRunId="run-1",
+        expectedRosterFingerprint="roster-fingerprint-1", expectedScopePolicyVersion="summary_department_v2",
+        **_EXPORT_SNAPSHOT, idempotencyKey="unknown-watermark",
+    )
+    _, contents, _, _ = _create_content(request, MissingWatermark(), _settings())
+    row = next(csv.DictReader(io.StringIO(contents.lstrip("\ufeff"))))
+    assert row["更新状態"] == "更新状態不明"
+    assert row["途中集計日"] == ""
+
+
 def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:
     exports = _Exports()
     app.dependency_overrides[get_settings] = _settings
@@ -286,6 +306,11 @@ def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:
         assert "過去データに項目なし" in download.text
         assert "no-store" in download.headers["cache-control"]
         csv_rows = list(csv.DictReader(io.StringIO(download.text.lstrip("\ufeff"))))
+        assert csv_rows[0]["初回質問・モード判定不可"] == "4"
+        assert csv_rows[0]["回答試行・モード判定不可"] == ""
+        assert csv_rows[0]["初回質問・社外モード"] == "0"
+        assert csv_rows[0]["更新状態"] == "更新済み"
+        assert csv_rows[0]["途中集計日"] == "2026-08-17; 2026-08-24"
         assert csv_rows[0]["分析開始時刻"] == _WINDOW_RESPONSE["windowStart"]
         assert csv_rows[0]["分析終了時刻"] == _WINDOW_RESPONSE["windowEnd"]
         assert csv_rows[0]["分析タイムゾーン"] == _WINDOW_RESPONSE["windowTimezone"]
@@ -434,6 +459,11 @@ def test_user_detail_csv_contains_all_analytics_axes_without_conversation_text()
             "デバイス",
         ):
             assert expected in download.text
+        records = csv.DictReader(io.StringIO(download.text.lstrip("\ufeff")))
+        modes = {row["項目"]: row["値"] for row in records if row["セクション"] == "利用モード"}
+        assert modes["社内モード"] == modes["旧・標準"] == modes["モード判定不可"] == "0"
+        assert modes["社外モード"] == "2" and modes["社外モードの割合"] == "100.0%"
+        assert "Web検索モード" not in modes
         assert "製品の仕様を教えてください" not in download.text
         assert "通常の分析CSVには含めません" in download.text
     finally:

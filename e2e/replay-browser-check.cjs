@@ -72,7 +72,8 @@ async function verify() {
         const s = rows[0];
         const expected = { "roster_id": "local-01", "期間内質問数": "8", "回答試行数": "11", "質問との対応未確認": "1",
           "回答成功率": "90.0%", "計測済み件数": "10", "対象件数": "11", "P95応答時間（ミリ秒）": "10000", "応答時間の計測件数": "10",
-          "初回質問・社内": "6", "初回質問・社外": "1", "初回質問・旧標準": "1", "回答試行・社内": "6", "回答試行・社外": "3", "回答試行・旧標準": "1" };
+          "初回質問・社内モード": "6", "初回質問・社外モード": "1", "初回質問・旧・標準": "1", "初回質問・モード判定不可": "0",
+          "回答試行・社内モード": "6", "回答試行・社外モード": "3", "回答試行・旧・標準": "1", "回答試行・モード判定不可": "1" };
         for (const [key, value] of Object.entries(expected)) assert.equal(s[key], value, key);
         const news = await downloadRows("[data-news-export]", "news-replayed.csv");
         assert.equal(news.find(r => r.record_type === "user" && r.key === "local-01").actions, "2");
