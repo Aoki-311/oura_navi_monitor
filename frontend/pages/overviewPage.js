@@ -65,6 +65,7 @@ export class OverviewPage {
     this.userModel = null;
     this.snapshotKey = "";
     this.committedReceiptGeneration = "none";
+    this.exportContextVerified = false;
     this.hasCommittedBody = false;
     this.hasCommittedSnapshot = false;
     this.snapshotMismatch = false;
@@ -217,6 +218,7 @@ export class OverviewPage {
       </div>
       <div id="overviewSummaryPanels" role="tabpanel" aria-label="${COHORT_LABELS[this.cohort]}の全体サマリー">
       <div class="moduleRefreshError" data-freshness-banner hidden></div>
+      <p data-publication-status role="status" hidden></p>
       <section class="panel priorityPanel" data-module="kpis"><div class="panelHead"><div><p class="sectionIndex">01</p><h3>主要KPI</h3></div><small>${COHORT_LABELS[this.cohort]}</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="panel" data-module="environment"><div class="panelHead"><div><p class="sectionIndex">02</p><h3>利用環境・モード</h3></div></div><div class="moduleDateControls" data-module-date="environment">${renderDateRangeControl("environment-period", this.moduleRanges.environment, { compact: true })}</div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="twoGrid insightGrid"><article class="panel" data-module="usage"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>利用推移</h3></div></div><div class="moduleDateControls" data-module-date="usage">${renderDateRangeControl("usage-period", this.moduleRanges.usage, { compact: true })}</div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="tasks"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>質問種類</h3></div><small>利用推移と同じ期間</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
@@ -371,7 +373,7 @@ export class OverviewPage {
     render("newsCategories", model.newsCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
     render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
     const panel = this.body("newsTrend");
-    panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span>');
+    panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span> <a data-news-download hidden>CSVをもう一度ダウンロード</a>');
     const button = panel.querySelector("[data-news-export]");
     const status = panel.querySelector("[data-news-export-status]");
     button.addEventListener("click", async () => {
@@ -384,12 +386,24 @@ export class OverviewPage {
         }, { signal: this.signal });
         if (!this.isCurrent() || !button.isConnected) return;
         const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
+        const anchor = panel.querySelector("[data-news-download]");
+        if (anchor.hasAttribute("href")) URL.revokeObjectURL(anchor.href);
         anchor.href = url;
         anchor.download = `news-usage-${model.cohort}-${model.windowStart.slice(0,10)}-${model.windowEnd.slice(0,10)}.csv`;
+        anchor.hidden = false;
         anchor.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        status.textContent = "表示中の期間・地域のNews・学会レポートをダウンロードしました。";
+        const release = () => {
+          URL.revokeObjectURL(url);
+          if (anchor.href === url) {
+            anchor.removeAttribute("href");
+            anchor.hidden = true;
+          }
+          window.clearTimeout(timer);
+          this.signal.removeEventListener("abort", release);
+        };
+        const timer = window.setTimeout(release, 60 * 60 * 1000);
+        this.signal.addEventListener("abort", release, { once: true });
+        status.textContent = "表示中の期間・地域のNews・学会レポートのダウンロードを開始しました。";
       } catch (error) {
         if (!isCancellation(error)) status.textContent = error.message;
       } finally { button.disabled = false; }
@@ -450,6 +464,7 @@ export class OverviewPage {
   }
 
   preserveCommittedRefreshFailure() {
+    this.exportContextVerified = false;
     this.snapshotMismatch = false;
     this.clearSnapshotIssue();
     this.restoreCommittedScope();
@@ -654,19 +669,16 @@ export class OverviewPage {
         this.preserveCommittedRefreshFailure();
         return false;
       }
-      const diagnosticAt = (index) => {
-        const result = results[index];
-        if (result?.status !== "fulfilled") return null;
-        if (index === 0) return result.value.envelope.contentDiagnostics;
-        return result.value.contentDiagnostics;
-      };
-      const diagnosticsHealthy = [...decision.acceptedIndices]
-        .every((index) => diagnosticAt(index)?.exportAvailable === true);
-      const overviewModelsHealthy = results[0]?.status === "fulfilled"
+      const listDiagnostics = results[2]?.value?.contentDiagnostics;
+      const siblingDiagnostics = [results[0]?.value?.envelope?.contentDiagnostics, results[1]?.value?.contentDiagnostics];
+      const diagnosticsMatch = siblingDiagnostics.every((item) => item?.rosterDiagnosticsAvailable
+        && item.rosterIsolatedCount === listDiagnostics?.rosterIsolatedCount
+        && item.issues.every((issue) => Object.hasOwn(item.rosterIssueCounts, issue.replace(/^roster_/, ""))));
+      const overviewHealthy = results[0]?.status === "fulfilled"
         && Object.values(results[0].value.models).every((result) => result.status === "fulfilled");
       const commitDecision = {
         ...decision,
-        allowExport: decision.allowExport && diagnosticsHealthy && overviewModelsHealthy && !mapStage.error,
+        allowExport: decision.allowExport && diagnosticsMatch && overviewHealthy && !mapStage.error,
       };
       try {
         const committed = await this.commitSnapshotResults(
@@ -780,6 +792,28 @@ export class OverviewPage {
       this.installUserControls();
       this.commitContext(commitContext);
       const [overviewResult, regionsResult, usersResult] = results;
+      const publication = acceptedIndices.has(0) ? overviewResult.value.envelope : null;
+      const publicationStatus = stageRoot.querySelector("[data-publication-status]");
+      const freshness = publication?.freshness;
+      const source = publication?.analyticsQuality?.sourcePipeline;
+      const notes = [];
+      if (freshness?.publishedAt && Number.isFinite(Date.parse(freshness.publishedAt))) {
+        notes.push(`前回の集計完了：${displayDateTime(freshness.publishedAt)}（日本時間）。`);
+      }
+      if (freshness?.dataThrough && Number.isFinite(Date.parse(freshness.dataThrough))) {
+        notes.push(`集計対象は ${displayDateTime(freshness.dataThrough)}（日本時間）まで。`);
+      } else {
+        notes.push("集計の対象時刻を確認できません。");
+      }
+      if (freshness?.state === "stale") notes.push("更新が遅れています。");
+      if (source?.state === "blocked") notes.push("最新の更新が失敗したため、前回の集計を表示しています。");
+      if (source?.quarantinedEventCount > 0) notes.push(`取込時に除外されたイベントは ${source.quarantinedEventCount}件です。`);
+      if (source?.diagnosticsStatus === "unavailable") notes.push("取込状態を確認できません。");
+      notes.push(...(publication?.metadataIssues || []));
+      const missing = ["全体指標", "地域", "ユーザー一覧"].filter((_, index) => !acceptedIndices.has(index));
+      if (missing.length) notes.push(`未取得の項目：${missing.join("、")}。`);
+      publicationStatus.textContent = [...new Set(notes)].join(" ");
+      publicationStatus.hidden = false;
       const resultError = (result, index) => (
         result.status === "fulfilled" && !acceptedIndices.has(index)
           ? mismatchError
@@ -843,8 +877,10 @@ export class OverviewPage {
       // may the prior chart instances be released.
       destroyChartCanvases(previouslyCommittedCanvases);
       if (this.page !== commitContext.page) this.restoreCommittedScope();
-      if (allowExport && !this.stagedRenderFailed && stagedSnapshot) publishSnapshot(stagedSnapshot);
-      else publishSnapshot(null);
+      this.exportContextVerified = allowExport && !this.stagedRenderFailed;
+      if (this.exportContextVerified && stagedSnapshot) publishSnapshot(stagedSnapshot);
+      else publishSnapshot({ exportBlockedReason: stagedSnapshot?.exportBlockedReason
+        || "総覧の名簿・公開版または表示内容の一致を確認できません。再読込してください。" });
       if (acceptedIndices.size > 0) {
         this.hasCommittedBody = true;
         if (receiptGeneration === "complete" && snapshotKey) {
@@ -1039,7 +1075,7 @@ export class OverviewPage {
       const completeKeyChanged = incomingReceiptGeneration === "complete"
         && this.committedReceiptGeneration === "complete"
         && model.scopeMetadata.snapshotKey !== this.snapshotKey;
-      if (this.snapshotMismatch || receiptGenerationChanged || completeKeyChanged) {
+      if (!this.exportContextVerified || this.snapshotMismatch || receiptGenerationChanged || completeKeyChanged) {
         await this.runSnapshotTransaction(this.currentContext());
         return;
       }
@@ -1062,9 +1098,12 @@ export class OverviewPage {
     if (
       allowExport
       && model.scopeMetadata.available
-      && model.contentDiagnostics?.exportAvailable === true
-    ) this.setAnalyticsSnapshot(model.scopeMetadata);
-    else this.setAnalyticsSnapshot(null);
+      && model.contentDiagnostics?.labelCatalogStatus === "available"
+      && model.contentDiagnostics.exportAvailable === true
+    ) this.setAnalyticsSnapshot({ ...model.scopeMetadata, exportNotice: model.contentDiagnostics.notice });
+    else this.setAnalyticsSnapshot({ exportBlockedReason: model.contentDiagnostics?.notice
+      ? `CSVを作成できません。対象名簿・ラベルの範囲を確認してください。 ${model.contentDiagnostics.notice}`
+      : "公開版と対象期間の一致を確認できません。再読込してください。" });
     this.userRefreshError = "";
     this.userModel = model;
     renderFacets(this.root.querySelector("[data-user-facets]"), model.filterOptions || filterOptions(model.users), this.filters, (filters, clear) => {

@@ -114,7 +114,9 @@ test("deletion clearly identifies the person, preserves inactive users and cance
 
 test("verified deletion preserves the current filter and page", async ({ page }) => {
   const state = await installDeletionApi(page, makeManagedUsers(45));
-  await page.goto("/dashboard?page=management&management_q=利用者&management_page=2");
+  await page.goto("/dashboard?page=management");
+  await page.locator("#userSearch").fill("利用者");
+  await page.locator('[data-page-action="next"]').click();
   await page.locator('[data-edit-user="roster_21"]').first().click();
   await page.getByRole("button", { name: "ユーザーを削除", exact: true }).click();
   await page.locator("#confirmDeleteUser").click();

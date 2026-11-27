@@ -23,6 +23,7 @@ class AnalyticsModel(BaseModel):
 class DataFreshness(AnalyticsModel):
     state: Literal["fresh", "stale", "unknown"]
     dataThrough: str
+    publishedAt: str = ""
 
 
 class RateMeasurement(AnalyticsModel):
@@ -85,6 +86,7 @@ class ContentDiagnostics(AnalyticsModel):
     ]
     rosterStatus: Literal["available", "partial"]
     rosterIsolatedCount: int = Field(ge=0)
+    exportScopeConfirmed: bool = False
     rosterIssueCounts: dict[str, int]
     issues: list[str]
 

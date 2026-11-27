@@ -8,6 +8,7 @@ import {
   getManagementMetadata,
   isCancellation,
   previewManagedUserScope,
+  resolveManagedIdentity,
   updateManagedLabel,
   updateManagedUser,
 } from "../api/client.js";
@@ -25,6 +26,21 @@ import {
   normalizeCanonicalEmail,
   normalizeCanonicalText,
 } from "../contracts/canonicalText.js";
+
+const identityReviewReasons = {
+  new_email_already_registered: "確認済みの新メールが別の未連携名簿にも登録されています。",
+  duplicate_verified_root: "同じ本番スペースに確認済みの会話所有者が複数あります。",
+  invalid_verified_root: "本番の確認済み会話所有者に正しいメールまたはログインIDがありません。",
+  invalid_identity_metadata: "過去の本人確認記録の形式が正しくありません。該当者の名簿と原記録を確認してください。",
+  previous_employee_email: "このメールには別のユーザーの利用履歴があります。",
+  duplicate_email: "このメールは別の名簿で使用または予約されています。",
+  verified_identity_conflict: "本番の確認済みメール、ログインID、会話所有者が同じ名簿に一致しません。",
+  roster_identity_conflict: "同じログインIDまたは会話所有者を複数の名簿が使用しています。",
+  multiple_identity_conflicts: "複数の本人確認情報が矛盾しています。関連する名簿と本番の会話所有者を確認してください。",
+  user_deleted: "照合中に名簿が削除されました。",
+  duplicate_identity: "このログインIDまたは会話所有者を既に別の名簿が使用しています。",
+  update_conflict: "名簿が同時に更新されました。次回の更新で再確認します。",
+};
 
 function normalizeManagementText(value) {
   return normalizeCanonicalText(value);
@@ -50,7 +66,7 @@ export class UserManagementPage {
     this.errors = { users: "", labels: "", metadata: "" };
     this.issues = { users: [], labels: [] };
     this.subtab = state.managementSubtab;
-    this.userSearch = state.managementQuery;
+    this.userSearch = "";
     this.userStatus = state.managementStatus;
     this.userDepartment = state.managementDepartment;
     this.userRole = state.managementRole;
@@ -307,7 +323,7 @@ export class UserManagementPage {
     const body = this.root.querySelector("#managementBody");
     if (!body) return;
     body.innerHTML = `
-      <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span><span>停用 ${this.users.filter((row) => !row.isActive).length}名</span><span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span><span>要修正 ${this.users.filter((row) => row.rosterIssues.length).length}名</span></div>
+      <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span><span>停用 ${this.users.filter((row) => !row.isActive).length}名</span><span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span><span>要修正 ${this.users.filter((row) => row.rosterIssues.length).length}名</span>${this.users.some((row) => row.identityReview) ? `<span>本人確認待ち ${this.users.filter((row) => row.identityReview).length}名</span>` : ""}</div>
       <div class="subtabs" role="tablist" aria-label="管理対象">
         <button role="tab" aria-selected="${this.subtab === "users"}" data-subtab="users" class="${this.subtab === "users" ? "isActive" : ""}">ユーザー管理 <span>${this.users.length}</span></button>
         <button role="tab" aria-selected="${this.subtab === "labels"}" data-subtab="labels" class="${this.subtab === "labels" ? "isActive" : ""}">ラベル管理 <span>${this.labels.length}</span></button>
@@ -370,7 +386,14 @@ export class UserManagementPage {
     this.userLabel = label;
     this.userSort = sort;
     this.userPage = page;
-    this.navigate("management", { managementQuery: search, managementStatus: status, managementRole: role, managementDepartment: department, managementLabel: label, managementSort: sort, managementPage: page }, { replace: true, render: false });
+    this.navigate("management", { managementStatus: status, managementRole: role, managementDepartment: department, managementLabel: label, managementSort: sort, managementPage: page }, { replace: true, render: false });
+    this.renderUserRows();
+  }
+
+  clearRestoredSearch() {
+    this.userSearch = "";
+    const input = this.root.querySelector("#userSearch");
+    if (input) input.value = "";
     this.renderUserRows();
   }
 
@@ -448,6 +471,10 @@ export class UserManagementPage {
     this.releaseLeaveGuard = null;
     const host = this.root.querySelector("#drawerHost");
     const isNew = !user;
+    const review = user?.identityReview;
+    const duplicate = review?.code === "new_email_already_registered" && user.identityBound && review.relatedRosterIds.length === 1
+      ? this.users.find((row) => row.rosterId === review.relatedRosterIds[0] && !row.identityBound)
+      : null;
     const selectedLabels = new Set(user?.labelIds || []);
     const knownLabelIds = new Set(this.labels.map((row) => row.labelId));
     const danglingLabelIds = [...selectedLabels].filter((labelId) => !knownLabelIds.has(labelId));
@@ -463,9 +490,11 @@ export class UserManagementPage {
     const departmentOptions = `${departmentNeedsRepair ? repairOption("部門", user?.department) : ""}${this.metadata.departments.map((value) => `<option value="${escapeHtml(value)}" ${user?.department === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}`;
     host.innerHTML = `<div class="drawerBackdrop"><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="userDrawerTitle"><div class="drawerHead"><div><p class="eyebrow">${isNew ? "新規登録" : "名簿編集"}</p><h3 id="userDrawerTitle">${isNew ? "ユーザーを追加" : escapeHtml(user.name)}</h3></div><button id="closeDrawer" type="button" class="iconButton" aria-label="編集画面を閉じる">×</button></div><form id="userForm" class="formGrid">
       ${isNew ? "" : `<label>ユーザー番号<input id="rosterNumber" readonly value="${escapeHtml(user.rosterId)}"></label><button type="button" class="ghostButton" id="copyRosterNumber">ユーザー番号をコピー</button>`}
+      ${review ? `<section role="status"><strong>本人確認待ち</strong><p>${escapeHtml(identityReviewReasons[review.code] || "本番のログイン情報と名簿の対応を確認してください。")} 確認開始 ${escapeHtml(displayDateTime(review.detectedAt))}</p>${review.verifiedEmail ? `<p>確認済みメール ${escapeHtml(review.verifiedEmail)}</p>` : ""}${review.relatedRosterIds.length ? `<p>関連するユーザー番号 ${review.relatedRosterIds.map(escapeHtml).join("、")}</p>` : ""}${duplicate ? '<button type="button" class="ghostButton" id="resolveIdentity">未連携の重複名簿をこのユーザーに統合</button>' : ""}</section>` : ""}
+      ${user?.replayPending ? '<p class="fieldNote">過去の履歴は再集計待ちです。</p>' : ""}
       <label>社員名<input name="name" required maxlength="120" value="${escapeHtml(user?.name || "")}"></label>
       <label>メール<input name="email" type="email" required ${user?.identityBound ? "readonly aria-describedby=boundEmailNote" : ""} value="${escapeHtml(user?.email || "")}"></label>
-      ${user?.identityBound ? '<p id="boundEmailNote" class="fieldNote">LCS利用履歴と連携済みのため、メールは変更できません。</p>' : ""}
+      ${user?.identityBound ? '<p id="boundEmailNote" class="fieldNote">メール変更は本番の本人確認情報と照合し、元のユーザー番号に反映します。</p>' : ""}
       <label>エリア<select name="area" required>${areaOptions}</select></label>
       <label>勤務地<input name="workplace" list="workplaceOptions" required maxlength="80" value="${escapeHtml(user?.workplace || "")}"><datalist id="workplaceOptions">${this.metadata.workplaces.map((value) => `<option value="${escapeHtml(value)}"></option>`).join("")}</datalist></label>
       <label>役割<select name="role" required>${roleOptions}</select></label>
@@ -492,6 +521,41 @@ export class UserManagementPage {
       }
     });
     const lifecycle = this.installDrawer(form, form.elements.name);
+    host.querySelector("#resolveIdentity")?.addEventListener("click", async (event) => {
+      if (lifecycle.getPhase() !== "idle" || !duplicate) return;
+      if (!window.confirm(`元のユーザー番号 ${user.rosterId} を保持し、${duplicate.name}（${duplicate.email}、${duplicate.rosterId}）の未連携名簿を統合します。編集中の他の項目は保存されません。続行しますか？`)) return;
+      const button = event.currentTarget;
+      button.disabled = true;
+      lifecycle.setPhase("saving");
+      const verify = async () => {
+        const raw = await getManagedUsers({ include_inactive: true }, { signal: this.signal });
+        const model = managementUsersModel(raw);
+        const current = model.items.find((row) => row.rosterId === user.rosterId);
+        if (!current || current.email !== review.verifiedEmail || current.identityReview ||
+            !current.replayPending || model.items.some((row) => row.rosterId === duplicate.rosterId)) {
+          throw new Error("元のユーザーと重複名簿の統合結果を確認できません。");
+        }
+        return model;
+      };
+      try {
+        await resolveManagedIdentity(user.rosterId, { expected_updated_at: user.updatedAt,
+          expected_scope_policy_version: user.scopePolicyVersion, duplicate_roster_id: duplicate.rosterId,
+          duplicate_updated_at: duplicate.updatedAt }, { signal: this.signal });
+      } catch (error) {
+        if (isCancellation(error)) return;
+        if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.code !== "readback_conflict") {
+          lifecycle.setPhase("idle");
+          button.disabled = false;
+          this.toast(error.message, "error");
+          return;
+        }
+      }
+      lifecycle.markClean();
+      await this.completeCommittedReadback({ form, lifecycle, errorBox: form.querySelector("#userFormError"),
+        verify, apply: (model) => this.applyUsersReadback(model),
+        successMessage: "元のユーザー番号に統合しました。履歴の再集計は待機中です。",
+        unverifiedMessage: "統合結果を確認できません。再送せずに読込結果を再確認してください。" });
+    });
     const submitButton = form.querySelector('[type="submit"]');
     const updateDepartmentFields = () => {
       const department = form.elements.department.value;

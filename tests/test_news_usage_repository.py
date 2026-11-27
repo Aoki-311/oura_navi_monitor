@@ -216,6 +216,7 @@ def test_unmatched_diagnostic_reads_only_a_count_in_the_selected_window() -> Non
     sql, config, _location = client.calls[0]
     assert "COUNT(DISTINCT source_event_hash)" in sql
     assert "source_event_without_roster" in sql
+    assert "email_ownership_unconfirmed_at_event" in sql
     assert "resolution_status = 'open'" in sql
     assert "source_ts < @publication_data_through" in sql
     assert "last_run_id" not in sql

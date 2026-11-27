@@ -100,3 +100,39 @@ def test_idempotent_export_keeps_live_job_and_only_replaces_expired_job() -> Non
 
     repository.delete("export_same")
     assert repository.get("export_same") is None
+
+
+
+def test_expiration_scan_cannot_delete_a_job_recreated_during_cleanup():
+    from google.api_core.exceptions import FailedPrecondition
+    from types import SimpleNamespace
+
+    generations = {"expired": 1, "replaced": 1}
+
+    class Reference:
+        def __init__(self, key):
+            self.key = key
+
+        def delete(self, *, option):
+            if generations.get(self.key) != option:
+                raise FailedPrecondition("changed since query")
+            del generations[self.key]
+
+    class Query:
+        def where(self, *, filter):
+            return self
+
+        def limit(self, limit):
+            return self
+
+        def stream(self):
+            expired_snapshots = [
+                SimpleNamespace(reference=Reference(key), update_time=generation)
+                for key, generation in generations.items()
+            ]
+            generations["replaced"] = 2
+            return iter(expired_snapshots)
+
+    client = SimpleNamespace(collection=lambda _: Query(), write_option=lambda last_update_time: last_update_time)
+    assert ExportJobRepository(Settings(), client=client).cleanup_expired() == 1
+    assert generations == {"replaced": 2}

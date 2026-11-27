@@ -222,6 +222,28 @@ def test_news_identity_prefers_subject_and_safely_falls_back_to_verified_email_h
     assert "subject_match_count > 1 or email_match_count > 1" in sql
 
 
+@pytest.mark.parametrize("event_subject,bound_subject,since,event_time,subject_matches,expected", [
+    ("other", "owner", 10, 12, 0, None),  # a known, different person
+    (None, "owner", 10, 9, 0, None),      # event before the address changed
+    (None, "owner", 10, 10, 0, "R"),
+    (None, "owner", None, 12, 0, None),   # old snapshot with no time proof
+    ("fresh", None, 10, 12, 0, "R"),     # rostered News user with no Chat binding
+    ("owner", "owner", 10, 1, 1, "R"),   # stable subject predates an email change
+])
+def test_execute_published_news_identity_case(event_subject, bound_subject, since, event_time, subject_matches, expected):
+    import sqlite3
+    sql = render_news_usage_sql("publish_news_usage.sql", _settings())
+    decision = sql.split("AS normalized_actor_email_hash,", 1)[1].split(" AS roster_id,", 1)[0].strip()
+    with sqlite3.connect(":memory:") as local:
+        actual, = local.execute(
+            "SELECT " + decision + " FROM (SELECT ? AS user_id, ? AS occurred_at) extracted "
+            "CROSS JOIN (SELECT ? AS subject_match_count, 'R' AS subject_roster_id) subject "
+            "CROSS JOIN (SELECT 1 AS email_match_count, 'R' AS email_roster_id, ? AS email_subject, ? AS email_verified_since) email",
+            (event_subject, event_time, subject_matches, bound_subject, since),
+        ).fetchone()
+    assert actual == expected
+
+
 def test_email_hash_is_optional_private_identity_evidence_not_semantic_event_content() -> None:
     sql = render_news_usage_sql("publish_news_usage.sql", _settings()).lower()
     semantic_hash = sql.split(") as event_content_hash", 1)[0].rsplit(

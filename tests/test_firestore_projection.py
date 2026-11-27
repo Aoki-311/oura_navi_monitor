@@ -34,6 +34,9 @@ class _Directory:
                 return dict(user)
         raise AssertionError("unknown roster user")
 
+    def set_identity_review(self, roster_id, review, *, expected_review=None):
+        self.get_user(roster_id)["identity_review"] = review
+
     def bind_user_identity(
         self,
         roster_id: str,
@@ -42,6 +45,7 @@ class _Directory:
         user_id: str,
         bound_at,
         change: dict,
+        expected_email: str = "",
     ) -> dict:
         del change
         current = self.get_user(roster_id)

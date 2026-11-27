@@ -340,6 +340,13 @@ POST/GET /api/export/jobs...
 生产身份只接受 IAP 注入邮箱并命中三名管理员 allowlist；这次 Monitor 分析升级不
 新增任何 IAP key、页面 secret 或测试专用权限。
 
+### 停用人员会话的管理员只读核查
+
+1. 管理员登录 Monitor，在「ユーザー管理」的停用人员详情中取得档案号 `roster_id`。
+2. 在同一浏览器、同一 Monitor 域名打开 `/api/trace/conversations?view=inactive_management&space=lcs&roster_id=<档案号>`。选择返回记录中的 `conversationId`。已经配置的生产 MisW 来源使用 `space=misw`。
+3. 打开 `/api/trace/messages?view=inactive_management&space=lcs&roster_id=<档案号>&conversation_id=<会话ID>`。会话或消息超过一页时，把响应中的 `page.nextCursor` 作为同一路径的 `cursor` 参数进行 URL 编码后继续。翻页期间会话分支有变动时，重新读取第一页。
+4. 两次查询都要求管理员身份、唯一的未删除人员档案和相符的 Firestore 身份绑定。普通分析页继续只显示在职分析对象。查询全程保留人员的停用状态和既有访问权限。
+
 ## 11. 唯一切换顺序
 
 不建立 backup、shadow 或长期 fallback。具体命令和 STOP 条件以

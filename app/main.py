@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -47,10 +48,15 @@ if frontend_dir.exists():
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next) -> Response:
-    response = await call_next(request)
+    if request.url.path in {"/", "/dashboard", "/dashboard/materials"} and "management_q" in request.query_params:
+        query = urlencode([(key, value) for key, value in request.query_params.multi_items() if key != "management_q"])
+        request.scope["query_string"] = query.encode("ascii")
+        response = RedirectResponse(request.url.path + (f"?{query}" if query else ""), status_code=303)
+    else:
+        response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
     if (
         request.url.path in {"/dashboard", "/dashboard/materials"}

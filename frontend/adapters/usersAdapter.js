@@ -308,7 +308,7 @@ export function conversationsModel(payload) {
         conversationId: requiredText(row?.conversationId, "会話ID"),
         title: optionalText(row?.title),
         spaceId: optionalText(row?.spaceId) || "unattributed",
-        messageCount: requiredNumber(row?.messageCount, "メッセージ数", { integer: true }),
+        messageCount: row?.messageCount == null ? null : requiredNumber(row.messageCount, "メッセージ数", { integer: true }),
         updatedAt: optionalText(row?.updatedAt),
         updatedAtJst: optionalText(row?.updatedAtJst),
       }];

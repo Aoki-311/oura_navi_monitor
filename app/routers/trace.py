@@ -9,14 +9,17 @@ from app.contracts.trace import TraceMessagesResponse
 from app.dependencies import get_conversation_history_repository, get_user_directory_repository
 from app.domain.analysis_scopes import AnalysisScope
 from app.domain.roster_records import read_canonical_roster_collection
-from app.repositories.conversation_history import ConversationHistoryRepository
+from app.repositories.conversation_history import ConversationHistoryRepository, MessageHistoryChanged
 from app.repositories.user_directory import UserDirectoryRepository
 from app.security.auth import AdminIdentity, require_admin
 
 router = APIRouter(prefix="/api/trace", tags=["conversation"])
 
 
-def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
+HistoryView = Literal["analysis", "inactive_management"]
+
+
+def _trace_user(directory: UserDirectoryRepository, roster_id: str, view: HistoryView) -> dict:
     records = read_canonical_roster_collection(
         directory.list_users(include_inactive=True)
     )
@@ -25,13 +28,14 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
         for record in records
         if str(record.value.get("roster_id") or "").strip() == roster_id
     ]
-    if (
-        len(matches) != 1
-        or not matches[0].identity_eligible
-        or not matches[0].evaluation.membership.includes(AnalysisScope.USER_MAP)
-    ):
+    if len(matches) != 1 or not matches[0].identity_eligible:
         raise HTTPException(status_code=404, detail="user not found")
     record = matches[0]
+    if view == "inactive_management":
+        if record.value.get("is_active") is not False:
+            raise HTTPException(status_code=404, detail="user not found")
+    elif not record.evaluation.membership.includes(AnalysisScope.USER_MAP):
+        raise HTTPException(status_code=404, detail="user not found")
     return record.value
 
 
@@ -39,13 +43,14 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
 def trace_conversations(
     roster_id: str = Query(min_length=1, max_length=80),
     space: Literal["lcs", "misw"] = "lcs",
+    view: HistoryView = "analysis",
     cursor: str = Query(default="", max_length=1500),
     limit: int = Query(default=200, ge=1, le=500),
     _admin: AdminIdentity = Depends(require_admin),
     directory: UserDirectoryRepository = Depends(get_user_directory_repository),
     conversations: ConversationHistoryRepository = Depends(get_conversation_history_repository),
 ) -> dict:
-    user = _trace_user(directory, roster_id)
+    user = _trace_user(directory, roster_id, view)
     conversations = conversations.for_space(space)
     status, chat_user_id = _source_owner(conversations, user)
     if status != "ready":
@@ -67,13 +72,14 @@ def trace_messages(
     roster_id: str = Query(min_length=1, max_length=80),
     conversation_id: str = Query(min_length=1, max_length=180, pattern=r"^[^/]+$"),
     space: Literal["lcs", "misw"] = "lcs",
+    view: HistoryView = "analysis",
     limit: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=1500),
     _admin: AdminIdentity = Depends(require_admin),
     directory: UserDirectoryRepository = Depends(get_user_directory_repository),
     conversations: ConversationHistoryRepository = Depends(get_conversation_history_repository),
 ) -> dict:
-    user = _trace_user(directory, roster_id)
+    user = _trace_user(directory, roster_id, view)
     conversations = conversations.for_space(space)
     status, chat_user_id = _source_owner(conversations, user)
     if status != "ready":
@@ -85,6 +91,8 @@ def trace_messages(
             limit=limit,
             cursor=cursor,
         )
+    except MessageHistoryChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {**result, "status": "ready"}

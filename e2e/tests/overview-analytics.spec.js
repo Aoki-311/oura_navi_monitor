@@ -1,3 +1,4 @@
+const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { applyPreset } = require("./date-range-helpers");
 const {
@@ -93,7 +94,7 @@ test("manual refresh keeps the committed DOM mounted until a failed transaction 
   await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
-test("page changes made during a full snapshot refresh commit on the latest page", async ({ page }) => {
+nativeExportTest("page changes made during a full snapshot refresh commit on the latest page", async ({ page }) => {
   const requests = [];
   const initialUsers = makeAnalyticsUsers(80);
   const refreshedUsers = makeAnalyticsUsers(80).map((user, index) => ({
@@ -805,7 +806,7 @@ test("a complete-to-legacy user refresh transition runs the full transaction and
   expect(requests.filter((row) => row.path === "/api/analytics/overview/users")).toHaveLength(5);
 });
 
-test("a slow full transaction started by search A cannot overwrite newer search B", async ({ page }) => {
+nativeExportTest("a slow full transaction started by search A cannot overwrite newer search B", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
   let slowFullStarted = false;
@@ -896,7 +897,7 @@ test("a slow full transaction started by search A cannot overwrite newer search 
   const downloadPromise = page.waitForEvent("download");
   await page.locator("#exportButton").click();
   await downloadPromise;
-  await expect(page.locator("#toast")).toContainText("CSVをダウンロードしました");
+  await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました");
   expect(requests.filter((row) => (
     row.method === "POST" && row.path === "/api/export/jobs"
   )).at(-1)?.body).toMatchObject({
@@ -1177,6 +1178,7 @@ test("stale freshness metadata never hides otherwise available data", async ({ p
     ...overview.freshness,
     state: "stale",
     dataThrough: "2026-08-20T00:00:00Z",
+    publishedAt: "2026-08-20T00:05:00Z",
   };
   await installApiMocks(page, {
     overviewOverride: { freshness: staleFreshness },
@@ -1187,9 +1189,9 @@ test("stale freshness metadata never hides otherwise available data", async ({ p
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("反映済み");
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("2026/08/20");
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("[data-freshness-banner]")).toBeHidden();
+  await expect(page.locator("[data-publication-status]")).toContainText("更新が遅れています");
+  await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:00");
+  await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:05");
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toContainText("関西");

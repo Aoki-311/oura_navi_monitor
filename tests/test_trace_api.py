@@ -204,3 +204,18 @@ def test_trace_fails_closed_for_duplicate_identity_but_keeps_other_users() -> No
         assert response.json()["messages"][0]["messageId"] == "m1"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_admin_can_read_inactive_history_without_changing_employee_status():
+    app.dependency_overrides[get_settings] = _local_settings
+    app.dependency_overrides[get_conversation_history_repository] = _Conversations
+    url = "/api/trace/messages?roster_id=roster_1&conversation_id=conv_1&view=inactive_management"
+    headers = {"x-monitor-admin-email": "admin@example.com"}
+    try:
+        client = TestClient(app)
+        for is_active, expected in ((False, 200), (True, 404), ("false", 404)):
+            app.dependency_overrides[get_user_directory_repository] = lambda: _Directory("DM専任", is_active=is_active)
+            assert client.get(url, headers=headers).status_code == expected
+        assert client.get(url).status_code in (401, 403)
+    finally:
+        app.dependency_overrides.clear()

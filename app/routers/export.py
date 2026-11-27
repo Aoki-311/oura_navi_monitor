@@ -155,19 +155,6 @@ def _assert_snapshot(
         )
 
 
-def _assert_complete_content(payload: UsersResponse | UserDetailResponse) -> None:
-    if payload.contentDiagnostics.state == "complete":
-        return
-    raise HTTPException(
-        status_code=503,
-        detail={
-            "code": "content_snapshot_incomplete",
-            "message": "分析ラベルを取得できないため、完全なCSVは作成できません。復旧後に再実行してください。",
-            "issues": list(payload.contentDiagnostics.issues),
-        },
-    )
-
-
 def _validated_export_payload(
     model: type[UsersResponse] | type[UserDetailResponse],
     raw: Any,
@@ -179,29 +166,42 @@ def _validated_export_payload(
         if isinstance(diagnostics, dict)
         else None
     )
-    if (
-        not isinstance(diagnostics, dict)
-        or diagnostics.get("state") != "complete"
-        or diagnostics.get("labelCatalogStatus") != "available"
-        or diagnostics.get("rosterStatus") != "available"
-        or isinstance(roster_isolated_count, bool)
-        or not isinstance(roster_isolated_count, int)
-        or roster_isolated_count != 0
-        or not isinstance(diagnostics.get("rosterIssueCounts"), dict)
-        or bool(diagnostics.get("rosterIssueCounts"))
-        or not isinstance(issues, list)
-        or bool(issues)
-    ):
+    counts = diagnostics.get("rosterIssueCounts") if isinstance(diagnostics, dict) else None
+    counts_valid = isinstance(counts, dict) and all(
+        isinstance(key, str) and key and type(value) is int and value > 0
+        for key, value in counts.items()
+    )
+    ordinary = (
+        isinstance(diagnostics, dict)
+        and diagnostics.get("state") == "complete"
+        and diagnostics.get("rosterStatus") == "available"
+        and type(roster_isolated_count) is int and roster_isolated_count == 0
+        and counts == {} and issues == []
+    )
+    qualified = (
+        isinstance(diagnostics, dict)
+        and diagnostics.get("state") == "degraded"
+        and diagnostics.get("rosterStatus") == "partial"
+        and diagnostics.get("exportScopeConfirmed") is True
+        and type(roster_isolated_count) is int and roster_isolated_count > 0
+        and counts_valid and counts and all(value <= roster_isolated_count for value in counts.values())
+        and isinstance(issues, list) and all(isinstance(issue, str) for issue in issues)
+        and set(issues) == {f"roster_{key}" for key in counts}
+    )
+    if not (ordinary or qualified) or diagnostics.get("labelCatalogStatus") != "available":
         safe_issues = (
             [str(issue) for issue in issues if str(issue)]
             if isinstance(issues, list)
             else ["invalid_content_diagnostics"]
         )
+        message = "分析ラベルを確認できないため、完全なCSVは作成できません。復旧後に再実行してください。"
+        if safe_issues and all(issue.startswith("roster_") for issue in safe_issues):
+            message = "隔離された名簿行が対象者または比較範囲に影響するため、CSVを作成できません。"
         raise HTTPException(
             status_code=503,
             detail={
                 "code": "content_snapshot_incomplete",
-                "message": "分析ラベルを確認できないため、完全なCSVは作成できません。復旧後に再実行してください。",
+                "message": message,
                 "issues": safe_issues or ["invalid_content_diagnostics"],
             },
         )
@@ -239,7 +239,6 @@ def _create_content(
                 window=window,
             ),
         )
-        _assert_complete_content(payload)
         _assert_snapshot(
             actual_run=payload.publishedRunId,
             actual_roster=payload.rosterFingerprint,
@@ -279,6 +278,7 @@ def _create_content(
                 payload.windowEnd,
                 payload.windowTimezone,
                 payload.cohort, item.employmentType, item.hireYear,
+                *([payload.contentDiagnostics.rosterIsolatedCount] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ]
             for item in payload.users
         ]
@@ -291,6 +291,7 @@ def _create_content(
                 "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
                 "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR", "雇用区分", "入社年度",
+                *(["公開名簿の隔離件数（適格者のみ集計）"] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ], rows),
             len(rows),
             {
@@ -324,7 +325,6 @@ def _create_content(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="user not found") from exc
-    _assert_complete_content(payload)
     _assert_snapshot(
         actual_run=payload.publishedRunId,
         actual_roster=payload.rosterFingerprint,
@@ -362,6 +362,10 @@ def _create_content(
         ("MR経験", profile.mrExperience), ("分析ラベル", "; ".join(label.name for label in profile.labels)),
     ):
         add("プロフィール", item, value)
+    if profile.rosterId != request.rosterId:
+        raise HTTPException(status_code=409, detail="表示中の利用者とCSVの利用者が一致しません。")
+    if payload.contentDiagnostics.rosterIsolatedCount:
+        add("除外事項", "公開名簿の隔離件数", payload.contentDiagnostics.rosterIsolatedCount, "対象・比較とも適格な名簿行のみを集計")
     add("集計情報", "データ反映時点", payload.freshness.dataThrough)
     add("集計情報", "公開Run", payload.publishedRunId)
     add("集計情報", "対象ポリシー", payload.scopePolicyVersion)

@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
+from app.domain.identity_reconciliation import history_emails
 from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership
 from app.domain.roster_values import (
     CANONICAL_AREAS,
@@ -36,6 +37,7 @@ class CanonicalRosterRecord:
 
     value: dict[str, Any]
     document_id: str
+    stored_roster_id: str
     issues: tuple[str, ...]
     evaluation: ScopeEvaluation
     identity_eligible: bool
@@ -187,6 +189,11 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         issues.append("invalid_hire_year")
         year = None
     source["hire_year"] = year
+    _, invalid_history = history_emails(source)
+    if invalid_history or any(source.get(key) and not isinstance(source[key], str) for key in ("user_id", "chat_user_id")):
+        issues.append("invalid_identity_metadata")
+    if source.get("identity_review"):
+        issues.append("identity_review_pending")
     issues.extend(evaluation.issues)
     unique_issues = tuple(dict.fromkeys(issues))
     source[ROSTER_ISSUES_FIELD] = list(unique_issues)
@@ -200,7 +207,9 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         "invalid_is_active",
         "invalid_is_deleted",
     }
+    identity_blockers.update(("identity_review_pending", "invalid_identity_metadata"))
     projection_blockers = {
+        "identity_review_pending", "invalid_identity_metadata",
         "invalid_roster_record",
         "missing_roster_id",
         "roster_id_document_mismatch",
@@ -223,6 +232,7 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
     return CanonicalRosterRecord(
         value=source,
         document_id=document_id,
+        stored_roster_id=stored_roster_id,
         issues=unique_issues,
         evaluation=evaluation,
         identity_eligible=not source["is_deleted"] and not bool(issue_set & identity_blockers),
@@ -277,7 +287,8 @@ def read_canonical_roster_collection(
         (
             (index, normalize_roster_email(record.value.get("email")))
             for index, record in enumerate(records)
-            if not {"missing_email", "invalid_email"} & set(record.issues)
+            if not (record.value.get("is_deleted") and record.value.get("merged_into"))
+            and not {"missing_email", "invalid_email"} & set(record.issues)
         ),
     )
     for field in ("chat_user_id", "user_id"):

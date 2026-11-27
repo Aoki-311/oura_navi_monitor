@@ -1,0 +1,99 @@
+{
+  "conversation": {
+    "id": "conv-1795749333871-9f3bc6",
+    "attemptContractVersion": 1,
+    "messageCount": 2
+  },
+  "messages": [
+    {
+      "content": "Q1 original",
+      "modeAtSend": "internal",
+      "role": "user",
+      "timestamp": "2026-11-27T03:15:33.874412Z",
+      "turnId": "t1",
+      "id": "u-1"
+    },
+    {
+      "content": "A1",
+      "role": "assistant",
+      "status": "done",
+      "timestamp": "2026-11-27T03:15:33.874412Z",
+      "turnId": "t1",
+      "id": "a-1"
+    },
+    {
+      "content": "Q2 followup",
+      "modeAtSend": "internal",
+      "parentTurnId": "t1",
+      "role": "user",
+      "timestamp": "2026-11-27T03:15:33.881037Z",
+      "turnId": "t2",
+      "id": "u-2"
+    },
+    {
+      "content": "A2",
+      "role": "assistant",
+      "status": "done",
+      "timestamp": "2026-11-27T03:15:33.881037Z",
+      "turnId": "t2",
+      "id": "a-2"
+    },
+    {
+      "content": "A2 regenerated",
+      "role": "assistant",
+      "status": "done",
+      "timestamp": "2026-11-27T03:15:33.887900Z",
+      "turnId": "t2",
+      "id": "a-3"
+    },
+    {
+      "content": "Q1 edited",
+      "modeAtSend": "internal",
+      "role": "user",
+      "timestamp": "2026-11-27T03:15:33.901375Z",
+      "turnId": "t1",
+      "id": "u-1e"
+    },
+    {
+      "content": "A1 for edited Q1",
+      "role": "assistant",
+      "status": "done",
+      "timestamp": "2026-11-27T03:15:33.901375Z",
+      "turnId": "t1",
+      "id": "a-5"
+    }
+  ],
+  "turns": {
+    "t1": {
+      "schemaVersion": 1,
+      "acceptedVersion": 2,
+      "acceptedUserMessageId": "u-1e",
+      "acceptedAssistantMessageId": "a-5",
+      "sequence": 1,
+      "latestAssistantMessageId": "a-5",
+      "latestUserMessageId": "u-1e",
+      "parentAnchor": {}
+    },
+    "t2": {
+      "schemaVersion": 1,
+      "acceptedVersion": 2,
+      "acceptedUserMessageId": "u-2",
+      "acceptedAssistantMessageId": "a-3",
+      "sequence": 2,
+      "latestAssistantMessageId": "a-4",
+      "latestUserMessageId": "u-2",
+      "parentAnchor": {
+        "turn_id": "t1",
+        "accepted_version": 1,
+        "user_message_id": "u-1",
+        "assistant_message_id": "a-1",
+        "query_digest": "bcd745f3b11274f44766db3be5a2a6e4c83f06ae64a41204b54b379ad3b544cb",
+        "answer_digest": "961ea6171fe18f8c510fc30a17ba90b2dc0cca62fd36a1b8749aad14fe357483"
+      }
+    }
+  },
+  "lcs_visible_ids": [
+    "u-1e",
+    "a-5"
+  ]
+}

@@ -1,9 +1,9 @@
 import { parseFilters, userSort } from "./components/userTableControls.js";
-import { createExportJob, deleteExportJob, downloadExportJob, isCancellation } from "./api/client.js";
+import { createExportJob, deleteExportJob, isCancellation } from "./api/client.js";
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
 import { OverviewPage } from "./pages/overviewPage.js";
-import { bindDateRangeControl, normalizeDateRange, renderDateRangeControl, requestDateRange } from "./components/dateRangeControl.js";
+import { bindDateRangeControl, normalizeDateRange, renderDateRangeControl } from "./components/dateRangeControl.js";
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
@@ -13,6 +13,9 @@ const dateRangeHost = document.querySelector("#mainDateRange");
 let mainDateControl = null;
 let mainDateControlPage = "";
 const exportButton = document.querySelector("#exportButton");
+const exportStatus = document.querySelector("#exportStatus");
+const exportDownload = document.querySelector("#exportDownload");
+let exportExpiryTimer = 0;
 const toastElement = document.querySelector("#toast");
 const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]);
 const validCohorts = new Set(["all", "dm", "hcs", "block"]);
@@ -34,6 +37,14 @@ let historyIndex = Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])
   ? window.history.state[HISTORY_INDEX_KEY]
   : 0;
 let renderedHistoryIndex = historyIndex;
+function removeLegacyManagementSearch() {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has("management_q")) {
+    url.searchParams.delete("management_q");
+    window.history.replaceState(window.history.state, "", url);
+  }
+}
+removeLegacyManagementSearch();
 let renderedUrl = window.location.href;
 let restoringHistory = false;
 if (!Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])) {
@@ -70,7 +81,6 @@ function stateFromUrl() {
     overviewPage: pageNumber("overview_page"),
     userQuery: params.get("user_q") || "",
     userPage: pageNumber("user_page"),
-    managementQuery: params.get("management_q") || "",
     managementStatus: validManagementStatuses.has(params.get("management_status") || "all") ? (params.get("management_status") || "all") : "all",
     managementRole: params.get("management_role") || "",
     managementDepartment: params.get("management_department") || "",
@@ -106,7 +116,6 @@ function dashboardUrl(state) {
     overview_page: state.overviewPage > 1 ? state.overviewPage : "",
     user_q: state.userQuery,
     user_page: state.userPage > 1 ? state.userPage : "",
-    management_q: state.managementQuery,
     management_status: state.managementStatus !== "all" ? state.managementStatus : "",
     management_role: state.managementRole,
     management_department: state.managementDepartment,
@@ -156,7 +165,6 @@ function navigate(page, values = {}, options = {}) {
     overviewPage: values.overviewPage ?? current.overviewPage,
     userQuery: values.userQuery ?? current.userQuery,
     userPage: values.userPage ?? current.userPage,
-    managementQuery: values.managementQuery ?? current.managementQuery,
     managementStatus: values.managementStatus ?? current.managementStatus,
     managementRole: values.managementRole ?? current.managementRole,
     managementDepartment: values.managementDepartment ?? current.managementDepartment,
@@ -336,7 +344,13 @@ function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true
       bestEffortDeleteExportJob(transaction.jobId);
     }
   }
-  if (clearSnapshot) analyticsSnapshot = null;
+  window.clearTimeout(exportExpiryTimer);
+  exportDownload.hidden = true;
+  exportDownload.removeAttribute("href");
+  if (clearSnapshot) {
+    analyticsSnapshot = null;
+    exportStatus.textContent = "対象期間の名簿・分析ラベル・公開版を確認できるとCSVを作成できます。";
+  }
   if (resetIdempotency) exportRetry = null;
   setExportIdle();
 }
@@ -362,6 +376,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
   });
   const showPeriod = state.page !== "management";
   exportButton.hidden = !showPeriod || (state.page === "user" && !state.roster);
+  document.querySelector("#exportControls").hidden = exportButton.hidden;
   exportButton.textContent = state.page === "user" ? "個人分析CSV" : "総覧のユーザー一覧CSV";
   invalidateExportContext();
   if (state.page === "management" && activePage?.name === "management" && activePage.isCurrent()) {
@@ -487,6 +502,11 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
         invalidateExportContext();
         return;
       }
+      if (metadata.exportBlockedReason) {
+        invalidateExportContext();
+        exportStatus.textContent = metadata.exportBlockedReason;
+        return;
+      }
       const expectedScope = state.page === "overview" ? "global" : "user_map";
       if (!metadata?.publishedRunId || metadata.scope !== expectedScope) return;
       const currentState = stateFromUrl();
@@ -498,6 +518,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       }
       analyticsSnapshot = { ...metadata };
       exportButton.disabled = Boolean(exportTransaction);
+      if (exportDownload.hidden) exportStatus.textContent = metadata.exportNotice || "";
     },
   };
   const instance = state.page === "overview"
@@ -522,6 +543,7 @@ document.querySelector("#managementRefreshButton").addEventListener("click", () 
   if (canLeaveCurrentPage()) void render({ forceAnalyticsRefresh: true });
 });
 window.addEventListener("popstate", (event) => {
+  removeLegacyManagementSearch();
   const targetIndex = Number.isInteger(event.state?.[HISTORY_INDEX_KEY])
     ? event.state[HISTORY_INDEX_KEY]
     : null;
@@ -552,6 +574,9 @@ window.addEventListener("beforeunload", (event) => {
   event.preventDefault();
   event.returnValue = "";
 });
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && activePage?.name === "management") activePage.instance.clearRestoredSearch();
+});
 
 exportButton.addEventListener("click", async () => {
   const state = stateFromUrl();
@@ -574,15 +599,12 @@ exportButton.addEventListener("click", async () => {
   exportButton.setAttribute("aria-busy", "true");
   try {
     const job = exportJobModel(await createExportJob({
-      kind: state.page === "user" ? "user_detail" : "overview_users",
-      rosterId: state.roster,
-      ...requestDateRange(state),
-      areaKey: state.area,
-      cohort: state.page === "overview" ? state.cohort : "all",
-      q: state.overviewQuery,
-      activity: state.overviewActivity,
-      sort: state.overviewSort,
-      filters: state.page === "overview" ? state.overviewFilters : {},
+      ...(state.page === "user" ? { kind: "user_detail", rosterId: state.roster } : {
+        kind: "overview_users", areaKey: state.area, cohort: state.cohort,
+        q: state.overviewQuery, activity: state.overviewActivity,
+        sort: state.overviewSort, filters: state.overviewFilters,
+      }),
+      preset: state.preset,
       expectedPublishedRunId: snapshot.publishedRunId,
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,
@@ -598,36 +620,24 @@ exportButton.addEventListener("click", async () => {
       bestEffortDeleteExportJob(job.jobId);
       return;
     }
-    transaction.phase = "downloading";
-    const blob = await downloadExportJob(job.downloadUrl, { signal: controller.signal });
-    if (!isCurrentExportTransaction(transaction)) {
-      bestEffortDeleteExportJob(job.jobId);
-      return;
-    }
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = job.filename;
-    document.body.appendChild(link);
-    if (!isCurrentExportTransaction(transaction)) {
-      link.remove();
-      URL.revokeObjectURL(objectUrl);
-      bestEffortDeleteExportJob(job.jobId);
-      return;
-    }
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    exportDownload.href = job.downloadUrl;
+    exportDownload.download = job.filename;
+    exportDownload.hidden = false;
+    exportExpiryTimer = window.setTimeout(() => {
+      exportDownload.hidden = true;
+      exportDownload.removeAttribute("href");
+      exportRetry = null;
+      exportStatus.textContent = "再ダウンロードの期限が切れました。CSVを再作成できます。";
+    }, Math.max(0, Date.parse(job.expiresAt) - Date.now()));
     transaction.phase = "committed";
-    if (exportTransaction === transaction) {
-      exportTransaction = null;
-      setExportIdle();
-    }
-    toast(`CSVをダウンロードしました（${job.rowCount}行）。`, "success");
-    bestEffortDeleteExportJob(job.jobId);
+    exportDownload.click();
+    exportStatus.textContent = `CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${snapshot.exportNotice || ""}`;
+    toast(`CSVのダウンロードを開始しました（${job.rowCount}行）。`, "success");
   } catch (error) {
-    if (transaction.jobId) bestEffortDeleteExportJob(transaction.jobId);
-    if (!isCancellation(error) && isCurrentExportTransaction(transaction)) toast(error.message, "error");
+    if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
+      exportStatus.textContent = error.message;
+      toast(error.message, "error");
+    }
   } finally {
     if (exportTransaction === transaction) {
       exportTransaction = null;

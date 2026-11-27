@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import json
 import logging
@@ -10,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.contracts.analytics import UserFilters
+from app.domain.export_scope import export_scope_confirmed
 from app.domain.roster_values import display_workplace
 from app.domain.message_modes import VALID_MODES
 from app.domain.analytics_tasks import analytics_task, analytics_task_label
@@ -62,6 +64,7 @@ class _RosterSnapshot:
     labels: list[dict[str, Any]]
     label_catalog_status: str
     label_catalog_issues: list[str]
+    export_scopes: list[dict[str, Any]] | None = None
 
 
 class AnalyticsSnapshotConflictError(RuntimeError):
@@ -662,6 +665,7 @@ class AnalyticsService:
 
     def _freshness(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         value = _as_datetime(snapshot.get("data_through"))
+        published_at = _as_datetime(snapshot.get("updated_at"))
         now = datetime.now(timezone.utc)
         if value is None:
             return {"state": "unknown", "dataThrough": ""}
@@ -673,6 +677,7 @@ class AnalyticsService:
         return {
             "state": state,
             "dataThrough": value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "publishedAt": published_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if published_at else "",
         }
 
     @staticmethod
@@ -843,6 +848,14 @@ class AnalyticsService:
             ).items()
         }
         diagnostic_fingerprint = uniform_text("roster_diagnostic_fingerprint")
+        scope_json = uniform_text("roster_export_scope_json")
+        export_scopes = None
+        if scope_json:
+            if hashlib.sha256(scope_json.encode()).hexdigest() != diagnostic_fingerprint:
+                raise AnalyticsSnapshotConflictError("published export scope differs from roster receipt")
+            export_scopes = json_object(scope_json, "roster_export_scope_json").get("scopes")
+            if not isinstance(export_scopes, list):
+                raise AnalyticsSnapshotConflictError("published export scope is invalid")
         status_field = f"{scope.value}_label_catalog_status"
         issues_field = f"{scope.value}_label_catalog_issues_json"
         label_catalog_status = uniform_text(status_field)
@@ -908,6 +921,7 @@ class AnalyticsService:
             )]
         return _RosterSnapshot(
             rows=scope_rows,
+            export_scopes=export_scopes,
             isolated_count=isolated_count,
             issue_counts=issue_counts,
             diagnostic_fingerprint=diagnostic_fingerprint,
@@ -1335,6 +1349,11 @@ class AnalyticsService:
                 "activity": level,
                 "activityLabel": _ACTIVITY_LABELS[level],
             })
+        if scope_snapshot.isolated_count and scope is AnalysisScope.GLOBAL:
+            content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
+                scope_snapshot.export_scopes, cohort=cohort, area_key=area_key,
+                filters=selected_filters, roster_ids=(row["rosterId"] for row in rows),
+            )
         # Stable secondary key, including rows with missing measurements.
         rows.sort(key=lambda row: row["rosterId"])
         column, direction = sort.rsplit("_", 1)
@@ -1444,6 +1463,14 @@ class AnalyticsService:
             roster=peer_snapshot,
             labels=label_diagnostics,
         )
+        if peer_snapshot.isolated_count:
+            comparison_ids = (
+                row["roster_id"] for row in peer_roster
+                if row["area"] == user["area"] or row["role"] == user["role"]
+            )
+            content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
+                peer_snapshot.export_scopes, roster_ids=comparison_ids, user=user,
+            )
         labels = {str(item.get("label_id") or ""): item for item in label_rows}
         dates = {str(item.get("question_date") or "") for item in events}
         day_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)

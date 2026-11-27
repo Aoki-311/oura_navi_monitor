@@ -53,6 +53,22 @@ class UserPatch(BaseModel):
         return normalize_email(value) if value is not None else None
 
 
+class IdentityResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    expected_updated_at: str = Field(max_length=80)
+    expected_scope_policy_version: str = Field(min_length=1, max_length=80)
+    duplicate_roster_id: str = Field(min_length=1, max_length=256, pattern=r"^[^/]+$")
+    duplicate_updated_at: str = Field(max_length=80)
+
+
+class IdentityReview(BaseModel):
+    code: str
+    detectedAt: str
+    verifiedEmail: str
+    relatedRosterIds: list[str]
+
+
 class UserDelete(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -118,6 +134,8 @@ class UserView(BaseModel):
     deletedAt: str | None
     deletedBy: str
     identityBound: bool
+    identityReview: IdentityReview | None = None
+    replayPending: bool = False
     globalScopeEnabled: bool
     userMapScopeEnabled: bool
     scopePolicyVersion: str

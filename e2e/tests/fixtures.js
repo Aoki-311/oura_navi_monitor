@@ -227,6 +227,7 @@ async function installApiMocks(page, {
   exportDownloadDelay = 0,
   exportDeleteDelay = 0,
   exportDownloadFailures = 0,
+  exportLifetimeMs = 3600000,
   requests = [],
 } = {}) {
   let exportSequence = 0;
@@ -236,6 +237,16 @@ async function installApiMocks(page, {
   let remainingExportDownloadFailures = Number(exportDownloadFailures || 0);
   const exportJobIdsByKey = new Map();
   const exportJobs = new Map();
+  if (page.attachmentServer) {
+    page.attachmentServer.download = (pathname) => {
+      requests.push({ method: "GET", path: pathname, search: "" });
+      if (remainingExportDownloadFailures > 0) {
+        remainingExportDownloadFailures -= 1;
+        return { status: 503 };
+      }
+      return exportJobs.get(pathname.split("/")[4]);
+    };
+  }
   const wait = async (delay) => {
     const milliseconds = Number(delay || 0);
     if (milliseconds > 0) await new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -249,6 +260,9 @@ async function installApiMocks(page, {
   await page.route(/\/api\/(analytics|trace|admin|export|news-usage)\//, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (page.attachmentServer && request.method() === "GET" && /^\/api\/export\/jobs\/[^/]+\/download$/.test(url.pathname)) {
+      return route.continue();
+    }
     const cohort = url.searchParams.get("cohort") || "all";
     requests.push({ method: request.method(), path: url.pathname, search: url.search, body: request.postDataJSON?.() });
     if (url.pathname.startsWith("/api/news-usage/")) {
@@ -402,8 +416,8 @@ async function installApiMocks(page, {
       await wait(exportCreateDelay);
       await beforeExportCreateResponse?.(job);
       return route.fulfill({ status: 201, json: invalidExportResponse
-        ? { jobId, status: "ready", filename: job.filename, rowCount: 1, expiresAt: "2099-08-23T02:00:00Z", downloadUrl: "https://evil.invalid/export.csv" }
-        : { jobId, status: "ready", filename: job.filename, rowCount: 1, expiresAt: "2099-08-23T02:00:00Z", downloadUrl: `/api/export/jobs/${jobId}/download` } });
+        ? { jobId, status: "ready", filename: job.filename, rowCount: 1, expiresAt: new Date(Date.now() + exportLifetimeMs).toISOString(), downloadUrl: "https://evil.invalid/export.csv" }
+        : { jobId, status: "ready", filename: job.filename, rowCount: 1, expiresAt: new Date(Date.now() + exportLifetimeMs).toISOString(), downloadUrl: `/api/export/jobs/${jobId}/download` } });
     }
     const exportJobMatch = url.pathname.match(/^\/api\/export\/jobs\/([^/]+)(\/download)?$/);
     if (exportJobMatch && exportJobMatch[2] && request.method() === "GET") {
@@ -414,7 +428,7 @@ async function installApiMocks(page, {
       }
       const job = exportJobs.get(exportJobMatch[1]);
       if (!job) return route.fulfill({ status: 404, json: { detail: { code: "not_found", message: "export missing" } } });
-      return route.fulfill({ status: 200, contentType: "text/csv; charset=utf-8", body: job.csv });
+      return route.fulfill({ status: 200, contentType: "text/csv; charset=utf-8", headers: { "Content-Disposition": `attachment; filename="${job.filename}"` }, body: job.csv });
     }
     if (exportJobMatch && !exportJobMatch[2] && request.method() === "DELETE") {
       await wait(exportDeleteDelay);

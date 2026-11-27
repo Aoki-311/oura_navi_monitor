@@ -1,4 +1,5 @@
-const { test, expect } = require("@playwright/test");
+const { expect } = require("@playwright/test");
+const { nativeExportTest: test } = require("./export-download-server");
 const { readFile } = require("node:fs/promises");
 const { installApiMocks, overviewUsers } = require("./fixtures");
 const { applyPreset } = require("./date-range-helpers");
@@ -20,7 +21,7 @@ async function downloadText(download) {
   return readFile(path, "utf8");
 }
 
-test("summary CSV is anchored to the visible run and downloaded before success is shown", async ({ page }) => {
+test("summary CSV is anchored to the visible run and the browser can save and retry the same job", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard?overview_q=roster_1&overview_activity=high&overview_sort=id_asc");
@@ -31,7 +32,7 @@ test("summary CSV is anchored to the visible run and downloaded before success i
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("monitor-job_1.csv");
   expect(await downloadText(download)).toContain('"roster_1","high","id_asc"');
-  await expect(page.locator("#toast")).toContainText("CSVをダウンロードしました（1行）");
+  await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました（1行）");
 
   const create = requests.find((row) => row.method === "POST" && row.path === "/api/export/jobs");
   expect(create.body).toMatchObject({
@@ -49,7 +50,13 @@ test("summary CSV is anchored to the visible run and downloaded before success i
   });
   expect(create.body.idempotencyKey.length).toBeGreaterThanOrEqual(8);
   expect(exportDownloads(requests, "job_1")).toHaveLength(1);
-  await expect.poll(() => exportDeletes(requests, "job_1").length).toBe(1);
+  expect(create.body).not.toHaveProperty("start");
+  expect(create.body).not.toHaveProperty("end");
+  const secondDownload = page.waitForEvent("download");
+  await page.locator("#exportDownload").click();
+  expect(await downloadText(await secondDownload)).toBe(await downloadText(download));
+  expect(exportCreates(requests)).toHaveLength(1);
+  expect(exportDeletes(requests)).toHaveLength(0);
 });
 
 test("summary CSV waits until the latest filter transaction is visible", async ({ page }) => {
@@ -109,7 +116,7 @@ for (const scenario of [
 
     await page.waitForTimeout(900);
     expect(downloadCount).toBe(0);
-    await expect(page.locator("#toast")).not.toContainText("CSVをダウンロードしました");
+    await expect(page.locator("#toast")).not.toContainText("CSVのダウンロードを開始しました");
     await expect(button).toBeEnabled();
     const firstCreateBody = exportCreates(requests)[0].body;
     expect(exportDownloads(requests, "job_1")).toHaveLength(0);
@@ -125,62 +132,19 @@ for (const scenario of [
   });
 }
 
-test("summary CSV cancels a known job while its download response is in flight", async ({ page }) => {
+test("changing filters hides the completed download from the previous context", async ({ page }) => {
   const requests = [];
-  await installApiMocks(page, { requests, exportDownloadDelay: 700 });
+  await installApiMocks(page, { requests });
   await page.goto("/dashboard");
   const button = page.locator("#exportButton");
-  await expect(button).toBeEnabled();
-
-  let downloadCount = 0;
-  page.on("download", () => { downloadCount += 1; });
-  const firstDownloadRequest = page.waitForRequest((request) => (
-    request.method() === "GET" && new URL(request.url()).pathname === "/api/export/jobs/job_1/download"
-  ));
+  const saved = page.waitForEvent("download");
   await button.click();
-  await firstDownloadRequest;
+  await saved;
+  await expect(page.locator("#exportDownload")).toBeVisible();
   await page.locator("#overviewUserSearch").fill("roster_1");
-
-  await expect.poll(() => exportDeletes(requests, "job_1").length).toBe(1);
-  await page.waitForTimeout(800);
-  expect(downloadCount).toBe(0);
-  expect(exportDownloads(requests, "job_1")).toHaveLength(1);
-  await expect(page.locator("#toast")).not.toContainText("CSVをダウンロードしました");
+  await expect(page.locator("#exportDownload")).toBeHidden();
   await expect(button).toBeEnabled();
-
-  const downloadPromise = page.waitForEvent("download");
-  await button.click();
-  const download = await downloadPromise;
-  expect(downloadCount).toBe(1);
-  expect(await downloadText(download)).toContain('"roster_1","","last_desc"');
-  const creates = exportCreates(requests);
-  expect(creates).toHaveLength(2);
-  expect(creates[1].body.idempotencyKey).not.toBe(creates[0].body.idempotencyKey);
-});
-
-test("download is the UI commit boundary and cleanup delay does not keep CSV busy", async ({ page }) => {
-  const requests = [];
-  await installApiMocks(page, { requests, exportDeleteDelay: 1200 });
-  await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
-  await expect(button).toBeEnabled();
-
-  const deleteResponsePromise = page.waitForResponse((response) => (
-    response.request().method() === "DELETE"
-    && new URL(response.url()).pathname === "/api/export/jobs/job_1"
-  ));
-  const downloadPromise = page.waitForEvent("download");
-  await button.click();
-  await downloadPromise;
-
-  await expect(button).toBeEnabled({ timeout: 500 });
-  await expect(button).not.toHaveAttribute("aria-busy", "true", { timeout: 500 });
-  await expect(page.locator("#toast")).toContainText("CSVをダウンロードしました（1行）", { timeout: 500 });
-  await page.locator("#overviewUserSearch").fill("roster_1");
-  await expect(button).toBeDisabled();
-  await expect(button).toBeEnabled();
-  await deleteResponsePromise;
-  expect(exportDeletes(requests, "job_1")).toHaveLength(1);
+  expect(exportDeletes(requests)).toHaveLength(0);
 });
 
 test("a slow stale search cannot replace the latest export context", async ({ page }) => {
@@ -283,20 +247,13 @@ for (const scenario of [
 
 test("same export context reuses its idempotency key but a changed context gets a new key", async ({ page }) => {
   const requests = [];
-  await installApiMocks(page, { requests, exportDownloadFailures: 1 });
+  await installApiMocks(page, { requests });
   await page.goto("/dashboard");
   const button = page.locator("#exportButton");
-  await expect(button).toBeEnabled();
-
-  const firstDeleteResponse = page.waitForResponse((response) => (
-    response.request().method() === "DELETE"
-    && new URL(response.url()).pathname === "/api/export/jobs/job_1"
-  ));
+  const first = page.waitForEvent("download");
   await button.click();
-  await expect(page.locator("#toast")).toContainText("データを読み込めませんでした");
+  await first;
   await expect(button).toBeEnabled();
-  await firstDeleteResponse;
-
   const retryDownloadPromise = page.waitForEvent("download");
   await button.click();
   const retryDownload = await retryDownloadPromise;
@@ -330,4 +287,34 @@ test("an invalid export response cannot start a download or show false success",
   await expect(page.locator("#toast")).toContainText("CSVのダウンロード先が不正です");
   expect(requests.some((row) => row.path.endsWith("/download"))).toBeFalsy();
   await expect(page.locator("#toast")).not.toContainText("ダウンロードしました");
+});
+
+test("the retry link disappears at expiry and a fresh export can be requested", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests });
+  await page.clock.install();
+  await page.goto("/dashboard");
+  const downloaded = page.waitForEvent("download");
+  await page.locator("#exportButton").click();
+  await downloaded;
+  await page.clock.fastForward(61 * 60 * 1000);
+  await expect(page.locator("#exportDownload")).toBeHidden();
+  await expect(page.locator("#exportStatus")).toContainText("期限が切れました");
+  await expect(page.locator("#exportButton")).toBeEnabled();
+});
+
+test("a failed native transfer leaves a same-job retry", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests, exportDownloadFailures: 1 });
+  await page.goto("/dashboard");
+  let saved = "";
+  page.on("download", async (download) => {
+    if (!await download.failure()) saved = await downloadText(download);
+  });
+  await page.locator("#exportButton").click();
+  await expect.poll(() => exportDownloads(requests).length).toBe(1);
+  await expect(page.locator("#exportDownload")).toBeVisible();
+  await page.locator("#exportDownload").click();
+  await expect.poll(() => saved).toContain('"job_1"');
+  expect(exportCreates(requests)).toHaveLength(1);
 });

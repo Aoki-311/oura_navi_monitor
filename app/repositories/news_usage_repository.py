@@ -375,7 +375,8 @@ class NewsUsageRepository:
                 f"""
                 SELECT COUNT(DISTINCT source_event_hash) AS unmatched_event_count
                 FROM {self._view('news_usage_event_issues')}
-                WHERE issue_code = 'source_event_without_roster'
+                WHERE issue_code IN ('source_event_without_roster', 'source_event_ambiguous_roster',
+                      'source_event_identity_conflict', 'email_ownership_unconfirmed_at_event')
                   AND resolution_status = 'open'
                   AND source_ts < @publication_data_through
                   AND event_ts >= @start_ts

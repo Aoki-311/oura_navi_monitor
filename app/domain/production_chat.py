@@ -2,6 +2,23 @@
 
 from datetime import datetime
 
+from google.cloud.firestore_v1.base_query import FieldFilter
+
+from app.domain.identity_reconciliation import VerifiedRoot
+from app.domain.roster_records import normalize_roster_email
+
+
+def read_verified_root(space, key, data):
+    if data.get("identityVerified") is not True:
+        return None
+    try:
+        email = normalize_roster_email(data.get("userEmail")) if isinstance(data.get("userEmail"), str) else ""
+    except ValueError:
+        email = ""
+    raw_subject = data.get("subject")
+    return VerifiedRoot(space, key, raw_subject.strip() if isinstance(raw_subject, str) else "", email)
+
+
 
 def conversation_space(conversation: dict, legacy_window: tuple[datetime, datetime] | None = None) -> str:
     tags = {str(conversation[k]).strip() for k in ("space_id", "spaceId") if conversation.get(k)}
@@ -52,8 +69,8 @@ def scoped_id(raw: str, space: str) -> str:
 
 def resolve_root(collection, user: dict, *, alternate: bool = False, read_args=None):
     """Resolve a production root without transferring an existing employee's identity."""
-    from google.cloud.firestore_v1.base_query import FieldFilter
-
+    if user.get("identity_review"):
+        return "identity_conflict", None
     options = read_args or {}
     subject = str(user.get("user_id") or "").strip()
     email = str(user.get("email") or "").strip().casefold()
@@ -62,10 +79,11 @@ def resolve_root(collection, user: dict, *, alternate: bool = False, read_args=N
         return "identity_unmatched", None
     reference = collection.document(preferred)
     row = reference.get(**options)
-    if not row.exists:
+    has_preferred = row.exists
+    if not has_preferred:
         if not alternate:
             return "identity_unmatched", None
-        matches = list(collection.where(filter=FieldFilter("subject", "==", subject)).limit(2).stream(**options))
+        matches = _verified_subject_roots(collection, subject, options)
         if not matches:
             return "never_used", None
         if len(matches) != 1:
@@ -76,7 +94,17 @@ def resolve_root(collection, user: dict, *, alternate: bool = False, read_args=N
     if (data.get("identityVerified") is not True or data.get("subject") != subject
             or str(data.get("userEmail") or "").strip().casefold() != email):
         return "identity_conflict", None
+    if has_preferred:
+        # A second verified root can appear between scheduled refreshes.
+        matches = _verified_subject_roots(collection, subject, options)
+        if len(matches) != 1 or matches[0].id != preferred:
+            return "identity_conflict", None
     return "ready", reference
+
+
+def _verified_subject_roots(collection, subject, options):
+    return list(collection.where(filter=FieldFilter("subject", "==", subject))
+                .where(filter=FieldFilter("identityVerified", "==", True)).limit(2).stream(**options))
 
 
 def accepts_child(payload: dict, space: str) -> bool:

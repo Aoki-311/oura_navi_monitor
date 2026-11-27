@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
+from datetime import datetime, timezone
 from typing import Any
 
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
+from app.domain.identity_reconciliation import email_attribution_since, history_emails, reconcile_identities
+from app.domain.production_chat import production_roots, read_verified_root
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
 from app.settings import Settings
@@ -39,7 +42,8 @@ _USER_DOCUMENT_FIELDS = frozenset(
     }
 )
 
-_IDENTITY_FIELDS = ("chat_user_id", "user_id", "identity_bound_at")
+_IDENTITY_FIELDS = ("chat_user_id", "user_id", "identity_bound_at", "identity_review",
+                    "identity_email_history", "identity_email_since", "identity_replay_pending", "merged_into")
 _DOCUMENT_ID_FIELD = "_document_id"
 _LABEL_DOCUMENT_FIELDS = frozenset(
     {
@@ -58,6 +62,7 @@ class UserDirectoryRepository:
     def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
         database = str(settings.monitor_firestore_database or "(default)").strip() or "(default)"
         self._client = client or firestore.Client(project=settings.monitor_project_id, database=database)
+        self._chat_roots = production_roots(settings)
         self._users = settings.monitor_firestore_user_collection
         self._labels = settings.monitor_firestore_label_collection
         self._changes = settings.monitor_firestore_admin_change_collection
@@ -146,7 +151,7 @@ class UserDirectoryRepository:
                 candidate = normalize_roster_email(user.get("email"))
             except ValueError:
                 continue
-            if candidate == normalized:
+            if candidate == normalized and not user.get("merged_into"):
                 matches.append(user)
         if len(matches) > 1:
             raise ManagementError("duplicate_email", "email identity is ambiguous")
@@ -192,6 +197,9 @@ class UserDirectoryRepository:
                 raise ManagementError("update_conflict", "user update conflict")
 
             effective_payload = dict(payload)
+            for field in _IDENTITY_FIELDS[3:]:
+                if field in current_payload:
+                    effective_payload[field] = current_payload[field]
             if action == "update":
                 current_email = normalize_roster_email(current_payload.get("email"))
                 requested_email = normalize_roster_email(effective_payload.get("email"))
@@ -209,6 +217,16 @@ class UserDirectoryRepository:
                         effective_payload[field] = current_payload[field]
                     else:
                         effective_payload.pop(field, None)
+
+            new_email = normalize_roster_email(effective_payload.get("email"))
+            try:
+                previous_email = normalize_roster_email(current_payload.get("email"))
+            except ValueError:
+                previous_email = ""
+            if new_email != previous_email:
+                effective_payload["identity_email_since"] = effective_payload.get("updated_at")
+            elif "identity_email_since" not in current_payload:
+                effective_payload["identity_email_since"] = email_attribution_since(current_payload)
 
             new_claim_refs = {
                 (kind, value): self._claim_collection().document(
@@ -287,6 +305,17 @@ class UserDirectoryRepository:
             expected_updated_at=expected_updated_at,
         )
 
+    def _verified_chat_roots(self, transaction):
+        # Only first bindings or address changes need this transactional scan.
+        # Legacy userEmail values are mixed-case and have no normalized index.
+        roots = []
+        for space, collection in self._chat_roots.items():
+            for row in self._client.collection(collection).stream(transaction=transaction):
+                root = read_verified_root(space, row.id, row.to_dict() or {})
+                if root:
+                    roots.append(root)
+        return roots
+
     def bind_user_identity(
         self,
         roster_id: str,
@@ -295,6 +324,7 @@ class UserDirectoryRepository:
         user_id: str,
         bound_at: Any,
         change: dict[str, Any],
+        expected_email: str = "",
     ) -> dict[str, Any]:
         """Atomically patch identity fields without replacing roster fields."""
 
@@ -314,20 +344,33 @@ class UserDirectoryRepository:
             ),
         }
 
+        if expected_email:
+            identity_claims["email", expected_email] = self._claim_collection().document(
+                self._claim_document_id("email", expected_email))
+
         @firestore.transactional
         def commit(transaction: Any) -> dict[str, Any]:
             current = user_ref.get(transaction=transaction)
             if not current.exists:
-                raise ValueError("user not found")
+                raise ManagementError("user_deleted", "user no longer exists")
             current_payload = dict(current.to_dict() or {})
+            if expected_email and normalize_roster_email(current_payload.get("email")) != expected_email:
+                raise ManagementError("update_conflict", "email changed before binding")
             if current_payload.get("is_deleted") is True:
                 raise ManagementError("user_deleted", "deleted user cannot be bound")
             current_chat_user_id = str(current_payload.get("chat_user_id") or "").strip()
             current_user_id = str(current_payload.get("user_id") or "").strip()
             if current_chat_user_id and current_chat_user_id != resolved_chat_user_id:
-                raise ValueError("chat identity cannot be rebound")
+                raise ManagementError("duplicate_identity", "chat identity cannot be rebound")
             if current_user_id and current_user_id != resolved_user_id:
-                raise ValueError("user identity cannot be rebound")
+                raise ManagementError("duplicate_identity", "user identity cannot be rebound")
+            if expected_email:
+                verified = self._verified_chat_roots(transaction)
+                decision = reconcile_identities({resolved_roster_id: {**current_payload, "email": expected_email}},
+                                                verified).get(resolved_roster_id)
+                if (not decision or decision.review or decision.subject != resolved_user_id or
+                        decision.root != resolved_chat_user_id or decision.email != expected_email):
+                    raise ManagementError("verified_identity_conflict", "本番の本人確認情報が変わりました。")
             snapshots = {
                 key: ref.get(transaction=transaction)
                 for key, ref in identity_claims.items()
@@ -350,6 +393,8 @@ class UserDirectoryRepository:
                     matched_roster_id = str(
                         payload.get("roster_id") or getattr(match, "id", "")
                     ).strip()
+                    if payload.get("is_deleted") and payload.get("merged_into") == resolved_roster_id:
+                        continue
                     if matched_roster_id != resolved_roster_id:
                         raise ManagementError(
                             "duplicate_identity", f"{kind} already exists"
@@ -358,6 +403,8 @@ class UserDirectoryRepository:
                 "chat_user_id": resolved_chat_user_id,
                 "user_id": resolved_user_id,
                 "identity_bound_at": bound_at,
+                "identity_email_since": email_attribution_since(current_payload) or bound_at,
+                "identity_replay_pending": current_payload.get("identity_replay_pending") or bound_at,
                 "updated_at": bound_at,
                 "updated_by": str(change.get("updated_by") or current_payload.get("updated_by") or ""),
             }
@@ -376,6 +423,111 @@ class UserDirectoryRepository:
                 dict(change),
             )
             return {**current_payload, **patch}
+
+        return commit(self._client.transaction())
+
+    def set_identity_review(self, roster_id, review, *, expected_review=None):
+        ref = self._user_collection().document(roster_id)
+
+        @firestore.transactional
+        def commit(tx):
+            snapshot = ref.get(transaction=tx)
+            user = snapshot.to_dict() or {}
+            if not snapshot.exists or user.get("is_deleted"):
+                return
+            prior = user.get("identity_review")
+            prior = prior if isinstance(prior, dict) else {}
+            now = datetime.now(timezone.utc)
+            if review:
+                if all(prior.get(key) == value for key, value in review.items()):
+                    return
+                patch = {"identity_review": {**review, "detected_at": prior.get("detected_at") or now}}
+            elif user.get("identity_review") and user.get("identity_review") == expected_review:
+                patch = {"identity_review": None,
+                         "identity_replay_pending": user.get("identity_replay_pending") or prior.get("detected_at") or now}
+            else:
+                return
+            tx.update(ref, {**patch, "updated_at": now, "updated_by": "monitor-refresh@system.local"})
+
+        commit(self._client.transaction())
+
+    def adopt_verified_email(self, roster_id, email, *, expected_revision, change,
+                             duplicate_id="", duplicate_revision=""):
+        """Check production evidence again inside the same transaction as the claim transfer."""
+        users_ref = self._user_collection()
+        now = change["updated_at"]
+
+        @firestore.transactional
+        def commit(tx):
+            # Renames are rare. Old rows predate normalized email claims; a
+            # complete roster read also catches archived and mixed-case owners.
+            users = {}
+            for row in users_ref.stream(transaction=tx):
+                data = dict(row.to_dict() or {})
+                try:
+                    data["email"] = normalize_roster_email(data.get("email"))
+                except ValueError:
+                    data["email"] = ""
+                users[row.id] = data
+            current = users.get(roster_id, {})
+            if (not current or current.get("is_deleted") or
+                    revision_text(current.get("updated_at")) != expected_revision):
+                raise ManagementError("update_conflict", "名簿が更新されています。再読込してください。")
+            subject = current.get("user_id")
+            original = current.get("chat_user_id")
+            old_email = current["email"]
+            if not subject or not original or email == old_email:
+                raise ManagementError("verified_identity_conflict", "既存の本人確認情報が一致しません。")
+            roots = self._verified_chat_roots(tx)
+            decision = reconcile_identities({rid: row for rid, row in users.items()
+                                            if not row.get("is_deleted")}, roots).get(roster_id)
+            duplicate = users.get(duplicate_id) or {}
+            if duplicate_id:
+                expected = {"code": "new_email_already_registered", "verified_email": email,
+                            "related_roster_ids": [duplicate_id]}
+                if (not decision or decision.review != expected or
+                        any((current.get("identity_review") or {}).get(k) != v for k, v in expected.items()) or
+                        duplicate.get("is_deleted") or duplicate.get("user_id") or duplicate.get("chat_user_id") or
+                        duplicate.get("email") != email or revision_text(duplicate.get("updated_at")) != duplicate_revision):
+                    raise ManagementError("update_conflict", "統合候補または本人確認情報が変わりました。再読込してください。")
+            elif not decision or decision.review or decision.subject != subject or decision.email != email:
+                raise ManagementError("verified_identity_conflict", "本番の確認済み情報が変わりました。")
+            # Claims outlive archived users. Only this explicitly confirmed,
+            # never-bound duplicate may relinquish its current email claim.
+            for rid, row in users.items():
+                if rid in (roster_id, duplicate_id) or row.get("merged_into") == roster_id:
+                    continue
+                if row["email"] == email or email in history_emails(row)[0]:
+                    raise ManagementError("duplicate_email", "別の名簿にこのメールの利用記録があります。")
+            refs = {address: self._claim_collection().document(self._claim_document_id("email", address))
+                    for address in (old_email, email)}
+            for address, ref in refs.items():
+                claim = ref.get(transaction=tx)
+                allowed = {roster_id}
+                if address == email and duplicate_id:
+                    allowed.add(duplicate_id)
+                if claim.exists and (claim.to_dict() or {}).get("target_id") not in allowed:
+                    raise ManagementError("duplicate_email", "メールが別のユーザーに予約されています。")
+            history = list(current.get("identity_email_history") or [])
+            history.append({"email": old_email, "subject": subject, "observed_from": current.get("identity_email_since")
+                            or current.get("identity_bound_at"), "change_observed_at": now})
+            review = current.get("identity_review")
+            pending_since = (review.get("detected_at") if isinstance(review, dict) else None) or now
+            patch = {"email": email, "identity_email_since": now, "identity_email_history": history,
+                     "identity_review": None, "identity_replay_pending": current.get("identity_replay_pending") or pending_since,
+                     "updated_at": now, "updated_by": change["updated_by"]}
+            if duplicate_id:
+                tx.update(users_ref.document(duplicate_id), {"is_active": False, "is_deleted": True, "merged_into": roster_id,
+                    "deleted_by": change["updated_by"], "deleted_at": now, "updated_at": now, "updated_by": change["updated_by"],
+                    "identity_review": None})
+            tx.update(users_ref.document(roster_id), patch)
+            for address, ref in refs.items():
+                tx.set(ref, {"claim_type": "email", "target_id": roster_id, "updated_at": now})
+            tx.set(self._client.collection(self._changes).document(change["change_id"]), {
+                **change, "changed_fields": ["email", "identity_replay_pending"],
+                "before": {"email": old_email}, "after": {"email": email, "merged_roster_id": duplicate_id,
+                "verified_roots": [{"space": r.space, "root": r.key} for r in roots if r.subject == subject]}})
+            return {**current, **patch}
 
         return commit(self._client.transaction())
 

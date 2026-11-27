@@ -99,10 +99,11 @@ class AnalyticsRepository:
               is_active, global_scope_enabled, user_map_scope_enabled,
               is_admin, updated_at, roster_isolated_count,
               roster_issue_counts_json, roster_diagnostic_fingerprint,
+              JSON_VALUE(TO_JSON_STRING(scope_row), '$.roster_export_scope_json') AS roster_export_scope_json,
               global_label_catalog_status, global_label_catalog_issues_json,
               user_map_label_catalog_status,
               user_map_label_catalog_issues_json
-            FROM {self._view('user_scope')}
+            FROM {self._view('user_scope')} AS scope_row
             WHERE snapshot_run_id = @published_run_id
             ORDER BY roster_id
             """,

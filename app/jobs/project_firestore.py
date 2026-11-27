@@ -20,13 +20,14 @@ from google.api_core.retry import Retry
 from google.cloud.firestore_v1.base_query import FieldFilter
 from google.cloud.firestore_v1.field_path import FieldPath
 
-from app.contracts.admin import normalize_email
 from app.domain.analytics_roster_projection import (
     UserScopeProjection,
     project_user_scope,
 )
 from app.domain.message_modes import VALID_MODES
-from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, resolve_root, scoped_id
+from app.domain.identity_reconciliation import reconcile_identities
+from app.domain.management_errors import ManagementError
+from app.domain.production_chat import accepts_child, read_verified_root, conversation_space, matches_chat_source, production_roots, resolve_root, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService
@@ -193,13 +194,13 @@ TRUSTED_ROSTER_IDENTITY_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING")
 
 USER_SCOPE_SCHEMA = [
     ("snapshot_run_id", "STRING"), ("snapshot_created_at", "TIMESTAMP"),
-    ("roster_id", "STRING"), ("user_id", "STRING"), ("name", "STRING"), ("email", "STRING"),
+    ("roster_id", "STRING"), ("user_id", "STRING"), ("name", "STRING"), ("email", "STRING"), ("email_verified_since", "TIMESTAMP"),
     ("area", "STRING"), ("area_key", "STRING"),
     ("workplace", "STRING"), ("role", "STRING"), ("department", "STRING"), ("mr_experience", "STRING"), ("hire_year", "INT64"),
     ("label_ids_json", "STRING"), ("labels_json", "STRING"),
     ("is_active", "BOOL"), ("global_scope_enabled", "BOOL"), ("user_map_scope_enabled", "BOOL"),
     ("is_admin", "BOOL"), ("updated_at", "TIMESTAMP"),
-    ("roster_isolated_count", "INT64"), ("roster_issue_counts_json", "STRING"),
+    ("roster_isolated_count", "INT64"), ("roster_issue_counts_json", "STRING"), ("roster_export_scope_json", "STRING"),
     ("roster_diagnostic_fingerprint", "STRING"),
     ("global_label_catalog_status", "STRING"), ("global_label_catalog_issues_json", "STRING"),
     ("user_map_label_catalog_status", "STRING"), ("user_map_label_catalog_issues_json", "STRING"),
@@ -449,67 +450,54 @@ class FirestoreProjector:
         )
 
     def resolve_chat_identities(self) -> int:
-        records = read_canonical_roster_collection(
-            self._directory.list_users(include_inactive=True)
-        )
-        projection_time = datetime.now(timezone.utc)
-        for record in records.analytics_records:
-            if not record.value.get("updated_at"):
-                record.value["updated_at"] = projection_time
-        issue_counts: Counter[str] = Counter()
-        users: dict[str, dict[str, Any]] = {}
-        for record in records:
-            if not record.identity_eligible:
-                issue_counts.update(record.issues)
-                continue
-            users[record.value["email"]] = record.value
-        if issue_counts:
-            LOGGER.warning(
-                "identity roster rows isolated: %s",
-                dict(sorted(issue_counts.items())),
-            )
-        matched = 0
-        roots = defaultdict(lambda: defaultdict(set))
-        emails_by_subject = defaultdict(set)
+        raw = self._directory.list_users(include_inactive=True)
+        # Rerun ownership checks on pending rows as well. All downstream
+        # consumers still read their persisted quarantine through canonical roster.
+        records = read_canonical_roster_collection([{**row, "identity_review": None} for row in raw])
+        users = {record.value["roster_id"]: record.value for record in records
+                 if record.identity_eligible or set(record.issues) & {"duplicate_identity", "duplicate_email", "invalid_identity_metadata"}}
+        trusted = []
         for space, collection in production_roots(self._settings).items():
             for document in self._firestore.collection(collection).stream(
                 retry=NO_INTERNAL_RETRY, timeout=self._settings.monitor_firestore_read_timeout_seconds,
             ):
-                payload = document.to_dict() or {}
-                if payload.get("identityVerified") is not True:
+                root = read_verified_root(space, document.id, document.to_dict() or {})
+                if root:
+                    trusted.append(root)
+        issues = Counter()
+        decisions = reconcile_identities(users, trusted, issues=issues)
+        matched = 0
+        previous = {row.get("_document_id") or row.get("roster_id"): row.get("identity_review") for row in raw}
+        for record in records:
+            user = record.value
+            rid = user["roster_id"]
+            decision = decisions.get(rid)
+            if not decision:
+                if previous.get(rid):
+                    issues["identity_review_pending"] += 1
+                continue
+            review = decision.review
+            try:
+                if not record.identity_eligible and not review:
                     continue
-                try:
-                    email = normalize_email(str(payload.get("userEmail") or ""))
-                except ValueError:
+                if not review:
+                    if user["email"] != decision.email:
+                        self._manager.adopt_verified_email(user, decision.email)
+                    elif not user.get("chat_user_id") or not user.get("user_id"):
+                        self._manager.bind_chat_identity(rid, chat_user_id=decision.root,
+                                                         user_id=decision.subject, expected_email=decision.email)
+                    if previous.get(rid):
+                        self._directory.set_identity_review(rid, None, expected_review=previous[rid])
+                    matched += 1
                     continue
-                subject = str(payload.get("subject") or "").strip()
-                if subject:
-                    roots[email][space].add((document.id, subject))
-                    emails_by_subject[subject].add(email)
-        binding_issues = Counter()
-        for email, by_space in roots.items():
-            user = users.get(email)
-            if not user:
-                binding_issues["verified_chat_root_without_roster"] += 1
-                continue
-            if any(len(candidates) != 1 for candidates in by_space.values()):
-                binding_issues["duplicate_verified_root"] += 1
-                continue
-            identities = [next(iter(candidates)) for candidates in by_space.values()]
-            subject = identities[0][1]
-            if any(candidate[1] != subject for candidate in identities) or len(emails_by_subject[subject]) != 1:
-                binding_issues["verified_chat_identity_conflict"] += 1
-                continue
-            preferred = user.get("chat_user_id")
-            if (preferred and all(root_id != preferred for root_id, _ in identities)
-                    or user.get("user_id") not in (None, "", subject)):
-                continue
-            # Keep the application's original chat key. The second root may have its own key.
-            root_id = preferred or identities[0][0]
-            if not preferred or not user.get("user_id"):
-                self._manager.bind_chat_identity(user["roster_id"], chat_user_id=root_id, user_id=subject)
-            matched += 1
-        self._binding_issues = binding_issues
+            except ManagementError as exc:
+                if exc.code not in {"bound_email", "duplicate_email", "duplicate_identity",
+                                    "update_conflict", "user_deleted", "verified_identity_conflict"}:
+                    raise
+                review = {"code": exc.code, "verified_email": decision.email, "related_roster_ids": []}
+            self._directory.set_identity_review(rid, review)
+            issues[review["code"]] += 1
+        self._binding_issues = issues
         return matched
 
     def user_scope_rows(self) -> UserScopeProjection:

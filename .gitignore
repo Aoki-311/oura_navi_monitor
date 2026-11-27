@@ -10,6 +10,7 @@ venv/
 credentials/
 *.json
 !app/contracts/news_usage_catalog.json
+!tests/fixtures/lcs_e4e74d4_edit_and_retry.json
 *.log
 .pytest_cache/
 .DS_Store

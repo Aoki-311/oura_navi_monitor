@@ -51,6 +51,7 @@ SELECT
       NORMALIZE_AND_CASEFOLD(TRIM(email), NFKC)
     )))
   ) AS actor_email_hash,
+  email_verified_since,
   updated_at
 FROM `${PROJECT_ID}.${DATASET_ID}.user_scope`
 WHERE snapshot_run_id = @roster_snapshot_run_id
@@ -71,6 +72,8 @@ SELECT
   actor_email_hash,
   ARRAY_AGG(roster_id ORDER BY updated_at DESC, roster_id LIMIT 1)[OFFSET(0)]
     AS email_roster_id,
+  ANY_VALUE(user_id) AS email_subject,
+  MAX(email_verified_since) AS email_verified_since,
   COUNT(DISTINCT roster_id) AS email_match_count
 FROM _news_usage_roster_scope
 WHERE actor_email_hash IS NOT NULL
@@ -170,6 +173,10 @@ WITH parsed AS (
         THEN subject.subject_roster_id
       WHEN COALESCE(subject.subject_match_count, 0) = 0
         AND COALESCE(email.email_match_count, 0) = 1
+        AND email.email_verified_since IS NOT NULL
+        AND extracted.occurred_at >= email.email_verified_since
+        AND (NULLIF(extracted.user_id, '') IS NULL OR NULLIF(email.email_subject, '') IS NULL
+             OR extracted.user_id = email.email_subject)
         THEN email.email_roster_id
       ELSE NULL
     END AS roster_id,
@@ -435,6 +442,11 @@ FROM _news_usage_source
 WHERE NULLIF(user_id, '') IS NOT NULL
   AND subject_match_count = 0
   AND email_match_count = 0
+UNION ALL
+SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
+  'email_ownership_unconfirmed_at_event', 'row_quarantined'
+FROM _news_usage_source
+WHERE subject_match_count = 0 AND email_match_count = 1 AND roster_id IS NULL
 UNION ALL
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
   'source_event_ambiguous_roster', 'row_quarantined'

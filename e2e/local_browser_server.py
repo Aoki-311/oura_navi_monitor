@@ -1,0 +1,132 @@
+"""Serve the real Monitor on loopback using a disposable Firestore emulator and local analytics rows."""
+import os
+from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
+
+import uvicorn
+from fastapi import HTTPException, Request
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import firestore
+
+from app.dependencies import get_analytics_service, get_conversation_history_repository, get_export_job_repository
+from app.dependencies import get_user_directory_repository, get_user_management_service
+from app.main import app
+from app.jobs.project_firestore import FirestoreProjector
+from app.repositories.conversation_history import ConversationHistoryRepository
+from app.repositories.export_jobs import ExportJobRepository
+from app.repositories.news_usage_repository import NewsUsageRepository
+from app.repositories.user_directory import UserDirectoryRepository
+from app.routers.news_usage import get_news_usage_service
+from app.routers.rag_versions import service as get_materials_service
+from app.services.news_usage_service import NewsUsageService
+from app.services.user_management import UserManagementService
+from app.settings import Settings, get_settings
+from test_analytics_service import AnalyticsService, _Analytics  # PYTHONPATH=.:tests
+
+
+def local_app():
+    endpoint = os.environ["FIRESTORE_EMULATOR_HOST"].split(":")
+    if len(endpoint) != 2 or not ip_address(endpoint[0]).is_loopback or not endpoint[1].isdigit():
+        raise ValueError("A local Firestore emulator is required")
+    client = firestore.Client(project="demo-monitor-browser", credentials=AnonymousCredentials())
+    settings = Settings(_env_file=None, monitor_news_usage_source_service="", monitor_news_usage_start_at="",
+                        monitor_analytics_start_at=(datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),
+                        monitor_admin_allowlist="admin@example.invalid", monitor_allow_unverified_local=True)
+    directory = UserDirectoryRepository(settings, client=client)
+    now = datetime.now(timezone.utc)
+    for rid, name in [("local-01", "試験社員甲"), ("local-02", "試験社員乙")]:
+        client.collection(settings.monitor_firestore_user_collection).document(rid).set({
+            "roster_id": rid, "name": name, "email": f"{rid}@example.invalid",
+            "area": "関西", "area_key": "関西", "workplace": "大阪", "role": "社員MR",
+            "department": "MR(DM)", "mr_experience": "1年", "label_ids": [], "is_active": True,
+            "updated_at": now, "chat_user_id": rid, "user_id": f"sub-{rid}", "identity_bound_at": now,
+        })
+        client.collection("chat_users").document(rid).set({
+            "identityVerified": True, "subject": f"sub-{rid}", "userEmail": f"{rid}@example.invalid",
+        })
+    # An employee changed their verified address after a second, unbound row
+    # was added. Run the actual binding pass to populate the management alert.
+    for rid, email, subject, root in [
+        ("merge-owner", "binding-old@example.invalid", "subject-merge", "merge-root"),
+        ("merge-duplicate", "binding-new@example.invalid", "", ""),
+    ]:
+        client.collection(settings.monitor_firestore_user_collection).document(rid).set({
+            "roster_id": rid, "name": rid, "email": email, "role": "社員MR", "department": "MR(DM)",
+            "area": "関西", "area_key": "関西", "workplace": "大阪", "is_active": True, "label_ids": [],
+            "user_id": subject, "chat_user_id": root, "updated_at": now,
+        })
+    client.collection("chat_users").document("merge-root").set({
+        "identityVerified": True, "subject": "subject-merge", "userEmail": "binding-new@example.invalid",
+    })
+    FirestoreProjector(settings, firestore_client=client, directory=directory).resolve_chat_identities()
+    chat = client.collection("chat_users").document("local-01").collection("conversations").document("edited")
+    chat.set({"title": "編集と再生成", "createdAt": now, "updatedAt": now, "messageCount": 2,
+              "spaceId": "lcs", "attemptContractVersion": 1})
+    history = [
+        ("u-1", "t1", "user", "Q1 original"), ("a-1", "t1", "assistant", "A1 original"),
+        ("u-2", "t2", "user", "Q2 followup"), ("a-2", "t2", "assistant", "A2 original"),
+        ("a-3", "t2", "assistant", "A2 regenerated"), ("u-1e", "t1", "user", "Q1 edited"),
+        ("a-5", "t1", "assistant", "A1 for edited Q1"),
+    ]
+    for i, (key, turn, role, content) in enumerate(history):
+        chat.collection("messages").document(key).set({
+            "turnId": turn, "role": role, "content": content, "status": "done", "timestamp": now + timedelta(seconds=i),
+        })
+    for seq, (turn, user, assistant, anchor) in enumerate([
+        ("t1", "u-1e", "a-5", {}),
+        ("t2", "u-2", "a-3", {"turn_id": "t1", "accepted_version": 1,
+                              "user_message_id": "u-1", "assistant_message_id": "a-1"}),
+    ], start=1):
+        chat.collection("turns").document(turn).set({"schemaVersion": 1, "sequence": seq,
+            "acceptedVersion": 2, "acceptedUserMessageId": user, "acceptedAssistantMessageId": assistant,
+            "latestUserMessageId": user, "latestAssistantMessageId": assistant, "parentAnchor": anchor})
+
+    class Publication:
+        def publication_snapshot(self):
+            return {"published_run_id": "browser-local", "data_through": now, "updated_at": now, "latest_run_status": "succeeded"}
+
+    class LocalFacts(_Analytics):
+        def overview_events(self, *, window, **kwargs):
+            return [row for row in self.rows if window.start_utc <= row["question_ts"] < window.end_utc]
+
+        def activity_events(self, *, end, **kwargs):
+            return [row for row in self.rows if end - timedelta(days=14) <= row["question_ts"] < end]
+        def user_detail_events(self, *, roster_id, **kwargs):
+            return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
+
+    jst = timezone(timedelta(hours=9))
+    midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
+    timestamp = max(midnight, now - timedelta(seconds=90))
+    facts = LocalFacts([{"roster_id": "local-01", "valid_question": True, "question_ts": timestamp,
+                         "question_date": timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
+                         "mode": "internal", "device_class": "desktop"}])
+    analytics = AnalyticsService(analytics=facts, pipeline=Publication(), directory=directory, settings=settings)
+    exports = ExportJobRepository(settings, client=client)
+    history_repository = ConversationHistoryRepository(settings, client=client)
+    management = UserManagementService(directory=directory)
+    news = NewsUsageService(repository=NewsUsageRepository(settings), settings=settings)
+    def offline_materials():
+        raise HTTPException(404, "Material operations are outside this local fixture")
+
+    # Native browser downloads use cookies. DevTools-injected HTTP headers are
+    # not part of the browser's separate download request. Stand in for the IAP
+    # proxy on this loopback test server, upstream of the real admin dependency.
+    @app.middleware("http")
+    async def local_identity_proxy(request: Request, call_next):
+        if request.cookies.get("demo_monitor_session") == "local-admin":
+            request.scope["headers"] = [
+                (k, v) for k, v in request.scope["headers"] if k != b"x-goog-authenticated-user-email"
+            ] + [(b"x-goog-authenticated-user-email", b"accounts.google.com:admin@example.invalid")]
+        return await call_next(request)
+
+    app.dependency_overrides.update({
+        get_settings: lambda: settings, get_user_directory_repository: lambda: directory,
+        get_analytics_service: lambda: analytics, get_conversation_history_repository: lambda: history_repository,
+        get_export_job_repository: lambda: exports, get_user_management_service: lambda: management,
+        get_news_usage_service: lambda: news, get_materials_service: offline_materials,
+    })
+    return app
+
+
+if __name__ == "__main__":
+    uvicorn.run(local_app(), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))

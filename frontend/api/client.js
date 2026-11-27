@@ -168,13 +168,13 @@ export const getUserDetail = (rosterId, params = {}, options = {}) => requestJso
 export const getUserConversations = (params = {}, options = {}) => requestJson("GET", "/api/trace/conversations", { params, ...options });
 export const getTraceMessages = (params = {}, options = {}) => requestJson("GET", "/api/trace/messages", { params, ...options });
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, ...options });
-export const downloadExportJob = (downloadUrl, options = {}) => requestBlob(downloadUrl, options);
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
 export const getManagedUsers = (params = {}, options = {}) => requestJson("GET", "/api/admin/users", { params, ...options });
 export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/admin/metadata", options);
 export const previewManagedUserScope = (body, options = {}) => requestJson("POST", "/api/admin/scope-preview", { body, ...options });
 export const createManagedUser = (body, options = {}) => requestJson("POST", "/api/admin/users", { body, ...options });
 export const updateManagedUser = (rosterId, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
+export const resolveManagedIdentity = (rosterId, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(rosterId)}/resolve-identity`, { body, ...options });
 export const deleteManagedUser = (rosterId, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
 export const getManagedLabels = (params = {}, options = {}) => requestJson("GET", "/api/admin/labels", { params, ...options });
 export const createManagedLabel = (body, options = {}) => requestJson("POST", "/api/admin/labels", { body, ...options });

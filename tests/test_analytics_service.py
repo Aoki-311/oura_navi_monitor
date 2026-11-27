@@ -1378,3 +1378,66 @@ def test_current_mode_denominator_excludes_standard_missing_and_invalid_modes():
     assert modes["internal"]["rate"] == pytest.approx(2 / 3, abs=.0001)
     assert detail["modeMeasurement"]["measuredCount"] == 4
     assert detail["modeMeasurement"]["totalCount"] == 6
+
+
+def test_quarantined_roster_csv_uses_scope_evidence_from_the_same_run():
+    """An unknown department cannot change a different region's governed population."""
+    from app.domain.analysis_scopes import SummaryCohort
+    from app.contracts.analytics import UserFilters
+    from app.routers.export import _validated_export_payload
+    from app.contracts.analytics import UsersResponse, UserDetailResponse
+    from fastapi import HTTPException
+
+    directory = _Directory()
+    directory.users.append({
+        **directory.users[0], "roster_id": "bad_hokkaido", "name": "隔離用", "email": "unrelated@example.com",
+        "area": "北海道東北", "area_key": "北海道東北", "workplace": "札幌", "role": "社員MR", "department": "未確定",
+    })
+    analytics = _Analytics([])
+    service = AnalyticsService(analytics=analytics, pipeline=_QualityPipeline(), directory=directory, settings=Settings())
+    window = _window(datetime.now(timezone.utc))
+    params = {"window": window, "cohort": SummaryCohort.DM}
+
+    global_users = service.overview_users(**params)
+    with pytest.raises(HTTPException):
+        _validated_export_payload(UsersResponse, global_users)
+
+    for selected in ({"area_key": "関西"}, {"filters": UserFilters(area=["関西"])}, {"filters": UserFilters(role=["本社MR"])}):
+        scoped = service.overview_users(**params, **selected)
+        assert _validated_export_payload(UsersResponse, scoped).contentDiagnostics.exportScopeConfirmed
+        assert [row["rosterId"] for row in scoped["users"]] == ["field_1"]
+    selected_user = service.user_detail("field_1", window=window)
+    assert _validated_export_payload(UserDetailResponse, selected_user).contentDiagnostics.exportScopeConfirmed
+
+    # Missing evidence on an older publication cannot authorize an incomplete CSV.
+    for row in analytics.published_roster_rows:
+        row.pop("roster_export_scope_json", None)
+    assert not service.overview_users(**params, area_key="関西")["contentDiagnostics"]["exportScopeConfirmed"]
+    for row in analytics.published_roster_rows:
+        row["roster_export_scope_json"] = '{"scopes":[]}'
+    with pytest.raises(AnalyticsSnapshotConflictError):
+        service.overview_users(**params, area_key="関西")
+
+
+def test_csv_disputed_stored_id_follows_the_employee_across_area_filters():
+    from app.domain.roster_records import DOCUMENT_ID_FIELD
+
+    directory = _Directory()
+    bad = {
+        **directory.users[0], DOCUMENT_ID_FIELD: "unrelated_doc", "name": "検証用",
+        "email": "claim@example.com", "area": "北海道東北", "area_key": "北海道東北",
+        "workplace": "札幌", "role": "社員MR", "department": "MR(HCS)",
+    }
+    directory.users.append(bad)
+    window = _window(datetime.now(timezone.utc))
+
+    def diagnostics():
+        service = AnalyticsService(analytics=_Analytics([]), pipeline=_QualityPipeline(), directory=directory, settings=Settings())
+        return [
+            service.overview_users(area_key="関西", window=window)["contentDiagnostics"],
+            service.user_detail("field_1", window=window)["contentDiagnostics"],
+        ]
+
+    assert all(not diag["exportScopeConfirmed"] for diag in diagnostics())
+    bad["roster_id"] = "another_claim"
+    assert all(diag["exportScopeConfirmed"] for diag in diagnostics())

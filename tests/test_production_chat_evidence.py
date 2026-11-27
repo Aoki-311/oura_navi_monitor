@@ -114,7 +114,7 @@ def test_other_space_looks_up_a_different_verified_root_without_disclosing_a_con
             return SimpleNamespace(get=lambda **_kwargs: SimpleNamespace(exists=False))
 
         def where(self, *, filter):
-            assert filter.field_path == "subject" and filter.value == user["user_id"]
+            assert (filter.field_path, filter.value) in (("subject", user["user_id"]), ("identityVerified", True))
             return self
 
         def limit(self, count):
@@ -152,6 +152,9 @@ class _Documents:
             return _Documents(d for d in self.docs if d.data.get(filter.field_path) == filter.value)
         return _Documents(d for d in self.docs if d.data.get(filter.field_path) in filter.value)
 
+    def select(self, fields):
+        return _Documents(_Node(d.id, {k: v for k, v in d.data.items() if k in fields}) for d in self.docs)
+
     def order_by(self, *_args, **_kwargs):
         return self
 
@@ -170,6 +173,13 @@ class _Node:
         self.reference = self
         self.exists = exists
 
+    def transaction(self, *, read_only):
+        assert read_only
+        return None
+
+    def get_all(self, refs, **_kwargs):
+        return refs
+
     def collection(self, name):
         return self.children.get(name, _Documents())
 
@@ -180,7 +190,8 @@ class _Node:
         return dict(self.data)
 
 
-def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_misw_tags():
+def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_misw_tags(monkeypatch):
+    monkeypatch.setattr("app.repositories.conversation_history.firestore.transactional", lambda run: run)
     from fastapi.testclient import TestClient
     from app.dependencies import get_conversation_history_repository, get_user_directory_repository
     from app.main import app

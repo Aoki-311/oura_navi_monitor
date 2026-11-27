@@ -24,7 +24,11 @@
         <a href="/dashboard/materials">資料管理</a>
       </nav>
       <div class="headerTools">
-        <button id="exportButton" class="ghostButton">CSV</button>
+        <div id="exportControls">
+          <button id="exportButton" class="ghostButton" aria-describedby="exportStatus" disabled>CSV</button>
+          <small id="exportStatus" role="status">表示対象を確認しています。</small>
+          <a id="exportDownload" hidden>CSVをもう一度ダウンロード</a>
+        </div>
         <button id="managementRefreshButton" class="iconButton" aria-label="再読込" title="再読込" hidden>↻</button>
       </div>
     </header>

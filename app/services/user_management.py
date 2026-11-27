@@ -57,7 +57,10 @@ class UserDirectory(Protocol):
         user_id: str,
         bound_at: Any,
         change: dict[str, Any],
+        expected_email: str = "",
     ) -> dict[str, Any]: ...
+    def adopt_verified_email(self, roster_id: str, email: str, *, expected_revision: str,
+                            change: dict[str, Any], duplicate_id: str, duplicate_revision: str) -> dict[str, Any]: ...
     def archive_user_and_change(
         self, roster_id: str, change: dict[str, Any], *, expected_updated_at: str,
     ) -> dict[str, Any]: ...
@@ -493,12 +496,13 @@ class UserManagementService:
         chat_user_id: str,
         user_id: str,
         actor: str = "monitor-refresh@system.local",
+        expected_email: str = "",
     ) -> dict[str, Any]:
         """Persist the verified LCS root-document binding without exposing it as a label."""
 
         current = self._directory.get_user(roster_id)
         if current is None:
-            raise KeyError("user not found")
+            raise ManagementError("user_deleted", "user no longer exists")
         if current.get("is_deleted") is True:
             raise ManagementError("user_deleted", "deleted user cannot be bound")
         resolved_chat_user_id = str(chat_user_id or "").strip()
@@ -510,9 +514,9 @@ class UserManagementService:
         current_chat_user_id = str(current.get("chat_user_id") or "").strip()
         current_user_id = str(current.get("user_id") or "").strip()
         if current_chat_user_id and current_chat_user_id != resolved_chat_user_id:
-            raise ValueError("chat identity cannot be rebound")
+            raise ManagementError("duplicate_identity", "chat identity cannot be rebound")
         if current_user_id and current_user_id != resolved_user_id:
-            raise ValueError("user identity cannot be rebound")
+            raise ManagementError("duplicate_identity", "user identity cannot be rebound")
         bound_at = datetime.now(timezone.utc)
         audit_before = {**current, "identity_binding": bool(current_chat_user_id or current_user_id)}
         audit_after = {**current, "identity_binding": True}
@@ -533,7 +537,31 @@ class UserManagementService:
             user_id=resolved_user_id,
             bound_at=bound_at,
             change=change,
+            **({"expected_email": expected_email} if expected_email else {}),
         )
+
+    def adopt_verified_email(self, user, email, *, actor="monitor-refresh@system.local",
+                            duplicate_id="", duplicate_revision=""):
+        change = self._change(action="identity_email_merge" if duplicate_id else "identity_email_update",
+                              target_type="user", target_id=user["roster_id"], actor=actor)
+        return self._directory.adopt_verified_email(user["roster_id"], email,
+            expected_revision=revision_text(user.get("updated_at")), duplicate_id=duplicate_id,
+            duplicate_revision=duplicate_revision, change=change)
+
+    def resolve_identity(self, roster_id, payload, *, actor):
+        self._require_scope_policy_version(payload.expected_scope_policy_version)
+        user = self._directory.get_user(roster_id)
+        if not user or user.get("is_deleted"):
+            raise KeyError("user not found")
+        if revision_text(user.get("updated_at")) != payload.expected_updated_at:
+            raise ManagementError("update_conflict", "ユーザー情報が更新されています。再読込してください。")
+        review = user.get("identity_review") or {}
+        if (not isinstance(review, dict) or review.get("code") != "new_email_already_registered"
+                or review.get("related_roster_ids") != [payload.duplicate_roster_id]
+                or not user.get("user_id") or not user.get("chat_user_id")):
+            raise ManagementError("verified_identity_conflict", "本人と重複名簿の対応を再確認してください。")
+        return self.adopt_verified_email(user, review["verified_email"], actor=actor,
+            duplicate_id=payload.duplicate_roster_id, duplicate_revision=payload.duplicate_updated_at)
 
     def list_labels(self, *, include_inactive: bool = True) -> list[dict[str, Any]]:
         return self._directory.list_labels(include_inactive=include_inactive)

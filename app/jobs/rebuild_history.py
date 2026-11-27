@@ -18,6 +18,7 @@ from google.api_core.exceptions import NotFound
 from google.oauth2 import service_account
 
 from app.contracts.admin import normalize_email
+from app.domain.identity_reconciliation import email_attribution_since
 from app.domain.question_categories import (
     QuestionCategory,
     migrate_legacy_question_category,
@@ -669,6 +670,7 @@ class HistoryRebuildJob:
 
         for audit in audits:
             source_user_id = str(audit.get("user_id") or "").strip()
+            used_email = False
             candidates = identity_candidates.get(source_user_id, [])
             if not candidates:
                 try:
@@ -676,6 +678,7 @@ class HistoryRebuildJob:
                 except ValueError:
                     source_email = ""
                 if source_email:
+                    used_email = True
                     candidates = users_by_email.get(source_email, [])
             if not candidates:
                 rows.exclusions["legacy_audit_not_in_roster"] += 1
@@ -691,6 +694,11 @@ class HistoryRebuildJob:
             if event_ts is None or not trace_id or not roster_id or not canonical_user_id:
                 rows.issues["legacy_audit_missing_required_identity_or_timestamp"] += 1
                 continue
+            if used_email:
+                since = email_attribution_since(user)
+                if since is None or event_ts < since:
+                    rows.exclusions["legacy_email_ownership_unconfirmed_at_event"] += 1
+                    continue
             raw_request_id = str(audit.get("request_id") or "").strip()
             raw_key = raw_request_id or f"legacy:{trace_id}"
             request_id = scoped_id(raw_key, "lcs")

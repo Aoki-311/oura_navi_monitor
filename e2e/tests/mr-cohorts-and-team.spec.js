@@ -1,3 +1,4 @@
+const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { installApiMocks, overview, overviewUsers, regions, newsUsage, managedUsers } = require("./fixtures");
 
@@ -37,7 +38,7 @@ async function expectCohort(page, requests, cohort, count) {
   }
 }
 
-test("MR tabs scope every overview module, preserve filters and roundtrip through export and history", async ({ page }) => {
+nativeExportTest("MR tabs scope every overview module, preserve filters and roundtrip through export and history", async ({ page }) => {
   const requests = [];
   await installCohortMocks(page, requests, { delayedCohort: "hcs" });
   await page.goto("/dashboard?preset=last_30d&area=%E9%96%A2%E8%A5%BF");
@@ -159,7 +160,7 @@ test("MR tabs support keyboard navigation without losing tab focus", async ({ pa
   await expect(page.locator('[data-cohort="block"]')).toBeFocused();
 });
 
-test("block has its own overview, news, users and export and survives a reload", async ({ page }) => {
+nativeExportTest("block has its own overview, news, users and export and survives a reload", async ({ page }) => {
   const requests = [];
   await installCohortMocks(page, requests);
   await page.goto("/dashboard?cohort=block");

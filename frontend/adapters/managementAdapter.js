@@ -55,6 +55,8 @@ function parseUser(row) {
     isDeleted: row.isDeleted === true,
     deletedAt: optionalText(row.deletedAt, "deletedAt"),
     identityBound: row.identityBound,
+    identityReview: row.identityReview || null,
+    replayPending: row.replayPending === true,
     globalScopeEnabled: row.globalScopeEnabled,
     userMapScopeEnabled: row.userMapScopeEnabled,
     scopePolicyVersion: scopePolicyVersion || "legacy_unversioned",

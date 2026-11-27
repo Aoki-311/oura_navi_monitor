@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app.contracts.admin import (
     LABEL_COLORS,
+    IdentityResolution,
     LabelCreate,
     LabelDelete,
     LabelListResponse,
@@ -54,6 +55,10 @@ def _user_payload(
         else read_canonical_roster(value)
     )
     value = record.value
+    review = value.get("identity_review")
+    if review and not (isinstance(review, dict) and isinstance(review.get("code"), str)):
+        review = {"code": "invalid_identity_metadata"}
+
     evaluation = record.evaluation
     return {
         "rosterId": str(value.get("roster_id") or ""),
@@ -77,6 +82,11 @@ def _user_payload(
             str(value.get("chat_user_id") or "").strip()
             or str(value.get("user_id") or "").strip()
         ),
+        "identityReview": {"code": review["code"], "detectedAt": str(_iso(review.get("detected_at")) or ""),
+                           "verifiedEmail": str(review.get("verified_email") or ""),
+                           "relatedRosterIds": [str(rid) for rid in review["related_roster_ids"]]
+                           if isinstance(review.get("related_roster_ids"), list) else []} if review else None,
+        "replayPending": bool(value.get("identity_replay_pending")),
         "globalScopeEnabled": bool(
             record.analytics_eligible and evaluation.membership.global_enabled
         ),
@@ -193,6 +203,7 @@ def _translated(exc: Exception) -> HTTPException:
         )
     if isinstance(exc, ManagementError):
         status_code = 409 if exc.code in {
+            "verified_identity_conflict",
             "bound_email",
             "duplicate_email",
             "duplicate_identity",
@@ -261,6 +272,16 @@ def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admi
 def update_user(roster_id: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
         stored = service.update_user(roster_id, payload, actor=admin.email)
+        return _user_payload(_post_write_user_record(service, stored))
+    except (KeyError, ValueError) as exc:
+        raise _translated(exc) from exc
+
+
+@router.post("/users/{roster_id}/resolve-identity", response_model=UserView)
+def resolve_identity(roster_id: str, payload: IdentityResolution, admin: AdminIdentity = Depends(require_admin),
+                     service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+    try:
+        stored = service.resolve_identity(roster_id, payload, actor=admin.email)
         return _user_payload(_post_write_user_record(service, stored))
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc

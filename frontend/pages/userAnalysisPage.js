@@ -493,10 +493,12 @@ export class UserAnalysisPage {
 
   commitDetailPayload(payload, { strictRender = false } = {}) {
     const { envelope } = payload;
-    if (envelope.scopeMetadata.available && envelope.contentDiagnostics.exportAvailable) {
-      this.setAnalyticsSnapshot(envelope.scopeMetadata);
+    if (envelope.scopeMetadata.available && envelope.contentDiagnostics.labelCatalogStatus === "available" && envelope.contentDiagnostics.exportAvailable) {
+      this.setAnalyticsSnapshot({ ...envelope.scopeMetadata, exportNotice: envelope.contentDiagnostics.notice });
     } else {
-      this.setAnalyticsSnapshot(null);
+      this.setAnalyticsSnapshot({ exportBlockedReason: envelope.contentDiagnostics.notice
+        ? `選択した利用者・比較対象またはラベルを確認できません。 ${envelope.contentDiagnostics.notice}`
+        : "公開版と対象期間の一致を確認できません。再読込してください。" });
     }
     renderFreshnessBanner(
       this.root.querySelector("[data-freshness-banner]"),
@@ -726,7 +728,7 @@ export class UserAnalysisPage {
         button.className = "conversationItem";
         button.dataset.conversation = row.conversationId;
         const attribution = { lcs: "LCS", misw: "MisW", unattributed: "所属不明" }[row.spaceId] || "所属不明";
-        button.innerHTML = `<span>${escapeHtml(row.title || "無題の会話")}</span><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${displayCount(row.messageCount)}件 · ${attribution}</small>`;
+        button.innerHTML = `<span>${escapeHtml(row.title || "無題の会話")}</span><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${row.messageCount == null ? "件数未確認" : displayCount(row.messageCount) + "件"} · ${attribution}</small>`;
         list.append(button);
         button.addEventListener("click", () => {
           list.querySelector(".isSelected")?.classList.remove("isSelected");
@@ -802,10 +804,11 @@ export class UserAnalysisPage {
       }
     } catch (error) {
       if (!isCancellation(error) && this.isCurrent() && generation === this.messageGeneration) {
-        if (!append) target.replaceChildren();
+        const restart = append && [401, 403, 404, 409, 422].includes(error.status);
+        if (!append || restart) target.replaceChildren();
         target.querySelector("#loadMoreMessages")?.remove();
         target.insertAdjacentHTML("beforeend", `<div data-message-retry>${moduleMessage(error.message, "error")}<button type="button" class="ghostButton">メッセージを再試行</button></div>`);
-        target.querySelector("[data-message-retry] button").addEventListener("click", () => this.loadMessages(append));
+        target.querySelector("[data-message-retry] button").addEventListener("click", () => this.loadMessages(append && !restart));
       }
     } finally {
       if (generation === this.messageGeneration) {

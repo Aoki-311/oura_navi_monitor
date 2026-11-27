@@ -6,6 +6,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from app.domain.identity_reconciliation import email_attribution_since
+from app.domain.export_scope import exclusion_receipt
 from app.domain.analytics_snapshot import content_fingerprint, roster_fingerprint
 from app.domain.analysis_scopes import AnalysisScope, membership_for
 from app.domain.roster_values import BRANCH_AREAS, branch_key
@@ -50,6 +52,9 @@ def project_user_scope(
     records = read_canonical_roster_collection(
         directory.list_users(include_inactive=True)
     )
+    # A generated snapshot timestamp cannot prove that an address belonged
+    # to the person at the time of an older event.
+    email_since = {r.value["roster_id"]: email_attribution_since(r.value) for r in records.analytics_records}
     projection_time = projected_at or datetime.now(timezone.utc)
     region_corrections = 0
     for record in records.analytics_records:
@@ -120,6 +125,7 @@ def project_user_scope(
         issues = list(dict.fromkeys(issues))
         return ("partial" if issues else "available"), issues
 
+    export_scope_json, diagnostic_fingerprint = exclusion_receipt(records)
     fingerprints: dict[str, str] = {}
     scope_label_metadata: dict[str, tuple[str, list[str]]] = {}
     for scope in (AnalysisScope.GLOBAL, AnalysisScope.USER_MAP):
@@ -130,7 +136,7 @@ def project_user_scope(
         ]
         roster_receipt = roster_fingerprint(
             scope_roster,
-            diagnostic_fingerprint=records.diagnostics.fingerprint,
+            diagnostic_fingerprint=diagnostic_fingerprint,
         )
         fingerprints[f"{scope.value}_roster_fingerprint"] = roster_receipt
         catalog_status, catalog_issues = label_diagnostics(scope_roster)
@@ -168,6 +174,7 @@ def project_user_scope(
                 "user_id": str(user.get("user_id") or "").strip() or None,
                 "name": user.get("name"),
                 "email": user.get("email"),
+                "email_verified_since": email_since[user["roster_id"]],
                 "area": user.get("area"),
                 "area_key": user.get("area_key"),
                 "workplace": user.get("workplace"),
@@ -195,7 +202,8 @@ def project_user_scope(
                     ensure_ascii=False,
                     sort_keys=True,
                 ),
-                "roster_diagnostic_fingerprint": records.diagnostics.fingerprint,
+                "roster_diagnostic_fingerprint": diagnostic_fingerprint,
+                "roster_export_scope_json": export_scope_json or None,
                 "global_label_catalog_status": global_status,
                 "global_label_catalog_issues_json": json.dumps(
                     global_issues, ensure_ascii=False

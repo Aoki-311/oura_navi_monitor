@@ -16,6 +16,32 @@ from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from app.settings import Settings
 from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, resolve_root
 from app.domain.message_modes import resolve_message_mode
+from app.domain.selected_turns import selected_message_ids
+
+
+class MessageHistoryChanged(ValueError):
+    """A newer branch replaced previously displayed history between pages."""
+
+
+def _message_cursor(cursor: str, scope: str, space: str) -> tuple[str, str]:
+    if not cursor:
+        return "", ""
+    try:
+        decoded = base64.urlsafe_b64decode(cursor.encode("ascii")).decode()
+        if decoded.startswith("["):
+            parts = json.loads(decoded)
+            if not isinstance(parts, list) or len(parts) not in (2, 3) or parts[0] != scope:
+                raise ValueError
+            last, revision = parts[1], parts[2] if len(parts) == 3 else ""
+        elif space == "lcs":
+            last, revision = decoded, ""
+        else:
+            raise ValueError
+        if not isinstance(last, str) or not last or "/" in last or not isinstance(revision, str):
+            raise ValueError
+        return last, revision
+    except (ValueError, TypeError, UnicodeError) as exc:
+        raise ValueError("invalid message cursor") from exc
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -115,7 +141,7 @@ class ConversationHistoryRepository:
             for document in documents:
                 scanned += 1
                 payload = document.to_dict() or {}
-                if str(payload.get("visibility") or "active").lower() == "hidden":
+                if str(payload.get("visibility") or "active").strip().lower() == "hidden":
                     continue
                 count = _nonnegative_count(payload.get("messageCount"))
                 space = conversation_space(payload, getattr(self, "_legacy_window", None))
@@ -159,56 +185,44 @@ class ConversationHistoryRepository:
             .collection("conversations")
             .document(conversation_id)
         )
-        conversation = conversation_ref.get()
-        conversation_payload = dict(conversation.to_dict() or {}) if conversation.exists else {}
-        if not conversation.exists or not matches_chat_source(conversation_payload, getattr(self, "_space", "lcs")) or str(
-            conversation_payload.get("visibility") or "active"
-        ).lower() == "hidden":
-            raise ValueError("conversation not found")
-        messages_ref = conversation_ref.collection("messages")
-        query = messages_ref.order_by(
-            "timestamp", direction=firestore.Query.ASCENDING
+        transaction = self._client.transaction(read_only=True)
+        return firestore.transactional(self._message_page)(
+            transaction, conversation_ref, chat_user_id, conversation_id, limit, cursor
         )
-        cursor_scope = hashlib.sha256(json.dumps(
-            [getattr(self, "_space", "lcs"), chat_user_id, conversation_id]
-        ).encode()).hexdigest()[:20]
-        if cursor:
-            try:
-                cursor_id = base64.urlsafe_b64decode(
-                    cursor.encode("ascii")
-                ).decode("utf-8")
-                if cursor_id.startswith("["):
-                    scope, cursor_id = json.loads(cursor_id)
-                    if scope != cursor_scope or not isinstance(cursor_id, str):
-                        raise ValueError
-                elif getattr(self, "_space", "lcs") != "lcs":
-                    raise ValueError
-            except Exception as exc:
-                raise ValueError("invalid message cursor") from exc
-            if not cursor_id or "/" in cursor_id:
-                raise ValueError("invalid message cursor")
-            cursor_document = messages_ref.document(cursor_id).get()
-            if not cursor_document.exists:
-                raise ValueError("invalid message cursor")
-            query = query.start_after(cursor_document)
-        page_size = max(1, min(int(limit), 500))
-        documents = list(query.limit(page_size + 1).stream())
-        selected = documents[:page_size]
+
+    def _message_page(
+        self, transaction, conversation_ref, chat_user_id: str, conversation_id: str, limit: int, cursor: str,
+    ) -> dict[str, Any]:
+        space = getattr(self, "_space", "lcs")
+        conversation = conversation_ref.get(transaction=transaction)
+        parent = conversation.to_dict() or {}
+        if (not conversation.exists or not matches_chat_source(parent, space)
+                or str(parent.get("visibility") or "").strip().lower() == "hidden"):
+            raise ValueError("conversation not found")
+
+        scope = hashlib.sha256(json.dumps([space, chat_user_id, conversation_id]).encode()).hexdigest()[:20]
+        last, revision = _message_cursor(cursor, scope, space)
+        size = max(1, min(int(limit), 500))
+        if parent.get("attemptContractVersion") == 1:
+            selected, more, revision = self._current_branch_page(conversation_ref, transaction, space, last, revision, size)
+        else:
+            selected, more = self._legacy_page(conversation_ref, transaction, space, last, revision, size)
+            revision = "legacy"
         messages = []
         attempts = []
         # Page only the receipts belonging to its inputs or outputs, including retries.
         for role, field in (("user", "userMessageId"), ("assistant", "assistantMessageId")):
             ids = [doc.id for doc in selected if (doc.to_dict() or {}).get("role") == role
                    and (doc.to_dict() or {}).get("turnId")]
-            for start in range(0, len(ids), 30):
+            for offset in range(0, len(ids), 30):
                 receipts = conversation_ref.collection("message_attempts").where(
-                    filter=FieldFilter(field, "in", ids[start:start + 30]))
-                attempts.extend(data for item in receipts.stream() if accepts_child(
-                    (data := item.to_dict() or {}), getattr(self, "_space", "lcs")))
+                    filter=FieldFilter(field, "in", ids[offset:offset + 30]))
+                attempts.extend(data for item in receipts.stream(transaction=transaction) if accepts_child(
+                    (data := item.to_dict() or {}), space))
         for document in selected:
             payload = document.to_dict() or {}
             role = str(payload.get("role") or "").lower()
-            if role not in {"user", "assistant"} or not accepts_child(payload, getattr(self, "_space", "lcs")):
+            if role not in {"user", "assistant"} or not accepts_child(payload, space):
                 continue
             resolved = resolve_message_mode({**payload, "id": document.id}, conversation_id=conversation_id, attempts=attempts)
             messages.append(
@@ -226,8 +240,68 @@ class ConversationHistoryRepository:
                 }
             )
         next_cursor = (
-            base64.urlsafe_b64encode(json.dumps([cursor_scope, selected[-1].id]).encode()).decode("ascii")
-            if len(documents) > page_size and selected
+            base64.urlsafe_b64encode(json.dumps([scope, selected[-1].id, revision]).encode()).decode("ascii")
+            if more
             else ""
         )
         return {"messages": messages, "page": {"nextCursor": next_cursor}}
+
+    def _legacy_page(self, conversation_ref, transaction, space, last, revision, size):
+        """Old conversations have chronological rows; scan only as far as the next visible page."""
+        if revision and revision != "legacy":
+            raise MessageHistoryChanged("会話が更新されました。先頭から読み直してください。")
+        messages = conversation_ref.collection("messages")
+        tombstones = conversation_ref.collection("message_tombstones")
+        query = messages.order_by("timestamp")
+        if last:
+            previous = messages.document(last).get(transaction=transaction)
+            if not previous.exists:
+                raise MessageHistoryChanged("会話が更新されました。先頭から読み直してください。")
+            query = query.start_after(previous)
+        selected = []
+        batch_size = min(500, max(20, size + 1))
+        while len(selected) <= size:
+            batch = list(query.limit(batch_size).stream(transaction=transaction))
+            candidates = [doc for doc in batch if (row := doc.to_dict() or {}).get("role") in ("user", "assistant")
+                          and accepts_child(row, space)]
+            if candidates:
+                receipts = self._client.get_all([tombstones.document(doc.id) for doc in candidates],
+                                                transaction=transaction, field_paths=[])
+                deleted = {doc.id for doc in receipts if doc.exists}
+                selected.extend(doc for doc in candidates if doc.id not in deleted)
+            if len(batch) < batch_size:
+                break
+            query = query.start_after(batch[-1])
+        return selected[:size], len(selected) > size
+
+    def _current_branch_page(self, conversation_ref, transaction, space, last, revision, size):
+        messages = conversation_ref.collection("messages")
+        fields = ["role", "timestamp", "turnId", "status", "parentTurnId", "spaceId", "space_id"]
+        tombstones = {doc.id for doc in conversation_ref.collection("message_tombstones")
+                      .select([]).stream(transaction=transaction)}
+        headers = []
+        for doc in messages.select(fields).stream(transaction=transaction):
+            row = doc.to_dict() or {}
+            if doc.id not in tombstones and row.get("role") in ("user", "assistant") and accepts_child(row, space):
+                headers.append({**row, "id": doc.id})
+        turns = {}
+        for doc in conversation_ref.collection("turns").stream(transaction=transaction):
+            turn = doc.to_dict() or {}
+            # A mismatched turn must suppress its physical rows rather than
+            # accidentally exposing them as unmanaged legacy history.
+            turns[doc.id] = turn if accepts_child(turn, space) else {}
+        visible = selected_message_ids(headers, turns)
+        current_revision = hashlib.sha256(json.dumps(visible).encode()).hexdigest()[:24]
+        if revision and revision != current_revision:
+            raise MessageHistoryChanged("会話が更新されました。先頭から読み直してください。")
+        try:
+            start = visible.index(last) + 1 if last else 0
+        except ValueError as exc:
+            raise ValueError("invalid message cursor") from exc
+        page = visible[start:start + size]
+        selected = []
+        if page:
+            snapshots = self._client.get_all([messages.document(mid) for mid in page], transaction=transaction)
+            by_id = {doc.id: doc for doc in snapshots}
+            selected = [by_id[mid] for mid in page]
+        return selected, start + size < len(visible), current_revision

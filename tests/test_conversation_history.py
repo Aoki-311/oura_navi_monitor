@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -9,21 +12,21 @@ from app.repositories.conversation_history import ConversationHistoryRepository
 
 
 class _Document:
-    def __init__(self, document_id: str, payload: dict, *, messages=None) -> None:
+    def __init__(self, document_id: str, payload: dict, *, messages=None, turns=None, tombstones=None, attempts=None) -> None:
         self.id = document_id
         self._payload = dict(payload)
-        self._messages = list(messages or [])
+        self._children = {"messages": messages or [], "turns": turns or [],
+                          "message_tombstones": tombstones or [], "message_attempts": attempts or []}
         self.exists = True
 
     def to_dict(self):
         return dict(self._payload)
 
-    def get(self):
+    def get(self, **kwargs):
         return self
 
     def collection(self, name: str):
-        assert name == "messages"
-        return _MessageQuery(self._messages)
+        return _MessageQuery(self._children[name])
 
 
 class _MissingDocument(_Document):
@@ -50,7 +53,14 @@ class _MessageQuery:
     def limit(self, count):
         return _MessageQuery(self._documents, start=self._start, limit_count=count)
 
-    def stream(self):
+    def select(self, fields):
+        return _MessageQuery([_Document(doc.id, {k: v for k, v in doc.to_dict().items() if k in fields})
+                              for doc in self._documents])
+
+    def where(self, *, filter):
+        return _MessageQuery([doc for doc in self._documents if doc.to_dict().get(filter.field_path) in filter.value])
+
+    def stream(self, **kwargs):
         rows = self._documents[self._start :]
         return rows[: self._limit] if self._limit is not None else rows
 
@@ -99,8 +109,15 @@ class _RootCollection:
         return _RootDocument(self._conversations)
 
 
+@pytest.fixture(autouse=True)
+def local_transactions(monkeypatch):
+    monkeypatch.setattr("app.repositories.conversation_history.firestore.transactional", lambda run: run)
+
+
 def _repository(conversations):
     repository = ConversationHistoryRepository.__new__(ConversationHistoryRepository)
+    repository._client = SimpleNamespace(transaction=lambda *, read_only: None,
+                                         get_all=lambda refs, **kwargs: list(reversed(refs)))
     repository._timezone = ZoneInfo("Asia/Tokyo")
     repository._root = lambda: _RootCollection(conversations)
     return repository
@@ -142,7 +159,7 @@ def test_message_cursor_is_server_bounded_and_unknown_roles_do_not_break_the_pag
     first = repository.list_messages(
         chat_user_id="chat-1",
         conversation_id="conversation-1",
-        limit=2,
+        limit=1,
     )
     assert [row["messageId"] for row in first["messages"]] == ["m1"]
     assert first["page"]["nextCursor"]
@@ -150,7 +167,7 @@ def test_message_cursor_is_server_bounded_and_unknown_roles_do_not_break_the_pag
     second = repository.list_messages(
         chat_user_id="chat-1",
         conversation_id="conversation-1",
-        limit=2,
+        limit=1,
         cursor=first["page"]["nextCursor"],
     )
     assert [row["messageId"] for row in second["messages"]] == ["m3"]
@@ -211,3 +228,44 @@ def test_conversation_cursor_scans_hidden_rows_and_resumes_with_retained_sort_ke
     assert not second["page"]["nextCursor"]
     with pytest.raises(ValueError, match="cursor"):
         repository.conversation_page(chat_user_id="other", limit=2, cursor=cursor)
+
+
+def test_current_branch_matches_frozen_lcs_history_after_edits_and_regeneration():
+    dump = json.loads((Path(__file__).parent / "fixtures/lcs_e4e74d4_edit_and_retry.json").read_text())
+    parent = dump["conversation"]
+    turns = [_Document(key, turn) for key, turn in dump["turns"].items()]
+    physical = [_Document(row["id"], row) for row in dump["messages"]]
+    conversation = _Document(parent["id"], parent, turns=turns, messages=physical)
+    repository = _repository([conversation])
+    def page(**kwargs):
+        return repository.list_messages(chat_user_id="employee", conversation_id=conversation.id, **kwargs)
+    current = page()["messages"]
+    assert len(physical) == 7
+    assert [r["messageId"] for r in current] == dump["lcs_visible_ids"] == ["u-1e", "a-5"]
+    assert [r["content"] for r in current] == ["Q1 edited", "A1 for edited Q1"]
+    first = page(limit=1)
+    cursor = first["page"]["nextCursor"]
+    assert [r["messageId"] for r in first["messages"]] == ["u-1e"]
+    last_page = page(cursor=cursor, limit=1)
+    assert [r["messageId"] for r in last_page["messages"]] == ["a-5"]
+    assert last_page["page"]["nextCursor"] == ""
+    # A failed retry has no accepted message of its own.
+    turns[0]._payload.update(latestUserMessageId="u-1", latestAssistantMessageId="failed-retry")
+    assert page()["messages"] == current
+    conversation._children["message_tombstones"] = [_Document("a-5", {})]
+    assert page()["messages"] == []
+    with pytest.raises(ValueError, match="更新"):
+        page(cursor=cursor)
+
+
+def test_current_selection_keeps_unanswered_turns_and_descendants_of_missing_ancestors():
+    from app.domain.selected_turns import selected_message_ids
+
+    headers = [
+        {"id": "legacy", "role": "user"},
+        {"id": "u", "role": "user", "turnId": "pending"},
+        {"id": "failed", "role": "assistant", "status": "failed", "turnId": "pending"},
+    ]
+    turn = {"latestUserMessageId": "u", "latestAssistantMessageId": "failed",
+            "sequence": 2, "parentAnchor": {"turn_id": "expired", "accepted_version": 1}}
+    assert selected_message_ids(headers, {"pending": turn}) == ["legacy", "u"]

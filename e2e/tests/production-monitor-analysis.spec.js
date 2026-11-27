@@ -1,3 +1,4 @@
+const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { installApiMocks, conversations, newsUsage } = require("./fixtures");
 
@@ -15,7 +16,7 @@ test("the roster number is the only visible identity on both analysis pages and 
   }
 });
 
-test("combined selections and header sort are reused by the summary CSV", async ({ page }) => {
+nativeExportTest("combined selections and header sort are reused by the summary CSV", async ({ page }) => {
   const requests = [];
   const options = { area: ["関西", "関東A"], role: ["本社MR"], employmentType: ["社員"], hireYear: ["2025", "未設定"] };
   await installApiMocks(page, { requests, usersOverride: { filterOptions: options } });

@@ -75,6 +75,11 @@ export function contentDiagnosticsModel(payload) {
       ...(!stateConsistent ? ["inconsistent_content_diagnostics"] : []),
     ])],
     notice: [...new Set(notices)].join(" "),
-    exportAvailable: !degraded,
+    exportAvailable: !degraded || (
+      value.exportScopeConfirmed === true && status === "available" && rosterStatus === "partial"
+      && stateConsistent && rosterDiagnosticsAvailable
+      && Object.values(rosterIssueCounts).every((count) => count <= rosterIsolatedCount)
+      && issues.every((issue) => Object.keys(rosterIssueCounts).some((key) => issue === `roster_${key}`))
+    ),
   };
 }

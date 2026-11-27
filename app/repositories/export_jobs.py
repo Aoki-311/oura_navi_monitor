@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from google.api_core.exceptions import FailedPrecondition, NotFound
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -54,10 +55,15 @@ class ExportJobRepository:
             .where(filter=FieldFilter("expires_at", "<", datetime.now(timezone.utc)))
             .limit(max(1, min(int(limit), 500)))
         )
-        documents = list(query.stream())
-        for document in documents:
-            document.reference.delete()
-        return len(documents)
+        removed = 0
+        for document in query.stream():
+            # Another request can replace this expired idempotent job after the scan.
+            try:
+                document.reference.delete(option=self._client.write_option(last_update_time=document.update_time))
+            except (FailedPrecondition, NotFound):
+                continue
+            removed += 1
+        return removed
 
     @staticmethod
     def is_expired(job: dict[str, Any]) -> bool:

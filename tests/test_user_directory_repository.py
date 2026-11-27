@@ -393,6 +393,7 @@ def test_identity_binding_patches_only_identity_fields_and_preserves_a_racing_ad
         change=_change("identity_change", "identity_bind", "roster_a"),
     )
 
+    assert result["identity_replay_pending"] == result["identity_bound_at"]
     assert result["role"] == "コントラクトMR"
     assert result["label_ids"] == ["label_new"]
     stored = client.data["monitor_users"]["roster_a"]

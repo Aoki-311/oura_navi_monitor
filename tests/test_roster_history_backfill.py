@@ -86,6 +86,12 @@ class Collection:
     def stream(self, **_kwargs):
         return iter(self.documents)
 
+    def where(self, *, filter):
+        return Collection([row for row in self.documents if row.to_dict().get(filter.field_path) == filter.value])
+
+    def limit(self, count):
+        return Collection(self.documents[:count])
+
     def document(self, name):
         return next(document for document in self.documents if document.id == name)
 

@@ -569,6 +569,25 @@ def test_legacy_audit_migration_preserves_exact_category_but_not_old_success_cla
     assert rows.answers[0]["message_persisted"] is None
 
 
+def test_email_only_legacy_events_require_an_address_observation_at_event_time():
+    job = HistoryRebuildJob.__new__(HistoryRebuildJob)
+    job.settings = type("Settings", (), {"monitor_timezone": "Asia/Tokyo"})()
+    cutover = datetime(2026, 8, 20, tzinfo=timezone.utc)
+    user = {"roster_id":"r","user_id":"sub","email":"changed@example.com",
+            "identity_email_since":cutover,"identity_email_history":[{"email":"prior@example.com"}]}
+    for earlier, expected in (("2026-08-19T00:00:00Z", 0), ("2026-08-20T00:00:00Z", 1)):
+        rows = HistoryRows()
+        job._merge_legacy_audits(rows=rows, audits=[{"user_id":user["email"],"event_ts":earlier,"trace_id":"sample"}],
+            telemetry=TelemetryIndex.from_records([]), identity_candidates={"sub":[user]}, users_by_email={user["email"]:[user]})
+        assert len(rows.questions) == expected
+        assert rows.exclusions["legacy_email_ownership_unconfirmed_at_event"] == 1 - expected
+    user["identity_email_since"] = None
+    rows = HistoryRows()
+    job._merge_legacy_audits(rows=rows, audits=[{"user_id":user["email"],"event_ts":cutover,"trace_id":"sample"}],
+        telemetry=TelemetryIndex.from_records([]), identity_candidates={"sub":[user]}, users_by_email={user["email"]:[user]})
+    assert rows.exclusions["legacy_email_ownership_unconfirmed_at_event"] == 1
+
+
 def test_history_verification_marker_is_owned_by_pipeline_state() -> None:
     source = Path(__file__).resolve().parents[1] / "app" / "jobs" / "rebuild_history.py"
     text = source.read_text(encoding="utf-8")
