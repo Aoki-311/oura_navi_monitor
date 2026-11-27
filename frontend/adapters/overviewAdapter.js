@@ -265,6 +265,9 @@ export function kpisModel(payload) {
     }
   };
   return {
+    questions: kpis.questions,
+    answerAttempts: kpis.answerAttempts,
+    unlinkedAttempts: kpis.unlinkedAttempts,
     activeUsers: safe("利用者", () => requiredCount(kpis.activeUsers, "利用者")),
     adoptionRate: safe("利用率", () => nullableNumber(kpis.adoptionRate, "利用率")),
     returnRate: safe("再訪率", () => nullableNumber(kpis.returnRate, "再訪率")),
@@ -319,6 +322,8 @@ export function environmentModel(payload) {
       (row) => distributionRows([row], "モード分析")[0],
       issues,
     )),
+    attemptModes: safePart(issues, "回答試行モード", () => distributionRows(payload.attemptModes || [], "回答試行モード")),
+    attemptModeMeasurement: payload.attemptModeMeasurement && safePart(issues, "試行の計測範囲", () => coverageModel(payload.attemptModeMeasurement, "試行の計測範囲")),
     modeMeasurement: safePart(issues, "モード分析の計測範囲", () => coverageModel(payload.modeMeasurement, "モード分析の計測範囲")),
     issues,
   };

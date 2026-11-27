@@ -279,11 +279,11 @@ def test_roster_area_uses_normalized_branch_and_jurisdiction_sheet(
     current_multisheet_workbook: Path,
 ) -> None:
     plan = load_roster_plan(current_multisheet_workbook)
-    okinawa = [item for item in plan.users if item["workplace"] == "沖 縄"]
+    okinawa = [item for item in plan.users if item["workplace"] == "沖縄"]
     assert len(okinawa) == 2
     assert {item["department"] for item in okinawa} == {"MR(DM)", "MR(HCS)"}
     assert all(item["area"] == item["area_key"] == "九州" for item in okinawa)
-    niigata_hcs = [item for item in plan.users if item["workplace"] == "新 潟"]
+    niigata_hcs = [item for item in plan.users if item["workplace"] == "新潟"]
     assert len(niigata_hcs) == 4
     assert all(item["area"] == item["area_key"] == "関東A" for item in niigata_hcs)
     assert len(plan.corrected_branch_rows) == 4
@@ -484,3 +484,16 @@ def test_preflight_collects_all_bad_rows_without_personal_details(roster_workboo
         load_roster_plan(roster_workbook)
     assert "row 2:" in str(failure.value) and "row 4:" in str(failure.value)
     assert "not-an-email" not in str(failure.value)
+
+
+def test_sync_can_reuse_a_corrected_email_with_a_different_stable_id(roster_workbook):
+    plan = load_roster_plan(roster_workbook)
+    original = plan.users[0]
+    directory = SyncDirectory([{**original, "email": "corrected@example.com"}])
+    diff = importer._sync_diff(plan, directory.list_users())
+    proposed = next(row for row in diff["creates"] if row["email"] == original["email"])
+    assert proposed["roster_id"] != original["roster_id"]
+    importer._apply_sync(plan, directory=directory, actor="admin@example.com", expected_sync_digest=diff["summary"]["syncDigest"])
+    assert directory.get_user(original["roster_id"])["email"] == "corrected@example.com"
+    assert directory.get_user(proposed["roster_id"])["email"] == original["email"]
+    assert not importer._sync_diff(plan, directory.list_users())["creates"]

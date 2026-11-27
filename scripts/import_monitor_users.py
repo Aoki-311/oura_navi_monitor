@@ -19,7 +19,7 @@ from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_V
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
 from app.domain.roster_values import BRANCH_AREAS, branch_key
-from app.domain.user_identity import roster_id_for_email
+from app.domain.user_identity import available_roster_id, roster_id_for_email
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService, area_key_for, normalize_roster_text
 from app.settings import get_settings
@@ -141,7 +141,7 @@ def load_roster_plan(
                 if expected_area:
                     if expected_area != area:
                         corrected_branch_rows.append(row_number)
-                    area = expected_area
+                    area, workplace = expected_area, key
             payload = UserCreate(
                 name=normalize_roster_text(row["社員名"]),
                 email=str(row["社員メールアドレス"] or ""),
@@ -349,9 +349,9 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
             deleted_in_workbook += 1
             continue
         if current is None:
-            if planned["roster_id"] in ids:
-                raise RuntimeError("new email conflicts with an existing stable roster id")
-            creates.append(planned)
+            roster_id = available_roster_id(planned["email"], ids.__contains__)
+            creates.append({**planned, "roster_id": roster_id})
+            ids.add(roster_id)
             continue
         changes = {
             key: planned[key] for key in _SOURCE_FIELDS

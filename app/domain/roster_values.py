@@ -39,7 +39,9 @@ BRANCH_AREAS: Final[dict[str, str]] = {
 
 
 def branch_key(value: object) -> str:
-    return "".join(unicodedata.normalize("NFKC", str(value or "")).split())
+    office = "".join(unicodedata.normalize("NFKC", str(value or "")).split())
+    branch = office.removesuffix("支店")
+    return branch if branch in BRANCH_AREAS else office
 
 
 def display_workplace(value: object) -> str:

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from app.jobs.person_replay import PersonReplay, ReplayBatch
 from google.cloud import bigquery
 
 from app.refresh_policy import REFRESH_POLICY
@@ -85,6 +86,8 @@ def render_news_usage_sql(name: str, settings: Settings) -> str:
     """Render only the dedicated usage SQL with its explicit source binding."""
 
     text = (SQL_DIR / name).read_text(encoding="utf-8")
+    if name == "publish_news_usage.sql":
+        text = (SQL_DIR / "person_replay_coverage.sql").read_text(encoding="utf-8") + "\n" + text
     service = str(settings.monitor_news_usage_source_service or "").strip()
     if "${NEWS_USAGE_SOURCE_SERVICE}" in text and not _SOURCE_SERVICE_PATTERN.fullmatch(
         service
@@ -112,13 +115,17 @@ class NewsUsageRefreshJob:
         settings: Settings,
         *,
         client: Any | None = None,
+        replay: PersonReplay | None = None,
         execution_id: str = "",
         trigger_source: str = "manual",
     ) -> None:
         self._settings = settings
-        self._source_service, self._measurement_start = _validated_configuration(
-            settings
-        )
+        self._source_service, self._measurement_start = _validated_configuration(settings)
+        if replay is None and client is None:
+            from app.repositories.user_directory import UserDirectoryRepository
+            directory = UserDirectoryRepository(settings)
+            replay = PersonReplay(settings, directory, directory._client)
+        self._replay = replay
         self._client = client or bigquery.Client(project=settings.monitor_project_id)
         self._dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         self._execution_id = str(execution_id or "").strip() or f"local-{uuid4().hex}"
@@ -530,8 +537,12 @@ LIMIT 1
             run_started = True
             roster = self._read_roster_pointer()
             roster_snapshot_run_id = str(roster["roster_snapshot_run_id"])
+            replay = getattr(self, "_replay", None)
+            batch = replay.prepare("news", self._measurement_start, window_end) if replay else ReplayBatch("news")
             self._renew_lease(lease_id)
             parameters = [
+                *batch.parameters(),
+                bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", batch.raw_scan_start(window_start)),
                 bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
                 bigquery.ScalarQueryParameter("lease_id", "STRING", lease_id),
                 bigquery.ScalarQueryParameter(
@@ -596,7 +607,9 @@ LIMIT 1
                     raise publish_exc
                 summary = {}
                 publication_outcome = "reconciled_after_transport_error"
+            acknowledged = batch.finish(replay.directory, summary.get("person_replay", []), run_id) if replay else 0
             return {
+                "personReplayAcknowledged": acknowledged,
                 "runId": run_id,
                 "status": "succeeded",
                 "windowStart": window_start.isoformat(),

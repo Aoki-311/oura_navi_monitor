@@ -91,7 +91,13 @@ class ContentDiagnostics(AnalyticsModel):
     issues: list[str]
 
 
-class Kpis(AnalyticsModel):
+class AttemptCounts(AnalyticsModel):
+    answerAttempts: int | None = Field(default=None, ge=0)
+    unlinkedAttempts: int | None = Field(default=None, ge=0)
+
+
+class Kpis(AttemptCounts):
+    questions: int | None = Field(default=None, ge=0)
     activeUsers: int
     adoptionRate: float | None
     returnRate: float | None
@@ -182,7 +188,10 @@ class UserFilters(AnalyticsModel):
     hireYear: list[FacetValue] = Field(default_factory=list, max_length=100)
 
 
-class UserRow(AnalyticsModel):
+class UserRow(AttemptCounts):
+    modes: list[DistributionRow] = Field(default_factory=list)
+    attemptModes: list[DistributionRow] = Field(default_factory=list)
+    p95Latency: LatencyMeasurement | None = None
     rosterId: str
     name: str
     email: str
@@ -218,7 +227,7 @@ class UserProfile(AnalyticsModel):
     labels: list[AnalyticsLabel]
 
 
-class UserSummary(AnalyticsModel):
+class UserSummary(AttemptCounts):
     lastActiveAt: str
     activeDays: int
     questions: int
@@ -240,7 +249,7 @@ class UserComparisons(AnalyticsModel):
     role: PeerComparison
 
 
-class UserTrendRow(AnalyticsModel):
+class UserTrendRow(AttemptCounts):
     date: str
     questions: int
     completeDelivery: RateMeasurement
@@ -280,6 +289,8 @@ class EnvironmentResponse(UsagePanelResponse):
     deviceDistribution: list[DistributionRow]
     deviceMeasurement: MeasurementCoverage
     modeDistribution: list[DistributionRow]
+    attemptModes: list[DistributionRow] = Field(default_factory=list)
+    attemptModeMeasurement: MeasurementCoverage | None = None
     modeMeasurement: MeasurementCoverage
 
 
@@ -308,6 +319,8 @@ class OverviewResponse(AnalyticsModel):
     deviceDistribution: list[DistributionRow]
     deviceMeasurement: MeasurementCoverage
     modeDistribution: list[DistributionRow]
+    attemptModes: list[DistributionRow] = Field(default_factory=list)
+    attemptModeMeasurement: MeasurementCoverage | None = None
     modeMeasurement: MeasurementCoverage
     usageTrend: list[UsageTrendRow]
     requestTasks: list[DistributionRow]
@@ -376,6 +389,8 @@ class UserDetailResponse(AnalyticsModel):
     questionCategories: list[DistributionRow]
     questionCategoryMeasurement: MeasurementCoverage
     modes: list[DistributionRow]
+    attemptModes: list[DistributionRow] = Field(default_factory=list)
+    attemptModeMeasurement: MeasurementCoverage | None = None
     modeMeasurement: MeasurementCoverage
     devices: list[DistributionRow]
     deviceMeasurement: MeasurementCoverage

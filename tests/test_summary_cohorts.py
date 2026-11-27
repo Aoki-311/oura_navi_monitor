@@ -457,7 +457,7 @@ def test_filter_and_sort_are_identical_in_summary_api_and_administrative_csv():
         assert result.status_code == 200, result.text
         payload = result.json()
         ids = [row["rosterId"] for row in payload["users"]]
-        assert ids == ["hcs", "hcs_idle"]
+        assert ids == ["hcs", "dm", "hcs_idle"]
         assert "コントラクト" in payload["filterOptions"]["employmentType"]
         assert client.get("/api/analytics/overview/users", params={**params, "filters": "{"}, headers=headers).status_code == 422
         body = {"kind": "overview_users", "filters": filters, "sort": params["sort"], "idempotencyKey": "filter-id-1"}

@@ -1,0 +1,52 @@
+SET chat_replay_receipts = ARRAY(
+  WITH counts AS (
+    SELECT t.roster_id,
+      COUNT(DISTINCT a.event_id) AS raw_count,
+      COUNT(DISTINCT IF(NULLIF(a.turn_id, '') IS NOT NULL, a.event_id, NULL)) AS raw_turns,
+      COUNT(DISTINCT IF(a.mode IN ('internal', 'websearch', 'standard'), a.event_id, NULL)) AS raw_modes,
+      COUNT(DISTINCT IF(a.event_family = 'answer_completed', a.event_id, NULL)) AS raw_answers,
+      COUNT(DISTINCT IF(a.event_family = 'answer_completed' AND SAFE_CAST(JSON_VALUE(a.payload_json, '$.total_latency_ms') AS INT64)>0,
+                        a.event_id, NULL)) AS raw_durations,
+      COUNT(DISTINCT IF(a.event_family = 'answer_completed' AND NULLIF(JSON_VALUE(a.payload_json, '$.terminal'), '') IS NOT NULL,
+                        a.event_id, NULL)) AS raw_terminals,
+      COUNT(DISTINCT IF(i.disposition = 'row_quarantined', s.source_event_hash, NULL)) AS quarantined_count,
+      MIN(s.source_ts) AS first_observed
+    FROM UNNEST(@replay_targets) t LEFT JOIN _run_monitor_source s
+      ON s.user_id = t.user_id AND s.source_ts >= t.start_at AND s.source_ts < t.end_at
+    LEFT JOIN _run_admissible_monitor_events a USING (source_event_hash)
+    LEFT JOIN _run_event_issues i USING (source_event_hash)
+    GROUP BY t.roster_id
+  ), rejected AS (
+    SELECT f.roster_id, f.event_id FROM UNNEST(@replay_questions) f
+    WHERE NOT EXISTS (SELECT 1 FROM _replay_questions a WHERE a.roster_id = f.roster_id AND a.event_id = f.event_id) AND NOT EXISTS (
+      SELECT 1 FROM _history_attempt_decisions d WHERE d.resolved AND d.family = 'question'
+        AND d.old_id = f.event_id AND d.user_id = f.user_id AND d.roster_id = f.roster_id
+        AND d.conversation_id = f.conversation_id AND d.space_id = COALESCE(f.space_id, 'unattributed'))
+    UNION ALL
+    SELECT f.roster_id, f.event_id FROM UNNEST(@replay_answers) f
+    WHERE NOT EXISTS (SELECT 1 FROM _replay_answers a WHERE a.roster_id = f.roster_id AND a.event_id = f.event_id) AND NOT EXISTS (
+      SELECT 1 FROM _history_attempt_decisions d WHERE d.resolved AND d.family = 'answer'
+        AND d.old_id = f.event_id AND d.user_id = f.user_id AND d.roster_id = f.roster_id
+        AND d.conversation_id = f.conversation_id AND d.space_id = COALESCE(f.space_id, 'unattributed'))
+    UNION ALL
+    SELECT d.roster_id, d.old_id FROM _history_attempt_decisions d
+    JOIN UNNEST(@replay_targets) t USING (roster_id, user_id)
+    WHERE NOT d.resolved AND d.fact_date BETWEEN DATE(t.start_at, @replay_timezone) AND DATE(t.end_at, @replay_timezone)
+  ), fallback AS (
+    SELECT f.roster_id, f.event_id FROM _replay_questions f
+    JOIN `${PROJECT_ID}.${DATASET_ID}.question_events` q USING (event_id, roster_id)
+    WHERE q.question_date BETWEEN DATE(@analytics_start, @replay_timezone) AND DATE(@window_end, @replay_timezone)
+      AND q.record_origin = 'firestore_history'
+    UNION ALL
+    SELECT f.roster_id, f.event_id FROM _replay_answers f
+    JOIN `${PROJECT_ID}.${DATASET_ID}.answer_events` a USING (event_id, roster_id)
+    WHERE a.answer_date BETWEEN DATE(@analytics_start, @replay_timezone) AND DATE(@window_end, @replay_timezone)
+      AND a.record_origin = 'firestore_history'
+  )
+  SELECT AS STRUCT counts.roster_id, counts.raw_count,
+    (SELECT COUNT(DISTINCT event_id) FROM fallback WHERE fallback.roster_id = counts.roster_id) AS fallback_count,
+    counts.quarantined_count + (SELECT COUNT(DISTINCT event_id) FROM rejected WHERE rejected.roster_id = counts.roster_id) + (SELECT COUNT(DISTINCT event_id) FROM _conversation_repair_issues
+      WHERE roster_id = counts.roster_id) AS quarantined_count, counts.first_observed, replay_oldest_partition, replay_expiration_days,
+    coverage.retained_micros, counts.raw_turns, counts.raw_modes, counts.raw_answers, counts.raw_durations, counts.raw_terminals
+  FROM counts JOIN _person_replay_retention coverage USING (roster_id)
+);

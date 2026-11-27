@@ -21,15 +21,25 @@ WHEN MATCHED AND source.mode_evidence_exact IS TRUE
   AND target.mode != source.mode THEN UPDATE SET mode = ERROR('conflicting verified mode evidence')
 WHEN MATCHED AND target.record_origin = 'canonical_event'
   AND source.mode_evidence_exact IS TRUE
-  AND COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard')
-  AND source.mode IN ('internal', 'websearch', 'standard')
+  AND ((COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard')
+    AND source.mode IN ('internal', 'websearch', 'standard'))
+    OR (target.is_followup IS NULL AND source.is_followup IS NOT NULL)
+    OR (target.receipt_failure IS NULL AND source.receipt_failure IN ('failed', 'cancelled')))
   AND target.user_id = source.user_id AND target.roster_id = source.roster_id
   AND target.conversation_id = source.conversation_id AND target.request_id = source.request_id
-  AND target.message_id = source.message_id
+  AND (NULLIF(target.turn_id, '') IS NULL OR target.turn_id = source.turn_id)
+  AND (NULLIF(target.trace_id, '') IS NULL OR NULLIF(source.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
+  AND (NULLIF(target.message_id, '') = source.message_id OR (
+    NULLIF(target.message_id, '') IS NULL AND NULLIF(target.turn_id, '') = source.turn_id))
   AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
-THEN UPDATE SET mode = source.mode
+THEN UPDATE SET
+  mode = IF(source.mode IN ('internal', 'websearch', 'standard'), source.mode, target.mode),
+  is_followup = COALESCE(target.is_followup, source.is_followup),
+  receipt_failure = COALESCE(target.receipt_failure, source.receipt_failure)
 WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_history') THEN UPDATE SET
   user_message_id = COALESCE(source.user_message_id, target.user_message_id),
+  is_followup = COALESCE(source.is_followup, target.is_followup),
+  receipt_failure = COALESCE(source.receipt_failure, target.receipt_failure),
   space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
     COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
   question_ts = source.question_ts,
@@ -58,7 +68,7 @@ WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_his
   source_event_ts = source.question_ts,
   materialized_at = CURRENT_TIMESTAMP()
 WHEN NOT MATCHED THEN INSERT (
-  user_message_id, space_id,
+  user_message_id, is_followup, receipt_failure, space_id,
   event_id, question_ts, question_date, user_id, roster_id, request_id, trace_id,
   conversation_id, turn_id, message_id, mode, device_class, endpoint_class,
   valid_question, attachment_count, primary_question_category,
@@ -68,7 +78,7 @@ WHEN NOT MATCHED THEN INSERT (
   producer_git_sha, record_origin, measurement_profile, source_event_ts,
   materialized_at
 ) VALUES (
-  source.user_message_id, COALESCE(source.space_id, 'unattributed'),
+  source.user_message_id, source.is_followup, source.receipt_failure, COALESCE(source.space_id, 'unattributed'),
   source.event_id, source.question_ts, source.question_date, source.user_id,
   source.roster_id, source.request_id, NULLIF(source.trace_id, ''),
   source.conversation_id, NULLIF(source.turn_id, ''), source.message_id,
@@ -101,7 +111,10 @@ WHEN MATCHED AND target.record_origin = 'canonical_event'
   AND source.mode IN ('internal', 'websearch', 'standard')
   AND target.user_id = source.user_id AND target.roster_id = source.roster_id
   AND target.conversation_id = source.conversation_id AND target.request_id = source.request_id
-  AND target.message_id = source.message_id
+  AND (NULLIF(target.turn_id, '') IS NULL OR target.turn_id = source.turn_id)
+  AND (NULLIF(target.trace_id, '') IS NULL OR NULLIF(source.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
+  AND (NULLIF(target.message_id, '') = source.message_id OR (
+    NULLIF(target.message_id, '') IS NULL AND NULLIF(target.turn_id, '') = source.turn_id))
   AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 THEN UPDATE SET mode = source.mode
 WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_history') THEN UPDATE SET
@@ -131,6 +144,7 @@ WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_his
   omitted_demand_count = source.omitted_demand_count,
   system_fault_count = source.system_fault_count,
   total_latency_ms = source.total_latency_ms,
+  latency_evidence = source.latency_evidence,
   stage_latency_ms = SAFE.PARSE_JSON(NULLIF(source.stage_latency_json, '')),
   writer_error_code = NULLIF(source.writer_error_code, ''),
   message_persisted = source.message_persisted,
@@ -152,7 +166,7 @@ WHEN NOT MATCHED THEN INSERT (
   classification_status, is_multi_intent, analytics_tasks,
   product_candidate_count, product_resolved_count, demand_total,
   delivered_demand_count, partial_demand_count, omitted_demand_count,
-  system_fault_count, total_latency_ms, stage_latency_ms, writer_error_code,
+  system_fault_count, total_latency_ms, latency_evidence, stage_latency_ms, writer_error_code,
   message_persisted, assistant_error_present, measurement_available,
   complete_delivery, primary_failure_reason, revision_name, git_sha,
   record_origin, measurement_profile, source_event_ts, materialized_at
@@ -167,7 +181,7 @@ WHEN NOT MATCHED THEN INSERT (
   'not_measured', FALSE, ARRAY<STRING>[], 0, 0, source.demand_total,
   source.delivered_demand_count, source.partial_demand_count,
   source.omitted_demand_count, source.system_fault_count,
-  source.total_latency_ms, SAFE.PARSE_JSON(NULLIF(source.stage_latency_json, '')),
+  source.total_latency_ms, source.latency_evidence, SAFE.PARSE_JSON(NULLIF(source.stage_latency_json, '')),
   NULLIF(source.writer_error_code, ''), source.message_persisted,
   source.assistant_error_present,
   source.measurement_available, source.complete_delivery,
@@ -179,15 +193,16 @@ WHEN NOT MATCHED THEN INSERT (
 MERGE `${PROJECT_ID}.${DATASET_ID}.conversation_events` target
 USING UNNEST(@history_conversations) source
 ON target.event_id = source.event_id
-  AND target.updated_date = source.updated_date
-  AND target.updated_date = @history_partition_date
+  -- The same stable conversation can already live in an earlier partition.
+  AND target.updated_date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'
 WHEN MATCHED AND (
   (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
   OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
   OR (NULLIF(target.conversation_id, '') IS NOT NULL AND NULLIF(source.conversation_id, '') IS NOT NULL AND target.conversation_id != source.conversation_id)
   OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
 ) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
-WHEN MATCHED THEN UPDATE SET
+WHEN MATCHED AND source.source_event_ts >= target.source_event_ts THEN UPDATE SET
+  updated_date = source.updated_date,
   space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
     COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
   conversation_id = source.conversation_id, user_id = source.user_id,

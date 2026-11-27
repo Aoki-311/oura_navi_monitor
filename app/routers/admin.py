@@ -22,7 +22,8 @@ from app.contracts.admin import (
     UserPatch,
     UserView,
 )
-from app.dependencies import get_user_management_service
+from app.dependencies import get_analytics_repository, get_user_directory_repository, get_user_management_service
+from app.domain.person_data_status import person_data_status
 from app.domain.management_errors import ManagementError
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
 from app.domain.roster_values import display_workplace
@@ -244,6 +245,18 @@ def management_metadata(
 ) -> dict[str, Any]:
     metadata = service.metadata()
     return {**metadata, "labelColors": sorted(LABEL_COLORS)}
+
+
+@router.get("/person-data-status")
+def get_person_data_status(
+    _admin: AdminIdentity = Depends(require_admin),
+    directory=Depends(get_user_directory_repository),
+    analytics=Depends(get_analytics_repository),
+) -> dict[str, Any]:
+    users = directory.list_users(include_inactive=True, include_deleted=True)
+    roots, states, source_profile = directory.connection_roots()
+    publications = {family: analytics.published_person_activity(family) for family in ("chat", "news")}
+    return person_data_status(users, roots, states, publications, source_profile)
 
 
 @router.post("/scope-preview", response_model=ScopePreviewResponse)

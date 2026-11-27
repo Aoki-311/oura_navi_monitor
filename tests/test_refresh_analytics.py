@@ -318,7 +318,7 @@ class _MinimalProjector:
             "user_map_content_fingerprint": "user-map-content",
         })
 
-    def changed_conversation_rows(self, *, window_start, window_end):
+    def changed_conversation_rows(self, *, window_start, window_end, attempt_evidence=None):
         return [], [], {}
 
 

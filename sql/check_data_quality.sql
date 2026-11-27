@@ -42,6 +42,13 @@ WITH valid_trace_contract_registrations AS (
 ), trace_contract_revisions AS (
   SELECT revision_name
   FROM valid_trace_contract_registrations
+), attempts_without_turn AS (
+  -- Identity admission has already proven the employee, conversation and request.
+  -- Only a registered producer promised the current trace contract.
+  SELECT EXISTS (SELECT 1 FROM trace_contract_revisions registered
+                 WHERE registered.revision_name = event.revision_name) AS registered_producer
+  FROM _run_admissible_monitor_events event
+  WHERE event.event_family IN ('question_received', 'answer_completed') AND NULLIF(event.turn_id, '') IS NULL
 ), trace_contract_enforcement AS (
   -- Candidate registration makes that immutable revision strict immediately,
   -- but unknown revisions remain legacy coverage until a separately verified
@@ -147,8 +154,14 @@ WITH valid_trace_contract_registrations AS (
     endpoint_class,
     status,
     source_ts
-  FROM `${PROJECT_ID}.${DATASET_ID}.http_request_source`
-  WHERE source_ts >= @window_start AND source_ts < @window_end
+  FROM `${PROJECT_ID}.${DATASET_ID}.http_request_source` http
+  WHERE http.source_ts >= TIMESTAMP_SUB(@raw_scan_start, INTERVAL 1 DAY) AND http.source_ts < @window_end
+    AND (http.source_ts >= @window_start OR (
+    EXISTS (SELECT 1 FROM UNNEST(@replay_targets)) AND EXISTS (
+    SELECT 1 FROM source_question_correlation_rows event
+    WHERE event.revision_name = http.revision_name AND event.cloud_trace = http.cloud_trace
+      AND event.cloud_span_id = http.cloud_span_id AND http.source_ts >= @analytics_start
+  )))
     AND method = 'POST'
     AND status IS NOT NULL
     AND endpoint_class IN (
@@ -222,6 +235,9 @@ WITH valid_trace_contract_registrations AS (
 ), question_links AS (
   SELECT DISTINCT request_id, user_id, roster_id, conversation_id, space_key FROM questions
 ), checks AS (
+  SELECT 'ambiguous_conversation_snapshot' AS check_name, COUNT(DISTINCT event_id) AS failure_count
+  FROM _conversation_repair_issues
+  UNION ALL
   SELECT 'run_manifest_accounting_mismatch' AS check_name,
     ABS(
       (SELECT COUNT(*) FROM _run_monitor_source)
@@ -267,12 +283,18 @@ WITH valid_trace_contract_registrations AS (
   UNION ALL
   SELECT 'persisted_fact_mode_conflict', COUNTIF(issue_code = 'persisted_fact_mode_conflict') FROM _run_event_issues
   UNION ALL
+  SELECT 'history_attempt_identity_unresolved', COUNTIF(issue_code = 'history_attempt_identity_unresolved') FROM _run_event_issues
+  UNION ALL
   SELECT 'unconnected_business_space', COUNTIF(issue_code = 'unconnected_business_space')
   FROM _run_event_issues
   UNION ALL
   SELECT 'unsupported_event_family', COUNTIF(
     issue_code = 'unsupported_event_family'
   ) FROM _run_event_issues
+  UNION ALL
+  SELECT 'registered_attempt_missing_turn', COUNTIF(registered_producer) FROM attempts_without_turn
+  UNION ALL
+  SELECT 'legacy_attempt_missing_turn', COUNTIF(NOT registered_producer) FROM attempts_without_turn
   UNION ALL
   SELECT 'source_event_missing_correlation', COUNTIF(
     issue_code = 'source_event_missing_correlation'
@@ -728,7 +750,7 @@ WITH valid_trace_contract_registrations AS (
         'source_event_invalid_timestamp',
         'source_event_ambiguous_roster',
         'unconnected_business_space',
-        'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict',
+        'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict', 'ambiguous_conversation_snapshot', 'history_attempt_identity_unresolved',
         'unsupported_event_family',
         'source_question_without_roster',
         'source_answer_without_roster'
@@ -755,6 +777,7 @@ WITH valid_trace_contract_registrations AS (
       -- axis. These findings therefore remove only the affected measurement
       -- from its denominator while preserving valid usage and sibling axes.
       WHEN check_name IN (
+        'registered_attempt_missing_turn',
         'monitor_v2_revision_contract_downgrade',
         'invalid_current_terminal_contract',
         'current_final_without_persistence_measurement',

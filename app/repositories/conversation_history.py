@@ -14,7 +14,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 
 from app.settings import Settings
-from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, resolve_root
+from app.domain.production_chat import accepts_child, confirmed_source_settings, conversation_space, matches_chat_source, production_roots, resolve_root
 from app.domain.message_modes import resolve_message_mode
 from app.domain.selected_turns import selected_message_ids
 
@@ -73,6 +73,7 @@ class ConversationHistoryRepository:
     def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
         database = str(settings.monitor_firestore_database or "(default)").strip() or "(default)"
         self._client = client or firestore.Client(project=settings.monitor_project_id, database=database)
+        self._settings = settings
         self._roots = production_roots(settings)
         self._space = "lcs"
         self._root_collection = self._roots["lcs"]
@@ -80,7 +81,8 @@ class ConversationHistoryRepository:
         self._timezone = ZoneInfo(settings.monitor_timezone)
 
     def for_space(self, space: str):
-        if space not in self._roots:
+        if space not in self._roots or (space == "misw" and space not in production_roots(
+                confirmed_source_settings(self._settings, self._client))):
             return None
         scoped = copy(self)
         scoped._space = space

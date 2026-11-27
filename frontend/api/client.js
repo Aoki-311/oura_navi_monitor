@@ -170,6 +170,7 @@ export const getTraceMessages = (params = {}, options = {}) => requestJson("GET"
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, ...options });
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
 export const getManagedUsers = (params = {}, options = {}) => requestJson("GET", "/api/admin/users", { params, ...options });
+export const getPersonDataStatus = (options = {}) => requestJson("GET", "/api/admin/person-data-status", options);
 export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/admin/metadata", options);
 export const previewManagedUserScope = (body, options = {}) => requestJson("POST", "/api/admin/scope-preview", { body, ...options });
 export const createManagedUser = (body, options = {}) => requestJson("POST", "/api/admin/users", { body, ...options });

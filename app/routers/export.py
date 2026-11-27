@@ -278,6 +278,11 @@ def _create_content(
                 payload.windowEnd,
                 payload.windowTimezone,
                 payload.cohort, item.employmentType, item.hireYear,
+                item.answerAttempts, item.unlinkedAttempts,
+                item.p95Latency.valueMs if item.p95Latency else None,
+                item.p95Latency.measuredCount if item.p95Latency else None,
+                *(sum(row.count for row in rows if row.key == mode)
+                  for rows in (item.modes, item.attemptModes) for mode in ("internal", "websearch", "standard")),
                 *([payload.contentDiagnostics.rosterIsolatedCount] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ]
             for item in payload.users
@@ -291,6 +296,8 @@ def _create_content(
                 "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
                 "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR", "雇用区分", "入社年度",
+                "回答試行数", "質問との対応未確認", "P95応答時間（ミリ秒）", "応答時間の計測件数",
+                "初回質問・社内", "初回質問・社外", "初回質問・旧標準", "回答試行・社内", "回答試行・社外", "回答試行・旧標準",
                 *(["公開名簿の隔離件数（適格者のみ集計）"] if payload.contentDiagnostics.rosterIsolatedCount else []),
             ], rows),
             len(rows),
@@ -375,6 +382,8 @@ def _create_content(
     add("個人サマリー", "最終利用", summary.lastActiveAt)
     add("個人サマリー", "利用日数", summary.activeDays)
     add("個人サマリー", "質問数", summary.questions)
+    add("個人サマリー", "回答試行数", summary.answerAttempts)
+    add("個人サマリー", "質問との対応未確認", summary.unlinkedAttempts)
     add("個人サマリー", "1日平均質問", summary.questionsPerActiveDay)
     add_measurement("個人サマリー", "回答成功率", _percent(summary.completeDelivery.value), summary.completeDelivery)
     add_measurement("個人サマリー", "P95応答時間", summary.p95Latency.valueMs, summary.p95Latency, "ミリ秒")
@@ -386,6 +395,7 @@ def _create_content(
         add_measurement("比較", f"{label}・平均回答成功率", _percent(comparison.averageCompleteDelivery.value), comparison.averageCompleteDelivery)
     for trend in payload.trend:
         add("利用推移", f"{trend.date}・質問数", trend.questions, "途中集計" if trend.isPartial else "")
+        add("利用推移", f"{trend.date}・回答試行数", trend.answerAttempts)
         add_measurement("利用推移", f"{trend.date}・回答成功率", _percent(trend.completeDelivery.value), trend.completeDelivery)
     for row in payload.products:
         add("製品ニーズ", row.label, row.count)
@@ -394,6 +404,8 @@ def _create_content(
         ("質問種類", payload.tasks, payload.taskMeasurement),
         ("質問テーマ", payload.questionCategories, payload.questionCategoryMeasurement),
         ("利用モード", payload.modes, payload.modeMeasurement),
+        *((("回答試行モード", payload.attemptModes, payload.attemptModeMeasurement),)
+          if payload.attemptModeMeasurement else ()),
         ("デバイス", payload.devices, payload.deviceMeasurement),
     ):
         for row in values:

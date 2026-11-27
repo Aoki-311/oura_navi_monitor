@@ -672,3 +672,30 @@ def test_manifest_blocks_cross_owner_trace_alias_and_answer_paired_id_alias():
     old = question('answer:old', request_id='old', message_id='1787000000000-user')
     with pytest.raises(ValueError, match='legacy identity alias'):
         recovery.reject_legacy_aliases('answers', [source], [old])
+
+
+def test_automatic_replay_retains_good_conversations_beside_foreign_and_damaged_ones():
+    client = Firestore()
+    bad_time = Document("bad-time", {"updatedAt": "missing"}, {"messages": [
+        Document("msg", {"role": "user", "timestamp": "broken"})]})
+    foreign = Document("other-space", {"spaceId": "misw"})
+    client.root.children["conversations"][:0] = [foreign, bad_time]
+    rows = recovery.compile_selected(settings(), client, [user()], START, END, retain_issues=True)
+    assert [row["event_id"] for row in rows.questions] == ["question:req1"]
+    assert [row["conversation_id"] for row in rows.conversations] == ["c1"]
+    assert rows.issues == {"invalid_conversation_space": 1, "missing_conversation_timestamp": 1}
+    with pytest.raises(ValueError, match="foreign business space"):
+        recovery.compile_selected(settings(), client, [user()], START, END)
+
+
+def test_replay_can_certify_no_root_only_when_the_source_resolver_verified_absence(monkeypatch):
+    for state in ("never_used", "source_pending", "identity_conflict"):
+        monkeypatch.setattr(recovery, "resolve_root", lambda *_, result=state, **__: (result, None))
+        if state == "never_used":
+            rows = recovery.compile_selected(settings(), Firestore(), [user()], START, END, retain_issues=True)
+            assert not rows.issues and not rows.questions
+        else:
+            with pytest.raises(ValueError, match="selected chat root"):
+                recovery.compile_selected(settings(), Firestore(), [user()], START, END, retain_issues=True)
+        with pytest.raises(ValueError, match="selected chat root"):
+            recovery.compile_selected(settings(), Firestore(), [user()], START, END)

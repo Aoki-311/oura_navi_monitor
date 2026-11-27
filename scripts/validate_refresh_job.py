@@ -7,9 +7,9 @@ import os
 from typing import Any, Iterable
 
 try:
-    from scripts.render_runtime_env import news_usage_environment
+    from scripts.render_runtime_env import news_usage_environment, verify_chat_source_environment
 except ModuleNotFoundError:
-    from render_runtime_env import news_usage_environment
+    from render_runtime_env import news_usage_environment, verify_chat_source_environment
 
 
 def _walk(value: Any) -> Iterable[dict[str, Any]]:
@@ -93,6 +93,7 @@ def validate_refresh_job(
         for item in env_rows
         if isinstance(item, dict)
     }
+    verify_chat_source_environment(env_rows, rendered_project=project_id)
     expected_env = {
         "MONITOR_PROJECT_ID": project_id,
         "MONITOR_BQ_DATASET": dataset_id,

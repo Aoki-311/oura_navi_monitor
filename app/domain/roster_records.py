@@ -11,7 +11,7 @@ from typing import Any, Iterable, Mapping
 from app.domain.identity_reconciliation import history_emails
 from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership
 from app.domain.roster_values import (
-    CANONICAL_AREAS,
+    CANONICAL_AREAS, BRANCH_AREAS, display_workplace,
     HEADQUARTERS_AREA,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
@@ -112,6 +112,14 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         source[field] = normalized
         if not normalized:
             issues.append(f"missing_{field}")
+
+    workplace = display_workplace(source["workplace"])
+    source["workplace"] = workplace
+    # Historical rows can carry an obsolete, internally consistent reporting
+    # region. A known branch owns its business jurisdiction in the workbook.
+    if (workplace in BRANCH_AREAS and source["area"] in CANONICAL_AREAS
+            and source["area"] != HEADQUARTERS_AREA and source["area_key"] == source["area"]):
+        source["area"] = source["area_key"] = BRANCH_AREAS[workplace]
 
     # A non-empty location is not necessarily a valid reporting location.
     # Keep the original values as the management repair surface, but never let

@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 try:
-    from scripts.render_runtime_env import news_usage_environment
+    from scripts.render_runtime_env import news_usage_environment, verify_chat_source_environment
     from scripts.verify_service_access_contract import (
         require_exact_tagged_revision,
         require_reconciled_ready,
@@ -16,7 +16,7 @@ try:
         traffic_planes,
     )
 except ModuleNotFoundError:  # Direct execution from scripts/.
-    from render_runtime_env import news_usage_environment
+    from render_runtime_env import news_usage_environment, verify_chat_source_environment
     from verify_service_access_contract import (
         require_exact_tagged_revision,
         require_reconciled_ready,
@@ -211,6 +211,7 @@ def verify_candidate(
         raise ValueError("candidate revision container is not an object")
     if container.get("image") != expected_image:
         raise ValueError("candidate revision image digest readback failed")
+    verify_chat_source_environment(container.get("env") or [])
     environment = {
         item.get("name"): item.get("value")
         for item in container.get("env", []) if isinstance(item, dict)

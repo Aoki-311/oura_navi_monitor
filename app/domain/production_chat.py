@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+from google.api_core.exceptions import GoogleAPICallError
+
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.domain.identity_reconciliation import VerifiedRoot
@@ -57,6 +59,33 @@ def production_roots(settings) -> dict[str, str]:
     return roots
 
 
+def source_profile(roots: dict[str, str]) -> str:
+    return "|".join(f"{space}:{root}" for space, root in sorted(roots.items()))
+
+
+def confirmed_source_settings(settings, client):
+    """A configured MisW collection is usable only after reading its production sample."""
+    if not getattr(settings, "misw_logs_enabled", False):
+        return settings
+    # Reference is relative to the configured root. No other project, database,
+    # collection or space can be authorized by this value.
+    parts = settings.monitor_misw_source_evidence.split("/")
+    if len(parts) == 3 and parts[1] == "conversations" and all(
+            part not in ("", ".", "..") for part in parts):
+        try:
+            owner = client.collection(settings.monitor_misw_chat_collection).document(parts[0])
+            source = owner.get()
+            root = read_verified_root("misw", parts[0], source.to_dict() or {}) if source.exists else None
+            if root and root.subject and "@" not in root.subject and root.email:
+                chat = owner.collection("conversations").document(parts[2]).get()
+                if chat.exists and conversation_space(chat.to_dict() or {}) == "misw":
+                    return settings
+        except GoogleAPICallError:
+            # An unavailable optional source must not interrupt LCS.
+            pass
+    return settings.model_copy(update={"monitor_misw_chat_collection": "", "monitor_misw_source_evidence": ""})
+
+
 def scoped_id(raw: str, space: str) -> str:
     if not raw:
         return ""
@@ -85,7 +114,14 @@ def resolve_root(collection, user: dict, *, alternate: bool = False, read_args=N
             return "identity_unmatched", None
         matches = _verified_subject_roots(collection, subject, options)
         if not matches:
-            return "never_used", None
+            # A missing user in an empty or unreadable collection is not proof
+            # of zero activity, including when another BU is healthy.
+            samples = collection.where(filter=FieldFilter("identityVerified", "==", True)).limit(2).stream(**options)
+            for sample in samples:
+                root = read_verified_root("", "", sample.to_dict() or {})
+                if root and root.subject and "@" not in root.subject and root.email:
+                    return "never_used", None
+            return "source_pending", None
         if len(matches) != 1:
             return "identity_conflict", None
         row = matches[0]

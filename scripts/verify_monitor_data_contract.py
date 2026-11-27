@@ -82,7 +82,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
     "demand_events": {"space_id"},
     "conversation_events": {"space_id"},
     "question_events": {
-        "space_id", "user_message_id",
+        "space_id", "user_message_id", "is_followup", "receipt_failure", "history_identity_pending",
         "event_id",
         "analytics_contract_version",
         "classification_reason_codes",
@@ -92,7 +92,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "measurement_profile",
     },
     "answer_events": {
-        "space_id",
+        "space_id", "latency_evidence", "history_identity_pending",
         "event_id",
         "analytics_contract_version",
         "classification_reason_codes",
@@ -142,13 +142,14 @@ NEWS_USAGE_VIEWS = {
     "news_usage_event_source", "news_usage_publication_state", "news_usage_published_events",
 }
 REQUIRED_API_ROUTINES = {
+    "dashboard_turn_index",
     "dashboard_events_v2",
     "dashboard_user_list_v2",
 }
 API_READ_MAXIMUM_BYTES = 67_108_864
 REQUIRED_API_OUTPUT_COLUMNS: dict[str, set[str]] = {
     "dashboard_events_v2": {
-        "space_id",
+        "is_turn_start", "turn_linked", "space_id",
         "question_event_id",
         "question_ts",
         "question_date",
@@ -173,7 +174,7 @@ REQUIRED_API_OUTPUT_COLUMNS: dict[str, set[str]] = {
         "classification_measurement_state",
         "measurement_available",
         "complete_delivery",
-        "total_latency_ms",
+        "total_latency_ms", "latency_verified", "user_id",
         "answer_measurement_profile",
     },
     "dashboard_user_list_v2": {
@@ -390,10 +391,12 @@ def verify_data_contract(
         "dashboard_events_v2": _read_api_routine(
             client,
             sql=f"""
-                SELECT *
+                SELECT facts.*, anchor.is_turn_start, anchor.turn_linked
                 FROM `{dataset_ref}.dashboard_events_v2`(
                   @start_date, @end_date, @published_run_id
-                )
+                ) facts
+                JOIN `{dataset_ref}.dashboard_turn_index`(@start_date, @end_date) anchor
+                  USING (question_event_id, question_ts, question_date, user_id, roster_id, space_id)
                 WHERE question_date BETWEEN @start_date AND @end_date
                 ORDER BY question_ts DESC
                 LIMIT 1

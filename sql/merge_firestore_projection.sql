@@ -60,47 +60,83 @@ WHERE snapshot_created_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
     LIMIT 1
   ), '');
 
-MERGE `${PROJECT_ID}.${DATASET_ID}.conversation_events` target
-USING (SELECT * FROM UNNEST(@conversation_rows)) source
-ON target.event_id = source.event_id
-AND target.updated_date BETWEEN @conversation_partition_start AND @conversation_partition_end
-WHEN MATCHED AND (
-  (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
-  OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
-  OR (NULLIF(target.conversation_id, '') IS NOT NULL AND NULLIF(source.conversation_id, '') IS NOT NULL AND target.conversation_id != source.conversation_id)
-  OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
-) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
-WHEN MATCHED THEN UPDATE SET
-  space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
-    COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
-  conversation_id = source.conversation_id,
-  user_id = source.user_id,
-  roster_id = source.roster_id,
-  first_active_at = source.first_active_at,
-  last_active_at = source.last_active_at,
-  updated_date = source.updated_date,
-  user_message_count = source.user_message_count,
-  assistant_message_count = source.assistant_message_count,
-  followup_count = source.followup_count,
-  active_days = source.active_days,
-  primary_mode = source.primary_mode,
-  status = source.status,
-  source_event_ts = source.source_event_ts,
-  materialized_at = source.materialized_at
-WHEN NOT MATCHED THEN INSERT (
-  space_id,
-  event_id, conversation_id, user_id, roster_id, first_active_at,
-  last_active_at, updated_date, user_message_count, assistant_message_count,
-  followup_count, active_days, primary_mode, status, source_event_ts,
-  materialized_at
-) VALUES (
-  COALESCE(source.space_id, 'unattributed'),
-  source.event_id, source.conversation_id, source.user_id, source.roster_id,
-  source.first_active_at, source.last_active_at, source.updated_date,
-  source.user_message_count, source.assistant_message_count,
-  source.followup_count, source.active_days, source.primary_mode, source.status,
-  source.source_event_ts, source.materialized_at
-);
+-- updated_date can move. Locate the partitions by stable key before touching
+-- facts. The key-only lookup is skipped for empty projections. Both read and
+-- replacement execute inside the publisher transaction and its shared lease.
+CREATE TEMP TABLE _conversation_repair_issues (event_id STRING, roster_id STRING);
+IF ARRAY_LENGTH(@conversation_rows) > 0 THEN
+  BEGIN
+    DECLARE previous_days ARRAY<DATE> DEFAULT ARRAY(
+      SELECT DISTINCT updated_date FROM `${PROJECT_ID}.${DATASET_ID}.conversation_events`
+      WHERE updated_date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'
+        AND event_id IN (SELECT row.event_id FROM UNNEST(@conversation_rows) row)
+    );
+    CREATE TEMP TABLE conversation_candidates AS
+    SELECT space_id, event_id, conversation_id, user_id, roster_id, first_active_at, last_active_at,
+      updated_date, user_message_count, assistant_message_count, followup_count, active_days, primary_mode,
+      status, source_event_ts, materialized_at, FALSE AS incoming
+    FROM `${PROJECT_ID}.${DATASET_ID}.conversation_events`
+    WHERE updated_date IN UNNEST(previous_days)
+      AND event_id IN (SELECT row.event_id FROM UNNEST(@conversation_rows) row)
+    UNION ALL
+    SELECT space_id, event_id, conversation_id, user_id, roster_id, first_active_at, last_active_at,
+      updated_date, user_message_count, assistant_message_count, followup_count, active_days, primary_mode,
+      status, source_event_ts, materialized_at, TRUE AS incoming
+    FROM UNNEST(@conversation_rows);
+
+    -- At an equal source time a fresh verified projection supersedes a stored
+    -- snapshot. Conflicting equally recent snapshots without this tie-breaker
+    -- need investigation before an old copy can safely be removed.
+    CREATE TEMP TABLE latest_conversations AS
+    SELECT * FROM (
+      SELECT *, DENSE_RANK() OVER (
+        PARTITION BY event_id ORDER BY source_event_ts DESC, incoming DESC
+      ) AS snapshot_rank FROM conversation_candidates
+    ) WHERE snapshot_rank = 1;
+    INSERT INTO _conversation_repair_issues (event_id, roster_id)
+    SELECT DISTINCT incoming.event_id, incoming.roster_id FROM UNNEST(@conversation_rows) incoming
+    JOIN (
+      SELECT event_id FROM conversation_candidates
+      GROUP BY event_id
+      HAVING COUNT(DISTINCT NULLIF(user_id, '')) > 1 OR COUNT(DISTINCT NULLIF(roster_id, '')) > 1
+        OR COUNT(DISTINCT NULLIF(conversation_id, '')) > 1
+        OR COUNT(DISTINCT IF(space_id = 'misw', 'misw', 'lcs-root')) > 1
+        OR COUNTIF(source_event_ts IS NULL OR updated_date IS NULL
+            OR NULLIF(user_id, '') IS NULL OR NULLIF(roster_id, '') IS NULL OR NULLIF(conversation_id, '') IS NULL) > 0
+      UNION DISTINCT
+      SELECT event_id FROM latest_conversations c GROUP BY event_id
+      HAVING COUNT(DISTINCT TO_JSON_STRING(STRUCT(
+        c.first_active_at, c.last_active_at, c.updated_date, c.user_message_count, c.assistant_message_count,
+        c.followup_count, c.active_days, c.primary_mode, c.status
+      ))) > 1
+    ) ambiguous USING (event_id);
+    DELETE FROM latest_conversations WHERE event_id IN (SELECT event_id FROM _conversation_repair_issues);
+
+    DELETE FROM `${PROJECT_ID}.${DATASET_ID}.conversation_events`
+    WHERE updated_date IN UNNEST(previous_days)
+      AND event_id IN (SELECT event_id FROM latest_conversations);
+    INSERT INTO `${PROJECT_ID}.${DATASET_ID}.conversation_events` (space_id, event_id, conversation_id,
+      user_id, roster_id, first_active_at, last_active_at, updated_date, user_message_count,
+      assistant_message_count, followup_count, active_days, primary_mode, status, source_event_ts,
+      materialized_at)
+    WITH chosen AS (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY materialized_at DESC) AS copy_number
+      FROM latest_conversations
+    )
+    SELECT IF(candidate.space_id = 'misw', 'misw', COALESCE(known.space_id, 'unattributed')),
+      candidate.event_id, candidate.conversation_id, candidate.user_id, candidate.roster_id,
+      candidate.first_active_at, candidate.last_active_at, candidate.updated_date,
+      candidate.user_message_count, candidate.assistant_message_count, candidate.followup_count,
+      candidate.active_days, candidate.primary_mode, candidate.status, candidate.source_event_ts,
+      candidate.materialized_at
+    FROM chosen candidate
+    JOIN (
+      SELECT event_id, MAX(IF(space_id = 'lcs', 'lcs', NULL)) AS space_id
+      FROM conversation_candidates GROUP BY event_id
+    ) known USING (event_id)
+    WHERE candidate.copy_number = 1;
+  END;
+END IF;
 
 MERGE `${PROJECT_ID}.${DATASET_ID}.citation_events` target
 USING (SELECT * FROM UNNEST(@citation_rows)) source

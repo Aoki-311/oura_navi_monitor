@@ -782,3 +782,16 @@ def test_admin_cannot_assign_niigata_to_a_different_field_area() -> None:
             name="検証", email="field@example.com", area="北海道東北", workplace="新　潟",
             role="社員MR", department="MR（HCS）",
         ), actor="admin@example.com")
+
+
+def test_reused_unbound_email_does_not_overwrite_the_original_archive():
+    manager, directory = service()
+    fields = dict(name="利用者", email="old@example.com", area="関東A", workplace="新潟支店",
+                  role="本社MR", department="MR(DM)")
+    original = manager.create_user(user_create(**fields), actor="admin@example.com")
+    manager.update_user(original["roster_id"], patch_for(original, email="new@example.com"), actor="admin@example.com")
+    fresh = manager.create_user(user_create(**fields), actor="admin@example.com")
+    assert original["workplace"] == "新潟"
+    assert fresh["roster_id"] != original["roster_id"]
+    assert directory.get_user(original["roster_id"])["email"] == "new@example.com"
+    assert directory.get_user(fresh["roster_id"])["email"] == "old@example.com"

@@ -231,3 +231,10 @@ def test_collection_exposes_valid_rows_and_stable_isolation_diagnostics() -> Non
     assert repaired.diagnostics.isolated_count == 0
     assert repaired.diagnostics.issue_counts == ()
     assert repaired.diagnostics.fingerprint != records.diagnostics.fingerprint
+
+
+def test_known_branch_alias_owns_an_otherwise_consistent_legacy_region():
+    for office, area in (("沖 縄支店", "九州"), ("新潟支店", "関東A")):
+        record = read_canonical_roster({**_valid_row(), "workplace": office})
+        assert record.value["area"] == record.value["area_key"] == area
+        assert record.analytics_eligible

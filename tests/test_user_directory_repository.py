@@ -620,3 +620,33 @@ def test_label_revision_is_rechecked_inside_update_and_delete_transactions() -> 
         )
     assert captured.value.code == "update_conflict"
     assert "label_a" in client.data["monitor_labels"]
+
+
+def test_real_directory_replay_generation_and_cursor_survive_roster_edits_and_stale_ack():
+    from datetime import timedelta
+    from app.domain.management_errors import revision_text
+    from app.jobs.person_replay import generation_for
+
+    repository, _ = _repository()
+    base = _user("r1", "prior@example.com")
+    stored = repository.put_user_and_change(base, _change("one", "create", "r1"))
+    first = generation_for(stored)
+    receipt = {"generation": first, "state": "completed", "through": first}
+    assert repository.acknowledge_replay("r1", "chat", first, None, receipt)
+    assert not repository.acknowledge_replay("r1", "chat", first, None, receipt)
+    when = base["updated_at"] + timedelta(days=3)
+    renamed = repository.put_user_and_change(
+        {**stored, "email": "correct@example.com", "updated_at": when}, _change("two", "update", "r1"),
+        expected_updated_at=revision_text(base["updated_at"]))
+    assert generation_for(renamed) != first
+    assert not repository.acknowledge_replay("r1", "news", first, None, receipt)
+    bound = repository.bind_user_identity("r1", chat_user_id="bound-root", user_id="stable-subject",
+        bound_at=when + timedelta(hours=5), change=_change("three", "bind", "r1"))
+    generation = generation_for(bound)
+    assert generation != generation_for(renamed)
+    done = {"generation": generation, "state": "completed", "through": generation}
+    assert repository.acknowledge_replay("r1", "chat", generation, None, done)
+    assert repository.get_user("r1")["identity_replay_pending"]
+    assert repository.acknowledge_replay("r1", "news", generation, None, done)
+    assert repository.get_user("r1")["identity_replay_pending"] is None
+    assert generation_for(repository.get_user("r1")) == generation

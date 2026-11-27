@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+from google.cloud import bigquery
 import pytest
 
 from app.jobs.news_usage_ingestion import (
@@ -197,7 +198,7 @@ def test_publish_sql_owns_separate_state_and_all_seven_events() -> None:
     assert "error_code" not in export_terminal_guard
     assert "dense_rank() over (" in sql
     assert (
-        "partition by user_id, payload_event_name, payload_channel, operation_id"
+        "partition by canonical_user_id, payload_event_name, payload_channel, operation_id"
         in sql
     )
     assert "existing.channel = source.payload_channel" in sql
@@ -209,7 +210,8 @@ def test_news_identity_prefers_subject_and_safely_falls_back_to_verified_email_h
     assert "_news_usage_scope_by_subject" in sql
     assert "_news_usage_scope_by_email_hash" in sql
     assert "subject.user_id = extracted.user_id" in sql
-    assert "email.actor_email_hash = extracted.actor_email_hash" in sql
+    assert "from extracted e join _news_usage_scope_by_email_hash cur using (actor_email_hash)" in sql
+    assert "left join email_for_event email using (source_event_hash)" in sql
     assert "normalize_and_casefold(trim(email), nfkc)" in sql
     assert "subject.subject_match_count, 0) = 1" in sql
     assert "subject.subject_match_count, 0) = 0" in sql
@@ -381,7 +383,8 @@ class _SimulatedNewsJob(NewsUsageRefreshJob):
         self.calls.append("publish")
         parameter_names = [parameter.name for parameter in parameters]
         assert len(parameter_names) == len(set(parameter_names))
-        self.parameters = {parameter.name: parameter.value for parameter in parameters}
+        self.parameters = {parameter.name: (parameter.values if isinstance(parameter, bigquery.ArrayQueryParameter) else parameter.value)
+                           for parameter in parameters}
         if self.fail_publish:
             raise TimeoutError("simulated publish failure")
         return [{"input_rows": 8, "canonical_rows": 7, "quarantined_rows": 1}]

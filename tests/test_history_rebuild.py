@@ -225,7 +225,7 @@ def test_history_apply_binds_exact_target_partition_for_every_daily_merge() -> N
         )
         assert "target.question_date = @history_partition_date" in sql
         assert "target.answer_date = @history_partition_date" in sql
-        assert "target.updated_date = @history_partition_date" in sql
+        assert "target.updated_date between date '0001-01-01' and date '9999-12-31'" in sql.lower()
 
 
 class _Directory:
@@ -628,3 +628,76 @@ def test_retired_lcs_audit_request_namespace_cannot_collide_with_misw():
     assert rows.questions[0]["event_id"] == "question:lcs:misw:q1"
     assert rows.questions[0]["space_id"] == "lcs"
     assert rows.answers[0]["event_id"] == "answer:lcs:misw:q1"
+
+
+def test_history_correlates_the_exact_trace_and_quarantines_collisions():
+    records = [
+        {"family": "stream_terminal_json", "payload": {"trace_id": t, "request_id": r, "latency_ms": ms}}
+        for r, t, ms in [("shared", "first", 1300), ("shared", "second", 2400),
+                          ("third", "collision", 99), ("fourth", "collision", 11)]
+    ]
+    index = TelemetryIndex.from_records(records)
+    assert index.terminal("shared", "first")["latency_ms"] == 1300
+    assert index.terminal("shared", "second")["latency_ms"] == 2400
+    for ids in (("shared", ""), ("shared", "unknown"), ("third", "collision"), ("", "collision")):
+        assert index.terminal(*ids) == {}
+
+    job = HistoryRebuildJob.__new__(HistoryRebuildJob)
+    job.settings = SimpleNamespace(monitor_timezone="Asia/Tokyo")
+    user = {"roster_id": "employee", "user_id": "subject"}
+    audit = {"user_id": "subject", "event_ts": "2026-08-20T09:00:00Z", "request_id": "shared"}
+    rows = HistoryRows()
+    job._merge_legacy_audits(rows=rows, audits=[{**audit, "trace_id": t} for t in ("first", "second")],
+                             telemetry=index, identity_candidates={"subject": [user]}, users_by_email={})
+    assert not rows.questions and not rows.answers
+    assert rows.issues["legacy_trace_conflict"] == 2
+
+
+def test_python_full_rebuild_retires_all_production_write_entrypoints(monkeypatch):
+    from app.jobs import rebuild_history
+    import sys
+    import pytest
+    job = HistoryRebuildJob.__new__(HistoryRebuildJob)
+    job.settings = SimpleNamespace(monitor_project_id="lcs-developer-483404")
+    with pytest.raises(ValueError, match="retired for production"):
+        job.apply(HistoryRows())
+    with pytest.raises(ValueError, match="retired for production"):
+        job.record_verified_rebuild(confirmation="local", data_through=datetime.now(timezone.utc))
+    monkeypatch.setattr(rebuild_history, "get_settings", lambda: job.settings)
+    monkeypatch.setattr(sys, "argv", ["rebuild_history", "--apply", "--credential-file", "/never-read"])
+    with pytest.raises(SystemExit) as err:
+        rebuild_history.main()
+    assert err.value.code == 2
+
+
+def test_retired_lcs_trace_does_not_enrich_another_space_even_with_the_same_owner():
+    job = HistoryRebuildJob.__new__(HistoryRebuildJob)
+    job.settings = SimpleNamespace(monitor_timezone="Asia/Tokyo")
+    user = {"user_id": "subject", "roster_id": "r"}
+    misw = {**user, "space_id": "misw", "conversation_id": "c", "turn_id": "t",
+            "trace_id": "collision", "request_id": "misw:other", "mode": "internal"}
+    rows = HistoryRows(questions=[misw.copy()])
+    job._merge_legacy_audits(rows=rows, audits=[{**user, "trace_id": "collision", "event_ts": "2026-08-20T09:00:00Z",
+        "conversation_id": "c", "turn_id": "t", "mode": "websearch", "question_category": "product_explanation"}],
+        telemetry=TelemetryIndex(), identity_candidates={"subject": [user]}, users_by_email={})
+    assert rows.questions[0] == misw
+    assert rows.questions[1]["request_id"] == "legacy:collision"
+    assert rows.answers[0]["request_id"] == "legacy:collision"
+
+
+def test_malformed_delivery_counters_are_not_success_evidence():
+    from app.jobs.rebuild_history import _runtime_measurement
+    for invalid in (-1, True, 1.5, None):
+        result = _runtime_measurement(terminal="final", runtime_status="completed", assistant_error=False,
+            message_persisted=True, truth={"demand_delivery_state_counts": {"delivered": 1, "omitted": invalid, "partial": 0},
+                                          "demand_system_fault_counts": {}})
+        assert result["measurement_available"] is False
+        assert result["complete_delivery"] is None
+
+
+def test_known_runtime_delivery_defect_with_partial_counters_still_rules_out_success():
+    from app.jobs.rebuild_history import _runtime_measurement
+    outcome = _runtime_measurement(terminal="", runtime_status="", assistant_error=False, message_persisted=None,
+                                   truth={"demand_delivery_state_counts": {"omitted": 1}})
+    assert outcome["measurement_available"] is True and outcome["complete_delivery"] is False
+    assert outcome["measurement_profile"] == "runtime_failure"

@@ -13,7 +13,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from google.oauth2 import service_account
 
 from app.domain.message_modes import resolve_message_mode
-from app.domain.production_chat import accepts_child, matches_chat_source, production_roots, resolve_root
+from app.domain.production_chat import accepts_child, confirmed_source_settings, matches_chat_source, production_roots, resolve_root
 from app.jobs.backfill_roster_history import check_root, select_users
 from app.repositories.user_directory import UserDirectoryRepository
 from app.settings import get_settings
@@ -25,7 +25,7 @@ def digest(plan: dict) -> str:
 
 
 def preview(client, settings, users, space="lcs") -> dict:
-    roots = production_roots(settings)
+    roots = production_roots(confirmed_source_settings(settings, client))
     if space not in roots:
         raise ValueError("production chat source pending")
     counts = Counter()
@@ -105,13 +105,14 @@ def main() -> int:
     parser.add_argument("--expected-plan-digest")
     args = parser.parse_args()
     settings = get_settings()
-    roots = production_roots(settings)
-    if args.space not in roots:
-        raise ValueError("production chat source pending")
     path = approved_credential_path(args.credential_file)
     credentials = service_account.Credentials.from_service_account_file(str(path))
     client = firestore.Client(project=settings.monitor_project_id, database=settings.monitor_firestore_database,
                               credentials=credentials)
+    settings = confirmed_source_settings(settings, client)
+    roots = production_roots(settings)
+    if args.space not in roots:
+        raise ValueError("production chat source pending")
     users = select_users(UserDirectoryRepository(settings, client=client), args.roster_id)
     if args.preview:
         plan = preview(client, settings, users, args.space)

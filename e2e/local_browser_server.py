@@ -1,5 +1,6 @@
 """Serve the real Monitor on loopback using a disposable Firestore emulator and local analytics rows."""
 import os
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 
@@ -8,7 +9,7 @@ from fastapi import HTTPException, Request
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
-from app.dependencies import get_analytics_service, get_conversation_history_repository, get_export_job_repository
+from app.dependencies import get_analytics_repository, get_analytics_service, get_conversation_history_repository, get_export_job_repository
 from app.dependencies import get_user_directory_repository, get_user_management_service
 from app.main import app
 from app.jobs.project_firestore import FirestoreProjector
@@ -24,16 +25,76 @@ from app.settings import Settings, get_settings
 from test_analytics_service import AnalyticsService, _Analytics  # PYTHONPATH=.:tests
 
 
-def local_app():
+def local_app(*, replay=False):
     endpoint = os.environ["FIRESTORE_EMULATOR_HOST"].split(":")
     if len(endpoint) != 2 or not ip_address(endpoint[0]).is_loopback or not endpoint[1].isdigit():
         raise ValueError("A local Firestore emulator is required")
-    client = firestore.Client(project="demo-monitor-browser", credentials=AnonymousCredentials())
-    settings = Settings(_env_file=None, monitor_news_usage_source_service="", monitor_news_usage_start_at="",
+    client = firestore.Client(project=f"demo-monitor-replay-{os.getpid()}" if replay else "demo-monitor-browser", credentials=AnonymousCredentials())
+    settings = Settings(_env_file=None, monitor_news_usage_source_service="lcs-rag-app" if replay else "",
+                        monitor_news_usage_start_at=(datetime.now(timezone.utc) - timedelta(days=6)).isoformat() if replay else "",
                         monitor_analytics_start_at=(datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),
                         monitor_admin_allowlist="admin@example.invalid", monitor_allow_unverified_local=True)
     directory = UserDirectoryRepository(settings, client=client)
     now = datetime.now(timezone.utc)
+    if replay:
+        from e2e.replay_browser_fixture import replay_facts
+        rows, news_repository = replay_facts(settings, directory, client, now)
+    else:
+        rows = first_batch_fixture(settings, directory, client, now)
+
+    class Publication:
+        def publication_snapshot(self):
+            return {"published_run_id": "browser-local", "data_through": now, "updated_at": now, "latest_run_status": "succeeded"}
+
+    class LocalFacts(_Analytics):
+        def published_person_activity(self, family):
+            if family == "chat":
+                counts = Counter((row["roster_id"], row.get("space_id") or "unattributed")
+                                 for row in self.rows if row.get("valid_question", True))
+            elif replay:
+                counts = Counter((row["roster_id"], "news") for row in news_repository.events.values())
+            else:
+                return "", {}, set()
+            return now.isoformat(), counts, {row["roster_id"] for row in directory.list_users()}
+
+        def overview_events(self, *, window, **kwargs):
+            return [row for row in self.rows if window.start_utc <= row["question_ts"] < window.end_utc]
+
+        def activity_events(self, *, end, **kwargs):
+            return [row for row in self.rows if end - timedelta(days=14) <= row["question_ts"] < end]
+        def user_detail_events(self, *, roster_id, **kwargs):
+            return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
+
+    facts = LocalFacts(rows)
+    analytics = AnalyticsService(analytics=facts, pipeline=Publication(), directory=directory, settings=settings)
+    exports = ExportJobRepository(settings, client=client)
+    history_repository = ConversationHistoryRepository(settings, client=client)
+    management = UserManagementService(directory=directory)
+    news = NewsUsageService(repository=news_repository if replay else NewsUsageRepository(settings), settings=settings)
+    def offline_materials():
+        raise HTTPException(404, "Material operations are outside this local fixture")
+
+    # Native browser downloads use cookies. DevTools-injected HTTP headers are
+    # not part of the browser's separate download request. Stand in for the IAP
+    # proxy on this loopback test server, upstream of the real admin dependency.
+    @app.middleware("http")
+    async def local_identity_proxy(request: Request, call_next):
+        if request.cookies.get("demo_monitor_session") == "local-admin":
+            request.scope["headers"] = [
+                (k, v) for k, v in request.scope["headers"] if k != b"x-goog-authenticated-user-email"
+            ] + [(b"x-goog-authenticated-user-email", b"accounts.google.com:admin@example.invalid")]
+        return await call_next(request)
+
+    app.dependency_overrides.update({
+        get_settings: lambda: settings, get_user_directory_repository: lambda: directory,
+        get_analytics_repository: lambda: facts, get_analytics_service: lambda: analytics, get_conversation_history_repository: lambda: history_repository,
+        get_export_job_repository: lambda: exports, get_user_management_service: lambda: management,
+        get_news_usage_service: lambda: news, get_materials_service: offline_materials,
+    })
+    return app
+
+
+def first_batch_fixture(settings, directory, client, now):
     for rid, name in [("local-01", "試験社員甲"), ("local-02", "試験社員乙")]:
         client.collection(settings.monitor_firestore_user_collection).document(rid).set({
             "roster_id": rid, "name": name, "email": f"{rid}@example.invalid",
@@ -81,52 +142,14 @@ def local_app():
             "acceptedVersion": 2, "acceptedUserMessageId": user, "acceptedAssistantMessageId": assistant,
             "latestUserMessageId": user, "latestAssistantMessageId": assistant, "parentAnchor": anchor})
 
-    class Publication:
-        def publication_snapshot(self):
-            return {"published_run_id": "browser-local", "data_through": now, "updated_at": now, "latest_run_status": "succeeded"}
-
-    class LocalFacts(_Analytics):
-        def overview_events(self, *, window, **kwargs):
-            return [row for row in self.rows if window.start_utc <= row["question_ts"] < window.end_utc]
-
-        def activity_events(self, *, end, **kwargs):
-            return [row for row in self.rows if end - timedelta(days=14) <= row["question_ts"] < end]
-        def user_detail_events(self, *, roster_id, **kwargs):
-            return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
-
     jst = timezone(timedelta(hours=9))
     midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
     timestamp = max(midnight, now - timedelta(seconds=90))
-    facts = LocalFacts([{"roster_id": "local-01", "valid_question": True, "question_ts": timestamp,
+    return [{"roster_id": "local-01", "valid_question": True, "question_ts": timestamp,
                          "question_date": timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
-                         "mode": "internal", "device_class": "desktop"}])
-    analytics = AnalyticsService(analytics=facts, pipeline=Publication(), directory=directory, settings=settings)
-    exports = ExportJobRepository(settings, client=client)
-    history_repository = ConversationHistoryRepository(settings, client=client)
-    management = UserManagementService(directory=directory)
-    news = NewsUsageService(repository=NewsUsageRepository(settings), settings=settings)
-    def offline_materials():
-        raise HTTPException(404, "Material operations are outside this local fixture")
-
-    # Native browser downloads use cookies. DevTools-injected HTTP headers are
-    # not part of the browser's separate download request. Stand in for the IAP
-    # proxy on this loopback test server, upstream of the real admin dependency.
-    @app.middleware("http")
-    async def local_identity_proxy(request: Request, call_next):
-        if request.cookies.get("demo_monitor_session") == "local-admin":
-            request.scope["headers"] = [
-                (k, v) for k, v in request.scope["headers"] if k != b"x-goog-authenticated-user-email"
-            ] + [(b"x-goog-authenticated-user-email", b"accounts.google.com:admin@example.invalid")]
-        return await call_next(request)
-
-    app.dependency_overrides.update({
-        get_settings: lambda: settings, get_user_directory_repository: lambda: directory,
-        get_analytics_service: lambda: analytics, get_conversation_history_repository: lambda: history_repository,
-        get_export_job_repository: lambda: exports, get_user_management_service: lambda: management,
-        get_news_usage_service: lambda: news, get_materials_service: offline_materials,
-    })
-    return app
+                         "space_id": "lcs", "conversation_id": "edited", "turn_id": "t1", "request_id": "r1",
+                         "mode": "internal", "device_class": "desktop"}]
 
 
 if __name__ == "__main__":
-    uvicorn.run(local_app(), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))
+    uvicorn.run(local_app(replay=os.environ.get("MONITOR_LOCAL_REPLAY") == "1"), host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18439")))

@@ -16,12 +16,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.jobs.project_firestore import (
+    ATTEMPT_EVIDENCE_SCHEMA,
     CITATION_SCHEMA,
     CONVERSATION_SCHEMA,
     TRUSTED_ROSTER_IDENTITY_SCHEMA,
     USER_SCOPE_SCHEMA,
     struct_array_parameter,
 )
+from app.jobs.person_replay import ReplayBatch
 from app.jobs.rebuild_history import ANSWER_SCHEMA, QUESTION_SCHEMA
 from app.jobs.refresh_analytics import render_publish_sql, render_sql
 from app.settings import get_settings
@@ -56,6 +58,10 @@ def _publish_parameters(settings) -> list[Any]:
     window_end = datetime.now(timezone.utc)
     today = date.today()
     return [
+        *ReplayBatch("chat").parameters(),
+        bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", window_start),
+        struct_array_parameter("attempt_evidence", ATTEMPT_EVIDENCE_SCHEMA, []),
+        bigquery.ScalarQueryParameter("replay_timezone", "STRING", settings.monitor_timezone),
         bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", settings.monitor_lcs_exclusive_start),
         bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", settings.monitor_lcs_exclusive_end),
         bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", settings.misw_logs_enabled),

@@ -6,6 +6,7 @@ import {
   getManagedLabels,
   getManagedUsers,
   getManagementMetadata,
+  getPersonDataStatus,
   isCancellation,
   previewManagedUserScope,
   resolveManagedIdentity,
@@ -26,6 +27,52 @@ import {
   normalizeCanonicalEmail,
   normalizeCanonicalText,
 } from "../contracts/canonicalText.js";
+
+const dataStates = {
+  unrostered: "未登録", unbound: "未連携", bound: "本人連携済み", identity_conflict: "本人確認の競合",
+  unverified: "連携先を確認できません", source_pending: "記録元・公開待ち", used: "公開済み",
+  unused_in_period: "連携済み・確認期間内の利用なし", no_confirmed_activity: "利用の有無を確認できません",
+  outside_scope: "集計対象外", publication_pending: "公開済み名簿への反映待ち", completed: "補録完了", partial: "一部のみ補録", pending: "補録待ち",
+  running: "補録中", disabled: "記録元未接続",
+};
+const dataStateLabel = (state) => dataStates[state] || "未確認";
+
+function replayReason(code) {
+  const names = {
+    source_retention_unconfirmed: "原ログの保存期間未確認", source_partitions_start_later: "原ログの一部が保存期間外",
+    unattributable_or_conflicting_evidence: "帰属不明または矛盾する記録あり",
+    classification_or_products_without_evidence: "分類・製品に裏付けのない記録あり",
+    latency_or_result_without_telemetry: "応答時間・結果の記録が一部欠落",
+    news_actions_without_raw_event: "原ログのないNews操作は復元不可",
+    news_measurement_disabled: "Newsの記録元未接続",
+    raw_partition_coverage_incomplete: "確認期間に原ログの保存を確認できない日があります",
+    awaiting_published_roster: "変更後の名簿の公開を待っています",
+    outside_published_news_scope: "この名簿ではNews集計の対象外です",
+    historical_email_ownership_unconfirmed: "旧メールを本人が使用していた期間を確認できません",
+    invalid_historical_email: "旧メールの記録に不備があります",
+  };
+  const match = /^(lcs|misw)_(invalid_firestore_evidence|unavailable_firestore_evidence|firestore_temporarily_unavailable)$/.exec(code);
+  if (match) {
+    const reasons = { invalid_firestore_evidence: "一部の会話記録を確認できません",
+      unavailable_firestore_evidence: "会話の所有者または原記録を確認できません",
+      firestore_temporarily_unavailable: "会話を取得できません。次回の更新で再試行します" };
+    return `${match[1] === "lcs" ? "LCS" : "MisW"}：${reasons[match[2]]}`;
+  }
+  return names[code] || code;
+}
+
+function replayText(value) {
+  if (!value || typeof value !== "object") return "補録結果なし";
+  const from = value.from ? displayDateTime(value.from) : "";
+  const through = value.through ? displayDateTime(value.through) : "";
+  const numbers = [["原ログ", value.rawCount], ["会話から復元", value.fallbackCount], ["隔離", value.quarantinedCount]]
+    .filter(([, count]) => Number.isInteger(count)).map(([label, count]) => `${label} ${count}件`);
+  const coverage = Number.isFinite(value.rawPartitionCoverage)
+    ? `原ログ保存を確認できた期間 ${(value.rawPartitionCoverage * 100).toFixed(1)}%` : "";
+  return [dataStateLabel(value.state), coverage, from && through ? `${from} ～ ${through}` : "", ...numbers,
+    ...String(value.reason || "").split(", ").filter(Boolean).map(replayReason),
+    ...(Array.isArray(value.unavailableFields) ? value.unavailableFields.map(replayReason) : [])].filter(Boolean).join(" / ");
+}
 
 const identityReviewReasons = {
   new_email_already_registered: "確認済みの新メールが別の未連携名簿にも登録されています。",
@@ -367,7 +414,35 @@ export class UserManagementPage {
       ${this.labelCatalogUsable && this.labelRelationIssueCount ? moduleMessage(`${this.labelRelationIssueCount}件の未解決ラベル関係があります。該当ユーザーを編集して保存すると、存在しないラベル参照だけを削除できます。`, "error") : ""}
       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
       <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>分析ラベル<select id="userLabel"><option value="">すべて</option>${this.labels.map((row) => `<option value="${escapeHtml(row.labelId)}" ${this.userLabel === row.labelId ? "selected" : ""}>${escapeHtml(row.name)}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
+      <details id="personDataDiagnostics"><summary>利用ログの連携状況</summary>
+        <button type="button" class="ghostButton" id="loadPersonDataStatus">本番の記録元と名簿を照合</button>
+        <div id="personDataResult" role="status"></div></details>
       <div id="managementUserResults"></div>`;
+    panel.querySelector("#loadPersonDataStatus").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const target = panel.querySelector("#personDataResult");
+      button.disabled = true;
+      target.textContent = "本番の本人確認情報・公開済みログを照合しています。";
+      try {
+        const result = await getPersonDataStatus({ signal: this.signal });
+        const through = result.publishedThrough;
+        const activity = (data) => Object.entries(data).map(([space, row]) =>
+          `${space === "unattributed" ? "BU未確認" : space.toUpperCase()}: ${dataStateLabel(row.state)}${row.state === "used" ? `（${row.publishedEvents}ログ）` : ""}`);
+        const rows = result.people.map((person) => {
+          const status = [...activity(person.activity), ...(person.spaces || [])].map(escapeHtml).join("<br>");
+          return `<tr><td>${escapeHtml(person.email)}<small>${escapeHtml(person.rosterId || "未登録")}</small></td>
+            <td>${escapeHtml(dataStateLabel(person.identity))}</td><td>${status}</td><td>
+            ${person.replayPending ? "補録待ち<br>" : ""}問答: ${escapeHtml(replayText(person.replay.chat))}<br>
+            News: ${escapeHtml(replayText(person.replay.news))}</td></tr>`;
+        });
+        target.innerHTML = `<p>公開済み期間の終了時刻　問答 ${escapeHtml(through.chat ? displayDateTime(through.chat) : "未確認")}　News ${escapeHtml(through.news ? displayDateTime(through.news) : "未確認")}</p>
+          <div class="tableScroll"><table><thead><tr><th>メール・ユーザー番号</th><th>本人確認</th><th>記録元別の利用</th><th>過去の履歴</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+      } catch (error) {
+        if (!isCancellation(error)) target.textContent = error?.message || "利用ログの連携状況を確認できません。";
+      } finally {
+        button.disabled = false;
+      }
+    });
     panel.querySelector("#newUser")?.addEventListener("click", () => this.openUser(null));
     panel.querySelector("#userSearch").addEventListener("input", (event) => this.updateUserCollection({ search: event.target.value, page: 1 }));
     panel.querySelector("#userStatus").addEventListener("change", (event) => this.updateUserCollection({ status: event.target.value, page: 1 }));
@@ -416,8 +491,8 @@ export class UserManagementPage {
     }
     const scopeText = (row) => !row.scopePolicyVerified ? "対象判定未確認" : row.globalScopeEnabled ? "全体サマリー・ユーザー分析" : row.userMapScopeEnabled ? "ユーザー分析のみ" : "管理のみ";
     const issueText = (row) => row.rosterIssues.length ? `<small class="rowIssue">要修正: ${escapeHtml(row.rosterIssues.join(", "))}</small>` : "";
-    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(displayDepartment(row.department) || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td>${row.labelIds.length ? `<div class="chips">${chips(row.labelIds.map(labelFor))}</div>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
-    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(displayDepartment(row.department) || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div><div><dt>分析ラベル</dt><dd>${row.labelIds.length ? `<span class="chips">${chips(row.labelIds.map(labelFor))}</span>` : "なし"}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
+    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small><small>${escapeHtml(row.rosterId)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(displayDepartment(row.department) || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td>${row.labelIds.length ? `<div class="chips">${chips(row.labelIds.map(labelFor))}</div>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
+    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small><small>${escapeHtml(row.rosterId)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(displayDepartment(row.department) || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div><div><dt>分析ラベル</dt><dd>${row.labelIds.length ? `<span class="chips">${chips(row.labelIds.map(labelFor))}</span>` : "なし"}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
     target.innerHTML = page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="管理ユーザー一覧"><table><caption>Monitorに登録されたユーザー</caption><thead><tr><th>社員名 / メール</th><th>地域・勤務地</th><th>役割・部門</th><th>ラベル</th><th>分析範囲</th><th>状態</th><th>最終更新</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div></div><div class="mobileCards">${cards}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty");
     target.querySelectorAll("[data-edit-user]").forEach((button) => button.addEventListener("click", () => this.openUser(this.users.find((row) => row.rosterId === button.dataset.editUser))));
     bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
@@ -561,8 +636,8 @@ export class UserManagementPage {
       const department = form.elements.department.value;
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
       const role = form.elements.role.value;
-      form.querySelector("#employmentType").textContent = isMr && role === "社員MR"
-        ? "社員" : isMr && role === "コントラクトMR" ? "コントラクト" : "-";
+      form.querySelector("#employmentType").textContent = !isMr ? "-"
+        : ["社員MR", "本社MR"].includes(role) ? "社員" : role === "コントラクトMR" ? "コントラクト" : role ? "要確認" : "未設定";
       form.elements.team.disabled = department !== "MR(HCS)";
       if (department !== "MR(HCS)") form.elements.team.value = "";
       form.elements.mr_experience.disabled = !isMr;
@@ -632,7 +707,7 @@ export class UserManagementPage {
     form.elements.department.addEventListener("change", () => { updateDepartmentFields(); updateScopeImpact(); });
     form.elements.area.addEventListener("change", () => { updateHeadquarters(); updateScopeImpact(); });
     form.elements.workplace.addEventListener("change", () => {
-      const office = normalizeManagementText(form.elements.workplace.value).replace(/\s/g, "");
+      const office = normalizeManagementText(form.elements.workplace.value).replace(/\s/g, "").replace(/支店$/, "");
       if (Object.hasOwn(this.metadata.branchAreas, office)) {
         form.elements.workplace.value = office;
         form.elements.area.value = this.metadata.branchAreas[office];

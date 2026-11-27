@@ -160,6 +160,7 @@ for object in \
   }
 done
 for routine in \
+  dashboard_turn_index \
   dashboard_events_v2 \
   dashboard_user_list_v2; do
   bq --project_id="${PROJECT_ID}" --location="${LOCATION}" show --routine \

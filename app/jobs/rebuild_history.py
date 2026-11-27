@@ -24,7 +24,7 @@ from app.domain.question_categories import (
     migrate_legacy_question_category,
 )
 from app.domain.message_modes import VALID_MODES, resolve_message_mode
-from app.domain.production_chat import accepts_child, conversation_space, matches_chat_source, production_roots, scoped_id
+from app.domain.production_chat import accepts_child, confirmed_source_settings, conversation_space, matches_chat_source, production_roots, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
     CITATION_SCHEMA,
@@ -52,6 +52,8 @@ _FAILED_RUNTIME = frozenset({"failed", "cancelled", "error"})
 
 
 QUESTION_SCHEMA = [
+    ("is_followup", "BOOL"),
+    ("receipt_failure", "STRING"),
     ("mode_evidence_exact", "BOOL"),
     ("user_message_id", "STRING"),
     ("space_id", "STRING"),
@@ -100,6 +102,7 @@ ANSWER_SCHEMA = [
     ("omitted_demand_count", "INT64"),
     ("system_fault_count", "INT64"),
     ("total_latency_ms", "INT64"),
+    ("latency_evidence", "STRING"),
     ("stage_latency_json", "STRING"),
     ("writer_error_code", "STRING"),
     ("message_persisted", "BOOL"),
@@ -159,6 +162,9 @@ class TelemetryIndex:
     truths_by_request: dict[str, dict[str, Any]] = field(default_factory=dict)
     truths_by_trace: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    traces_by_request: dict[str, set[str]] = field(default_factory=dict)
+    owners_by_trace: dict[str, set[str]] = field(default_factory=dict)
+
     @classmethod
     def from_records(cls, records: Iterable[dict[str, Any]]) -> "TelemetryIndex":
         index = cls()
@@ -168,6 +174,9 @@ class TelemetryIndex:
             payload = _nested_dict(record.get("payload"))
             trace_id = str(payload.get("trace_id") or "").strip()
             request_id = str(payload.get("request_id") or "").strip()
+            if request_id and trace_id:
+                index.traces_by_request.setdefault(request_id, set()).add(trace_id)
+                index.owners_by_trace.setdefault(trace_id, set()).add(request_id)
             if family == "request_user_metric_json" and trace_id:
                 index.requests_by_trace[trace_id] = payload
                 source_ts = _timestamp(record.get("source_ts"))
@@ -185,30 +194,64 @@ class TelemetryIndex:
                     index.truths_by_trace[trace_id] = payload
         return index
 
+    def conflicts(self, request_id: str, trace_id: str) -> bool:
+        known = self.traces_by_request.get(request_id, set())
+        owners = self.owners_by_trace.get(trace_id, set())
+        if trace_id:
+            return (bool(known) and trace_id not in known) or len(owners) > 1 or bool(owners and request_id and request_id not in owners)
+        return len(known) > 1 or any(len(self.owners_by_trace.get(trace, ())) > 1 for trace in known)
+
+    def _select(self, request_id, trace_id, by_request, by_trace) -> dict[str, Any]:
+        if self.conflicts(request_id, trace_id):
+            return {}
+        if trace_id:
+            # A request may have several traces. Its terminal and latency must
+            # come from this trace even if another trace was logged later.
+            candidate = by_trace.get(trace_id)
+            if candidate is not None:
+                return candidate
+            # Older producers sometimes log a request without any trace.
+            candidate = by_request.get(request_id, {})
+            if not candidate.get("trace_id") and not self.traces_by_request.get(request_id):
+                return candidate
+            return {}
+        return by_request.get(request_id, {})
+
     def terminal(self, request_id: str, trace_id: str) -> dict[str, Any]:
-        return self.terminals_by_request.get(request_id) or self.terminals_by_trace.get(trace_id) or {}
+        return self._select(request_id, trace_id, self.terminals_by_request, self.terminals_by_trace)
 
     def truth(self, request_id: str, trace_id: str) -> dict[str, Any]:
-        return self.truths_by_request.get(request_id) or self.truths_by_trace.get(trace_id) or {}
+        return self._select(request_id, trace_id, self.truths_by_request, self.truths_by_trace)
+
+    def request(self, request_id: str, trace_id: str) -> dict[str, Any]:
+        return self._select(request_id, trace_id, {}, self.requests_by_trace)
+
+
+def _nonnegative_int(value: Any) -> int | None:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) < 20:
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**63 else None
 
 
 def _count_map(value: Any) -> tuple[int, bool]:
     if not isinstance(value, dict):
         return 0, False
-    total = 0
-    for item in value.values():
-        try:
-            total += max(0, int(item or 0))
-        except (TypeError, ValueError):
-            return 0, False
-    return total, True
+    counts = [_nonnegative_int(item) for item in value.values()]
+    if None in counts:
+        return 0, False
+    return sum(counts), True
 
 
-def _nonnegative_int(value: Any) -> int | None:
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return None
+def _terminal_duration(payload: dict[str, Any], *, request_id: str, trace_id: str) -> dict[str, Any]:
+    """Only the terminal's own measured duration can enter the historical P95."""
+    request = str(payload.get("request_id") or "")
+    trace = str(payload.get("trace_id") or "")
+    matched = (request and request == request_id) or (trace and trace == trace_id)
+    conflict = (request and request_id and request != request_id) or (trace and trace_id and trace != trace_id)
+    value = _nonnegative_int(payload.get("latency_ms"))
+    if matched and not conflict and value is not None and value > 0:
+        return {"total_latency_ms": value, "latency_evidence": "terminal_duration"}
+    return {"total_latency_ms": None, "latency_evidence": None}
 
 
 def _runtime_measurement(
@@ -235,13 +278,20 @@ def _runtime_measurement(
         and faults_available
         and message_persisted is True
     )
+    observed_completion = full and terminal == "final" and runtime_status == "completed"
     if failed_stream:
         measured, complete, reason, profile = True, False, "stream_failed", "terminal_outcome"
     elif assistant_error:
         measured, complete, reason, profile = True, False, "assistant_error", "message_outcome"
     elif message_persisted is False:
         measured, complete, reason, profile = True, False, "not_persisted", "message_outcome"
-    elif not full:
+    elif not observed_completion and (writer_error or system_faults > 0 or (omitted or 0) > 0 or (partial or 0) > 0):
+        # An observed delivery defect rules out complete delivery even when
+        # other counters or proof of persistence have expired.
+        reason = next(name for name, present in (("writer_error", writer_error), ("system_fault", system_faults),
+                                                  ("demand_omitted", omitted), ("demand_partial", partial)) if present)
+        measured, complete, profile = True, False, "runtime_failure"
+    elif not observed_completion:
         measured, complete, reason, profile = False, None, "measurement_missing", "firestore_usage_only"
     else:
         complete = (
@@ -320,6 +370,9 @@ def _accepted_inputs(messages, attempts, conversation_id, issues):
             # A later retry reuses the input's text, but has its own timestamp and mode.
             accepted = {**question, "timestamp": receipt["requestAcceptedAt"], "requestId": receipt["requestId"],
                         "attemptId": receipt["attemptId"], "modeAtSend": question.get("modeAtSend") if original else None}
+            accepted["verifiedFollowup"] = bool(receipt.get("targetMessageId") or
+                (isinstance(receipt.get("baseAcceptedVersion"), int) and receipt["baseAcceptedVersion"] > 0)
+                or not original)
             yield accepted, answer, (receipt,), True
         if original_seen:
             continue
@@ -391,7 +444,9 @@ def compile_conversation_history(
         trace_id = str((assistant or {}).get("traceId") or message.get("traceId") or "").strip()
         turn_id = str(message.get("turnId") or (assistant or {}).get("turnId") or "").strip()
 
-        request_telemetry = telemetry.requests_by_trace.get(trace_id, {})
+        if telemetry.conflicts(request_id, trace_id) or len(telemetry.traces_by_request.get(request_id, ())) > 1:
+            issue_counts["telemetry_trace_conflict"] += 1
+        request_telemetry = telemetry.request(request_id, trace_id)
         device = str(request_telemetry.get("device_class") or "unknown").strip().lower()
         terminal_payload = telemetry.terminal(request_id, trace_id)
         truth = telemetry.truth(request_id, trace_id)
@@ -401,6 +456,8 @@ def compile_conversation_history(
         ).value
         revision = str(terminal_payload.get("revision_name") or truth.get("revision_name") or "").strip()
         git_sha = str(terminal_payload.get("git_sha") or truth.get("git_sha") or "").strip()
+        failed_receipt = next((r for r in receipts if r.get("state") in {"failed", "cancelled"} and
+                               (finished := _timestamp(r.get("finishedAt"))) is not None and finished >= question_ts), {})
         stored_request = scoped_id(request_id, space)
         questions.append({
             "event_id": f"question:{stored_request}",
@@ -415,6 +472,8 @@ def compile_conversation_history(
             "turn_id": turn_id,
             "message_id": receipts[0]["assistantMessageId"] if receipts else message_id,
             "user_message_id": message_id,
+            "is_followup": message.get("verifiedFollowup") if receipts else None,
+            "receipt_failure": failed_receipt.get("state"),
             "mode_evidence_exact": exact_request,
             "mode": mode,
             "device_class": device,
@@ -428,8 +487,15 @@ def compile_conversation_history(
             "record_origin": "firestore_history",
             "measurement_profile": "firestore_usage_only",
         })
+        persisted = assistant is not None
         if assistant is None:
-            continue
+            # A terminal accepted receipt proves failure even when no answer
+            # message survived. A running or pre-admission receipt does not.
+            finished = _timestamp(failed_receipt.get("finishedAt"))
+            if finished is None or finished < question_ts:
+                continue
+            assistant = {"id": failed_receipt["assistantMessageId"], "role": "assistant", "turnId": turn_id,
+                         "requestId": request_id, "timestamp": finished, "status": failed_receipt["state"]}
         answer_ts = _timestamp(assistant.get("timestamp") or assistant.get("updatedAt"))
         assistant_message_id = str(assistant.get("id") or assistant.get("messageId") or assistant.get("assistantMessageId") or "").strip()
         if answer_ts is None or not assistant_message_id:
@@ -447,7 +513,7 @@ def compile_conversation_history(
             terminal=terminal,
             runtime_status=runtime_status,
             assistant_error=error_present,
-            message_persisted=True,
+            message_persisted=True if persisted else None,
             truth=truth,
         )
         stage_latency = truth.get("stage_latency_ms")
@@ -469,12 +535,12 @@ def compile_conversation_history(
             "device_class": device,
             "terminal": terminal,
             "runtime_status": runtime_status,
-            "failure_code": str(terminal_payload.get("missing_reason") or ("assistant_error" if error_present else "")),
+            "failure_code": str(terminal_payload.get("missing_reason") or failed_receipt.get("failureCode") or ("assistant_error" if error_present else "")),
             **measurement,
-            "total_latency_ms": _nonnegative_int(terminal_payload.get("latency_ms")),
+            **_terminal_duration(terminal_payload, request_id=request_id, trace_id=trace_id),
             "stage_latency_json": json.dumps(stage_latency, ensure_ascii=False, sort_keys=True) if isinstance(stage_latency, dict) else "",
-            "message_persisted": True,
-            "assistant_error_present": error_present,
+            "message_persisted": True if persisted else None,
+            "assistant_error_present": error_present if persisted else None,
             "revision_name": revision,
             "git_sha": git_sha,
             "record_origin": "firestore_history",
@@ -518,6 +584,11 @@ class HistoryRows:
         }
 
 
+def _require_rebuild_target(settings: Settings) -> None:
+    if settings.monitor_project_id == "lcs-developer-483404":
+        raise ValueError("the one-time history rebuild entry is retired for production")
+
+
 class HistoryRebuildJob:
     def __init__(
         self,
@@ -528,10 +599,10 @@ class HistoryRebuildJob:
         directory: UserDirectoryRepository | None = None,
         chat_reader: FirestoreChatReader | None = None,
     ) -> None:
-        self.settings = settings
         self.bigquery = bigquery_client or bigquery.Client(project=settings.monitor_project_id)
         database = str(settings.monitor_firestore_database or "(default)").strip() or "(default)"
         self.firestore = firestore_client or firestore.Client(project=settings.monitor_project_id, database=database)
+        self.settings = settings = confirmed_source_settings(settings, self.firestore)
         self.directory = directory or UserDirectoryRepository(settings, client=self.firestore)
         self.chat_reader = chat_reader or FirestoreChatReader(
             self.firestore,
@@ -612,7 +683,7 @@ class HistoryRebuildJob:
           AND event_ts >= @start AND event_ts < @end
           AND NULLIF(trace_id, '') IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (
-          PARTITION BY COALESCE(NULLIF(request_id, ''), trace_id)
+          PARTITION BY request_id, trace_id, user_id, conversation_id, turn_id
           ORDER BY event_ts DESC, materialized_at DESC
         ) = 1
         ORDER BY event_ts
@@ -646,27 +717,37 @@ class HistoryRebuildJob:
         identity_candidates: dict[str, list[dict[str, Any]]],
         users_by_email: dict[str, list[dict[str, Any]]],
     ) -> None:
-        questions_by_request = {
-            str(row.get("request_id") or ""): row
-            for row in rows.questions
-            if str(row.get("request_id") or "")
-        }
-        questions_by_trace = {
-            str(row.get("trace_id") or ""): row
-            for row in rows.questions
-            if str(row.get("trace_id") or "")
-        }
-        answers_by_request = {
-            str(row.get("request_id") or ""): row
-            for row in rows.answers
-            if str(row.get("request_id") or "")
-        }
-        answers_by_trace = {
-            str(row.get("trace_id") or ""): row
-            for row in rows.answers
-            if str(row.get("trace_id") or "")
-        }
+        # The retired audit table belonged to the LCS source. A trace can
+        # recur in another BU or have multiple incompatible local owners.
+        ambiguous = set()
+        def index_facts(facts, field):
+            result = {}
+            for fact in facts:
+                key = str(fact.get(field) or "")
+                if not key or fact.get("space_id") not in (None, "", "unattributed", "lcs"):
+                    continue
+                if key in result:
+                    ambiguous.add((field, key))
+                result[key] = fact
+            return result
+
+        questions_by_request = index_facts(rows.questions, "request_id")
+        questions_by_trace = index_facts(rows.questions, "trace_id")
+        answers_by_request = index_facts(rows.answers, "request_id")
+        answers_by_trace = index_facts(rows.answers, "trace_id")
         zone = ZoneInfo(self.settings.monitor_timezone)
+
+        request_traces = defaultdict(set)
+        trace_requests = defaultdict(set)
+        trace_subjects = defaultdict(set)
+        for audit in audits:
+            req = str(audit.get("request_id") or "").strip()
+            trace = str(audit.get("trace_id") or "").strip()
+            if req and trace:
+                request_traces[req].add(trace)
+                trace_requests[trace].add(req)
+            if trace:
+                trace_subjects[trace].add((audit.get("user_id"), audit.get("conversation_id"), audit.get("turn_id")))
 
         for audit in audits:
             source_user_id = str(audit.get("user_id") or "").strip()
@@ -704,7 +785,31 @@ class HistoryRebuildJob:
             request_id = scoped_id(raw_key, "lcs")
             window = getattr(self.settings, "lcs_exclusive_window", None)
             historical_space = "lcs" if window and window[0] <= event_ts < window[1] else "unattributed"
-            request_telemetry = telemetry.requests_by_trace.get(trace_id, {})
+            if (("trace_id", trace_id) in ambiguous or ("request_id", request_id) in ambiguous
+                    or len(request_traces[raw_request_id]) > 1 or len(trace_requests[trace_id]) > 1
+                    or len(trace_subjects[trace_id]) > 1 or telemetry.conflicts(raw_request_id, trace_id)):
+                rows.issues["legacy_trace_conflict"] += 1
+                continue
+            identity_conflict = False
+            for by_request, by_trace in ((questions_by_request, questions_by_trace), (answers_by_request, answers_by_trace)):
+                by_id = by_request.get(request_id)
+                by_span = by_trace.get(trace_id)
+                candidate = by_id or by_span
+                if candidate and (
+                    (by_id is not None and by_span is not None and by_id is not by_span)
+                    or (candidate.get("trace_id") and candidate["trace_id"] != trace_id)
+                    or (raw_request_id and candidate.get("request_id") and candidate["request_id"] != request_id)
+                    or candidate.get("roster_id") != roster_id or candidate.get("user_id") != canonical_user_id
+                    or any(candidate.get(k) and audit.get(k) and candidate[k] != audit[k] for k in ("conversation_id", "turn_id"))
+                ):
+                    identity_conflict = True
+                    break
+            if identity_conflict:
+                rows.issues["legacy_question_identity_conflict"] += 1
+                continue
+            if not raw_request_id and trace_id in questions_by_trace:
+                request_id = questions_by_trace[trace_id]["request_id"]
+            request_telemetry = telemetry.request(raw_request_id, trace_id)
             question_ts = telemetry.request_source_ts_by_trace.get(trace_id) or event_ts
             category = migrate_legacy_question_category(audit.get("question_category"))
             classification_status = (
@@ -716,11 +821,6 @@ class HistoryRebuildJob:
                 trace_id
             )
             if existing_question is not None:
-                if (existing_question.get("roster_id") != roster_id or existing_question.get("user_id") != canonical_user_id
-                        or (audit.get("conversation_id") and existing_question.get("conversation_id")
-                            and audit["conversation_id"] != existing_question["conversation_id"])):
-                    rows.issues["legacy_question_identity_conflict"] += 1
-                    continue
                 audit_mode = str(audit.get("mode") or "").strip().lower()
                 if (audit_mode in VALID_MODES and raw_request_id
                         and existing_question.get("request_id") == request_id
@@ -740,8 +840,8 @@ class HistoryRebuildJob:
                         "firestore_history_with_legacy_category"
                     )
             else:
-                terminal_payload = telemetry.terminal(raw_key, trace_id)
-                truth = telemetry.truth(raw_key, trace_id)
+                terminal_payload = telemetry.terminal(raw_request_id, trace_id)
+                truth = telemetry.truth(raw_request_id, trace_id)
                 question = {
                     "event_id": f"question:{request_id}",
                     "space_id": historical_space,
@@ -785,8 +885,8 @@ class HistoryRebuildJob:
                 if existing_answer.get("roster_id") != roster_id:
                     rows.issues["legacy_answer_identity_conflict"] += 1
                 continue
-            terminal_payload = telemetry.terminal(raw_key, trace_id)
-            truth = telemetry.truth(raw_key, trace_id)
+            terminal_payload = telemetry.terminal(raw_request_id, trace_id)
+            truth = telemetry.truth(raw_request_id, trace_id)
             explicit_error = bool(audit.get("has_error")) or bool(
                 str(audit.get("error_code") or "").strip()
             )
@@ -832,7 +932,7 @@ class HistoryRebuildJob:
                     or ""
                 ).strip(),
                 **measurement,
-                "total_latency_ms": _nonnegative_int(terminal_payload.get("latency_ms")),
+                **_terminal_duration(terminal_payload, request_id=raw_request_id, trace_id=trace_id),
                 "stage_latency_json": json.dumps(
                     stage_latency, ensure_ascii=False, sort_keys=True
                 )
@@ -1046,6 +1146,7 @@ class HistoryRebuildJob:
         return rows
 
     def apply(self, rows: HistoryRows) -> list[dict[str, Any]]:
+        _require_rebuild_target(self.settings)
         for name, values in (
             ("questions", rows.questions),
             ("answers", rows.answers),
@@ -1189,6 +1290,7 @@ class HistoryRebuildJob:
         data_through: datetime,
     ) -> None:
         """Publish the deletion prerequisite only after exact ID verification."""
+        _require_rebuild_target(self.settings)
 
         sql = f"""
         BEGIN TRANSACTION;
@@ -1227,10 +1329,15 @@ def main() -> int:
     parser.add_argument("--confirm", default="")
     parser.add_argument("--credential-file", required=True)
     args = parser.parse_args()
+    settings = get_settings()
+    if args.apply:
+        try:
+            _require_rebuild_target(settings)
+        except ValueError as exc:
+            parser.error(str(exc))
     credentials = service_account.Credentials.from_service_account_file(
         str(approved_credential_path(args.credential_file))
     )
-    settings = get_settings()
     start = _timestamp(settings.monitor_analytics_start_at)
     if start is None:
         raise SystemExit("MONITOR_ANALYTICS_START_AT is required")

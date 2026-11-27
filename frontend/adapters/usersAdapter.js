@@ -65,7 +65,7 @@ export function usersModel(payload, expectedScope = "user_map") {
   const users = payload.users.flatMap((row, index) => {
     if (expectedScope === "global" && !isSummaryUser(row)) {
       isolatedSummaryRoleCount += 1;
-      const role = typeof row?.role === "string" && row.role.trim() ? row.role : "未取得";
+      const role = typeof row?.role === "string" && row.role.trim() ? row.role : "未設定";
       issues.push(`${index + 1}行目を表示できません: 全体サマリー対象外の役割・部門「${role}・${optionalText(row?.department)}」を検出しました。`);
       return [];
     }
@@ -84,6 +84,12 @@ export function usersModel(payload, expectedScope = "user_map") {
       try { completeDelivery = measurementModel(row?.completeDelivery); } catch (error) {
         rowIssues.push(`回答成功率: ${error?.message || "確認できません。"}`);
       }
+      let p95Latency = null;
+      if (row?.p95Latency) {
+        try { p95Latency = measurementModel(row.p95Latency, { latency: true }); } catch (error) {
+          rowIssues.push(`P95応答時間: ${error?.message || "確認できません。"}`);
+        }
+      }
       const item = {
         rosterId: requiredText(row?.rosterId, "ユーザーID"),
         employmentType: optionalText(row?.employmentType) || "-",
@@ -91,13 +97,16 @@ export function usersModel(payload, expectedScope = "user_map") {
         area: requiredText(row?.area, "エリア"),
         areaKey: requiredText(row?.areaKey, "エリアキー"),
         workplace: workplace || "未取得",
-        role: role || "未取得",
+        role: role || "未設定",
         department: displayDepartment(department) || "未取得",
         labels: labels(row?.labels),
         lastActiveAt: optionalText(row?.lastActiveAt),
         activeDays7,
         userMessageCount7,
         activeDaysInPeriod: requiredNumber(row?.activeDaysInPeriod, "期間内利用日数", { integer: true }),
+        answerAttempts: Number.isInteger(row?.answerAttempts) ? row.answerAttempts : null,
+        unlinkedAttempts: Number.isInteger(row?.unlinkedAttempts) ? row.unlinkedAttempts : null,
+        p95Latency,
         userMessageCountInPeriod: requiredNumber(row?.userMessageCountInPeriod, "期間内質問数", { integer: true }),
         completeDelivery,
         activity,
@@ -188,6 +197,8 @@ export function userSummaryModel(payload) {
   };
   return {
     lastActiveAt: optionalText(summary.lastActiveAt),
+    answerAttempts: summary.answerAttempts,
+    unlinkedAttempts: summary.unlinkedAttempts,
     activeDays: safe("利用日数", () => requiredNumber(summary.activeDays, "利用日数", { integer: true })),
     questions: safe("質問数", () => requiredNumber(summary.questions, "質問数", { integer: true })),
     questionsPerActiveDay: safe("1日平均質問", () => requiredNumber(summary.questionsPerActiveDay, "1日平均質問", { nullable: true })),
@@ -292,6 +303,8 @@ export function userNeedsModel(payload) {
     questionCategories: safe("質問テーマ", () => tolerantDistribution(payload, "questionCategories", "質問テーマ", issues)),
     questionCategoryMeasurement: safe("質問テーマの計測範囲", () => coverageModel(payload.questionCategoryMeasurement, "質問テーマの計測範囲")),
     modes: safe("モード分析", () => tolerantDistribution(payload, "modes", "モード分析", issues)),
+    attemptModes: payload.attemptModes && safe("回答試行モード", () => tolerantDistribution(payload, "attemptModes", "回答試行モード", issues)),
+    attemptModeMeasurement: payload.attemptModeMeasurement && safe("試行の計測範囲", () => coverageModel(payload.attemptModeMeasurement, "試行の計測範囲")),
     modeMeasurement: safe("モード分析の計測範囲", () => coverageModel(payload.modeMeasurement, "モード分析の計測範囲")),
     devices: safe("デバイス分析", () => tolerantDistribution(payload, "devices", "デバイス分析", issues)),
     deviceMeasurement: safe("デバイス分析の計測範囲", () => coverageModel(payload.deviceMeasurement, "デバイス分析の計測範囲")),

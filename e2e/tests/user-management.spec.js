@@ -11,7 +11,13 @@ test("user management edits roster fields, labels and active state without scope
   await expect(page.locator("#rosterNumber")).toHaveValue("roster_1");
   await expect(page.locator("#rosterNumber")).toHaveAttribute("readonly", "");
   await expect(page.locator("#copyRosterNumber")).toBeVisible();
+  await expect(page.locator('select[name="role"]')).toHaveValue("本社MR");
+  await expect(page.locator("#employmentType")).toHaveText("社員");
+  await page.locator('select[name="department"]').selectOption("DM本社");
+  await expect(page.locator('select[name="department"] option:checked')).toHaveText("本社（DM）");
   await expect(page.locator("#employmentType")).toHaveText("-");
+  await expect(page.locator("#scopeImpact")).toContainText("全体サマリーには含まれません");
+  await page.locator('select[name="department"]').selectOption("MR(DM)");
   await page.locator('select[name="role"]').selectOption("社員MR");
   await expect(page.locator("#employmentType")).toHaveText("社員");
   await expect(page.locator('select[name="department"] option:checked')).toHaveText("MR（DM）");

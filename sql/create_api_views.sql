@@ -1,3 +1,43 @@
+-- A turn belongs to its first valid accepted request, even when a retry falls
+-- into a later reporting period. This bounded index reads only identity columns.
+CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_turn_index`(
+  p_history_start DATE, p_end_date DATE
+) AS (
+  WITH candidates AS (
+    SELECT event_id AS question_event_id, user_id, roster_id, space_id,
+      conversation_id, turn_id, question_ts, question_date, is_followup,
+      NULLIF(turn_id, '') IS NOT NULL AND NULLIF(conversation_id, '') IS NOT NULL
+        AND NULLIF(user_id, '') IS NOT NULL AND NULLIF(roster_id, '') IS NOT NULL
+        AND COALESCE(space_id, 'unattributed') IN ('lcs', 'misw') AS has_turn_identity,
+      ROW_NUMBER() OVER (
+        PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id,
+          conversation_id, COALESCE(NULLIF(request_id, ''), event_id)
+        ORDER BY question_ts, event_id
+      ) AS request_sequence
+    FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
+    WHERE question_date BETWEEN p_history_start AND p_end_date
+      AND NOT COALESCE(history_identity_pending, FALSE) AND valid_question AND endpoint_class IN ('ask', 'ask_stream')
+  ), attempts AS (
+    SELECT * FROM candidates WHERE request_sequence = 1
+  ), ordered AS (
+    SELECT *,
+      ROW_NUMBER() OVER (
+        PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id, conversation_id, turn_id
+        ORDER BY question_ts, question_event_id
+      ) AS turn_sequence,
+      FIRST_VALUE(is_followup) OVER (
+        PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id, conversation_id, turn_id
+        ORDER BY question_ts, question_event_id
+      ) AS first_is_followup
+    FROM attempts
+  )
+  SELECT question_event_id, user_id, roster_id, COALESCE(space_id, 'unattributed') AS space_id,
+    conversation_id, question_ts, question_date,
+    has_turn_identity AND NOT COALESCE(first_is_followup, FALSE) AS turn_linked,
+    has_turn_identity AND NOT COALESCE(first_is_followup, FALSE) AND turn_sequence = 1 AS is_turn_start
+  FROM ordered
+);
+
 -- One partition-bounded semantic owner for both the overview and user detail.
 -- The answer CTE guarantees at most one answer row per request, so a retry or
 -- duplicate terminal event can never multiply a user's question count.
@@ -9,7 +49,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
   WITH canonical_answers AS (
     SELECT *
     FROM `${PROJECT_ID}.${DATASET_ID}.answer_events`
-    WHERE answer_date BETWEEN DATE_SUB(p_start_date, INTERVAL 1 DAY)
+    WHERE NOT COALESCE(history_identity_pending, FALSE) AND answer_date BETWEEN DATE_SUB(p_start_date, INTERVAL 1 DAY)
       AND DATE_ADD(p_end_date, INTERVAL 1 DAY)
     QUALIFY ROW_NUMBER() OVER (
       PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id, conversation_id,
@@ -38,6 +78,12 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     FROM `${PROJECT_ID}.${DATASET_ID}.question_events` q
     WHERE q.question_date BETWEEN p_start_date AND p_end_date
       AND q.endpoint_class IN ('ask', 'ask_stream')
+      AND q.valid_question AND NOT COALESCE(q.history_identity_pending, FALSE)
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY COALESCE(q.space_id, 'unattributed'), q.user_id, q.roster_id, q.conversation_id,
+        COALESCE(NULLIF(q.request_id, ''), q.event_id)
+      ORDER BY q.question_ts, q.event_id
+    ) = 1
   ), classification_owned AS (
     SELECT
       q.*,
@@ -175,6 +221,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     q.question_date,
     q.roster_id,
     q.request_id,
+    q.user_id,
     COALESCE(q.space_id, 'unattributed') AS space_id,
     q.conversation_id,
     q.turn_id,
@@ -205,17 +252,24 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
     q.product_measurement_state,
     q.record_origin,
     q.measurement_profile AS question_measurement_profile,
-    answer.measurement_available,
-    answer.complete_delivery,
-    answer.primary_failure_reason,
+    CASE WHEN q.receipt_failure IN ('failed', 'cancelled') THEN answer.complete_delivery IS NOT TRUE
+      ELSE answer.measurement_available END AS measurement_available,
+    CASE WHEN q.receipt_failure IN ('failed', 'cancelled') THEN IF(answer.complete_delivery IS TRUE, NULL, FALSE)
+      ELSE answer.complete_delivery END AS complete_delivery,
+    CASE WHEN q.receipt_failure IN ('failed', 'cancelled') THEN IF(answer.complete_delivery IS TRUE,
+      'conflicting_terminal_outcomes', q.receipt_failure) ELSE answer.primary_failure_reason END AS primary_failure_reason,
     answer.total_latency_ms,
-    answer.measurement_profile AS answer_measurement_profile
+    IFNULL(answer.latency_evidence IN ('canonical_duration', 'terminal_duration'),
+      answer.record_origin = 'canonical_event') AND answer.total_latency_ms > 0 AS latency_verified,
+    IF(q.receipt_failure IN ('failed', 'cancelled'), 'terminal_outcome', answer.measurement_profile) AS answer_measurement_profile
   FROM axis_owned_questions q
   LEFT JOIN canonical_answers answer
     ON q.request_id IS NOT NULL
     AND q.request_id != ''
     AND q.request_id = answer.request_id
     AND q.user_id = answer.user_id AND q.roster_id = answer.roster_id
+    AND (NULLIF(q.trace_id, '') IS NULL OR NULLIF(answer.trace_id, '') IS NULL OR q.trace_id = answer.trace_id)
+    AND (NULLIF(q.turn_id, '') IS NULL OR NULLIF(answer.turn_id, '') IS NULL OR q.turn_id = answer.turn_id)
     AND q.conversation_id = answer.conversation_id
     AND COALESCE(q.space_id, 'unattributed') = COALESCE(answer.space_id, 'unattributed')
     AND answer.answer_date BETWEEN DATE_SUB(q.question_date, INTERVAL 1 DAY)
@@ -239,19 +293,17 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_user_lis
     WHERE snapshot_run_id = p_run_id
       AND is_active = TRUE AND user_map_scope_enabled = TRUE
   ), question_facts AS (
-    SELECT roster_id, question_date, question_ts
-    FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
-    WHERE question_date BETWEEN p_history_start
-      AND DATE(p_as_of, '${MONITOR_TIMEZONE}')
-      AND question_ts < p_as_of
-      AND valid_question = TRUE
-      AND endpoint_class IN ('ask', 'ask_stream')
+    SELECT roster_id, question_date, question_ts, is_turn_start
+    FROM `${PROJECT_ID}.${DATASET_ID}.dashboard_turn_index`(
+      p_history_start, DATE(p_as_of, '${MONITOR_TIMEZONE}')
+    )
+    WHERE question_ts < p_as_of
   ), metrics AS (
     SELECT
       roster_id,
       MAX(question_ts) AS last_active_at,
       COUNT(DISTINCT IF(question_date >= DATE_SUB(DATE(p_as_of, '${MONITOR_TIMEZONE}'), INTERVAL 6 DAY), question_date, NULL)) AS active_days_7,
-      COUNTIF(question_date >= DATE_SUB(DATE(p_as_of, '${MONITOR_TIMEZONE}'), INTERVAL 6 DAY)) AS user_message_count_7
+      COUNTIF(is_turn_start AND question_date >= DATE_SUB(DATE(p_as_of, '${MONITOR_TIMEZONE}'), INTERVAL 6 DAY)) AS user_message_count_7
     FROM question_facts
     GROUP BY roster_id
   )

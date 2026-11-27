@@ -27,7 +27,7 @@ from app.domain.analytics_roster_projection import (
 from app.domain.message_modes import VALID_MODES
 from app.domain.identity_reconciliation import reconcile_identities
 from app.domain.management_errors import ManagementError
-from app.domain.production_chat import accepts_child, read_verified_root, conversation_space, matches_chat_source, production_roots, resolve_root, scoped_id
+from app.domain.production_chat import confirmed_source_settings, accepts_child, read_verified_root, conversation_space, matches_chat_source, production_roots, resolve_root, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService
@@ -188,6 +188,12 @@ def project_citations(
                 }
             )
     return rows
+
+
+ATTEMPT_EVIDENCE_SCHEMA = [
+    (name, "STRING") for name in ("family", "event_id", "space_id", "user_id", "roster_id",
+                                   "conversation_id", "turn_id", "request_id", "trace_id", "message_id", "mode", "receipt_failure")
+] + [("is_followup", "BOOL")]
 
 
 TRUSTED_ROSTER_IDENTITY_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING")]
@@ -435,8 +441,8 @@ class FirestoreProjector:
         directory: UserDirectoryRepository | None = None,
     ) -> None:
         database = str(settings.monitor_firestore_database or "(default)").strip() or "(default)"
-        self._settings = settings
         self._firestore = firestore_client or firestore.Client(project=settings.monitor_project_id, database=database)
+        self._settings = confirmed_source_settings(settings, self._firestore)
         self._chat_reader = FirestoreChatReader(
             self._firestore,
             root_collection=settings.monitor_firestore_chat_collection,
@@ -448,6 +454,10 @@ class FirestoreProjector:
             directory=self._directory,
             audit_retention_days=settings.monitor_admin_change_retention_days,
         )
+
+    @property
+    def misw_logs_enabled(self) -> bool:
+        return self._settings.misw_logs_enabled
 
     def resolve_chat_identities(self) -> int:
         raw = self._directory.list_users(include_inactive=True)
@@ -508,6 +518,7 @@ class FirestoreProjector:
         *,
         window_start: datetime,
         window_end: datetime,
+        attempt_evidence: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
         conversation_rows: list[dict[str, Any]] = []
         citation_rows: list[dict[str, Any]] = []
@@ -568,6 +579,26 @@ class FirestoreProjector:
                     except ProjectionDataError as exc:
                         issues[exc.code] += 1
                         continue
+                    if attempt_evidence is not None:
+                        # The same evidence resolver is used by initial historical replay.
+                        from app.jobs.rebuild_history import TelemetryIndex, compile_conversation_history
+
+                        receipts = ([doc.to_dict() or {} for doc in conversation_doc.reference
+                                     .collection("message_attempts").stream(**read_args)]
+                                    if conversation.get("attemptContractVersion") else [])
+                        questions, answers = compile_conversation_history(
+                            roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
+                            conversation=conversation, messages=messages, attempts=receipts, telemetry=TelemetryIndex(),
+                            legacy_window=getattr(self._settings, "lcs_exclusive_window", None),
+                            timezone_name=self._settings.monitor_timezone,
+                        )
+                        for family, rows in (("question", questions), ("answer", answers)):
+                            for row in rows:
+                                if (row.get("mode_evidence_exact") is True and row.get("space_id") == space
+                                        and window_start <= row[f"{family}_ts"] < window_end
+                                        and (row.get("mode") in VALID_MODES or row.get("is_followup") is not None)):
+                                    attempt_evidence.append({"family": family, **{
+                                        key: row.get(key) for key, _ in ATTEMPT_EVIDENCE_SCHEMA if key != "family"}})
                     citation_rows.extend(project_citations(
                         roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
                         messages=messages, timezone_name=self._settings.monitor_timezone,

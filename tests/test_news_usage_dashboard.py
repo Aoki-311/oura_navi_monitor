@@ -146,7 +146,7 @@ def test_overview_area_uses_active_global_roster_for_counts_hover_and_date_range
     west = _roster()[0]
     east = {
         **west, "roster_id": "roster-2", "user_id": "user-2",
-        "email": "user2@example.com", "area": "関東A", "area_key": "関東A",
+        "email": "user2@example.com", "area": "関東A", "area_key": "関東A", "workplace": "新潟支店",
     }
     inactive = {
         **west, "roster_id": "inactive", "email": "inactive@example.com",
@@ -285,7 +285,7 @@ def test_overview_route_passes_area_selection_to_the_published_roster_owner():
     west = _roster()[0]
     east = {
         **west, "roster_id": "roster-2", "user_id": "user-2",
-        "email": "user2@example.com", "area": "関東A", "area_key": "関東A",
+        "email": "user2@example.com", "area": "関東A", "area_key": "関東A", "workplace": "新潟支店",
     }
     events = [news_event("detail_view", 1), news_event("detail_view", 2),
               news_event("detail_view", 3, roster_id="roster-2")]

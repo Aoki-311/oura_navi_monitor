@@ -114,7 +114,13 @@ class _Directory:
 
 class _Analytics:
     def __init__(self, rows, metrics=None):
-        self.rows = rows
+        # Each simple test fixture represents a separate accepted turn unless it
+        # provides its own IDs, with the same duration flag as the fact reader.
+        self.rows = [
+            {"conversation_id": "fixture", "turn_id": f"turn-{i}", "space_id": "lcs",
+             "latency_verified": isinstance(row.get("total_latency_ms"), int), **row}
+            for i, row in enumerate(rows)
+        ]
         self.metrics = list(metrics or [])
         self.metric_windows = []
         self.published_roster_rows = []
@@ -400,7 +406,7 @@ def test_overview_publishes_representative_partial_measurement_with_coverage() -
     }
 
 
-def test_failure_only_historical_outcomes_do_not_publish_a_biased_success_rate() -> None:
+def test_confirmed_historical_failure_counts_as_one_measured_failed_attempt() -> None:
     now = datetime.now(timezone.utc)
     service = AnalyticsService(
         analytics=_Analytics([{
@@ -425,11 +431,11 @@ def test_failure_only_historical_outcomes_do_not_publish_a_biased_success_rate()
 
     measurement = service.overview(window=_window(now))["kpis"]["completeDelivery"]
     assert measurement == {
-        "value": None,
-        "measuredCount": 0,
+        "value": 0.0,
+        "measuredCount": 1,
         "totalCount": 1,
-        "measurementState": "not_measured",
-        "measurementReason": "historical_unavailable",
+        "measurementState": "measured",
+        "measurementReason": "complete",
     }
 
 
@@ -1290,7 +1296,7 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
         field="area",
         events={
             "one": [{"question_date": "2026-08-23", "measurement_available": True, "complete_delivery": True}],
-            "two": [{"question_date": "2026-08-23", "measurement_available": False, "complete_delivery": False}],
+            "two": [{"space_id": "lcs", "roster_id": "two", "conversation_id": "c", "turn_id": "t", "question_date": "2026-08-23", "measurement_available": False, "complete_delivery": False}],
         },
     )
 
@@ -1441,3 +1447,50 @@ def test_csv_disputed_stored_id_follows_the_employee_across_area_filters():
     assert all(not diag["exportScopeConfirmed"] for diag in diagnostics())
     bad["roster_id"] = "another_claim"
     assert all(diag["exportScopeConfirmed"] for diag in diagnostics())
+
+
+def test_retry_edit_unlinked_modes_failures_latency_cover_the_same_person_at_each_entry_point():
+    now = datetime.now(timezone.utc)
+    base = {"roster_id": "field_1", "user_id": "user", "space_id": "lcs", "conversation_id": "chat",
+            "turn_id": "t", "valid_question": True, "question_date": now.date().isoformat(),
+            "area_key": "関西", "measurement_available": True, "complete_delivery": True,
+            "answer_measurement_profile": "runtime_truth_full", "mode": "internal", "latency_verified": True}
+    rows = [
+        {**base, "request_id": "original", "question_ts": now - timedelta(minutes=7), "total_latency_ms": 1000},
+        {**base, "request_id": "edit", "question_ts": now - timedelta(minutes=6), "mode": "websearch",
+         "complete_delivery": False, "answer_measurement_profile": "terminal_outcome", "total_latency_ms": 0},
+        {**base, "request_id": "retry", "question_ts": now - timedelta(minutes=5), "mode": "websearch",
+         "total_latency_ms": 999000, "latency_verified": False},
+        {**base, "request_id": "earlier-turn-retry", "question_ts": now - timedelta(minutes=4),
+         "turn_id": "previous-period", "is_turn_start": False, "turn_linked": True,
+         "answer_measurement_profile": "message_outcome", "complete_delivery": False},
+        {**base, "request_id": "unlinked", "question_ts": now - timedelta(minutes=1), "turn_id": None,
+         "measurement_available": False, "mode": "unknown"},
+    ]
+    svc = AnalyticsService(analytics=_Analytics([*rows, rows[1]]), directory=_Directory(),
+                           pipeline=_Pipeline(), settings=Settings())
+    week = _window(now)
+    overview = svc.overview(window=week)
+    detail = svc.user_detail("field_1", window=week)
+    listing = svc.overview_users(window=week)["users"][0]
+    assert overview["kpis"]["questions"] == detail["summary"]["questions"] == listing["userMessageCountInPeriod"] == 1
+    for metric in (overview["kpis"], detail["summary"], listing):
+        assert (metric["answerAttempts"], metric["unlinkedAttempts"]) == (5, 1)
+        assert (metric["completeDelivery"]["value"], metric["completeDelivery"]["measuredCount"]) == (.5, 4)
+        assert (metric["p95Latency"]["valueMs"], metric["p95Latency"]["measuredCount"]) == (1000, 1)
+    assert [(m["key"], m["count"]) for m in detail["modes"]] == [("internal", 1)]
+    assert {m["key"]: m["count"] for m in detail["attemptModes"]} == {"internal": 2, "websearch": 2}
+    assert detail["attemptModeMeasurement"]["totalCount"] == 5
+
+
+def test_missing_role_remains_a_selectable_value_in_the_real_user_response():
+    from app.contracts.analytics import UserFilters, UsersResponse
+
+    directory = _Directory()
+    directory.users[0]["role"] = ""
+    service = AnalyticsService(analytics=_Analytics([]), pipeline=_Pipeline(), directory=directory, settings=Settings())
+    response = UsersResponse.model_validate(service.users(window=_window(datetime.now(timezone.utc)),
+                                                          filters=UserFilters(role=["未設定"])))
+    assert "未設定" in response.filterOptions.role
+    assert [user.rosterId for user in response.users] == ["field_1"]
+    assert response.users[0].employmentType == "未設定"

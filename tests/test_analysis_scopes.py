@@ -164,3 +164,10 @@ def test_public_department_labels_and_employment_remain_separate_from_membership
     assert display_department("DM専任") == "MR（DM）"
     assert employment_type("社員MR", "MR(HCS)") == "社員"
     assert employment_type("コントラクトMR", "MR(DM)") == "コントラクト"
+
+
+def test_historical_field_role_and_unknown_employment_are_distinct_from_headquarters():
+    assert employment_type("本社MR", "MR(DM)") == "社員"
+    assert employment_type("", "MR(HCS)") == "未設定"
+    assert employment_type("未分類", "MR(ブロック)") == "要確認"
+    assert employment_type("本社MR", "本社（DM）") == "-"

@@ -40,9 +40,9 @@ ASSERT EXISTS (
   WHERE snapshot_run_id = @roster_snapshot_run_id
 ) AS 'referenced user scope snapshot is missing';
 
-CREATE TEMP TABLE _news_usage_roster_scope AS
+CREATE TEMP TABLE _news_usage_roster_snapshot AS
 SELECT
-  roster_id,
+  user_map_scope_enabled, roster_id,
   user_id,
   IF(
     NULLIF(TRIM(email), '') IS NULL,
@@ -54,8 +54,10 @@ SELECT
   email_verified_since,
   updated_at
 FROM `${PROJECT_ID}.${DATASET_ID}.user_scope`
-WHERE snapshot_run_id = @roster_snapshot_run_id
-  AND user_map_scope_enabled = TRUE;
+WHERE snapshot_run_id = @roster_snapshot_run_id;
+
+CREATE TEMP TABLE _news_usage_roster_scope AS
+SELECT * FROM _news_usage_roster_snapshot WHERE user_map_scope_enabled = TRUE;
 
 CREATE TEMP TABLE _news_usage_scope_by_subject AS
 SELECT
@@ -79,6 +81,24 @@ FROM _news_usage_roster_scope
 WHERE actor_email_hash IS NOT NULL
 GROUP BY actor_email_hash;
 
+-- A Firestore identity change can race publication of Chat's roster snapshot.
+-- Only the exact published binding authorizes this person's historical scan.
+CREATE TEMP TABLE _news_replay_snapshot_targets AS
+SELECT t.* FROM UNNEST(@replay_targets) t
+JOIN _news_usage_roster_snapshot scope ON scope.roster_id = t.roster_id
+  AND scope.user_map_scope_enabled = t.in_news_scope
+  AND COALESCE(scope.user_id, '') = t.user_id AND scope.actor_email_hash = t.email_hash
+  AND (scope.email_verified_since = t.email_since OR (scope.email_verified_since IS NULL AND t.email_since IS NULL));
+
+CREATE TEMP TABLE _news_ready_replay_targets AS
+SELECT * FROM _news_replay_snapshot_targets WHERE in_news_scope;
+
+CREATE TEMP TABLE _news_replay_keys AS
+SELECT roster_id, user_id, email_hash, start_at, end_at FROM _news_ready_replay_targets
+UNION DISTINCT
+SELECT t.roster_id, t.user_id, alias.email_hash, t.start_at, t.end_at
+FROM _news_ready_replay_targets t JOIN UNNEST(@replay_email_aliases) alias USING (roster_id);
+
 CREATE TEMP TABLE _news_usage_source AS
 WITH parsed AS (
   SELECT
@@ -99,8 +119,12 @@ WITH parsed AS (
       TO_JSON_STRING(SAFE.PARSE_JSON(source.payload_json)) AS canonical_payload
     )))) AS event_content_hash
   FROM `${PROJECT_ID}.${DATASET_ID}.news_usage_event_source` source
-  WHERE source.source_ts >= @window_start
-    AND source.source_ts < @window_end
+  WHERE source.source_ts >= @raw_scan_start AND source.source_ts < @window_end
+    AND (source.source_ts >= @window_start OR EXISTS (
+      SELECT 1 FROM _news_replay_keys replay
+      WHERE source.source_ts >= replay.start_at AND source.source_ts < replay.end_at
+        AND (source.user_id = NULLIF(replay.user_id, '') OR source.actor_email_hash = replay.email_hash)
+    ))
 ), extracted AS (
   SELECT
     parsed.*,
@@ -151,12 +175,28 @@ WITH parsed AS (
       WHERE JSON_TYPE(item) = 'string'
     ) AS producer_metadata_issues
   FROM parsed
+), email_candidates AS (
+  SELECT e.source_event_hash, cur.email_roster_id, cur.email_subject, cur.email_verified_since, cur.email_match_count
+  FROM extracted e JOIN _news_usage_scope_by_email_hash cur USING (actor_email_hash)
+  UNION ALL
+  SELECT e.source_event_hash, alias.roster_id, alias.user_id, alias.valid_from, 1
+  FROM extracted e JOIN UNNEST(@replay_email_aliases) alias ON alias.email_hash = e.actor_email_hash
+    AND e.occurred_at >= alias.valid_from AND e.occurred_at < alias.valid_until
+  JOIN _news_ready_replay_targets replay ON replay.roster_id = alias.roster_id
+    AND e.source_ts >= replay.start_at AND e.source_ts < replay.end_at
+  JOIN _news_usage_scope_by_subject owner ON owner.user_id = alias.user_id
+    AND owner.subject_match_count = 1 AND owner.subject_roster_id = alias.roster_id
+), email_for_event AS (
+  SELECT source_event_hash, MIN(email_roster_id) AS email_roster_id, MIN(email_subject) AS email_subject,
+    MIN(email_verified_since) AS email_verified_since,
+    GREATEST(COUNT(DISTINCT email_roster_id), MAX(email_match_count)) AS email_match_count
+  FROM email_candidates GROUP BY source_event_hash
 ), normalized AS (
   SELECT
     extracted.*,
     subject.subject_roster_id,
     COALESCE(subject.subject_match_count, 0) AS subject_match_count,
-    email.email_roster_id,
+    email.email_roster_id, email.email_subject,
     COALESCE(email.email_match_count, 0) AS email_match_count,
     IF(
       REGEXP_CONTAINS(COALESCE(extracted.actor_email_hash, ''), r'^[0-9a-f]{64}$'),
@@ -324,11 +364,17 @@ WITH parsed AS (
   FROM extracted
   LEFT JOIN _news_usage_scope_by_subject subject
     ON subject.user_id = extracted.user_id
-  LEFT JOIN _news_usage_scope_by_email_hash email
-    ON email.actor_email_hash = extracted.actor_email_hash
+  LEFT JOIN email_for_event email USING (source_event_hash)
+), attributed AS (
+  SELECT n.*, CASE
+    WHEN NULLIF(n.user_id, '') IS NOT NULL THEN n.user_id
+    WHEN n.email_match_count = 1 AND n.roster_id IS NOT NULL
+      AND owner.subject_match_count = 1 AND owner.subject_roster_id = n.roster_id
+      THEN owner.user_id END AS canonical_user_id
+  FROM normalized n LEFT JOIN _news_usage_scope_by_subject owner ON owner.user_id = n.email_subject
 ), ranked AS (
   SELECT
-    normalized.*,
+    attributed.*,
     ROW_NUMBER() OVER (
       PARTITION BY COALESCE(NULLIF(event_id, ''), source_event_hash)
       ORDER BY source_ts DESC, insert_id DESC
@@ -342,19 +388,32 @@ WITH parsed AS (
     IF(
       payload_event_name = 'export_finished' AND operation_id IS NOT NULL,
       DENSE_RANK() OVER (
-        PARTITION BY user_id, payload_event_name, payload_channel, operation_id
+        PARTITION BY canonical_user_id, payload_event_name, payload_channel, operation_id
         ORDER BY occurred_at, event_id
       ),
       1
     ) AS export_terminal_row_number
-  FROM normalized
+  FROM attributed
 )
 SELECT * FROM ranked;
+
+CREATE TEMP TABLE _news_replay_event_targets AS
+SELECT DISTINCT t.roster_id, s.source_event_hash
+FROM _news_usage_source s CROSS JOIN _news_replay_keys t
+WHERE s.source_ts >= t.start_at AND s.source_ts < t.end_at
+  AND (s.user_id = NULLIF(t.user_id, '') OR s.actor_email_hash = t.email_hash);
 
 CREATE TEMP TABLE _news_usage_issues AS
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
   'source_payload_invalid' AS issue_code, 'row_quarantined' AS disposition
 FROM _news_usage_source WHERE payload IS NULL
+UNION ALL
+SELECT s.source_event_hash, s.source_ts, s.event_ts, s.payload_event_name, s.payload_channel,
+  'historical_replay_owner_unconfirmed', 'row_quarantined'
+FROM _news_usage_source s
+WHERE s.source_ts < @window_start AND NOT EXISTS (
+  SELECT 1 FROM _news_replay_event_targets t WHERE t.source_event_hash = s.source_event_hash AND t.roster_id = s.roster_id
+)
 UNION ALL
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
   'source_event_id_invalid', 'row_quarantined'
@@ -371,7 +430,7 @@ WHERE event_id != CONCAT(
 UNION ALL
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
   'source_user_id_missing', 'row_quarantined'
-FROM _news_usage_source WHERE NULLIF(user_id, '') IS NULL
+FROM _news_usage_source WHERE NULLIF(canonical_user_id, '') IS NULL
 UNION ALL
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
   'source_actor_email_hash_invalid', 'axis_omitted'
@@ -473,7 +532,10 @@ WHERE NULLIF(source.event_id, '') IS NOT NULL
     SELECT 1
     FROM `${PROJECT_ID}.${DATASET_ID}.news_usage_events` existing
     WHERE existing.event_id = source.event_id
-      AND existing.event_content_hash != source.event_content_hash
+      AND (existing.event_content_hash != source.event_content_hash
+        OR (source.canonical_user_id IS NOT NULL AND existing.user_id != source.canonical_user_id)
+        OR (source.roster_id IS NOT NULL AND existing.ingested_roster_id IS NOT NULL
+            AND existing.ingested_roster_id != source.roster_id))
   )
 UNION ALL
 SELECT source_event_hash, source_ts, event_ts, payload_event_name, payload_channel,
@@ -542,7 +604,7 @@ WHERE source.payload_event_name = 'export_finished'
     SELECT 1
     FROM `${PROJECT_ID}.${DATASET_ID}.news_usage_events` existing
     WHERE existing.event_name = 'export_finished'
-      AND existing.user_id = source.user_id
+      AND existing.user_id = source.canonical_user_id
       AND existing.channel = source.payload_channel
       AND existing.operation_id = source.operation_id
       AND existing.event_id != source.event_id
@@ -695,14 +757,15 @@ FROM _news_usage_source source;
 
 MERGE `${PROJECT_ID}.${DATASET_ID}.news_usage_events` target
 USING (
-  SELECT *
-  FROM _news_usage_admissible
+  SELECT a.*, t.roster_id IS NOT NULL AS replay_proves_owner
+  FROM _news_usage_admissible a LEFT JOIN _news_replay_event_targets t USING (source_event_hash, roster_id)
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY event_id ORDER BY source_ts DESC, insert_id DESC
   ) = 1
 ) source
 ON target.event_id = source.event_id
 WHEN MATCHED AND target.event_content_hash = source.event_content_hash THEN UPDATE SET
+  ingested_roster_id = COALESCE(target.ingested_roster_id, IF(source.replay_proves_owner, source.roster_id, NULL)),
   actor_email_hash = COALESCE(
     target.actor_email_hash, source.normalized_actor_email_hash
   ),
@@ -732,7 +795,7 @@ WHEN NOT MATCHED THEN INSERT (
   source.event_id, source.event_content_hash, LOWER(source.usage_event_id),
   LOWER(source.page_view_id), source.payload_event_name, source.payload_channel,
   source.occurred_at, DATE(source.occurred_at, '${MONITOR_TIMEZONE}'),
-  source.user_id, source.normalized_actor_email_hash, source.roster_id,
+  source.canonical_user_id, source.normalized_actor_email_hash, source.roster_id,
   @roster_snapshot_run_id,
   source.content_event_id, source.content_event_version,
   source.content_event_type,
@@ -801,6 +864,20 @@ ASSERT @@row_count = 1 AS 'news usage pipeline run row is missing';
 COMMIT TRANSACTION;
 
 SELECT
+  ARRAY(SELECT AS STRUCT t.roster_id, COUNTIF(ready.roster_id IS NOT NULL) > 0 AS snapshot_ready,
+      COUNTIF(ready.in_news_scope IS FALSE) > 0 AS outside_scope,
+      COUNT(DISTINCT IF(a.roster_id = t.roster_id, a.event_id, NULL)) AS raw_count,
+      COUNT(DISTINCT IF(s.source_event_hash IS NOT NULL AND
+        (a.event_id IS NULL OR COALESCE(a.roster_id, '') != t.roster_id), s.source_event_hash, NULL)) AS quarantined_count,
+      0 AS fallback_count, MIN(s.source_ts) AS first_observed,
+      replay_oldest_partition AS oldest_partition, replay_expiration_days AS expiration_days,
+      ANY_VALUE(coverage.retained_micros) AS retained_micros
+    FROM UNNEST(@replay_targets) t LEFT JOIN _news_replay_snapshot_targets ready USING (roster_id)
+    JOIN _person_replay_retention coverage USING (roster_id)
+    LEFT JOIN _news_replay_event_targets k USING (roster_id)
+    LEFT JOIN _news_usage_source s USING (source_event_hash)
+    LEFT JOIN _news_usage_admissible a USING (source_event_hash)
+    GROUP BY t.roster_id) AS person_replay,
   (SELECT COUNT(*) FROM _news_usage_source) AS input_rows,
   (SELECT COUNT(*) FROM _news_usage_admissible) AS canonical_rows,
   (

@@ -50,7 +50,20 @@ def test_receipts_count_accepted_retries_separately_without_rewriting_user_mode(
     assert not issues and not answers
     assert [(q["request_id"], q["user_message_id"], q["message_id"], q["mode"], q["space_id"]) for q in questions] == [
         ("q1", "input", "answer", "internal", "lcs"), ("q2", "input", "retry", "websearch", "lcs")]
+    assert [q["is_followup"] for q in questions] == [False, True]
     assert missing_rows("questions", questions, questions) == []
+
+
+def test_accepted_terminal_failure_is_measured_without_an_assistant_message():
+    questions, answers = compile_conversation_history(
+        roster_id="member", user_id="sub", conversation_id="conversation", conversation={"spaceId": "lcs"},
+        messages=[input_message()], telemetry=TelemetryIndex(), timezone_name="Asia/Tokyo",
+        attempts=[receipt(state="failed", finishedAt=LATER, failureCode="attempt_lease_expired")],
+    )
+    assert len(questions) == len(answers) == 1
+    assert answers[0]["complete_delivery"] is False and answers[0]["measurement_available"] is True
+    assert answers[0]["measurement_profile"] == "terminal_outcome"
+    assert answers[0]["message_persisted"] is None and answers[0]["total_latency_ms"] is None
 
 
 def test_unlabelled_history_requires_confirmed_exclusive_interval():
@@ -128,7 +141,7 @@ def test_other_space_looks_up_a_different_verified_root_without_disclosing_a_con
     assert resolve_root(Collection([data]), user, alternate=True) == ("ready", "second-root")
     for candidates in ([{**data, "userEmail": "other@example.com"}], [data, data]):
         assert resolve_root(Collection(candidates), user, alternate=True) == ("identity_conflict", None)
-    assert resolve_root(Collection([]), user, alternate=True) == ("never_used", None)
+    assert resolve_root(Collection([]), user, alternate=True) == ("source_pending", None)
 
 
 def test_misw_enablement_requires_both_a_separate_production_root_and_evidence():
@@ -199,7 +212,7 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     from app.settings import get_settings
     from types import SimpleNamespace
 
-    config = Settings(monitor_misw_chat_collection="misw_chat_users", monitor_misw_source_evidence="sample",
+    config = Settings(monitor_misw_chat_collection="misw_chat_users", monitor_misw_source_evidence="different-key/conversations/shared",
                       monitor_allow_unverified_local=True, monitor_admin_allowlist="operator@example.com")
     user = {"roster_id": "member", "email": "member@example.com", "user_id": "sub", "chat_user_id": "lcs-key",
             "department": "MR(DM)", "role": "社員MR", "is_active": True}
@@ -258,3 +271,14 @@ def test_historical_mode_repair_is_read_only_at_preview_and_idempotent_on_approv
     accepted.data["mode"] = "websearch"
     with pytest.raises(ValueError, match="evidence changed"):
         repair_in_transaction(Writer(), root, user, row, "lcs")
+
+
+def test_bad_production_sample_never_opens_misw_or_blocks_lcs():
+    from app.domain.production_chat import confirmed_source_settings, production_roots
+
+    client = _Node("client", children={"misw_chat_users": _Documents([_Node("root", {
+        "subject": "subject", "identityVerified": True, "userEmail": "member@example.com"},
+        children={"conversations": _Documents([_Node("wrong", {"spaceId": "lcs"})])})])})
+    for receipt in ("an-operator-note", "root/conversations/missing", "root/conversations/wrong"):
+        settings = Settings(monitor_misw_chat_collection="misw_chat_users", monitor_misw_source_evidence=receipt)
+        assert production_roots(confirmed_source_settings(settings, client)) == {"lcs": "chat_users"}

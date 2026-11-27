@@ -13,6 +13,7 @@ from google.cloud import bigquery
 
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
 from app.jobs.project_firestore import (
+    ATTEMPT_EVIDENCE_SCHEMA,
     CITATION_SCHEMA,
     CONVERSATION_SCHEMA,
     TRUSTED_ROSTER_IDENTITY_SCHEMA,
@@ -20,6 +21,7 @@ from app.jobs.project_firestore import (
     FirestoreProjector,
     struct_array_parameter,
 )
+from app.jobs.person_replay import PersonReplay, ReplayBatch, render_fallback_sql
 from app.jobs.news_usage_ingestion import run_configured_news_usage
 from app.settings import Settings, get_settings
 from app.refresh_policy import REFRESH_POLICY
@@ -72,6 +74,10 @@ def render_publish_sql(settings: Settings) -> str:
 
     projection_sql = render_sql("merge_firestore_projection.sql", settings)
     fact_sql = render_sql("merge_incremental.sql", settings)
+    replay_sql = render_fallback_sql(render_sql("merge_history.sql", settings), f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}")
+    attempt_evidence_sql = render_sql("enrich_attempt_evidence.sql", settings)
+    replay_coverage = render_sql("person_replay_coverage.sql", settings)
+    replay_receipt = render_sql("person_replay_chat_receipt.sql", settings)
     quality_sql = render_sql("check_data_quality.sql", settings).rstrip().removesuffix(";")
     state = f"`{settings.monitor_project_id}.{settings.monitor_bq_dataset}.pipeline_state`"
     runs = f"`{settings.monitor_project_id}.{settings.monitor_bq_dataset}.pipeline_runs`"
@@ -90,6 +96,10 @@ DECLARE run_quality_results ARRAY<STRUCT<
   failure_count INT64,
   passed BOOL
 >> DEFAULT [];
+DECLARE chat_replay_receipts ARRAY<STRUCT<roster_id STRING, raw_count INT64, fallback_count INT64,
+  quarantined_count INT64, first_observed TIMESTAMP, oldest_partition TIMESTAMP, expiration_days FLOAT64, retained_micros INT64,
+  raw_turns INT64, raw_modes INT64, raw_answers INT64, raw_durations INT64, raw_terminals INT64>> DEFAULT [];
+{replay_coverage}
 BEGIN TRANSACTION;
 ASSERT EXISTS (
   SELECT 1 FROM {state}
@@ -105,6 +115,11 @@ ASSERT (@expected_watermark IS NULL OR @window_end > @expected_watermark)
   AS 'published watermark must advance strictly';
 {projection_sql}
 {fact_sql}
+{attempt_evidence_sql}
+IF EXISTS (SELECT 1 FROM UNNEST(@replay_targets)) THEN
+{replay_sql}
+{replay_receipt}
+END IF;
 SET run_quality_results = ARRAY(
   SELECT AS STRUCT
     CAST(check_name AS STRING) AS check_name,
@@ -186,7 +201,7 @@ ELSE
   ASSERT @@row_count = 1 AS 'pipeline run completion row is missing';
   COMMIT TRANSACTION;
 END IF;
-SELECT check_name, failure_count, disposition, severity, passed
+SELECT check_name, failure_count, disposition, severity, passed, chat_replay_receipts AS person_replay
 FROM UNNEST(run_quality_results)
 ORDER BY check_name;
 """.strip()
@@ -297,6 +312,8 @@ class AnalyticsRefreshJob:
         self._settings = settings
         self._client = client or bigquery.Client(project=settings.monitor_project_id)
         self._projector = projector or FirestoreProjector(settings)
+        self._replay = (PersonReplay(self._projector._settings, self._projector._directory, self._projector._firestore)
+                        if isinstance(self._projector, FirestoreProjector) else None)
         self._dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         runtime_execution = str(
             execution_id
@@ -650,18 +667,35 @@ ORDER BY check_name
             for scope_row in scope_rows:
                 scope_row["snapshot_run_id"] = run_id
                 scope_row["snapshot_created_at"] = frozen_now
+            attempt_evidence: list[dict[str, Any]] = []
             conversation_rows, citation_rows, projection_issues = (
                 self._projector.changed_conversation_rows(
                     window_start=window_start,
                     window_end=window_end,
+                    attempt_evidence=attempt_evidence,
                 )
             )
+            replay = getattr(self, "_replay", None)
+            batch = replay.prepare("chat", _parse_start(self._settings.monitor_analytics_start_at),
+                                   window_end, scope_rows.identity_rows) if replay else ReplayBatch("chat")
+            # Current observations win over older snapshots for the same fact.
+            def add_history(current, historical):
+                indexed = {row["event_id"]: row for row in historical}
+                indexed.update((row["event_id"], row) for row in current)
+                return list(indexed.values())
+            if batch.facts["conversations"]:
+                conversation_rows = add_history(conversation_rows, batch.facts["conversations"])
+            if batch.facts["citations"]:
+                citation_rows = add_history(citation_rows, batch.facts["citations"])
             self._renew_lease(lease_id)
             fallback_start = window_start.date()
             fallback_end = window_end.date()
             conversation_dates = [row["updated_date"] for row in conversation_rows]
             citation_dates = [row["answer_date"] for row in citation_rows]
             publish_parameters = [
+                *batch.parameters(),
+                bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", batch.raw_scan_start(window_start)),
+                bigquery.ScalarQueryParameter("replay_timezone", "STRING", self._settings.monitor_timezone),
                 bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
                 bigquery.ScalarQueryParameter("lease_id", "STRING", lease_id),
                 bigquery.ScalarQueryParameter("expected_watermark", "TIMESTAMP", watermark),
@@ -702,9 +736,10 @@ ORDER BY check_name
                     "conversation_rows", CONVERSATION_SCHEMA, conversation_rows
                 ),
                 struct_array_parameter("citation_rows", CITATION_SCHEMA, citation_rows),
+                struct_array_parameter("attempt_evidence", ATTEMPT_EVIDENCE_SCHEMA, attempt_evidence),
                 bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", self._settings.monitor_lcs_exclusive_start),
                 bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", self._settings.monitor_lcs_exclusive_end),
-                bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", self._settings.misw_logs_enabled),
+                bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", getattr(self._projector, "misw_logs_enabled", False)),
                 bigquery.ScalarQueryParameter("window_start", "TIMESTAMP", window_start),
                 bigquery.ScalarQueryParameter("window_end", "TIMESTAMP", window_end),
                 bigquery.ScalarQueryParameter(
@@ -761,7 +796,13 @@ ORDER BY check_name
                 publication_outcome = "reconciled_after_transport_error"
             if _has_blocking_quality_failure(checks):
                 raise DataQualityGateError(run_id=run_id, checks=checks)
+            receipts = checks[0].get("person_replay", []) if checks else []
+            for check in checks:
+                check.pop("person_replay", None)
+            acknowledged = batch.finish(replay.directory, receipts, run_id, news_disabled=
+                self._settings.news_usage_configuration_status == "disabled") if replay else 0
             return {
+                "personReplayAcknowledged": acknowledged,
                 "runId": run_id,
                 "status": "succeeded",
                 "windowStart": window_start.isoformat(),

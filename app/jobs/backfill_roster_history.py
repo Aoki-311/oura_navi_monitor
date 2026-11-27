@@ -22,10 +22,10 @@ from google.cloud import bigquery, firestore
 from google.oauth2 import service_account
 
 from app.contracts.admin import normalize_email
-from app.domain.production_chat import matches_chat_source, production_roots, resolve_root, scoped_id
+from app.domain.production_chat import confirmed_source_settings, matches_chat_source, production_roots, resolve_root, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
-    CITATION_SCHEMA, CONVERSATION_SCHEMA, NO_INTERNAL_RETRY,
+    CITATION_SCHEMA, CONVERSATION_SCHEMA, NO_INTERNAL_RETRY, ProjectionDataError,
     project_citations, project_conversation, struct_array_parameter,
 )
 from app.jobs.rebuild_history import (
@@ -99,7 +99,8 @@ def event_selection(value: Any) -> dict[str, list[str]]:
 
 
 def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], start: datetime, end: datetime,
-                     selection: dict[str, list[str]] | None = None, source_space: str = "lcs") -> HistoryRows:
+                     selection: dict[str, list[str]] | None = None, source_space: str = "lcs", *, retain_issues: bool = False) -> HistoryRows:
+    settings = confirmed_source_settings(settings, client)
     roots = production_roots(settings)
     if source_space not in roots:
         raise ValueError("production chat source pending")
@@ -111,6 +112,10 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
     for user in users:
         state, root = resolve_root(client.collection(roots[source_space]), user, alternate=getattr(settings, "misw_logs_enabled", False),
                                    read_args=read_args)
+        if retain_issues and state == "never_used":
+            # resolve_root checked this production collection and the verified
+            # subject. A person may legitimately use only one of the two BUs.
+            continue
         if state != "ready":
             raise ValueError("selected chat root is missing or does not match its verified roster identity")
         # Intentionally no updatedAt filter: dormant users' old conversations
@@ -118,6 +123,9 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
         for document in list(root.collection("conversations").stream(**read_args)):
             source = document.to_dict() or {}
             if not matches_chat_source(source, source_space):
+                if retain_issues:
+                    rows.issues["invalid_conversation_space"] += 1
+                    continue
                 raise ValueError("foreign business space in selected production root")
             attempts = ([item.to_dict() or {} for item in document.reference.collection("message_attempts").stream(**read_args)]
                         if source.get("attemptContractVersion") else [])
@@ -127,14 +135,22 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
                 continue
             context = dict(roster_id=user["roster_id"], user_id=user["user_id"],
                            conversation_id=document.id, messages=messages, timezone_name=settings.monitor_timezone)
-            questions, answers = compile_conversation_history(
-                **context, conversation=source, attempts=attempts, legacy_window=getattr(settings, "lcs_exclusive_window", None), telemetry=TelemetryIndex(), issues=rows.issues)
+            try:
+                conversation = project_conversation(**context, conversation=source, legacy_window=getattr(settings, "lcs_exclusive_window", None))
+                questions, answers = compile_conversation_history(
+                    **context, conversation=source, attempts=attempts, legacy_window=getattr(settings, "lcs_exclusive_window", None),
+                    telemetry=TelemetryIndex(), issues=rows.issues)
+                citations = project_citations(**context, space_id=conversation["space_id"])
+            except ProjectionDataError as exc:
+                if not retain_issues:
+                    raise
+                rows.issues[exc.code] += 1
+                continue
             rows.questions.extend(row for row in questions if start <= row["question_ts"] < end and included("questions", row))
             rows.answers.extend(row for row in answers if start <= row["answer_ts"] < end and included("answers", row))
-            conversation = project_conversation(**context, conversation=source, legacy_window=getattr(settings, "lcs_exclusive_window", None))
             if start <= conversation["last_active_at"] < end and included("conversations", conversation):
                 rows.conversations.append(conversation)
-            rows.citations.extend(row for row in project_citations(**context, space_id=conversation["space_id"]) if start <= row["answer_ts"] < end and included("citations", row))
+            rows.citations.extend(row for row in citations if start <= row["answer_ts"] < end and included("citations", row))
             if sum(len(getattr(rows, name)) for name in FAMILIES) > MAX_ROWS:
                 raise ValueError("history recovery exceeds the 10000-row bound; use smaller selections")
     if selected_ids is not None:
@@ -142,7 +158,7 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
             actual = [row["event_id"] for row in getattr(rows, family)]
             if set(actual) != ids or len(actual) != len(ids):
                 raise ValueError("event manifest does not resolve to unique source facts in the selected scope")
-    if rows.issues:
+    if rows.issues and not retain_issues:
         raise ValueError("selected history contains invalid source records; audit them before recovery")
     return rows
 
@@ -287,6 +303,7 @@ def resolve_trace_linked_answers(
 
 class RosterHistoryBackfill:
     def __init__(self, settings: Any, *, bigquery_client: Any, firestore_client: Any, source_space: str = "lcs"):
+        settings = confirmed_source_settings(settings, firestore_client)
         if source_space not in production_roots(settings):
             raise ValueError("production chat source pending")
         self.source_space = source_space

@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.question_events` (
   trace_id STRING,
   conversation_id STRING,
   turn_id STRING,
+  is_followup BOOL,
+  receipt_failure STRING,
   message_id STRING,
   mode STRING,
   device_class STRING,
@@ -58,6 +60,9 @@ PARTITION BY question_date
 CLUSTER BY roster_id, primary_question_category, primary_product_key, mode
 OPTIONS (require_partition_filter = TRUE);
 ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.question_events`
+ADD COLUMN IF NOT EXISTS history_identity_pending BOOL,
+ADD COLUMN IF NOT EXISTS is_followup BOOL,
+ADD COLUMN IF NOT EXISTS receipt_failure STRING,
 ADD COLUMN IF NOT EXISTS record_origin STRING,
 ADD COLUMN IF NOT EXISTS measurement_profile STRING,
 ADD COLUMN IF NOT EXISTS analytics_contract_version STRING,
@@ -108,6 +113,7 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.answer_events` (
   supported_claim_count INT64,
   unsupported_claim_count INT64,
   total_latency_ms INT64,
+  latency_evidence STRING,
   stage_latency_ms JSON,
   writer_error_code STRING,
   retry_count INT64,
@@ -129,6 +135,8 @@ PARTITION BY answer_date
 CLUSTER BY roster_id, terminal, primary_question_category, revision_name
 OPTIONS (require_partition_filter = TRUE);
 ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.answer_events`
+ADD COLUMN IF NOT EXISTS history_identity_pending BOOL,
+ADD COLUMN IF NOT EXISTS latency_evidence STRING,
 ADD COLUMN IF NOT EXISTS record_origin STRING,
 ADD COLUMN IF NOT EXISTS measurement_profile STRING,
 ADD COLUMN IF NOT EXISTS analytics_contract_version STRING,

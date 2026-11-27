@@ -21,6 +21,57 @@ class AnalyticsRepository:
         self._dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         self._reads = PublishedReadCache()
 
+    def published_person_activity(self, family: str) -> tuple[str, dict, set[str]]:
+        """Read only counts before the last successful production publication."""
+        from google.api_core.exceptions import GoogleAPICallError
+
+        if family == "chat":
+            start = self._settings.monitor_analytics_start_at
+            scope_condition = ""
+            publication = f"""SELECT published_run_id, published_run_id AS roster_run_id, data_through FROM {self._view('pipeline_state')}
+                WHERE source = 'published' AND status = 'succeeded' AND data_through IS NOT NULL
+                QUALIFY ROW_NUMBER() OVER (ORDER BY updated_at DESC) = 1"""
+            facts = f"""SELECT q.roster_id, COALESCE(NULLIF(q.space_id,''),'unattributed') AS space,
+                    COUNT(DISTINCT q.event_id) AS events
+                FROM {self._view('question_events')} q CROSS JOIN publication p
+                WHERE q.question_date BETWEEN DATE(@start, 'Asia/Tokyo') AND CURRENT_DATE('Asia/Tokyo')
+                  AND q.question_ts >= @start AND q.question_ts < p.data_through
+                  AND q.valid_question AND NOT COALESCE(q.history_identity_pending, FALSE)
+                  AND q.endpoint_class IN ('ask','ask_stream')
+                GROUP BY q.roster_id, space"""
+        elif family == "news":
+            if not self._settings.monitor_news_usage_source_service:
+                return "", {}, set()
+            start = self._settings.monitor_news_usage_start_at
+            scope_condition = "AND r.is_active AND r.user_map_scope_enabled"
+            publication = f"""SELECT published_run_id, roster_snapshot_run_id AS roster_run_id, data_through FROM {self._view('news_usage_publication_state')}
+                WHERE source = 'news_usage' AND status = 'succeeded' AND source_service = 'lcs-rag-app'
+                  AND data_through IS NOT NULL
+                QUALIFY ROW_NUMBER() OVER (ORDER BY updated_at DESC) = 1"""
+            facts = f"""SELECT e.roster_id, 'news' AS space, COUNT(DISTINCT e.event_id) AS events
+                FROM {self._view('news_usage_published_events')} e JOIN publication p
+                  ON e.publication_run_id = p.published_run_id AND e.publication_data_through = p.data_through
+                WHERE e.source_service = 'lcs-rag-app' AND e.occurred_at >= @start AND e.occurred_at < p.data_through
+                GROUP BY e.roster_id"""
+        else:
+            raise ValueError("unsupported publication family")
+        if not start:
+            return "", {}, set()
+        try:
+            rows = self._run(f"""WITH publication AS ({publication}), counts AS ({facts}), roster AS (
+                    SELECT r.roster_id FROM {self._view('user_scope')} r JOIN publication p ON r.snapshot_run_id = p.roster_run_id
+                    WHERE r.roster_id IS NOT NULL {scope_condition} GROUP BY r.roster_id HAVING COUNT(*) = 1)
+                SELECT p.data_through, r.roster_id, c.space, c.events FROM publication p LEFT JOIN roster r ON TRUE
+                LEFT JOIN counts c ON c.roster_id = r.roster_id""",
+                [bigquery.ScalarQueryParameter("start", "TIMESTAMP", start)])
+        except GoogleAPICallError:
+            return "", {}, set()
+        if not rows or not rows[0].get("data_through"):
+            return "", {}, set()
+        return rows[0]["data_through"].isoformat(), {
+            (row["roster_id"], row["space"]): int(row["events"]) for row in rows if row.get("roster_id") and row.get("space")
+        }, {row["roster_id"] for row in rows if row.get("roster_id")}
+
     def _view(self, name: str) -> str:
         return f"`{self._dataset}.{name}`"
 
@@ -30,8 +81,13 @@ class AnalyticsRepository:
     ) -> tuple[str, list[Any]]:
         run_id = self._required_published_run_id(published_run_id)
         return (
-            f"{self._view('dashboard_events_v2')}(@start_date, @end_date, @published_run_id)",
+            f"""(SELECT facts.*, turns.turn_linked, turns.is_turn_start
+                 FROM {self._view('dashboard_events_v2')}(@start_date, @end_date, @published_run_id) facts
+                 JOIN {self._view('dashboard_turn_index')}(@history_start_date, @end_date) turns
+                   USING (question_event_id, question_ts, question_date, user_id, roster_id, space_id)
+                 WHERE facts.conversation_id IS NOT DISTINCT FROM turns.conversation_id)""",
             [
+                bigquery.ScalarQueryParameter("history_start_date", "DATE", self._history_start_date()),
                 bigquery.ScalarQueryParameter(
                     "published_run_id", "STRING", run_id
                 )

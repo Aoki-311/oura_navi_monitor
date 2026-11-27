@@ -9,7 +9,7 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.domain.identity_reconciliation import email_attribution_since, history_emails, reconcile_identities
-from app.domain.production_chat import production_roots, read_verified_root
+from app.domain.production_chat import confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
 from app.settings import Settings
@@ -43,7 +43,7 @@ _USER_DOCUMENT_FIELDS = frozenset(
 )
 
 _IDENTITY_FIELDS = ("chat_user_id", "user_id", "identity_bound_at", "identity_review",
-                    "identity_email_history", "identity_email_since", "identity_replay_pending", "merged_into")
+                    "identity_email_history", "identity_email_since", "identity_replay_pending", "identity_replay_result", "merged_into")
 _DOCUMENT_ID_FIELD = "_document_id"
 _LABEL_DOCUMENT_FIELDS = frozenset(
     {
@@ -62,7 +62,7 @@ class UserDirectoryRepository:
     def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
         database = str(settings.monitor_firestore_database or "(default)").strip() or "(default)"
         self._client = client or firestore.Client(project=settings.monitor_project_id, database=database)
-        self._chat_roots = production_roots(settings)
+        self._settings = settings
         self._users = settings.monitor_firestore_user_collection
         self._labels = settings.monitor_firestore_label_collection
         self._changes = settings.monitor_firestore_admin_change_collection
@@ -134,6 +134,35 @@ class UserDirectoryRepository:
         if not include_deleted:
             users = [user for user in users if user.get("is_deleted") is not True]
         return sorted(users, key=lambda item: (str(item.get("area") or ""), str(item.get("name") or "")))
+
+    def acknowledge_replay(self, roster_id, source, generation, previous_through, receipt):
+        """CAS against both the identity revision and the per-source cursor after BQ commit."""
+        from app.jobs.person_replay import generation_for, replay_results
+
+        ref = self._user_collection().document(roster_id)
+
+        @firestore.transactional
+        def commit(tx):
+            snapshot = ref.get(transaction=tx)
+            user = snapshot.to_dict() or {}
+            if (not snapshot.exists or user.get("is_deleted") or user.get("identity_review")
+                    or generation_for(user) != generation):
+                return False
+            results = dict(replay_results(user))
+            prior = results.get(source) if isinstance(results.get(source), dict) else {}
+            current_through = prior.get("through") if prior.get("generation") == generation else None
+            if current_through != previous_through:
+                return False
+            results[source] = receipt
+            patch = {"identity_replay_result": results}
+            if all(isinstance(results.get(key), dict) and results[key].get("generation") == generation
+                   and results[key].get("state") in ("completed", "partial", "disabled", "outside_scope")
+                   for key in ("chat", "news")):
+                patch["identity_replay_pending"] = None
+            tx.update(ref, patch)
+            return True
+
+        return commit(self._client.transaction())
 
     def get_user(self, roster_id: str) -> dict[str, Any] | None:
         document = self._user_collection().document(str(roster_id)).get()
@@ -223,6 +252,12 @@ class UserDirectoryRepository:
                 previous_email = normalize_roster_email(current_payload.get("email"))
             except ValueError:
                 previous_email = ""
+            if (not current.exists or new_email != previous_email
+                    or (current_payload.get("is_active") != effective_payload.get("is_active"))
+                    or any(current_payload.get(key) != effective_payload.get(key)
+                           for key in ("name", "department", "area", "area_key", "workplace", "role")
+                           if action == "update")):
+                effective_payload["identity_replay_pending"] = effective_payload.get("updated_at") or datetime.now(timezone.utc)
             if new_email != previous_email:
                 effective_payload["identity_email_since"] = effective_payload.get("updated_at")
             elif "identity_email_since" not in current_payload:
@@ -305,11 +340,28 @@ class UserDirectoryRepository:
             expected_updated_at=expected_updated_at,
         )
 
+    def connection_roots(self):
+        """Read the production root identity index on explicit admin request only."""
+        from google.api_core.exceptions import GoogleAPICallError
+
+        verified, states = [], {"lcs": "source_pending", "misw": "source_pending"}
+        collections = production_roots(confirmed_source_settings(self._settings, self._client))
+        for space, collection in collections.items():
+            try:
+                rows = self._client.collection(collection).select(["identityVerified", "subject", "userEmail"]).stream()
+                found = [root for row in rows if (root := read_verified_root(space, row.id, row.to_dict() or {}))]
+            except GoogleAPICallError:
+                continue
+            if any(root.email and root.subject and "@" not in root.subject for root in found):
+                states[space] = "ready"
+            verified.extend(found)
+        return verified, states, source_profile(collections)
+
     def _verified_chat_roots(self, transaction):
         # Only first bindings or address changes need this transactional scan.
         # Legacy userEmail values are mixed-case and have no normalized index.
         roots = []
-        for space, collection in self._chat_roots.items():
+        for space, collection in production_roots(confirmed_source_settings(self._settings, self._client)).items():
             for row in self._client.collection(collection).stream(transaction=transaction):
                 root = read_verified_root(space, row.id, row.to_dict() or {})
                 if root:
@@ -404,7 +456,7 @@ class UserDirectoryRepository:
                 "user_id": resolved_user_id,
                 "identity_bound_at": bound_at,
                 "identity_email_since": email_attribution_since(current_payload) or bound_at,
-                "identity_replay_pending": current_payload.get("identity_replay_pending") or bound_at,
+                "identity_replay_pending": bound_at,
                 "updated_at": bound_at,
                 "updated_by": str(change.get("updated_by") or current_payload.get("updated_by") or ""),
             }
@@ -444,7 +496,7 @@ class UserDirectoryRepository:
                 patch = {"identity_review": {**review, "detected_at": prior.get("detected_at") or now}}
             elif user.get("identity_review") and user.get("identity_review") == expected_review:
                 patch = {"identity_review": None,
-                         "identity_replay_pending": user.get("identity_replay_pending") or prior.get("detected_at") or now}
+                         "identity_replay_pending": now}
             else:
                 return
             tx.update(ref, {**patch, "updated_at": now, "updated_by": "monitor-refresh@system.local"})
@@ -511,10 +563,8 @@ class UserDirectoryRepository:
             history = list(current.get("identity_email_history") or [])
             history.append({"email": old_email, "subject": subject, "observed_from": current.get("identity_email_since")
                             or current.get("identity_bound_at"), "change_observed_at": now})
-            review = current.get("identity_review")
-            pending_since = (review.get("detected_at") if isinstance(review, dict) else None) or now
             patch = {"email": email, "identity_email_since": now, "identity_email_history": history,
-                     "identity_review": None, "identity_replay_pending": current.get("identity_replay_pending") or pending_since,
+                     "identity_review": None, "identity_replay_pending": now,
                      "updated_at": now, "updated_by": change["updated_by"]}
             if duplicate_id:
                 tx.update(users_ref.document(duplicate_id), {"is_active": False, "is_deleted": True, "merged_into": roster_id,

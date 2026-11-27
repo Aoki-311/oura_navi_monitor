@@ -293,3 +293,13 @@ def test_refresh_env_rejects_an_unfrozen_or_inexact_start(
             location="US",
             source_service="service",
         )
+
+
+def test_job_and_web_use_identical_production_source_inventory():
+    from scripts.render_runtime_env import verify_chat_source_environment
+    # Missing optional bindings match the established single-source defaults.
+    verify_chat_source_environment([])
+    for key, value in [("MONITOR_MISW_SOURCE_EVIDENCE", "an-old-receipt"),
+                       ("MONITOR_FIRESTORE_DATABASE", "other"), ("MONITOR_FIRESTORE_CHAT_COLLECTION", "other")]:
+        with pytest.raises(ValueError, match=key):
+            verify_chat_source_environment([dict(name=key, value=value)])

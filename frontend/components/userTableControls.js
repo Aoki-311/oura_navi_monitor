@@ -75,11 +75,16 @@ export function chooserRows(users, filters, query, sort) {
     .sort((a, b) => compareNullable(value(a), value(b), direction) || compareNullable(a.rosterId, b.rosterId, "asc"));
 }
 
-export function modeCoverage(measurement, rows) {
+export function questionAttempts(metrics) {
+  if (!Number.isInteger(metrics?.answerAttempts)) return "";
+  return `<p data-question-attempts>初回質問 ${Number(metrics.questions)}件 ／ 回答試行 ${Number(metrics.answerAttempts)}件（質問との対応未確認 ${Number(metrics.unlinkedAttempts)}件）</p>`;
+}
+
+export function modeCoverage(measurement, rows, unit = "質問") {
   if (!measurement) return "";
   const known = (rows || []).filter((row) => ["internal", "websearch"].includes(row.key));
   const denominator = known.reduce((total, row) => total + row.count, 0);
   const counts = known.map((row) => `${row.label} ${row.count}件（${denominator ? (row.count * 100 / denominator).toFixed(1) + "%" : "－"}）`).join(" / ");
   const legacy = (rows || []).find((row) => row.key === "standard")?.count || 0;
-  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / 旧・標準 ${legacy}件 / 判定できない質問 ${measurement.totalCount - measurement.measuredCount}件（全${measurement.totalCount}件）</p>`;
+  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / 旧・標準 ${legacy}件 / 判定できない${unit} ${measurement.totalCount - measurement.measuredCount}件（全${measurement.totalCount}件）</p>`;
 }

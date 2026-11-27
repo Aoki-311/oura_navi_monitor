@@ -70,8 +70,12 @@ WITH hashed AS (
   FROM `${PROJECT_ID}.${DATASET_ID}.monitor_event_source` event
   LEFT JOIN _run_scope_by_user scope
     ON event.user_id = scope.user_id
-  WHERE event.source_ts >= @window_start
-    AND event.source_ts < @window_end
+  WHERE event.source_ts >= @raw_scan_start AND event.source_ts < @window_end
+    AND (event.source_ts >= @window_start OR EXISTS (
+      SELECT 1 FROM UNNEST(@replay_targets) replay
+      WHERE replay.roster_id = scope.roster_id AND replay.user_id = event.user_id
+        AND event.source_ts >= replay.start_at AND event.source_ts < replay.end_at
+    ))
 ), key_parts AS (
   SELECT hashed.*,
     SUBSTR(event_id, 1, STRPOS(event_id, ':')) AS event_prefix,
@@ -201,7 +205,7 @@ WHERE event_family IN ('question_received', 'answer_completed', 'message_persist
   AND (
     NULLIF(request_id, '') IS NULL
     OR NULLIF(conversation_id, '') IS NULL
-    OR NULLIF(turn_id, '') IS NULL
+    OR (event_family = 'message_persisted' AND NULLIF(turn_id, '') IS NULL)
   )
 UNION ALL
 SELECT source_event_hash, event_family, source_ts, event_effective_ts,
@@ -265,6 +269,112 @@ SET event_partition_end = COALESCE((
   FROM _run_admissible_monitor_events
   WHERE event_family IN ('question_received', 'answer_completed', 'answer_action')
 ), DATE(@window_end, '${MONITOR_TIMEZONE}'));
+-- Resolve Firestore-only placeholder keys against actual requests in either arrival order.
+-- Scan the bounded fact partitions only for identities touched by this run.
+CREATE TEMP TABLE _history_touched AS
+SELECT user_id, roster_id, conversation_id FROM _run_admissible_monitor_events
+WHERE event_family IN ('question_received', 'answer_completed')
+UNION DISTINCT SELECT user_id, roster_id, conversation_id FROM UNNEST(@replay_questions)
+UNION DISTINCT SELECT user_id, roster_id, conversation_id FROM UNNEST(@replay_answers);
+
+CREATE TEMP TABLE _history_attempt_inputs AS
+SELECT 'question' AS family, user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_id, event_id, request_id, message_id, trace_id, turn_id,
+  question_ts AS event_ts, question_date AS fact_date, record_origin
+FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
+JOIN _history_touched USING (user_id, roster_id, conversation_id)
+WHERE question_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+UNION DISTINCT
+SELECT 'question', user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_id, event_id, request_id, message_id, trace_id, turn_id, question_ts, question_date, record_origin
+FROM UNNEST(@replay_questions)
+UNION DISTINCT
+SELECT 'answer' AS family, user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_id, event_id, request_id, message_id, trace_id, turn_id,
+  answer_ts AS event_ts, answer_date AS fact_date, record_origin
+FROM `${PROJECT_ID}.${DATASET_ID}.answer_events`
+JOIN _history_touched USING (user_id, roster_id, conversation_id)
+WHERE answer_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
+UNION DISTINCT
+SELECT 'answer', user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_id, event_id, request_id, message_id, trace_id, turn_id, answer_ts, answer_date, record_origin
+FROM UNNEST(@replay_answers)
+UNION DISTINCT
+SELECT IF(event_family = 'question_received', 'question', 'answer'), user_id, roster_id, conversation_id, COALESCE(space_id, 'unattributed') AS space_id, event_id, request_id, message_id, trace_id, turn_id, event_effective_ts,
+  DATE(event_effective_ts, '${MONITOR_TIMEZONE}'), 'canonical_event'
+FROM _run_admissible_monitor_events WHERE event_family IN ('question_received', 'answer_completed');
+
+CREATE TEMP TABLE _history_attempt_decisions AS
+WITH placeholders AS (
+  SELECT * FROM _history_attempt_inputs
+  WHERE record_origin IN ('firestore_history', 'legacy_audit_history')
+    AND (STARTS_WITH(request_id, 'history:') OR STARTS_WITH(request_id, 'misw:history:')
+      OR STARTS_WITH(request_id, 'legacy:') OR STARTS_WITH(request_id, 'misw:legacy:'))
+), pairs AS (
+  SELECT h.family, h.space_id, h.user_id, h.roster_id, h.conversation_id, h.event_id AS old_id,
+    c.event_id AS canonical_id,
+    MIN(h.fact_date) AS fact_date,
+    LOGICAL_AND(h.space_id = c.space_id
+      AND (NULLIF(h.turn_id, '') IS NULL OR NULLIF(c.turn_id, '') IS NULL OR h.turn_id = c.turn_id)
+      AND (NULLIF(h.trace_id, '') IS NULL OR NULLIF(c.trace_id, '') IS NULL OR h.trace_id = c.trace_id)
+      AND (NULLIF(h.message_id, '') = c.message_id OR (
+        NULLIF(h.trace_id, '') = c.trace_id AND (h.family = 'question'
+          OR NULLIF(h.message_id, '') IS NULL OR NULLIF(c.message_id, '') IS NULL)))) AS strong
+  FROM placeholders h JOIN _history_attempt_inputs c
+    ON c.family = h.family AND c.record_origin = 'canonical_event' AND h.event_id != c.event_id
+    AND h.user_id = c.user_id AND h.roster_id = c.roster_id AND NULLIF(h.conversation_id, '') = c.conversation_id
+    AND (h.space_id = 'misw') = (c.space_id = 'misw')
+    AND (NULLIF(h.message_id, '') = c.message_id OR NULLIF(h.trace_id, '') = c.trace_id OR (
+      (NULLIF(h.trace_id, '') IS NULL OR NULLIF(c.trace_id, '') IS NULL)
+      AND (NULLIF(h.turn_id, '') = c.turn_id OR (
+        (NULLIF(h.turn_id, '') IS NULL OR NULLIF(c.turn_id, '') IS NULL)
+        AND TIMESTAMP_TRUNC(h.event_ts, SECOND) = TIMESTAMP_TRUNC(c.event_ts, SECOND)))))
+  GROUP BY h.family, h.space_id, h.user_id, h.roster_id, h.conversation_id, old_id, canonical_id
+), degrees AS (
+  SELECT *,
+    COUNTIF(strong) OVER (PARTITION BY family, space_id, user_id, roster_id, conversation_id, old_id) AS originals,
+    COUNTIF(strong) OVER (PARTITION BY family, space_id, user_id, roster_id, conversation_id, canonical_id) AS placeholders
+  FROM pairs
+)
+SELECT family, space_id, user_id, roster_id, conversation_id, old_id, MIN(fact_date) AS fact_date,
+  COUNTIF(strong AND originals = 1 AND placeholders = 1) = 1 AS resolved
+FROM degrees GROUP BY family, space_id, user_id, roster_id, conversation_id, old_id;
+
+-- An existing canonical event can also move partitions as a late raw timestamp arrives.
+CREATE TEMP TABLE _run_existing_event_dates AS
+SELECT DISTINCT existing.fact_date
+FROM _history_attempt_inputs existing JOIN _run_admissible_monitor_events incoming USING (event_id, user_id, roster_id, conversation_id)
+WHERE (existing.space_id = 'misw') = (COALESCE(incoming.space_id, 'unattributed') = 'misw')
+UNION DISTINCT SELECT fact_date FROM _history_attempt_decisions;
+SET event_partition_start = LEAST(event_partition_start, IFNULL((SELECT MIN(fact_date) FROM _run_existing_event_dates), event_partition_start));
+SET event_partition_end = GREATEST(event_partition_end, IFNULL((SELECT MAX(fact_date) FROM _run_existing_event_dates), event_partition_end));
+
+DELETE FROM `${PROJECT_ID}.${DATASET_ID}.question_events` target WHERE target.question_date BETWEEN event_partition_start AND event_partition_end
+  AND target.record_origin IN ('firestore_history', 'legacy_audit_history')
+  AND EXISTS (SELECT 1 FROM _history_attempt_decisions d WHERE d.resolved AND d.family = 'question' AND target.event_id = d.old_id
+    AND target.roster_id = d.roster_id AND target.user_id = d.user_id AND target.conversation_id = d.conversation_id
+    AND COALESCE(target.space_id, 'unattributed') = d.space_id);
+UPDATE `${PROJECT_ID}.${DATASET_ID}.question_events` target SET history_identity_pending = TRUE
+FROM _history_attempt_decisions d WHERE NOT d.resolved AND target.question_date BETWEEN event_partition_start AND event_partition_end
+  AND target.record_origin IN ('firestore_history', 'legacy_audit_history')
+  AND d.family = 'question' AND target.event_id = d.old_id
+    AND target.roster_id = d.roster_id AND target.user_id = d.user_id AND target.conversation_id = d.conversation_id
+    AND COALESCE(target.space_id, 'unattributed') = d.space_id;
+
+DELETE FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` target WHERE target.answer_date BETWEEN event_partition_start AND event_partition_end
+  AND target.record_origin IN ('firestore_history', 'legacy_audit_history')
+  AND EXISTS (SELECT 1 FROM _history_attempt_decisions d WHERE d.resolved AND d.family = 'answer' AND target.event_id = d.old_id
+    AND target.roster_id = d.roster_id AND target.user_id = d.user_id AND target.conversation_id = d.conversation_id
+    AND COALESCE(target.space_id, 'unattributed') = d.space_id);
+UPDATE `${PROJECT_ID}.${DATASET_ID}.answer_events` target SET history_identity_pending = TRUE
+FROM _history_attempt_decisions d WHERE NOT d.resolved AND target.answer_date BETWEEN event_partition_start AND event_partition_end
+  AND target.record_origin IN ('firestore_history', 'legacy_audit_history')
+  AND d.family = 'answer' AND target.event_id = d.old_id
+    AND target.roster_id = d.roster_id AND target.user_id = d.user_id AND target.conversation_id = d.conversation_id
+    AND COALESCE(target.space_id, 'unattributed') = d.space_id;
+
+INSERT INTO _run_event_issues (source_event_hash, event_family, source_ts, event_ts, issue_code, disposition)
+SELECT TO_HEX(SHA256(TO_JSON_STRING(STRUCT(family, space_id, user_id, roster_id, conversation_id, old_id)))),
+  IF(family = 'question', 'question_received', 'answer_completed'), CURRENT_TIMESTAMP(), TIMESTAMP(fact_date),
+  'history_attempt_identity_unresolved', 'row_quarantined'
+FROM _history_attempt_decisions WHERE NOT resolved;
+
 SET persistence_partition_start = COALESCE((
   SELECT MIN(DATE(persistence_answer_ts, '${MONITOR_TIMEZONE}'))
   FROM _run_admissible_monitor_events
@@ -339,6 +449,9 @@ SET resolution_status = 'resolved',
 WHERE target.resolution_status = 'open'
   AND target.source_event_hash IN (
     SELECT DISTINCT source_event_hash FROM _run_monitor_source
+    UNION DISTINCT
+    SELECT TO_HEX(SHA256(TO_JSON_STRING(STRUCT(family, space_id, user_id, roster_id, conversation_id, old_id))))
+    FROM _history_attempt_decisions WHERE resolved
   )
   AND NOT EXISTS (
     SELECT 1
@@ -527,6 +640,7 @@ ON target.event_id = source.event_id
 AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.question_date BETWEEN event_partition_start AND event_partition_end
 WHEN MATCHED THEN UPDATE SET
+  history_identity_pending = FALSE,
   user_message_id = COALESCE(source.user_message_id, target.user_message_id),
   space_id = COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'),
   question_ts = source.question_ts,
@@ -536,7 +650,7 @@ WHEN MATCHED THEN UPDATE SET
   request_id = source.request_id,
   trace_id = source.trace_id,
   conversation_id = source.conversation_id,
-  turn_id = source.turn_id,
+  turn_id = COALESCE(NULLIF(source.turn_id, ''), target.turn_id),
   message_id = source.message_id,
   mode = CASE WHEN source.mode IN ('internal', 'websearch', 'standard') THEN source.mode ELSE COALESCE(target.mode, 'unknown') END,
   device_class = source.device_class,
@@ -652,10 +766,11 @@ ON target.event_id = source.event_id
 AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
 AND target.answer_date BETWEEN event_partition_start AND event_partition_end
 WHEN MATCHED THEN UPDATE SET
+  history_identity_pending = FALSE,
   space_id = COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'),
   answer_ts = source.answer_ts, answer_date = source.answer_date, user_id = source.user_id,
   roster_id = source.roster_id, request_id = source.request_id, trace_id = source.trace_id,
-  conversation_id = source.conversation_id, turn_id = source.turn_id, message_id = source.message_id,
+  conversation_id = source.conversation_id, turn_id = COALESCE(NULLIF(source.turn_id, ''), target.turn_id), message_id = source.message_id,
   mode = CASE WHEN source.mode IN ('internal', 'websearch', 'standard') THEN source.mode ELSE COALESCE(target.mode, 'unknown') END, device_class = source.device_class, terminal = source.terminal,
   runtime_status = source.runtime_status, failure_stage = source.failure_stage, failure_code = source.failure_code,
   primary_question_category = source.primary_question_category, question_categories = source.question_categories,
@@ -674,6 +789,7 @@ WHEN MATCHED THEN UPDATE SET
   omitted_demand_count = source.omitted_demand_count, system_fault_count = source.system_fault_count,
   citation_count = source.citation_count, supported_claim_count = source.supported_claim_count,
   unsupported_claim_count = source.unsupported_claim_count, total_latency_ms = source.total_latency_ms,
+  latency_evidence = IF(source.total_latency_ms > 0, 'canonical_duration', NULL),
   stage_latency_ms = source.stage_latency_ms, writer_error_code = source.writer_error_code,
   retry_count = source.retry_count, revision_name = source.revision_name, git_sha = source.git_sha,
   build_id = source.build_id, record_origin = source.record_origin,

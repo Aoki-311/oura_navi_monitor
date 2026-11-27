@@ -77,13 +77,13 @@ class _Client:
             "demand_events": {"space_id"},
             "conversation_events": {"space_id"},
             "question_events": {
-                "space_id", "user_message_id",
+                "space_id", "is_followup", "receipt_failure", "history_identity_pending", "user_message_id",
                 "event_id", "analytics_contract_version", "classification_reason_codes",
                 "product_resolution_status", "product_resolution_reason_codes",
                 "record_origin", "measurement_profile",
             },
             "answer_events": {
-                "space_id",
+                "space_id", "latency_evidence", "history_identity_pending",
                 "event_id", "analytics_contract_version", "classification_reason_codes",
                 "product_resolution_status", "product_resolution_reason_codes",
                 "record_origin", "measurement_profile", "measurement_available",

@@ -598,7 +598,7 @@ def test_firestore_projection_is_part_of_the_single_partition_bounded_publish() 
     assert "snapshot_run_id != coalesce" in sql
     assert "where true" not in sql
     assert "unnest(@user_scope_rows)" in sql
-    assert "target.updated_date between @conversation_partition_start and @conversation_partition_end" in sql
+    assert "updated_date in unnest(previous_days)" in sql
     assert "target.answer_date between @citation_partition_start and @citation_partition_end" in sql
 
 
@@ -796,7 +796,8 @@ def test_api_views_publish_only_one_run_versioned_reader_contract() -> None:
     assert "dashboard_user_list_v2`( p_history_start date, p_as_of timestamp, p_run_id string" in sql
     assert "dashboard_events`( p_start_date date, p_end_date date" not in sql
     assert "dashboard_user_list`( p_history_start date, p_as_of timestamp" not in sql
-    assert sql.count("create or replace table function") == 2
+    assert sql.count("create or replace table function") == 3
+    assert "dashboard_turn_index`( p_history_start date, p_end_date date" in sql
     assert "p_run_id is null" not in sql
     assert "scope.snapshot_run_id = p_run_id" in sql
     assert "where snapshot_run_id = p_run_id" in sql
@@ -929,7 +930,7 @@ def test_history_merge_has_explicit_target_partition_filter_for_every_fact() -> 
     history_sql = _sql("merge_history.sql").lower()
     assert history_sql.count("target.question_date = @history_partition_date") == 1
     assert history_sql.count("target.answer_date = @history_partition_date") == 2
-    assert history_sql.count("target.updated_date = @history_partition_date") == 1
+    assert history_sql.count("target.updated_date between date '0001-01-01' and date '9999-12-31'") == 1
 
 
 def test_incremental_join_has_an_explicit_event_identity_owner() -> None:
@@ -1284,8 +1285,8 @@ def test_same_raw_request_in_two_spaces_preserves_all_fact_keys_and_answer_owner
     join = _sql("create_api_views.sql").split("LEFT JOIN canonical_answers answer", 1)[1]
     join = join.split("AND answer.answer_date BETWEEN", 1)[0]
     db.executescript("""
-        CREATE TABLE facts(space_id TEXT, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT);
-        INSERT INTO facts VALUES ('lcs','same','roster','conv','r'),('misw','same','roster','conv','r'),
+        CREATE TABLE facts(space_id TEXT, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, trace_id TEXT, turn_id TEXT);
+        INSERT INTO facts(space_id,user_id,roster_id,conversation_id,request_id) VALUES ('lcs','same','roster','conv','r'),('misw','same','roster','conv','r'),
             (NULL,'same','roster','conv','r'),('lcs','other','other','conv','r');
     """)
     linked = db.execute(f"SELECT q.rowid, answer.rowid FROM facts q LEFT JOIN facts answer {join}").fetchall()
@@ -1328,3 +1329,81 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
     assert sql.index("JOIN _run_fact_owner_conflicts") < sql.index("CREATE TEMP TABLE _run_admissible_monitor_events")
     assert sql.index("CREATE TEMP TABLE _run_admissible_monitor_events") < sql.index("CREATE TEMP TABLE _run_duplicate_fact_keys")
     assert "'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict'" in _sql("check_data_quality.sql")
+
+
+def test_turn_index_assigns_first_observed_day_after_request_dedup_and_preserves_owner():
+    body = _sql("create_api_views.sql").split(") AS (", 1)[1].split("\n);", 1)[0]
+    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.question_events`", "questions")
+    body = body.replace("p_history_start", ":start").replace("p_end_date", ":end")
+    rows = [
+        # Repeated delivery and a next-day regeneration of the same logical turn.
+        ("first", "a", "u", "p", "lcs", "c", "t", "01", "01"),
+        ("first", "a", "u", "p", "lcs", "c", "t", "01", "01"),
+        ("retry", "b", "u", "p", "lcs", "c", "t", "02", "02"),
+        ("other-bu", "a", "u", "p", "misw", "c", "t", "02", "02"),
+        ("other-chat", "c", "u", "p", "lcs", "c2", "t", "02", "02"),
+        ("other-user", "a", "v", "p2", "lcs", "c", "t", "02", "02"),
+        ("unlinked", "z", "u", "p", "lcs", "c", None, "02", "02"),
+    ]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("""CREATE TABLE questions(event_id, request_id, user_id, roster_id, space_id,
+            conversation_id, turn_id, question_ts, question_date, is_followup, history_identity_pending, valid_question, endpoint_class)""")
+        db.executemany("INSERT INTO questions VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,1,'ask')", rows)
+        db.execute("INSERT INTO questions VALUES ('orphan-retry','r','u','p','lcs','c','older','02','02',1,NULL,1,'ask')")
+        result = db.execute(f"""SELECT question_event_id, turn_linked, is_turn_start FROM ({body})
+            WHERE question_date = '02' ORDER BY question_event_id""", {"start": "01", "end": "02"}).fetchall()
+    assert result == [("orphan-retry", 0, 0), ("other-bu", 1, 1), ("other-chat", 1, 1), ("other-user", 1, 1),
+                      ("retry", 1, 0), ("unlinked", 0, 0)]
+
+
+def test_hourly_receipt_repairs_only_the_existing_matching_fact_and_rerun_is_a_noop():
+    sql = _sql("enrich_attempt_evidence.sql")
+    update = sql.split("UPDATE `${PROJECT_ID}.${DATASET_ID}.question_events` target", 1)[1].split(";", 1)[0]
+    update = update.replace("DATE_SUB(event_partition_start, INTERVAL 1 DAY)", "1")
+    update = update.replace("DATE_ADD(event_partition_end, INTERVAL 1 DAY)", "3")
+    with sqlite3.connect(":memory:") as db:
+        db.create_function("IF", 3, lambda check, yes, no: yes if check else no)
+        db.execute("""CREATE TABLE facts (question_date, event_id, request_id, user_id, roster_id, space_id,
+            conversation_id, message_id, turn_id, trace_id, mode, is_followup, receipt_failure)""")
+        db.execute("""CREATE TABLE _accepted_attempt_evidence AS SELECT *, 'question' AS family FROM facts""")
+        original = (2, "question:q", "q", "subject", "person", "lcs", "chat", "answer", "turn", "trace")
+        for space, turn, mode in (("lcs", "turn", None), ("misw", "turn", None), ("lcs", "other", None),
+                                  ("lcs", "turn", "internal")):
+            row = list(original)
+            row[5], row[8] = space, turn
+            db.execute("INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (*row, mode, None, None))
+        db.execute("INSERT INTO _accepted_attempt_evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (*original, "websearch", 1, "failed", "question"))
+        assert db.execute("UPDATE facts AS target " + update).rowcount == 1
+        assert db.execute("UPDATE facts AS target " + update).rowcount == 0
+        assert db.execute("SELECT mode,is_followup,receipt_failure FROM facts ORDER BY rowid").fetchall() == [
+            ("websearch", 1, "failed"), (None, None, None), (None, None, None), ("internal", None, None)]
+
+
+def test_registered_and_legacy_attempts_without_a_turn_keep_their_verified_request():
+    merge = (SQL_DIR / "merge_incremental.sql").read_text()
+    quality = (SQL_DIR / "check_data_quality.sql").read_text()
+    issue = merge.split("'source_event_missing_correlation', 'row_quarantined'\n", 1)[1].split("\nUNION ALL", 1)[0]
+    # These are the actual production identity, request and revision predicates.
+    no_owner = merge.split("'source_event_without_roster', 'row_quarantined'\n", 1)[1].split("\nUNION ALL", 1)[0]
+    ambiguous = merge.split("'source_event_ambiguous_roster', 'row_quarantined'\n", 1)[1].split("\nUNION ALL", 1)[0]
+    invalid_user = merge.split("'source_event_missing_user_id', 'row_quarantined'\n", 1)[1].split("\nUNION ALL", 1)[0]
+    without_turn = quality.split("), attempts_without_turn AS (", 1)[1].split("), trace_contract_enforcement AS (", 1)[0]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE _run_monitor_source (id, event_family, user_id, roster_match_count, conversation_id, request_id, turn_id, revision_name)")
+        good = ("question_received", "subject", 1, "conv", "req", None, "registered")
+        db.executemany("INSERT INTO _run_monitor_source VALUES (?,?,?,?,?,?,?,?)", [
+            (1, *good), (2, "answer_completed", *good[1:-1], "old"), (3, *good[:-2], "turn-one", "registered"),
+            (4, "message_persisted", *good[1:]), (5, *good[:4], "", None, "old"),
+            (6, *good[:3], "", *good[4:]), (7, good[0], "", *good[2:]),
+            (8, *good[:2], 0, *good[3:]), (9, *good[:2], 2, *good[3:])])
+        quarantined = " UNION ALL ".join("SELECT id " + rule for rule in (issue, no_owner, ambiguous, invalid_user))
+        db.execute(f"CREATE VIEW _run_admissible_monitor_events AS SELECT * FROM _run_monitor_source WHERE id NOT IN ({quarantined})")
+        assert db.execute("SELECT id FROM _run_admissible_monitor_events ORDER BY id").fetchall() == [(1,), (2,), (3,)]
+        db.execute("CREATE TABLE trace_contract_revisions (revision_name)")
+        db.execute("INSERT INTO trace_contract_revisions VALUES ('registered')")
+        assert sorted(db.execute(without_turn).fetchall()) == [(0,), (1,)]
+        anchor = (SQL_DIR / "create_api_views.sql").read_text().split(" AS has_turn_identity,")[0]
+        assert "NULLIF(turn_id, '') IS NOT NULL" in anchor
+    assert merge.count("turn_id = COALESCE(NULLIF(source.turn_id, ''), target.turn_id)") == 2
+    assert "'registered_attempt_missing_turn'," in quality.split("-- The semantic views")[1]

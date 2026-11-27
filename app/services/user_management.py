@@ -34,7 +34,7 @@ from app.domain.roster_values import (
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
 )
-from app.domain.user_identity import roster_id_for_email
+from app.domain.user_identity import available_roster_id
 
 
 class UserDirectory(Protocol):
@@ -344,10 +344,10 @@ class UserManagementService:
         label_ids = self._validate_labels(payload.label_ids)
         department = Department(payload.department)
         area = canonical_area(payload.area)
-        workplace = normalize_roster_text(payload.workplace)
+        workplace = display_workplace(normalize_roster_text(payload.workplace))
         now = datetime.now(timezone.utc)
         user = {
-            "roster_id": roster_id_for_email(email),
+            "roster_id": available_roster_id(email, lambda key: self._directory.get_user(key) is not None),
             "user_id": "",
             "name": normalize_roster_text(payload.name),
             "email": email,
@@ -424,6 +424,8 @@ class UserManagementService:
         for key in ("name", "area", "workplace", "role", "mr_experience", "team"):
             if key in changes:
                 changes[key] = normalize_roster_text(str(changes[key]))
+        if "workplace" in changes:
+            changes["workplace"] = display_workplace(changes["workplace"])
         if "department" in changes:
             changes["department"] = Department(changes["department"]).value
         if "area" in changes:
@@ -437,6 +439,10 @@ class UserManagementService:
         # The route id is the actual Firestore repair address.  Persisting it
         # repairs legacy documents whose internal roster_id is absent or stale.
         updated["roster_id"] = str(current.get("_document_id") or roster_id)
+        if "area" not in changes and "workplace" not in changes:
+            canonical = read_canonical_roster(current).value
+            updated["area"] = canonical["area"]
+            updated["workplace"] = canonical["workplace"]
         updated["area_key"] = area_key_for(area=updated["area"], workplace=updated["workplace"])
         department = Department(updated["department"])
         updated["department"] = department.value

@@ -456,3 +456,42 @@ def test_management_lists_normalized_duplicate_label_names_for_repair() -> None:
         label["labelIssues"] == ["duplicate_label_name"]
         for label in response.json()["labels"]
     )
+
+
+def test_person_data_status_uses_verified_sources_receipts_and_published_facts_per_person():
+    from types import SimpleNamespace
+    from app.dependencies import get_analytics_repository, get_user_directory_repository
+    from app.domain.identity_reconciliation import VerifiedRoot
+
+    def user(rid, **extra):
+        return {**_AdminService._user(), "roster_id": rid, "email": f"{rid}@example.com", **extra}
+    def root(rid, space="lcs"):
+        return VerifiedRoot(space, rid, "sub-" + rid, f"{rid}@example.com")
+    def linked(rid, **extra):
+        return user(rid, user_id="sub-" + rid, chat_user_id=rid, **extra)
+    replay = {"chat": {"state": "completed", "verifiedSpaces": ["lcs"], "sourceProfile": "lcs:chat_users"}, "news": {"state": "completed"}}
+    users = [user("unbound"), linked("zero", identity_replay_result=replay), linked("used", identity_replay_pending="pending"),
+             linked("pending"), user("clash"), user("broken", user_id=["corrupt legacy value"])]
+    roots = [root("zero"), root("used"), root("pending"), root("unrostered"), root("clash"),
+             VerifiedRoot("lcs", "second", "sub-clash", "clash@example.com")]
+    directory = SimpleNamespace(list_users=lambda **_: users, connection_roots=lambda: (roots, {"lcs": "ready", "misw": "source_pending"}, "lcs:chat_users"))
+    publication = SimpleNamespace(published_person_activity=lambda family: ("2026-11-23T00:00:00Z", {("used", "lcs"): 5}, {u["roster_id"] for u in users}) if family == "chat" else ("", {}, set()))
+    app.dependency_overrides[get_settings] = _settings
+    app.dependency_overrides[get_user_directory_repository] = lambda: directory
+    app.dependency_overrides[get_analytics_repository] = lambda: publication
+    try:
+        client = TestClient(app)
+        data = client.get("/api/admin/person-data-status", headers={"x-monitor-admin-email": "admin@example.com"})
+        assert data.status_code == 200, data.text
+        people = {p["rosterId"]: p for p in data.json()["people"]}
+        assert people[""]["identity"] == "unrostered"
+        assert people["unbound"]["identity"] == "unbound"
+        assert people["clash"]["identity"] == people["broken"]["identity"] == "identity_conflict"
+        assert people["used"]["replayPending"]
+        assert people["used"]["activity"]["lcs"] == {"state": "used", "publishedEvents": 5}
+        assert people["zero"]["activity"]["lcs"] == {"state": "unused_in_period", "publishedEvents": 0}
+        for space in ("misw", "news"):
+            assert people["zero"]["activity"][space] == {"state": "source_pending", "publishedEvents": None}
+        assert people["pending"]["activity"]["lcs"] == {"state": "no_confirmed_activity", "publishedEvents": None}
+    finally:
+        app.dependency_overrides.clear()

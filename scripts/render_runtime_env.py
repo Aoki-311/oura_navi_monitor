@@ -38,6 +38,28 @@ def news_usage_environment(source: Path | None = None) -> dict[str, str]:
     return values
 
 
+def verify_chat_source_environment(entries, source: Path | None = None, *, rendered_project: str | None = None) -> None:
+    """Compare both deployed runtimes to the same source-owner configuration."""
+    source = source or Path(__file__).resolve().parents[1] / "deploy/cloudrun.env.yaml"
+    text = source.read_text(encoding="utf-8")
+    # Omitted settings use these application defaults in both Web and Job.
+    defaults = {"MONITOR_SOURCE_SERVICE": "lcs-rag-app", "MONITOR_PROJECT_ID": "lcs-developer-483404",
+                "MONITOR_FIRESTORE_DATABASE": "lcs-user-data", "MONITOR_FIRESTORE_CHAT_COLLECTION": "chat_users",
+                "MONITOR_FIRESTORE_USER_COLLECTION": "monitor_users", "MONITOR_MISW_CHAT_COLLECTION": "",
+                "MONITOR_MISW_SOURCE_EVIDENCE": "", "MONITOR_LCS_EXCLUSIVE_START": "", "MONITOR_LCS_EXCLUSIVE_END": ""}
+    for key, default in defaults.items():
+        matches = re.findall(rf"^{key}:[ \t]*(.*)$", text, re.MULTILINE)
+        expected = json.loads(matches[0]) if len(matches) == 1 else default
+        # The refresh renderer explicitly replaces the template project with
+        # the release inventory's project. Compare to its rendered value.
+        if key == "MONITOR_PROJECT_ID" and rendered_project:
+            expected = rendered_project
+        actual = [item for item in entries if isinstance(item, dict) and item.get("name") == key]
+        if (len(matches) > 1 or len(actual) > 1 or
+                (actual[0].get("value") if actual else default) != expected):
+            raise ValueError(f"runtime {key} differs from the production source configuration")
+
+
 def render_refresh_env(
     *,
     source: Path,

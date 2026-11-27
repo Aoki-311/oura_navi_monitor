@@ -1,4 +1,4 @@
-import { chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage } from "../components/userTableControls.js";
+import { chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import {
   getTraceMessages, getUserConversations, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
   timeRangeQuery,
@@ -602,7 +602,7 @@ export class UserAnalysisPage {
     const latencyCard = summary.p95Latency
       ? `<article class="kpiCard measurementCard ${escapeHtml(summary.p95Latency.measurementState)}"><span>P95応答時間</span><strong>${displayMeasuredDuration(summary.p95Latency)}</strong></article>`
       : '<article class="kpiCard"><span>P95応答時間</span><strong class="textValue">計測情報なし</strong></article>';
-    body.innerHTML = `<div class="kpiGrid personal"><article class="kpiCard"><span>最終利用（全期間）</span><strong class="smallValue">${displayDateTime(summary.lastActiveAt)}</strong></article><article class="kpiCard"><span>期間内利用日数</span><strong>${displayCount(summary.activeDays)}</strong><small>日</small></article><article class="kpiCard"><span>期間内質問数</span><strong>${displayCount(summary.questions)}</strong><small>件</small></article><article class="kpiCard"><span>1日平均質問</span><strong>${summary.questionsPerActiveDay == null ? "-" : Number(summary.questionsPerActiveDay).toFixed(1)}</strong><small>件</small></article>${completeCard}${latencyCard}</div><div class="benchmarkGrid">${benchmark(comparisons.area, "同じ地域")}${benchmark(comparisons.role, "同じ役割")}</div>`;
+    body.innerHTML = `${questionAttempts(summary)}<div class="kpiGrid personal"><article class="kpiCard"><span>最終利用（全期間）</span><strong class="smallValue">${displayDateTime(summary.lastActiveAt)}</strong></article><article class="kpiCard"><span>期間内利用日数</span><strong>${displayCount(summary.activeDays)}</strong><small>日</small></article><article class="kpiCard"><span>期間内質問数</span><strong>${displayCount(summary.questions)}</strong><small>件</small></article><article class="kpiCard"><span>1日平均質問</span><strong>${summary.questionsPerActiveDay == null ? "-" : Number(summary.questionsPerActiveDay).toFixed(1)}</strong><small>件</small></article>${completeCard}${latencyCard}</div><div class="benchmarkGrid">${benchmark(comparisons.area, "同じ地域")}${benchmark(comparisons.role, "同じ役割")}</div>`;
   }
 
   renderChart(canvas, create, { strictRender = false } = {}) {
@@ -644,7 +644,7 @@ export class UserAnalysisPage {
     const categories = dataContent(model.questionCategoryMeasurement, model.questionCategories, '<div class="chartBox"><canvas id="personalCategories"></canvas></div>', "質問テーマ");
     const taskRows = Array.isArray(model.tasks) ? model.tasks.map((row) => `<span>${escapeHtml(row.label)} <b>${displayCount(row.count)}</b></span>`).join("") : "";
     const tasks = dataContent(model.taskMeasurement, model.tasks, `<div class="taskList">${taskRows}</div>`, "質問種類");
-    body.innerHTML = `<div class="needsPrimary"><article class="subPanel"><h4>よく聞く製品</h4>${products}</article><article class="subPanel"><h4>質問テーマ</h4>${categories}</article></div><article class="taskPanel"><h4>質問種類</h4>${tasks}</article><div class="needsSecondary"><article class="subPanel"><h4>モード</h4>${dimension(model.modeMeasurement, model.modes, "personalModes", "利用モード")}${modeCoverage(model.modeMeasurement, model.modes)}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.devices, "personalDevices", "デバイス")}</article></div>`;
+    body.innerHTML = `<div class="needsPrimary"><article class="subPanel"><h4>よく聞く製品</h4>${products}</article><article class="subPanel"><h4>質問テーマ</h4>${categories}</article></div><article class="taskPanel"><h4>質問種類</h4>${tasks}</article><div class="needsSecondary"><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modes, "personalModes", "利用モード")}${modeCoverage(model.modeMeasurement, model.modes)}${model.attemptModeMeasurement ? `<h4>回答試行モード</h4>${modeCoverage(model.attemptModeMeasurement, model.attemptModes, "試行")}` : ""}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.devices, "personalDevices", "デバイス")}</article></div>`;
     const charts = [
       ["#personalProducts", (canvas) => barChart(canvas, model.products || [], { horizontal: true, label: "質問数", color: "#7f88ff", summary: "よく質問する製品" })],
       ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories || [], { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の質問数" })],

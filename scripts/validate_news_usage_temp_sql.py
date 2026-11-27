@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.credential_preflight import approved_credential_path
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+from app.jobs.person_replay import ALIAS_SCHEMA, TARGET_SCHEMA
 
 
 SOURCE_SERVICE = "lcs-rag-app"
@@ -36,8 +37,11 @@ TABLE_SCHEMAS = {
 TABLE_NAMES = {*TABLE_SCHEMAS, "news_usage_event_source", "run_googleapis_com_stdout"}
 PARAMETERS = {
     "run_id": ("STRING", "fixture-run"),
+    "replay_targets": ("ARRAY<STRUCT<" + ", ".join(f"{key} {kind}" for key, kind in TARGET_SCHEMA) + ">>", []),
+    "replay_email_aliases": ("ARRAY<STRUCT<" + ", ".join(f"{key} {kind}" for key, kind in ALIAS_SCHEMA) + ">>", []),
     "lease_id": ("STRING", "fixture-lease"),
     "expected_watermark": ("TIMESTAMP", None),
+    "raw_scan_start": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
     "window_start": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
     "window_end": ("TIMESTAMP", "2026-09-03T01:00:00Z"),
     "measurement_start": ("TIMESTAMP", "2026-09-01T00:00:00Z"),
@@ -124,13 +128,15 @@ def _envelopes() -> list[dict]:
         if index == 9:
             payload["content_event_id"] = "fixture-society"
             payload["content_source_id"] = "jadec"
+        actor = "" if name == "tab_view" else "fixture-subject"
         envelopes.append({
+            "actor_email_hash": hashlib.sha256(b"fixture@example.invalid").hexdigest(),
             "monitor_event": True, "event_family": "news_usage",
             "monitor_contract_version": "news_usage_v1",
             "event_id": "news_usage:" + hashlib.sha256(
-                ("fixture-subject\n" + usage_id).encode()
+                (actor + "\n" + usage_id).encode()
             ).hexdigest(),
-            "event_ts": payload["occurred_at"], "user_id": "fixture-subject",
+            "event_ts": payload["occurred_at"], "user_id": actor or None,
             "service_name": SOURCE_SERVICE, "metadata_issues": [],
             "payload_json": json.dumps(payload, ensure_ascii=False),
         })
@@ -177,6 +183,8 @@ def render_fixture_sql() -> str:
         + (f"TIMESTAMP({_literal(value)})" if kind == "TIMESTAMP" and value else _literal(value))
         + ";" for name, (kind, value) in PARAMETERS.items()
     ]
+    declarations.extend(("DECLARE replay_oldest_partition TIMESTAMP DEFAULT fixture_measurement_start;",
+                         "DECLARE replay_expiration_days FLOAT64 DEFAULT NULL;"))
     schemas = [_schema(name, filename) for name, filename in TABLE_SCHEMAS.items()]
     news_schema = (SQL_DIR / "create_news_usage_tables.sql").read_text(encoding="utf-8")
     # Preserve the canonical additive pipeline schema instead of duplicating it.
@@ -216,17 +224,22 @@ INSERT INTO `_SESSION.fixture_pipeline_runs` (
   run_id, source, status, started_at, window_start, window_end
 ) VALUES (fixture_run_id, 'news_usage', 'running', CURRENT_TIMESTAMP(), fixture_window_start, fixture_window_end);
 INSERT INTO `_SESSION.fixture_user_scope` (
-  snapshot_run_id, snapshot_created_at, roster_id, user_id, email,
+  snapshot_run_id, snapshot_created_at, roster_id, user_id, email, email_verified_since,
   updated_at, is_active, global_scope_enabled, user_map_scope_enabled
 ) VALUES (fixture_roster_snapshot_run_id, CURRENT_TIMESTAMP(), 'fixture-roster', 'fixture-subject',
-  'fixture@example.invalid', CURRENT_TIMESTAMP(), TRUE, TRUE, TRUE);
+  'fixture@example.invalid', fixture_measurement_start, CURRENT_TIMESTAMP(), TRUE, TRUE, TRUE);
 CREATE TEMP TABLE fixture_chat_pointer_before AS
 SELECT TO_JSON_STRING(state) AS serialized FROM `_SESSION.fixture_pipeline_state` state WHERE source = 'published';
 """
     source = _localize((SQL_DIR / "create_news_usage_source.sql").read_text(encoding="utf-8"))
     source = source.replace("CREATE OR REPLACE VIEW", "CREATE TEMP TABLE", 1)
-    publisher = _localize((SQL_DIR / "publish_news_usage.sql").read_text(encoding="utf-8"))
+    publisher = ("CREATE TEMP TABLE _person_replay_retention AS SELECT t.roster_id, 0 AS retained_micros "
+                 "FROM UNNEST(fixture_replay_targets) t;\n"
+                 + _localize((SQL_DIR / "publish_news_usage.sql").read_text(encoding="utf-8")))
     assertions = """
+ASSERT (SELECT COUNT(*) FROM `_SESSION.fixture_news_usage_events`
+  WHERE event_name = 'tab_view' AND user_id = 'fixture-subject' AND ingested_roster_id = 'fixture-roster'
+    AND actor_email_hash = LOWER(TO_HEX(SHA256('fixture@example.invalid')))) = 1 AS 'verified email only binding';
 ASSERT (SELECT COUNT(*) FROM `_SESSION.fixture_news_usage_events`) = 10 AS 'unique action count';
 ASSERT (SELECT COUNT(*) FROM `_SESSION.fixture_news_usage_events`
   WHERE content_event_id = 'fixture-article' AND channel = 'news'

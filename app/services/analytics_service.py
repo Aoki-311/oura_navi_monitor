@@ -177,55 +177,75 @@ def _measurement_coverage(
     }
 
 
+def _attempt_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one accepted request per owner. SQL also supplies the all-history turn anchor."""
+    unique = {}
+    for index, row in enumerate(rows):
+        owner = (row.get("space_id") or "unattributed", row.get("user_id") or row.get("roster_id"),
+                 row.get("roster_id"), row.get("conversation_id"))
+        attempt = row.get("request_id") or row.get("question_event_id")
+        key = (*owner, attempt or ("unlinked", index))
+        if key not in unique:
+            unique[key] = row
+    # Non-BigQuery readers may provide the whole history directly.
+    first = {}
+    for key, row in unique.items():
+        if row.get("is_turn_start") is not None or key[0] not in {"lcs", "misw"}:
+            continue
+        if not row.get("turn_id") or not all(key[1:4]):
+            continue
+        turn = (*key[:4], row["turn_id"])
+        order = (_as_datetime(row.get("question_ts")) or datetime.max.replace(tzinfo=timezone.utc),
+                 str(row.get("question_event_id") or key[-1]))
+        if turn not in first or order < first[turn][0]:
+            first[turn] = (order, key)
+    linked = {turn: key for turn, (_, key) in first.items() if unique[key].get("is_followup") is not True}
+    attempts = []
+    for key, row in unique.items():
+        turn = (*key[:4], row.get("turn_id"))
+        attempts.append({**row, "turn_linked": row.get("turn_linked", turn in linked),
+                         "is_turn_start": row.get("is_turn_start", linked.get(turn) == key)})
+    return attempts
+
+
+def _turns(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in attempts if row["is_turn_start"] and row["turn_linked"]]
+
+
+def _attempt_counts(attempts: list[dict[str, Any]]) -> dict[str, int]:
+    return {"answerAttempts": len(attempts),
+            "unlinkedAttempts": sum(not row["turn_linked"] for row in attempts)}
+
+
 def _complete_delivery_measurement(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    measured = [
-        item
-        for item in rows
-        if item.get("measurement_available") is True
-        and isinstance(item.get("complete_delivery"), bool)
-        and str(
-            item.get("answer_measurement_profile")
-            or item.get("measurement_profile")
-            or ""
-        )
-        in _REPRESENTATIVE_DELIVERY_PROFILES
-    ]
-    coverage = _measurement_coverage(
-        len(measured),
-        len(rows),
-        unmeasured_rows=[item for item in rows if item not in measured],
-    )
-    return {
-        "value": _rate(
-            sum(item.get("complete_delivery") is True for item in measured),
-            len(measured),
-        ),
-        **coverage,
-    }
+    success = 0
+    missing = []
+    for item in rows:
+        outcome = item.get("complete_delivery")
+        profile = item.get("answer_measurement_profile") or item.get("measurement_profile")
+        known_failure = outcome is False and profile in ("terminal_outcome", "message_outcome", "runtime_failure")
+        if item.get("measurement_available") is True and isinstance(outcome, bool) and (
+            profile in _REPRESENTATIVE_DELIVERY_PROFILES or known_failure
+        ):
+            success += int(outcome)
+        else:
+            missing.append(item)
+    measured = len(rows) - len(missing)
+    return {"value": _rate(success, measured),
+            **_measurement_coverage(measured, len(rows), unmeasured_rows=missing)}
 
 
 def _complete_latency_measurement(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    values: list[int] = []
-    measured_rows: list[dict[str, Any]] = []
+    values = []
+    missing = []
     for item in rows:
         value = item.get("total_latency_ms")
-        if value is None:
-            continue
-        try:
-            resolved = int(value)
-        except (TypeError, ValueError):
-            continue
-        if resolved >= 0:
-            values.append(resolved)
-            measured_rows.append(item)
-    return {
-        "valueMs": _p95(values),
-        **_measurement_coverage(
-            len(values),
-            len(rows),
-            unmeasured_rows=[item for item in rows if item not in measured_rows],
-        ),
-    }
+        if item.get("latency_verified") is True and type(value) is int and value > 0:
+            values.append(value)
+        else:
+            missing.append(item)
+    return {"valueMs": _p95(values),
+            **_measurement_coverage(len(values), len(rows), unmeasured_rows=missing)}
 
 
 def _distribution(counter: Counter[str], labels: dict[str, str] | None = None) -> list[dict[str, Any]]:
@@ -481,8 +501,23 @@ def _measured_dimension(item: dict[str, Any], field: str) -> str | None:
     return value if value and value != "unknown" else None
 
 
+def _attempt_modes(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    modes = Counter()
+    missing = []
+    for row in attempts:
+        mode = _measured_dimension(row, "mode")
+        if mode:
+            modes[mode] += 1
+        else:
+            missing.append(row)
+    return {
+        "attemptModes": _mode_distribution(modes),
+        "attemptModeMeasurement": _measurement_coverage(len(attempts) - len(missing), len(attempts), unmeasured_rows=missing),
+    }
+
+
 def _usage_axes(
-    events: list[dict[str, Any]], *, window: MetricsTimeWindow,
+    events: list[dict[str, Any]], *, attempts: list[dict[str, Any]], window: MetricsTimeWindow,
     data_through: datetime | None,
 ) -> dict[str, Any]:
     """The shared formulas for overview and independently dated usage panels."""
@@ -494,12 +529,13 @@ def _usage_axes(
     modes: Counter[str] = Counter()
     task_measured = device_measured = mode_measured = 0
     display_timezone = ZoneInfo(window.timezone)
+    for item in attempts:
+        date_users[str(item.get("question_date") or "")].add(str(item.get("roster_id") or ""))
     for item in events:
         timestamp = _as_datetime(item.get("question_ts"))
         if timestamp is not None:
             hourly[f"{timestamp.astimezone(display_timezone).hour:02d}:00"] += 1
         day = str(item.get("question_date") or "")
-        date_users[day].add(str(item.get("roster_id") or ""))
         date_questions[day] += 1
         item_tasks = _tasks_for_measured_item(item)
         if item_tasks:
@@ -529,7 +565,7 @@ def _usage_axes(
         ),
         "usageTrend": [
             {"date": day, "activeUsers": len(date_users[day]), "questions": date_questions[day], "isPartial": day == partial_date}
-            for day in _visible_date_axis(window, data_through=data_through, observed_dates=set(date_questions))
+            for day in _visible_date_axis(window, data_through=data_through, observed_dates=set(date_users))
         ],
         "requestTasks": _distribution(tasks, {key: analytics_task_label(key) for key in tasks}),
         "taskMeasurement": _measurement_coverage(
@@ -999,12 +1035,14 @@ class AnalyticsService:
             )
             if str(row.get("roster_id") or "") in roster_ids and bool(row.get("valid_question", True))
         ]
+        attempts = _attempt_rows(events)
         return {
             **self._scope_metadata(scope=AnalysisScope.GLOBAL, snapshot=scope_snapshot, publication=publication, window=window),
             "cohort": SummaryCohort(cohort).value,
             "scopeUserCount": len(roster_ids),
             "freshness": freshness,
-            **_usage_axes(events, window=window, data_through=_as_datetime(freshness.get("dataThrough"))),
+            **_usage_axes(_turns(attempts), attempts=attempts, window=window, data_through=_as_datetime(freshness.get("dataThrough"))),
+            **_attempt_modes(attempts),
         }
 
     def environment(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
@@ -1015,7 +1053,7 @@ class AnalyticsService:
 
     def trend(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
         payload = self._usage_panel(window=window, area_key=area_key, cohort=cohort)
-        for field in ("hourlyQuestions", "deviceDistribution", "deviceMeasurement", "modeDistribution", "modeMeasurement"):
+        for field in ("hourlyQuestions", "deviceDistribution", "deviceMeasurement", "modeDistribution", "modeMeasurement", "attemptModes", "attemptModeMeasurement"):
             payload.pop(field)
         return payload
 
@@ -1050,7 +1088,9 @@ class AnalyticsService:
             )
             if str(item.get("roster_id") or "") in roster_ids
         ]
-        active_ids = {str(item.get("roster_id") or "") for item in events}
+        attempts = _attempt_rows(events)
+        events = _turns(attempts)
+        active_ids = {str(item.get("roster_id") or "") for item in attempts}
         days_by_user: dict[str, set[str]] = defaultdict(set)
         times_by_user: dict[str, list[datetime]] = defaultdict(list)
         for item in activity_events:
@@ -1058,7 +1098,7 @@ class AnalyticsService:
             timestamp = _as_datetime(item.get("question_ts"))
             if timestamp:
                 times_by_user[roster_id].append(timestamp)
-        for item in events:
+        for item in attempts:
             roster_id = str(item.get("roster_id") or "")
             days_by_user[roster_id].add(str(item.get("question_date") or ""))
         products = Counter()
@@ -1125,11 +1165,14 @@ class AnalyticsService:
                 "activeUsers": len(active_ids),
                 "adoptionRate": _rate(len(active_ids), len(roster)),
                 "returnRate": _return_rate(days_by_user, window=window),
+                "questions": len(events),
+                **_attempt_counts(attempts),
                 "questionsPerActiveUser": _rate(len(events), len(active_ids)),
-                "completeDelivery": _complete_delivery_measurement(events),
-                "p95Latency": _complete_latency_measurement(events),
+                "completeDelivery": _complete_delivery_measurement(attempts),
+                "p95Latency": _complete_latency_measurement(attempts),
             },
-            **_usage_axes(events, window=window, data_through=data_through),
+            **_usage_axes(events, attempts=attempts, window=window, data_through=data_through),
+            **_attempt_modes(attempts),
             "activityDistribution": [
                 {"key": key, "label": _ACTIVITY_LABELS[key], "count": activity_counter.get(key, 0), "rate": _rate(activity_counter.get(key, 0), len(roster))}
                 for key in _ACTIVITY_ORDER
@@ -1209,7 +1252,7 @@ class AnalyticsService:
                 "area": display_area(area_key),
                 "rosterUsers": len(users),
                 "activeUsers": len(active),
-                "questions": len(area_events),
+                "questions": len(_turns(_attempt_rows(area_events))),
                 "adoptionRate": _rate(len(active), len(users)),
                 "returnRate": _return_rate(days, window=window),
             })
@@ -1306,7 +1349,7 @@ class AnalyticsService:
             employment = employment_type(user.get("role"), user.get("department"))
             year = user.get("hire_year")
             facets = {
-                "area": str(user["area"]), "role": str(user["role"]),
+                "area": str(user["area"]), "role": str(user.get("role") or "未設定"),
                 "employmentType": employment, "hireYear": str(year or "未設定"),
             }
             for key, value in facets.items():
@@ -1323,7 +1366,7 @@ class AnalyticsService:
                 continue
             if keyword and keyword not in str(user["roster_id"]).lower():
                 continue
-            selected_events = completion_by_user.get(str(user["roster_id"]), [])
+            selected_events = _attempt_rows(completion_by_user.get(str(user["roster_id"]), []))
             rows.append({
                 "rosterId": user["roster_id"],
                 "name": user["name"],
@@ -1344,7 +1387,11 @@ class AnalyticsService:
                 "activeDays7": int(metric.get("active_days_7") or 0),
                 "userMessageCount7": int(metric.get("user_message_count_7") or 0),
                 "activeDaysInPeriod": len({str(item.get("question_date")) for item in selected_events if item.get("question_date")}),
-                "userMessageCountInPeriod": len(selected_events),
+                "userMessageCountInPeriod": len(_turns(selected_events)),
+                "modes": _attempt_modes(_turns(selected_events))["attemptModes"],
+                "attemptModes": _attempt_modes(selected_events)["attemptModes"],
+                **_attempt_counts(selected_events),
+                "p95Latency": _complete_latency_measurement(selected_events),
                 "completeDelivery": _complete_delivery_measurement(selected_events),
                 "activity": level,
                 "activityLabel": _ACTIVITY_LABELS[level],
@@ -1455,7 +1502,7 @@ class AnalyticsService:
             window=window,
             published_run_id=self._run_versioned_snapshot_id(publication),
         )
-        events = [item for item in events if bool(item.get("valid_question", True))]
+        events = [item for item in events if str(item.get("roster_id") or "") == roster_id and bool(item.get("valid_question", True))]
         label_rows, label_diagnostics = self._label_catalog(
             snapshot=peer_snapshot
         )
@@ -1472,9 +1519,11 @@ class AnalyticsService:
                 peer_snapshot.export_scopes, roster_ids=comparison_ids, user=user,
             )
         labels = {str(item.get("label_id") or ""): item for item in label_rows}
-        dates = {str(item.get("question_date") or "") for item in events}
+        attempts = _attempt_rows(events)
+        events = _turns(attempts)
+        dates = {str(item.get("question_date") or "") for item in attempts}
         day_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for item in events:
+        for item in attempts:
             day_rows[str(item.get("question_date") or "")].append(item)
         measured_product_rows = [item for item in events if _product_is_measured(item)]
         products = Counter(
@@ -1580,15 +1629,17 @@ class AnalyticsService:
                 "lastActiveAt": last_active.isoformat() if last_active else "",
                 "activeDays": len(dates),
                 "questions": len(events),
+                **_attempt_counts(attempts),
                 "questionsPerActiveDay": _rate(len(events), len(dates)),
-                "completeDelivery": _complete_delivery_measurement(events),
-                "p95Latency": _complete_latency_measurement(events),
+                "completeDelivery": _complete_delivery_measurement(attempts),
+                "p95Latency": _complete_latency_measurement(attempts),
             },
             "comparisons": comparisons,
             "trend": [
                 {
                     "date": day,
-                    "questions": len(day_rows.get(day, [])),
+                    "questions": len(_turns(day_rows.get(day, []))),
+                    **_attempt_counts(day_rows.get(day, [])),
                     "completeDelivery": _complete_delivery_measurement(
                         day_rows.get(day, [])
                     ),
@@ -1633,6 +1684,7 @@ class AnalyticsService:
                 len(events),
                 unmeasured_rows=[item for item in events if not _classification_is_measured(item)],
             ),
+            **_attempt_modes(attempts),
             "modes": _mode_distribution(modes),
             "modeMeasurement": _measurement_coverage(
                 len(measured_modes),
@@ -1671,7 +1723,7 @@ class AnalyticsService:
             if str(item.get("roster_id") or "") != selected_roster_id
             and str(item.get(field) or "-") == label
         ]
-        questions = [len(events.get(str(item["roster_id"]), [])) for item in peers]
+        questions = [len(_turns(_attempt_rows(events.get(str(item["roster_id"]), [])))) for item in peers]
         active_days = [
             len({str(event.get("question_date") or "") for event in events.get(str(item["roster_id"]), [])})
             for item in peers
@@ -1679,7 +1731,7 @@ class AnalyticsService:
         complete_rates: list[float] = []
         unmeasured_reasons: list[str] = []
         for item in peers:
-            peer_rows = events.get(str(item["roster_id"]), [])
+            peer_rows = _attempt_rows(events.get(str(item["roster_id"]), []))
             if not peer_rows:
                 unmeasured_reasons.append("no_usage")
                 continue
