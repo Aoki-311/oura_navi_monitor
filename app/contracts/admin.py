@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import date
+from typing import Literal
+from uuid import UUID
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.analysis_scopes import Department
@@ -51,6 +55,15 @@ class UserPatch(BaseModel):
     @classmethod
     def _normalize_optional_email(cls, value: str | None) -> str | None:
         return normalize_email(value) if value is not None else None
+
+
+class HistoryReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["chat", "news"]
+    startDate: date
+    endDate: date
+    requestId: UUID
 
 
 class IdentityResolution(BaseModel):

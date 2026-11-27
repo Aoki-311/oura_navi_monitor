@@ -43,7 +43,6 @@ class Settings(BaseSettings):
     monitor_timezone: str = Field(default="Asia/Tokyo")
     monitor_log_level: str = Field(default="INFO")
 
-    # Only an independently confirmed production-exclusive interval can attribute untagged chats.
     monitor_misw_chat_collection: str = ""
     monitor_misw_source_evidence: str = ""
 
@@ -51,8 +50,6 @@ class Settings(BaseSettings):
     def misw_logs_enabled(self) -> bool:
         return bool(self.monitor_misw_chat_collection and self.monitor_misw_source_evidence.strip())
 
-    monitor_lcs_exclusive_start: datetime | None = None
-    monitor_lcs_exclusive_end: datetime | None = None
 
     @model_validator(mode="after")
     def production_chat_boundary(self):
@@ -67,17 +64,7 @@ class Settings(BaseSettings):
                      or root == self.monitor_firestore_chat_collection or "test" in root
                      or root in {self.monitor_firestore_user_collection, self.monitor_firestore_label_collection}):
             raise ValueError("invalid independent production MisW chat collection")
-        start, end = self.monitor_lcs_exclusive_start, self.monitor_lcs_exclusive_end
-        if (start is None) != (end is None) or (start and end and (
-                not start.tzinfo or not end.tzinfo or start >= end)):
-            raise ValueError("production LCS exclusive interval must contain two ordered zoned timestamps")
         return self
-
-    @property
-    def lcs_exclusive_window(self) -> tuple[datetime, datetime] | None:
-        if self.monitor_lcs_exclusive_start and self.monitor_lcs_exclusive_end:
-            return self.monitor_lcs_exclusive_start, self.monitor_lcs_exclusive_end
-        return None
 
     @property
     def admin_allowlist(self) -> List[str]:

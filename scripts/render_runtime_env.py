@@ -46,7 +46,7 @@ def verify_chat_source_environment(entries, source: Path | None = None, *, rende
     defaults = {"MONITOR_SOURCE_SERVICE": "lcs-rag-app", "MONITOR_PROJECT_ID": "lcs-developer-483404",
                 "MONITOR_FIRESTORE_DATABASE": "lcs-user-data", "MONITOR_FIRESTORE_CHAT_COLLECTION": "chat_users",
                 "MONITOR_FIRESTORE_USER_COLLECTION": "monitor_users", "MONITOR_MISW_CHAT_COLLECTION": "",
-                "MONITOR_MISW_SOURCE_EVIDENCE": "", "MONITOR_LCS_EXCLUSIVE_START": "", "MONITOR_LCS_EXCLUSIVE_END": ""}
+                "MONITOR_MISW_SOURCE_EVIDENCE": ""}
     for key, default in defaults.items():
         matches = re.findall(rf"^{key}:[ \t]*(.*)$", text, re.MULTILINE)
         expected = json.loads(matches[0]) if len(matches) == 1 else default

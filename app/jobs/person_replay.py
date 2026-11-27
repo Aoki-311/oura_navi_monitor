@@ -12,11 +12,14 @@ from google.api_core.exceptions import GoogleAPICallError, RetryError
 from app.domain.identity_reconciliation import email_attribution_since
 from app.domain.production_chat import production_roots, source_profile
 from app.domain.roster_records import normalize_roster_email, read_canonical_roster_collection
+from app.refresh_policy import REFRESH_POLICY
 from app.jobs.project_firestore import struct_array_parameter
 
 LOG = logging.getLogger(__name__)
 TARGET_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING"), ("email_hash", "STRING"),
-                 ("email_since", "TIMESTAMP"), ("in_news_scope", "BOOL"), ("start_at", "TIMESTAMP"), ("end_at", "TIMESTAMP")]
+                 ("email_since", "TIMESTAMP"), ("in_news_scope", "BOOL"), ("start_at", "TIMESTAMP"), ("end_at", "TIMESTAMP"),
+                 ("occurred_start", "TIMESTAMP"), ("occurred_end", "TIMESTAMP"),
+                 ("delivery_start", "TIMESTAMP"), ("delivery_end", "TIMESTAMP"), ("final_counts", "BOOL")]
 
 
 ALIAS_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING"), ("email_hash", "STRING"),
@@ -48,10 +51,23 @@ def valid_checkpoint(prior, start):
         return False
     if prior.get("state") in ("completed", "partial") and (not through or (deadline and through < deadline)):
         return False
+    horizon, delivered = instant(prior.get("deliveryHorizon")), instant(prior.get("deliveryThrough"))
+    if (prior.get("deliveryHorizon") is not None and (not horizon or horizon > datetime.now(timezone.utc) + timedelta(days=1))
+            or prior.get("deliveryThrough") is not None and (not delivered or not horizon or delivered > horizon
+                or delivered < start - timedelta(minutes=REFRESH_POLICY.event_future_tolerance_minutes))):
+        return False
+    cursors = prior.get("pageAfter", {})
+    if not isinstance(cursors, dict) or any(
+            space not in {"lcs", "misw"} or (cursor is not None and (
+                not isinstance(cursor, str) or "/" in cursor or cursor in (".", "..")
+                or len(cursor.encode()) > 1500)) for space, cursor in cursors.items()):
+        return False
+    if cursors and not instant(prior.get("pageEnd")):
+        return False
     fields = prior.get("rawFieldCoverage", {})
     if not isinstance(fields, dict) or any(type(value) is not int or value < 0 for value in fields.values()):
         return False
-    for key in ("rawCount", "fallbackCount", "quarantinedCount", "retrySeconds", "retainedMicros", "requestedMicros"):
+    for key in ("rawCount", "fallbackCount", "quarantinedCount", "retrySeconds", "retainedMicros", "requestedMicros", "pageFallback"):
         if key in prior and (type(prior[key]) is not int or prior[key] < 0):
             return False
     for key in ("reasons", "unavailableFields", "verifiedSpaces"):
@@ -83,8 +99,15 @@ class ReplayTarget:
     issues: list[str] = field(default_factory=list)
     aliases: list[dict] = field(default_factory=list)
     retry: bool = False
+    restart_interval: bool = False
     expected_through: str | None = None
+    expected_run_id: str | None = None
     source_profile: str = ""
+    request_id: str | None = None
+    request_revision: int = 0
+    delivery_horizon: datetime | None = None
+    page_after: dict = field(default_factory=dict)
+    paged: bool = False
     verified_spaces: set = field(default_factory=set)
 
 
@@ -95,11 +118,47 @@ class ReplayBatch:
     facts: dict[str, list] = field(default_factory=lambda: {key: [] for key in
                                                            ("questions", "answers", "conversations", "citations")})
 
+    def current(self, directory):
+        for target in self.targets:
+            user = directory.get_user(target.key["roster_id"]) or {}
+            if (user.get("is_deleted") or user.get("identity_review") or generation_for(user) != target.generation
+                    or (user.get("user_id") or "") != target.key["user_id"]):
+                return False
+            if target.request_id:
+                if not directory.replay_request_current(target.request_id, target.request_revision):
+                    return False
+            else:
+                raw_prior = replay_results(user).get(self.source)
+                prior = raw_prior if isinstance(raw_prior, dict) else {}
+                through = prior.get("through") if prior.get("generation") == target.generation else None
+                current_run = prior.get("runId") if prior.get("generation") == target.generation else None
+                if through != target.expected_through or (target.paged and current_run != target.expected_run_id):
+                    return False
+        return True
+
     def raw_scan_start(self, window_start):
-        return min([window_start] + [item.key["start_at"] for item in self.targets])
+        return min([window_start] + [item.key.get("delivery_start", item.key["start_at"]) for item in self.targets])
+
+    def raw_replay_end(self, window_start):
+        return max((item.key.get("delivery_end", item.key["end_at"]) for item in self.targets), default=window_start)
 
     def parameters(self):
-        parameters = [struct_array_parameter("replay_targets", TARGET_SCHEMA, [item.key for item in self.targets])]
+        from google.cloud import bigquery
+
+        rows = []
+        for item in self.targets:
+            key = item.key
+            final = (item.delivery_horizon is not None and key["end_at"] >= item.deadline
+                     and key["delivery_end"] >= item.delivery_horizon and not item.retry
+                     and not any(cursor is not None for cursor in item.page_after.values()))
+            rows.append(dict(key, final_counts=final))
+        final_rows = [row for row in rows if row["final_counts"]]
+        empty = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        parameters = [struct_array_parameter("replay_targets", TARGET_SCHEMA, rows),
+                      bigquery.ScalarQueryParameter("replay_count_start", "TIMESTAMP",
+                          min((row["occurred_start"] for row in final_rows), default=empty)),
+                      bigquery.ScalarQueryParameter("replay_count_end", "TIMESTAMP",
+                          max((row["occurred_end"] for row in final_rows), default=empty))]
         if self.source == "news":
             parameters.append(struct_array_parameter("replay_email_aliases", ALIAS_SCHEMA,
                               [alias for item in self.targets for alias in item.aliases]))
@@ -133,13 +192,23 @@ class ReplayBatch:
             interval = int(prior.get("requestedMicros") or 0) + requested
             if retained < requested:
                 reasons.add("raw_partition_coverage_incomplete")
-            fallback = int(row.get("fallback_count") or 0)
+            fallback = int(row.get("fallback_count") or 0) + int(prior.get("pageFallback", 0))
             unavailable = set(prior.get("unavailableFields") or [])
-            if fallback:
-                unavailable.update(("classification_or_products_without_evidence", "latency_or_result_without_telemetry"))
+            missing_telemetry = {"classification_or_products_without_evidence", "latency_or_result_without_telemetry"}
+            fallback_total = int(prior.get("fallbackCount") or 0) + fallback
+            if row.get("confirmed_fallback") is not None:
+                fallback_total = int(row["confirmed_fallback"])
+                unavailable.difference_update(missing_telemetry)
+            if fallback_total:
+                unavailable.update(missing_telemetry)
+            final = end >= target.deadline
+            if target.delivery_horizon is not None:
+                final = final and key["delivery_end"] >= target.delivery_horizon
+                delivery_length = round((key["delivery_end"] - key["delivery_start"]).total_seconds() * 1_000_000)
+                if int(row.get("delivery_retained_micros") or 0) < delivery_length:
+                    reasons.add("delivery_partition_coverage_incomplete")
             if reasons and self.source == "news":
                 unavailable.add("news_actions_without_raw_event")
-            final = end >= target.deadline
             previous_first = instant(prior.get("oldestAvailable"))
             observed = instant(row.get("first_observed"))
             dates = [value.isoformat() for value in (previous_first, observed) if value]
@@ -148,7 +217,7 @@ class ReplayBatch:
                 "source": self.source, "generation": target.generation, "targetEnd": target.deadline.isoformat(), "from": target.first.isoformat(),
                 "through": end.isoformat(), "runId": run_id, "lastChecked": datetime.now(timezone.utc).isoformat(),
                 "rawCount": int(prior.get("rawCount") or 0) + int(row.get("raw_count") or 0),
-                "fallbackCount": int(prior.get("fallbackCount") or 0) + fallback,
+                "fallbackCount": fallback_total,
                 "quarantinedCount": int(prior.get("quarantinedCount") or 0) + blocked,
                 "oldestAvailable": min(dates) if dates else None, "oldestPartition": oldest.isoformat() if oldest else None,
                 "partitionExpirationDays": row.get("expiration_days"), "unavailableFields": sorted(unavailable),
@@ -156,30 +225,56 @@ class ReplayBatch:
                 "rawPartitionCoverage": (covered / interval) if interval else None,
                 "reason": ", ".join(sorted(reasons)), "reasons": sorted(reasons),
             }
+            if row.get("confirmed_canonical") is not None:
+                receipt["canonicalCount"] = int(row["confirmed_canonical"])
+            if target.delivery_horizon is not None:
+                receipt.update(deliveryThrough=key["delivery_end"].isoformat(), deliveryHorizon=target.delivery_horizon.isoformat())
             if self.source == "chat":
                 fields = prior.get("rawFieldCoverage") or {}
                 receipt["rawFieldCoverage"] = {key: int(fields.get(key) or 0) + int(row.get(key) or 0)
                     for key in ("raw_turns", "raw_modes", "raw_answers", "raw_durations", "raw_terminals")}
                 covered = set(prior.get("verifiedSpaces", target.verified_spaces)) & target.verified_spaces
                 receipt.update(sourceProfile=target.source_profile, verifiedSpaces=sorted(covered))
+            more_documents = target.paged and any(cursor is not None for cursor in target.page_after.values())
+            if more_documents:
+                # Raw coverage is for the entire time slice. Count it only after
+                # all conversation pages commit; each page contributes its own fallbacks.
+                receipt = {**prior, "from": target.first.isoformat(), "targetEnd": target.deadline.isoformat(),
+                           "state": "pending", "generation": target.generation, "sourceProfile": target.source_profile,
+                           "runId": run_id, "lastChecked": receipt["lastChecked"], "through": prior.get("through"),
+                           "pageAfter": target.page_after, "pageEnd": end.isoformat(), "pageFallback": fallback,
+                           "reasons": sorted(reasons), "verifiedSpaces": receipt.get("verifiedSpaces", [])}
             if row.get("snapshot_ready") is False:
                 target.retry = True
                 target.issues.append("awaiting_published_roster")
             if target.retry:
                 # Retain the last durable cursor and cumulative counters. The raw
                 # MERGE may safely run again when Firestore becomes readable.
+                attempted_span = max(end - start, key.get("delivery_end", end) - key.get("delivery_start", start))
                 receipt = {**prior, "generation": target.generation, "state": "pending", "targetEnd": target.deadline.isoformat(),
                            "through": prior.get("through"), "sourceProfile": target.source_profile, "from": target.first.isoformat(),
                            "reason": ", ".join(target.issues), "lastChecked": receipt["lastChecked"],
-                           "runId": run_id, "retrySeconds": max(60, int((end - start).total_seconds()) // 2)}
+                           "runId": run_id, "retrySeconds": max(60, int(attempted_span.total_seconds()) // 2)}
+                if target.restart_interval:
+                    # A previously committed page can be reread with a smaller time
+                    # window. Raw/fallback event IDs deduplicate in SQL; discard
+                    # only unfinished-interval counters and document cursors.
+                    for field_name in ("pageAfter", "pageEnd", "pageFallback"):
+                        receipt.pop(field_name, None)
+            if target.delivery_horizon is not None:
+                receipt["deliveryHorizon"] = target.delivery_horizon.isoformat()
             if row.get("outside_scope") is True:
                 receipt = {"state": "outside_scope", "generation": target.generation, "through": None,
                            "reason": "outside_published_news_scope", "rawCount": 0, "fallbackCount": 0, "runId": run_id}
             try:
-                stored = directory.acknowledge_replay(key["roster_id"], self.source, target.generation,
-                                                       target.expected_through, receipt)
+                if target.request_id:
+                    stored = directory.acknowledge_requested_replay(target, self.source, receipt)
+                else:
+                    stored = directory.acknowledge_replay(key["roster_id"], self.source, target.generation,
+                                                           target.expected_through, receipt,
+                                                           **({"expected_run_id": target.expected_run_id} if target.paged else {}))
                 saved += bool(stored)
-                if stored and news_disabled:
+                if stored and news_disabled and not target.request_id:
                     directory.acknowledge_replay(key["roster_id"], "news", target.generation, None,
                         {"state": "disabled", "generation": target.generation, "through": None,
                          "reason": "news_measurement_disabled", "rawCount": 0, "fallbackCount": 0})
@@ -195,8 +290,8 @@ class PersonReplay:
         self.directory = directory
         self.firestore = firestore_client
 
-    def prepare(self, source, start, window_end, identity_rows=None):
-        from app.jobs.backfill_roster_history import compile_selected
+    def prepare(self, source, start, window_end, identity_rows=None, *, limit=4, skip_roster_ids=(), paged=False):
+        from app.jobs.backfill_roster_history import ConversationPage, compile_selected
 
         result = ReplayBatch(source)
         if source == "chat":
@@ -208,69 +303,155 @@ class PersonReplay:
             settings, roots, profile = self.settings, {}, ""
         records = read_canonical_roster_collection(self.directory.list_users(include_inactive=True))
         trusted = None if identity_rows is None else {(row["roster_id"], row["user_id"]) for row in identity_rows}
+        by_id = {record.value["roster_id"]: record for record in records}
+        work = [(record, None) for record in records]
+        # Automatic identity catch-up and explicit ranges have independent cursors.
+        # Local providers predating the admin queue can still run automatic replay.
+        for manual in (self.directory.pending_replay_requests(source)
+                       if hasattr(self.directory, "pending_replay_requests") else []):
+            if (not isinstance(manual, dict) or not all(isinstance(manual.get(key), str) and manual[key]
+                    for key in ("rosterId", "requestId", "generation")) or type(manual.get("revision")) is not int
+                    or not instant(manual.get("startAt")) or not instant(manual.get("endAt"))
+                    or not instant(manual.get("createdAt")) or instant(manual["endAt"]) <= instant(manual["startAt"])):
+                LOG.warning("ignoring malformed %s replay request", source)
+                continue
+            record = by_id.get(manual["rosterId"])
+            if (not record or not record.identity_eligible or record.value.get("identity_review")
+                    or generation_for(record.value) != manual["generation"]):
+                stale = ReplayTarget({"roster_id": manual["rosterId"]}, manual["generation"], window_end,
+                                     start, {}, request_id=manual["requestId"], request_revision=manual["revision"])
+                self.directory.acknowledge_requested_replay(stale, source, {"state": "superseded", "reason": "identity_changed"})
+                continue
+            work.append((record, manual))
         candidates = []
-        for record in records:
+        for record, manual in work:
             user = record.value
             generation = generation_for(user)
             if not generation or not record.identity_eligible or user.get("identity_review") or user.get("is_deleted"):
                 continue
             rid, subject = user["roster_id"], user.get("user_id") or ""
+            if rid in skip_roster_ids:
+                continue
             if source == "chat" and (not subject or not user.get("chat_user_id") or
                                      (trusted is not None and (rid, subject) not in trusted)):
                 continue
-            previous = replay_results(user).get(source)
+            previous = manual.get("progress") if manual else replay_results(user).get(source)
+            first = instant(manual["startAt"]) if manual else start
             if not isinstance(previous, dict) or previous.get("generation") != generation:
                 previous = {}
             expected_through = previous.get("through")
-            if not valid_checkpoint(previous, start) or (source == "chat" and previous and previous.get("sourceProfile") != profile):
+            expected_run_id = previous.get("runId")
+            if not valid_checkpoint(previous, first) or (source == "chat" and previous and previous.get("sourceProfile") != profile):
                 previous = {}
             if previous.get("state") in ("completed", "partial", "outside_scope"):
                 continue
-            after = instant(previous.get("through")) or start
+            after = instant(previous.get("through")) or first
             # Include logs that arrived after the admin operation up to generation,
             # subsequent deliveries remain owned by the ordinary rolling publisher.
             deadline = instant(previous.get("targetEnd")) or instant(user.get("identity_replay_pending")) or window_end
-            if expected_through and not previous:  # The configured production sources changed.
+            if manual:
+                deadline = instant(manual["endAt"])
+            elif expected_through and not previous:  # The configured production sources changed.
                 deadline = max(deadline, window_end)
-            until = min(max(start, deadline), window_end)
-            if until < after or (until == after and previous):
+            until = min(max(first, deadline), window_end)
+            # A date selection is about occurrence time. Exported events can be logged
+            # on a later date; scan retained delivery partitions to a frozen publication
+            # boundary in independent slices. The first lower edge matches the existing
+            # producer clock-skew admission policy.
+            delivery_horizon = None
+            delivery_start, delivery_end = after, until
+            if paged:
+                delivery_horizon = instant(previous.get("deliveryHorizon")) or max(deadline, window_end)
+                delivery_start = instant(previous.get("deliveryThrough")) or (
+                    first - timedelta(minutes=REFRESH_POLICY.event_future_tolerance_minutes))
+                delivery_end = min(window_end, delivery_horizon, delivery_start + timedelta(
+                    seconds=max(60, min(previous.get("retrySeconds", 7 * 86400), 7 * 86400))))
+            if until < after or (until == after and previous and (not paged or delivery_end <= delivery_start)):
                 continue
             before = min(until, after + timedelta(seconds=max(60, min(previous.get("retrySeconds", 30 * 86400), 30 * 86400))))
+            if paged:
+                # Keep each mutation small and preserve the exact interval across pages.
+                before = min(before, after + timedelta(days=7))
+                page_end = instant(previous.get("pageEnd"))
+                if page_end and after < page_end <= until:
+                    before = page_end
             key = dict(roster_id=rid, user_id=subject, start_at=after, end_at=before,
                        email_hash=hashlib.sha256(normalize_roster_email(user["email"]).encode()).hexdigest(),
                        email_since=email_attribution_since(user),
                        in_news_scope=record.evaluation.membership.user_map_enabled)
-            target = ReplayTarget(key, generation, deadline, start, previous, expected_through=expected_through, source_profile=profile)
+            key.update(occurred_start=first if paged else after, occurred_end=deadline if paged else before,
+                       delivery_start=delivery_start if paged else after, delivery_end=delivery_end if paged else before)
+            target = ReplayTarget(key, generation, deadline, first, previous, expected_through=expected_through,
+                                  paged=paged, delivery_horizon=delivery_horizon,
+                                  expected_run_id=expected_run_id, source_profile=profile, request_id=manual["requestId"] if manual else None,
+                                  request_revision=manual["revision"] if manual else 0)
             if source == "news":
-                for entry in user.get("identity_email_history") or []:
+                historical_emails = user.get("identity_email_history") or []
+                if not isinstance(historical_emails, list):
+                    target.issues.append("historical_email_ownership_unconfirmed")
+                    historical_emails = []
+                for entry in historical_emails:
+                    if not isinstance(entry, dict):
+                        target.issues.append("historical_email_ownership_unconfirmed")
+                        continue
                     begin, finish = instant(entry.get("observed_from")), instant(entry.get("change_observed_at"))
                     if not subject or entry.get("subject") != subject or not begin or not finish or finish <= begin:
                         target.issues.append("historical_email_ownership_unconfirmed")
                         continue
                     try:
                         old_email = normalize_roster_email(entry["email"])
-                    except ValueError:
+                    except (KeyError, ValueError):
                         target.issues.append("invalid_historical_email")
                         continue
                     target.aliases.append(dict(roster_id=rid, user_id=subject, valid_from=begin, valid_until=finish,
                                                email_hash=hashlib.sha256(old_email.encode()).hexdigest()))
             last_checked = instant(previous.get("lastChecked"))
-            candidates.append((last_checked.isoformat() if last_checked else "", rid, target, user))
-        for _, _, target, user in sorted(candidates, key=lambda entry: entry[:2])[:4]:
+            candidates.append((last_checked.isoformat() if last_checked else "", 0 if manual else 1,
+                               instant(manual["createdAt"]).isoformat() if manual else "", rid, target, user))
+        selected = set()
+        for *_, target, user in sorted(candidates, key=lambda entry: entry[:4]):
+            if len(selected) >= limit:
+                break
+            if user["roster_id"] in selected:
+                continue
+            selected.add(user["roster_id"])
             result.targets.append(target)
             if source != "chat":
                 continue
+            if target.key["start_at"] == target.key["end_at"]:
+                # Only later delivery partitions remain; the conversation history is already committed.
+                target.verified_spaces.update(target.previous.get("verifiedSpaces", []))
+                continue
+            previous_page = target.previous.get("pageAfter") or {}
             for space in roots:
+                if paged and space in previous_page and previous_page[space] is None:
+                    target.page_after[space] = None
+                    if space in target.previous.get("verifiedSpaces", []):
+                        target.verified_spaces.add(space)
+                    continue
+                page = ConversationPage(previous_page.get(space, "")) if paged else None
                 try:
                     history = compile_selected(settings, self.firestore, [user], target.key["start_at"],
-                                               target.key["end_at"], source_space=space, retain_issues=True)
+                                               target.key["end_at"], source_space=space, retain_issues=True,
+                                               **({"page": page} if page is not None else {}))
+                    if page is not None:
+                        target.page_after[space] = page.next_after
                     # BQ request limits apply to the wire representation. Reserve a bounded
                     # share per person and space; another employee can still publish.
                     from app.jobs.backfill_roster_history import FAMILIES
                     serialized_size = sum(len(json.dumps(struct_array_parameter(name, schema, getattr(history, name))
                         .to_api_repr(), default=str).encode()) for name, (_, _, schema) in FAMILIES.items())
-                    if serialized_size > 500_000:
+                    if paged and serialized_size > 2_000_000:
+                        if target.key["end_at"] - target.key["start_at"] > timedelta(minutes=1):
+                            target.retry = target.restart_interval = True
+                            target.issues.append(space + "_retry_shorter_date_interval")
+                        else:
+                            target.issues.append(space + "_conversation_payload_budget_exceeded")
+                        continue
+                    if not paged and serialized_size > 500_000:
                         raise ValueError("history replay shard exceeds the request budget")
+                    if history.issues.get("conversation_read_budget_exceeded"):
+                        target.issues.append(space + "_conversation_read_budget_exceeded")
                     if history.issues:
                         target.issues.append(space + "_invalid_firestore_evidence")
                     else:
@@ -281,9 +462,14 @@ class PersonReplay:
                     target.retry = True
                     target.issues.append(space + "_firestore_temporarily_unavailable")
                 except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                    if page is not None:
+                        # One malformed/irreducible conversation is a partial
+                        # source, not the end of the collection.
+                        target.page_after[space] = page.next_after
                     if ("10000-row" in str(exc) or "request budget" in str(exc)) and (
                             target.key["end_at"] - target.key["start_at"] > timedelta(minutes=1)):
                         target.retry = True
+                        target.restart_interval = paged
                     # Ambiguous or absent roots never authorize reading another employee's history.
                     LOG.info("person replay skipped historical Firestore evidence: %s", str(exc))
                     target.issues.append(space + "_unavailable_firestore_evidence")
@@ -316,6 +502,10 @@ def render_fallback_sql(history_sql, dataset):
         # admission criteria, independent from whether mode needs repair.
         update = ["mode = CASE WHEN COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard') "
                   "AND source.mode IN ('internal', 'websearch', 'standard') THEN source.mode ELSE target.mode END"]
+        update.append("turn_id = IF(source.turn_receipt_verified AND NULLIF(target.turn_id, '') IS NULL "
+                      "AND target.space_id IN ('lcs', 'misw') AND (target.space_id = source.space_id "
+                      "OR (target.space_id = 'lcs' AND source.space_id = 'unattributed')), "
+                      "COALESCE(NULLIF(source.turn_id, ''), target.turn_id), target.turn_id)")
         if family == "questions":
             update.append("is_followup = COALESCE(target.is_followup, source.is_followup)")
             update.append("receipt_failure = COALESCE(target.receipt_failure, "
@@ -364,7 +554,9 @@ WHEN MATCHED AND source.mode_evidence_exact IS TRUE
   AND (NULLIF(target.message_id, '') = source.message_id OR ({matched_input_bridge}) OR
        (NULLIF(target.message_id, '') IS NULL AND NULLIF(target.turn_id, '') = source.turn_id))
   AND (NULLIF(target.turn_id, '') IS NULL OR target.turn_id = source.turn_id)
-  AND (NULLIF(target.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
+  AND (NULLIF(target.trace_id, '') IS NULL OR NULLIF(source.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
+  AND (COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard')
+       OR COALESCE(source.mode, '') NOT IN ('internal', 'websearch', 'standard') OR target.mode = source.mode)
 THEN UPDATE SET {updates}
 {insert}
 """)

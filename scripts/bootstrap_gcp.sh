@@ -196,6 +196,7 @@ require_paused_scheduler_if_present() {
     exit 2
   }
 }
+require_paused_scheduler_if_present "oura-navi-monitor-history-replay"
 require_paused_scheduler_if_present "${SCHEDULER_LEGACY}"
 require_paused_scheduler_if_present "${SCHEDULER_REFRESH}"
 

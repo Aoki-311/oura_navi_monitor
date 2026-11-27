@@ -77,7 +77,6 @@ class ConversationHistoryRepository:
         self._roots = production_roots(settings)
         self._space = "lcs"
         self._root_collection = self._roots["lcs"]
-        self._legacy_window = settings.lcs_exclusive_window
         self._timezone = ZoneInfo(settings.monitor_timezone)
 
     def for_space(self, space: str):
@@ -87,8 +86,6 @@ class ConversationHistoryRepository:
         scoped = copy(self)
         scoped._space = space
         scoped._root_collection = self._roots[space]
-        if space != "lcs":
-            scoped._legacy_window = None
         return scoped
 
     def _root(self):
@@ -146,7 +143,7 @@ class ConversationHistoryRepository:
                 if str(payload.get("visibility") or "active").strip().lower() == "hidden":
                     continue
                 count = _nonnegative_count(payload.get("messageCount"))
-                space = conversation_space(payload, getattr(self, "_legacy_window", None))
+                space = conversation_space(payload)
                 if not matches_chat_source(payload, getattr(self, "_space", "lcs")):
                     warnings["space_mismatch"] += 1
                     continue

@@ -1,5 +1,4 @@
 from collections import Counter
-from datetime import datetime, timezone
 
 import pytest
 
@@ -66,11 +65,10 @@ def test_accepted_terminal_failure_is_measured_without_an_assistant_message():
     assert answers[0]["message_persisted"] is None and answers[0]["total_latency_ms"] is None
 
 
-def test_unlabelled_history_requires_confirmed_exclusive_interval():
-    window = (datetime(2026, 8, 1, tzinfo=timezone.utc), datetime(2026, 9, 1, tzinfo=timezone.utc))
+def test_untagged_firestore_history_has_no_revision_provenance():
     assert conversation_space({"createdAt": STAMP}) == "unattributed"
-    assert conversation_space({"createdAt": STAMP}, window) == "lcs"
-    assert conversation_space({"updatedAt": STAMP}, window) == "unattributed"
+    assert conversation_space({"createdAt": STAMP, "updatedAt": LATER}) == "unattributed"
+    assert conversation_space({"updatedAt": STAMP}) == "unattributed"
     for source in ({"space_id": "misw"}, {"spaceId": "future"}, {"space_id": "lcs", "spaceId": "misw"}):
         assert not accepts_lcs_conversation(source)
     with pytest.raises(ValueError):

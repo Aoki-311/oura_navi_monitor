@@ -21,14 +21,15 @@ from app.jobs.project_firestore import (
     FirestoreProjector,
     struct_array_parameter,
 )
-from app.jobs.person_replay import PersonReplay, ReplayBatch, render_fallback_sql
+from app.jobs.person_replay import ReplayBatch, render_fallback_sql
 from app.jobs.news_usage_ingestion import run_configured_news_usage
+from app.domain.legacy_lcs import reviewed_writer_sql
 from app.settings import Settings, get_settings
 from app.refresh_policy import REFRESH_POLICY
 
 SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
 _UNSET = object()
-_TRIGGER_SOURCES = {"manual", "manual_backfill", "scheduler_hourly"}
+_TRIGGER_SOURCES = {"manual", "manual_backfill", "scheduler_hourly", "person_replay"}
 
 
 class LeaseUnavailableError(RuntimeError):
@@ -62,6 +63,8 @@ def render_sql(name: str, settings: Settings) -> str:
         "MONITOR_TIMEZONE": settings.monitor_timezone,
         "SOURCE_SERVICE": settings.monitor_source_service,
     }
+    if name == "create_source_tables.sql":
+        values["REVIEWED_LCS_WRITERS"] = reviewed_writer_sql()
     for key, value in values.items():
         text = text.replace("${" + key + "}", str(value))
     if "${" in text:
@@ -76,6 +79,7 @@ def render_publish_sql(settings: Settings) -> str:
     fact_sql = render_sql("merge_incremental.sql", settings)
     replay_sql = render_fallback_sql(render_sql("merge_history.sql", settings), f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}")
     attempt_evidence_sql = render_sql("enrich_attempt_evidence.sql", settings)
+    finalize_answers = render_sql("finalize_answer_measurement.sql", settings)
     replay_coverage = render_sql("person_replay_coverage.sql", settings)
     replay_receipt = render_sql("person_replay_chat_receipt.sql", settings)
     quality_sql = render_sql("check_data_quality.sql", settings).rstrip().removesuffix(";")
@@ -97,8 +101,8 @@ DECLARE run_quality_results ARRAY<STRUCT<
   passed BOOL
 >> DEFAULT [];
 DECLARE chat_replay_receipts ARRAY<STRUCT<roster_id STRING, raw_count INT64, fallback_count INT64,
-  quarantined_count INT64, first_observed TIMESTAMP, oldest_partition TIMESTAMP, expiration_days FLOAT64, retained_micros INT64,
-  raw_turns INT64, raw_modes INT64, raw_answers INT64, raw_durations INT64, raw_terminals INT64>> DEFAULT [];
+  quarantined_count INT64, first_observed TIMESTAMP, oldest_partition TIMESTAMP, expiration_days FLOAT64, retained_micros INT64, delivery_retained_micros INT64,
+  raw_turns INT64, raw_modes INT64, raw_answers INT64, raw_durations INT64, raw_terminals INT64, confirmed_canonical INT64, confirmed_fallback INT64>> DEFAULT [];
 {replay_coverage}
 BEGIN TRANSACTION;
 ASSERT EXISTS (
@@ -111,13 +115,19 @@ ASSERT EXISTS (
       OR data_through = @expected_watermark
     )
 ) AS 'publisher lease or expected watermark changed';
-ASSERT (@expected_watermark IS NULL OR @window_end > @expected_watermark)
+ASSERT (@expected_watermark IS NULL OR @window_end > @expected_watermark
+        OR (STARTS_WITH(@lease_id, 'history_') AND @window_end = @expected_watermark))
   AS 'published watermark must advance strictly';
 {projection_sql}
 {fact_sql}
 {attempt_evidence_sql}
+CREATE TEMP TABLE _admitted_persistence_replay AS SELECT * FROM UNNEST(@replay_answers) WHERE FALSE;
 IF EXISTS (SELECT 1 FROM UNNEST(@replay_targets)) THEN
 {replay_sql}
+INSERT INTO _admitted_persistence_replay SELECT * FROM _replay_answers;
+END IF;
+{finalize_answers}
+IF EXISTS (SELECT 1 FROM UNNEST(@replay_targets)) THEN
 {replay_receipt}
 END IF;
 SET run_quality_results = ARRAY(
@@ -177,6 +187,7 @@ ELSE
       lease_expires_at = NULL
   WHERE source = 'published'
     AND lease_run_id = @lease_id
+    AND lease_expires_at > CURRENT_TIMESTAMP()
     AND (
       (@expected_watermark IS NULL AND data_through IS NULL)
       OR data_through = @expected_watermark
@@ -312,8 +323,6 @@ class AnalyticsRefreshJob:
         self._settings = settings
         self._client = client or bigquery.Client(project=settings.monitor_project_id)
         self._projector = projector or FirestoreProjector(settings)
-        self._replay = (PersonReplay(self._projector._settings, self._projector._directory, self._projector._firestore)
-                        if isinstance(self._projector, FirestoreProjector) else None)
         self._dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         runtime_execution = str(
             execution_id
@@ -330,7 +339,8 @@ class AnalyticsRefreshJob:
         digest = hashlib.sha256(
             f"{self._execution_id}:publisher-lease".encode("utf-8")
         ).hexdigest()[:32]
-        return f"lease_{digest}"
+        return (f"history_{digest}" if getattr(self, "_trigger_source", None) == "person_replay"
+                else f"lease_{digest}")
 
     def _run_id(
         self,
@@ -354,6 +364,8 @@ class AnalyticsRefreshJob:
             maximum_bytes_billed=self._settings.monitor_query_maximum_bytes,
             use_query_cache=False,
         )
+        if getattr(self, "_trigger_source", None) == "person_replay":
+            config.job_timeout_ms = 90_000
         return self._client.query(
             sql,
             job_config=config,
@@ -404,6 +416,7 @@ ON target.source = incoming.source
 WHEN MATCHED AND (
   target.lease_run_id IS NULL
   OR target.lease_expires_at <= CURRENT_TIMESTAMP()
+  OR (STARTS_WITH(target.lease_run_id, 'history_') AND NOT STARTS_WITH(@lease_id, 'history_'))
   OR target.lease_run_id = @lease_id
 ) THEN UPDATE SET
   lease_run_id = @lease_id,
@@ -601,7 +614,14 @@ ORDER BY check_name
         *,
         now: datetime | None = None,
         sequence: int = 0,
+        prepared_batch: ReplayBatch | None = None,
+        replay_directory=None,
     ) -> dict[str, Any]:
+        batch = prepared_batch or ReplayBatch("chat")
+        if prepared_batch is not None and (
+            self._trigger_source != "person_replay" or batch.source != "chat" or len(batch.targets) != 1
+        ):
+            raise ValueError("historical writes require a single prepared Chat target")
         frozen_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         lease_id = self._lease_id()
         lease = self._acquire_lease(lease_id)
@@ -610,7 +630,15 @@ ORDER BY check_name
             target_end = frozen_now - timedelta(
                 minutes=REFRESH_POLICY.expected_delay_minutes
             )
-            if watermark is not None and watermark >= target_end:
+            window_clock = frozen_now
+            if getattr(self, "_trigger_source", None) == "person_replay":
+                if watermark is None:
+                    self._release_lease(lease_id)
+                    return {"status": "awaiting_hourly_publication"}
+                # Historical work can replace a snapshot only at an already
+                # committed source boundary. The ordinary publisher owns new time.
+                window_clock = watermark + timedelta(minutes=REFRESH_POLICY.expected_delay_minutes)
+            elif watermark is not None and watermark >= target_end:
                 no_op_run_id = self._run_id(
                     sequence=sequence,
                     expected_watermark=watermark,
@@ -624,7 +652,7 @@ ORDER BY check_name
                 }
 
             window_start, window_end = self.window(
-                now=frozen_now,
+                now=window_clock,
                 watermark=watermark,
             )
             run_id = self._run_id(
@@ -646,7 +674,7 @@ ORDER BY check_name
                 window_end=window_end,
             )
             run_started = True
-            matched_users = self._projector.resolve_chat_identities()
+            matched_users = 0 if prepared_batch is not None else self._projector.resolve_chat_identities()
             scope_rows = self._projector.user_scope_rows()
             if not scope_rows:
                 raise RuntimeError("canonical user scope is empty")
@@ -668,25 +696,24 @@ ORDER BY check_name
                 scope_row["snapshot_run_id"] = run_id
                 scope_row["snapshot_created_at"] = frozen_now
             attempt_evidence: list[dict[str, Any]] = []
-            conversation_rows, citation_rows, projection_issues = (
-                self._projector.changed_conversation_rows(
-                    window_start=window_start,
-                    window_end=window_end,
-                    attempt_evidence=attempt_evidence,
-                )
-            )
-            replay = getattr(self, "_replay", None)
-            batch = replay.prepare("chat", _parse_start(self._settings.monitor_analytics_start_at),
-                                   window_end, scope_rows.identity_rows) if replay else ReplayBatch("chat")
-            # Current observations win over older snapshots for the same fact.
-            def add_history(current, historical):
-                indexed = {row["event_id"]: row for row in historical}
-                indexed.update((row["event_id"], row) for row in current)
-                return list(indexed.values())
-            if batch.facts["conversations"]:
-                conversation_rows = add_history(conversation_rows, batch.facts["conversations"])
-            if batch.facts["citations"]:
-                citation_rows = add_history(citation_rows, batch.facts["citations"])
+            if prepared_batch is None:
+                conversation_rows, citation_rows, projection_issues = self._projector.changed_conversation_rows(
+                    window_start=window_start, window_end=window_end, attempt_evidence=attempt_evidence)
+            else:
+                # The saved watermark proves the hourly publisher has already
+                # projected this overlap. Historical Firestore reads finished
+                # before acquiring the lease and belong to this person alone.
+                conversation_rows = batch.facts["conversations"]
+                citation_rows = batch.facts["citations"]
+                projection_issues = {}
+            if prepared_batch is not None:
+                key = batch.targets[0].key
+                trusted = {(item["roster_id"], item["user_id"]) for item in scope_rows.identity_rows}
+                if ((key["roster_id"], key["user_id"]) not in trusted or max(key["end_at"], key.get("delivery_end", key["end_at"])) > window_end
+                        or not batch.current(replay_directory)):
+                    self._release_lease(lease_id)
+                    self._mark_failed(run_id, ValueError("stale replay selection"))
+                    return {"status": "selection_changed", "runId": run_id}
             self._renew_lease(lease_id)
             fallback_start = window_start.date()
             fallback_end = window_end.date()
@@ -694,6 +721,7 @@ ORDER BY check_name
             citation_dates = [row["answer_date"] for row in citation_rows]
             publish_parameters = [
                 *batch.parameters(),
+                bigquery.ScalarQueryParameter("raw_replay_end", "TIMESTAMP", batch.raw_replay_end(window_start)),
                 bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", batch.raw_scan_start(window_start)),
                 bigquery.ScalarQueryParameter("replay_timezone", "STRING", self._settings.monitor_timezone),
                 bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
@@ -737,8 +765,6 @@ ORDER BY check_name
                 ),
                 struct_array_parameter("citation_rows", CITATION_SCHEMA, citation_rows),
                 struct_array_parameter("attempt_evidence", ATTEMPT_EVIDENCE_SCHEMA, attempt_evidence),
-                bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", self._settings.monitor_lcs_exclusive_start),
-                bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", self._settings.monitor_lcs_exclusive_end),
                 bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", getattr(self._projector, "misw_logs_enabled", False)),
                 bigquery.ScalarQueryParameter("window_start", "TIMESTAMP", window_start),
                 bigquery.ScalarQueryParameter("window_end", "TIMESTAMP", window_end),
@@ -799,10 +825,9 @@ ORDER BY check_name
             receipts = checks[0].get("person_replay", []) if checks else []
             for check in checks:
                 check.pop("person_replay", None)
-            acknowledged = batch.finish(replay.directory, receipts, run_id, news_disabled=
-                self._settings.news_usage_configuration_status == "disabled") if replay else 0
             return {
-                "personReplayAcknowledged": acknowledged,
+                **({"personReplayReceipts": receipts} if prepared_batch is not None else {}),
+                "personReplayAcknowledged": 0,
                 "runId": run_id,
                 "status": "succeeded",
                 "windowStart": window_start.isoformat(),
@@ -909,7 +934,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--trigger-source",
-        choices=sorted(_TRIGGER_SOURCES),
+        choices=sorted(_TRIGGER_SOURCES - {"person_replay"}),
         default="manual",
         help="closed provenance for scheduler, controlled backfill or manual runs",
     )

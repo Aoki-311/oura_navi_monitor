@@ -14,6 +14,7 @@ WHEN MATCHED AND (
   (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
   OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
   OR (NULLIF(target.conversation_id, '') IS NOT NULL AND NULLIF(source.conversation_id, '') IS NOT NULL AND target.conversation_id != source.conversation_id)
+  OR (NULLIF(target.turn_id, '') IS NOT NULL AND NULLIF(source.turn_id, '') IS NOT NULL AND target.turn_id != source.turn_id)
   OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
 ) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
 WHEN MATCHED AND source.mode_evidence_exact IS TRUE
@@ -23,6 +24,7 @@ WHEN MATCHED AND target.record_origin = 'canonical_event'
   AND source.mode_evidence_exact IS TRUE
   AND ((COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard')
     AND source.mode IN ('internal', 'websearch', 'standard'))
+    OR (source.turn_receipt_verified AND NULLIF(target.turn_id, '') IS NULL AND NULLIF(source.turn_id, '') IS NOT NULL)
     OR (target.is_followup IS NULL AND source.is_followup IS NOT NULL)
     OR (target.receipt_failure IS NULL AND source.receipt_failure IN ('failed', 'cancelled')))
   AND target.user_id = source.user_id AND target.roster_id = source.roster_id
@@ -31,8 +33,11 @@ WHEN MATCHED AND target.record_origin = 'canonical_event'
   AND (NULLIF(target.trace_id, '') IS NULL OR NULLIF(source.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
   AND (NULLIF(target.message_id, '') = source.message_id OR (
     NULLIF(target.message_id, '') IS NULL AND NULLIF(target.turn_id, '') = source.turn_id))
-  AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
+  AND target.space_id IN ('lcs', 'misw')
+  AND (target.space_id = source.space_id OR (target.space_id = 'lcs' AND source.space_id = 'unattributed' AND source.turn_receipt_verified))
 THEN UPDATE SET
+  turn_id = IF(source.turn_receipt_verified AND NULLIF(target.turn_id, '') IS NULL,
+      COALESCE(NULLIF(source.turn_id, ''), target.turn_id), target.turn_id),
   mode = IF(source.mode IN ('internal', 'websearch', 'standard'), source.mode, target.mode),
   is_followup = COALESCE(target.is_followup, source.is_followup),
   receipt_failure = COALESCE(target.receipt_failure, source.receipt_failure)
@@ -48,7 +53,7 @@ WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_his
   request_id = source.request_id,
   trace_id = NULLIF(source.trace_id, ''),
   conversation_id = source.conversation_id,
-  turn_id = NULLIF(source.turn_id, ''),
+  turn_id = COALESCE(NULLIF(target.turn_id, ''), NULLIF(source.turn_id, '')),
   message_id = source.message_id,
   mode = CASE
     WHEN source.mode IN ('internal', 'websearch', 'standard') AND target.mode IN ('internal', 'websearch', 'standard')
@@ -100,6 +105,7 @@ WHEN MATCHED AND (
   (NULLIF(target.user_id, '') IS NOT NULL AND NULLIF(source.user_id, '') IS NOT NULL AND target.user_id != source.user_id)
   OR (NULLIF(target.roster_id, '') IS NOT NULL AND NULLIF(source.roster_id, '') IS NOT NULL AND target.roster_id != source.roster_id)
   OR (NULLIF(target.conversation_id, '') IS NOT NULL AND NULLIF(source.conversation_id, '') IS NOT NULL AND target.conversation_id != source.conversation_id)
+  OR (NULLIF(target.turn_id, '') IS NOT NULL AND NULLIF(source.turn_id, '') IS NOT NULL AND target.turn_id != source.turn_id)
   OR (COALESCE(target.space_id, '') = 'misw') != (COALESCE(source.space_id, '') = 'misw')
 ) THEN UPDATE SET event_id = ERROR('existing fact contradicts source identity')
 WHEN MATCHED AND source.mode_evidence_exact IS TRUE
@@ -107,16 +113,20 @@ WHEN MATCHED AND source.mode_evidence_exact IS TRUE
   AND target.mode != source.mode THEN UPDATE SET mode = ERROR('conflicting verified mode evidence')
 WHEN MATCHED AND target.record_origin = 'canonical_event'
   AND source.mode_evidence_exact IS TRUE
-  AND COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard')
-  AND source.mode IN ('internal', 'websearch', 'standard')
+  AND ((COALESCE(target.mode, '') NOT IN ('internal', 'websearch', 'standard') AND source.mode IN ('internal', 'websearch', 'standard'))
+    OR (source.turn_receipt_verified AND NULLIF(target.turn_id, '') IS NULL AND NULLIF(source.turn_id, '') IS NOT NULL))
   AND target.user_id = source.user_id AND target.roster_id = source.roster_id
   AND target.conversation_id = source.conversation_id AND target.request_id = source.request_id
   AND (NULLIF(target.turn_id, '') IS NULL OR target.turn_id = source.turn_id)
   AND (NULLIF(target.trace_id, '') IS NULL OR NULLIF(source.trace_id, '') IS NULL OR target.trace_id = source.trace_id)
   AND (NULLIF(target.message_id, '') = source.message_id OR (
     NULLIF(target.message_id, '') IS NULL AND NULLIF(target.turn_id, '') = source.turn_id))
-  AND (COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw')
-THEN UPDATE SET mode = source.mode
+  AND target.space_id IN ('lcs', 'misw')
+  AND (target.space_id = source.space_id OR (target.space_id = 'lcs' AND source.space_id = 'unattributed' AND source.turn_receipt_verified))
+THEN UPDATE SET
+  turn_id = IF(source.turn_receipt_verified AND NULLIF(target.turn_id, '') IS NULL,
+      COALESCE(NULLIF(source.turn_id, ''), target.turn_id), target.turn_id),
+  mode = IF(source.mode IN ('internal', 'websearch', 'standard'), source.mode, target.mode)
 WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_history') THEN UPDATE SET
   space_id = IF((COALESCE(target.space_id, '') = 'misw') = (COALESCE(source.space_id, '') = 'misw'),
     COALESCE(NULLIF(source.space_id, 'unattributed'), target.space_id, 'unattributed'), ERROR('history business space conflict')),
@@ -126,7 +136,7 @@ WHEN MATCHED AND target.record_origin IN ('firestore_history', 'legacy_audit_his
   request_id = source.request_id,
   trace_id = NULLIF(source.trace_id, ''),
   conversation_id = source.conversation_id,
-  turn_id = NULLIF(source.turn_id, ''),
+  turn_id = COALESCE(NULLIF(target.turn_id, ''), NULLIF(source.turn_id, '')),
   message_id = source.message_id,
   mode = CASE
     WHEN source.mode IN ('internal', 'websearch', 'standard') AND target.mode IN ('internal', 'websearch', 'standard')

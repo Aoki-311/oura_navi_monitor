@@ -24,6 +24,7 @@ from app.domain.question_categories import (
     migrate_legacy_question_category,
 )
 from app.domain.message_modes import VALID_MODES, resolve_message_mode
+from app.domain.legacy_lcs import reviewed_log_time
 from app.domain.production_chat import accepts_child, confirmed_source_settings, conversation_space, matches_chat_source, production_roots, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
@@ -36,7 +37,6 @@ from app.jobs.project_firestore import (
     project_conversation,
     struct_array_parameter,
 )
-from scripts.credential_preflight import approved_credential_path
 from app.repositories.user_directory import UserDirectoryRepository
 from app.settings import Settings, get_settings
 
@@ -55,6 +55,7 @@ QUESTION_SCHEMA = [
     ("is_followup", "BOOL"),
     ("receipt_failure", "STRING"),
     ("mode_evidence_exact", "BOOL"),
+    ("turn_receipt_verified", "BOOL"),
     ("user_message_id", "STRING"),
     ("space_id", "STRING"),
     ("event_id", "STRING"),
@@ -80,6 +81,7 @@ QUESTION_SCHEMA = [
 
 ANSWER_SCHEMA = [
     ("mode_evidence_exact", "BOOL"),
+    ("turn_receipt_verified", "BOOL"),
     ("space_id", "STRING"),
     ("event_id", "STRING"),
     ("answer_ts", "TIMESTAMP"),
@@ -334,23 +336,31 @@ def _accepted_inputs(messages, attempts, conversation_id, issues):
     """Yield the input and exact response of each accepted run, including retries."""
     by_id = {str(item.get("id") or item.get("messageId") or ""): item for item in messages}
     by_input = defaultdict(list)
-    receipt_counts = Counter(item.get("requestId") for item in attempts if not item.get("preAdmission"))
-    for item in attempts:
-        if item.get("preAdmission"):
+    admitted = [item for item in attempts if not item.get("preAdmission")]
+    def id_counts(field):
+        return Counter(item[field] for item in admitted if isinstance(item.get(field), str))
+
+    receipt_counts = id_counts("requestId")
+    attempt_counts = id_counts("attemptId")
+    response_counts = id_counts("assistantMessageId")
+    identities = ("requestId", "attemptId", "assistantMessageId", "userMessageId", "turnId")
+    for item in admitted:
+        if not all(isinstance(item.get(key), str) and item[key].strip() for key in identities):
+            issues["unresolved_acceptance_receipt"] += 1
             continue
-        question = by_id.get(item.get("userMessageId"))
-        if (not question or question.get("role") != "user" or not item.get("requestId")
-                or not item.get("attemptId") or not item.get("assistantMessageId") or item.get("conversationId") != conversation_id
-                or not item.get("turnId") or question.get("turnId") != item["turnId"]
+        question = by_id.get(item["userMessageId"])
+        if (not question or question.get("role") != "user" or item.get("conversationId") != conversation_id
+                or (question.get("turnId") and question["turnId"] != item["turnId"])
                 or _timestamp(item.get("requestAcceptedAt")) is None
-                or receipt_counts[item["requestId"]] != 1):
+                or receipt_counts[item["requestId"]] != 1 or attempt_counts[item["attemptId"]] != 1
+                or response_counts[item["assistantMessageId"]] != 1):
             issues["unresolved_acceptance_receipt"] += 1
             continue
         by_input[item["userMessageId"]].append(item)
 
     questions = [item for item in messages if item.get("role") == "user"]
     assistants = [item for item in messages if item.get("role") == "assistant"]
-    users_per_turn = Counter(item.get("turnId") for item in questions)
+    users_per_turn = Counter(item["turnId"] for item in questions if isinstance(item.get("turnId"), str))
     for question in questions:
         message_id = str(question.get("id") or question.get("messageId") or "")
         receipts = by_input.get(message_id, [])
@@ -360,16 +370,24 @@ def _accepted_inputs(messages, attempts, conversation_id, issues):
             answer_id = receipt.get("assistantMessageId")
             retry_answer_ids.add(answer_id)
             answer = by_id.get(answer_id)
-            if answer and (answer.get("role") != "assistant" or answer.get("turnId") != receipt["turnId"]
-                           or (answer.get("requestId") and answer["requestId"] != receipt["requestId"])):
+            assistant_conflict = answer is not None and (
+                answer.get("role") != "assistant"
+                or (answer.get("turnId") and answer["turnId"] != receipt["turnId"])
+                or (answer.get("attemptId") and answer["attemptId"] != receipt["attemptId"])
+                or any(value and value != receipt["requestId"] for value in (
+                    answer.get("requestId"), _nested_dict(answer.get("grounded")).get("requestId")))
+            )
+            if assistant_conflict:
                 issues["receipt_assistant_identity_conflict"] += 1
-                answer = None
+                continue
             original = (_timestamp(question.get("timestamp")) == _timestamp(receipt["requestAcceptedAt"])
                         or question.get("requestId") == receipt["requestId"])
             original_seen |= original
             # A later retry reuses the input's text, but has its own timestamp and mode.
             accepted = {**question, "timestamp": receipt["requestAcceptedAt"], "requestId": receipt["requestId"],
                         "attemptId": receipt["attemptId"], "modeAtSend": question.get("modeAtSend") if original else None}
+            accepted["turnId"] = receipt["turnId"]
+            accepted["verifiedTurnReceipt"] = True
             accepted["verifiedFollowup"] = bool(receipt.get("targetMessageId") or
                 (isinstance(receipt.get("baseAcceptedVersion"), int) and receipt["baseAcceptedVersion"] > 0)
                 or not original)
@@ -385,7 +403,7 @@ def _accepted_inputs(messages, attempts, conversation_id, issues):
             if question.get("requestId"):
                 if request == question["requestId"] and (not turn or turn == answer.get("turnId")):
                     linked.append(answer)
-            elif turn and users_per_turn[turn] == 1 and turn == answer.get("turnId"):
+            elif isinstance(turn, str) and turn and users_per_turn[turn] == 1 and turn == answer.get("turnId"):
                 linked.append(answer)
         if (not receipts and not linked and len(questions) == len(assistants) == 1
                 and not question.get("requestId") and not question.get("turnId")
@@ -410,10 +428,9 @@ def compile_conversation_history(
     telemetry: TelemetryIndex,
     timezone_name: str,
     issues: Counter[str] | None = None,
-    legacy_window: tuple[datetime, datetime] | None = None,
     attempts: Iterable[dict[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    space = conversation_space(conversation, legacy_window)
+    space = conversation_space(conversation)
     source = "misw" if space == "misw" else "lcs"
     messages = [item for item in messages if accepts_child(item, source)]
     attempts = [item for item in attempts if accepts_child(item, source)]
@@ -475,6 +492,7 @@ def compile_conversation_history(
             "is_followup": message.get("verifiedFollowup") if receipts else None,
             "receipt_failure": failed_receipt.get("state"),
             "mode_evidence_exact": exact_request,
+            "turn_receipt_verified": message.get("verifiedTurnReceipt") is True and bool(receipts),
             "mode": mode,
             "device_class": device,
             "attachment_count": len(message.get("attachmentFileIds"))
@@ -520,6 +538,7 @@ def compile_conversation_history(
         answers.append({
             "event_id": f"answer:{stored_request}",
             "mode_evidence_exact": bool(receipts or assistant.get("requestId") == request_id),
+            "turn_receipt_verified": message.get("verifiedTurnReceipt") is True and bool(receipts),
             "space_id": space,
             "answer_ts": answer_ts,
             "answer_date": answer_ts.astimezone(ZoneInfo(timezone_name)).date(),
@@ -540,7 +559,7 @@ def compile_conversation_history(
             **_terminal_duration(terminal_payload, request_id=request_id, trace_id=trace_id),
             "stage_latency_json": json.dumps(stage_latency, ensure_ascii=False, sort_keys=True) if isinstance(stage_latency, dict) else "",
             "message_persisted": True if persisted else None,
-            "assistant_error_present": error_present if persisted else None,
+            "assistant_error_present": error_present if persisted and (error_present or status in _FINISHED_MESSAGE_STATUSES) else None,
             "revision_name": revision,
             "git_sha": git_sha,
             "record_origin": "firestore_history",
@@ -640,7 +659,12 @@ class HistoryRebuildJob:
             WHERE timestamp >= @start AND timestamp < @end"""
             for name in tables
         )
-        sql = f"""SELECT source_ts, text_payload FROM ({sources})
+        sql = f"""SELECT source_ts, text_payload,
+          IF(JSON_VALUE(row_json, '$.resource.type') = 'cloud_run_revision'
+             AND JSON_VALUE(row_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
+             AND JSON_VALUE(row_json, '$.resource.labels.location') = 'us-central1',
+             JSON_VALUE(row_json, '$.resource.labels.revision_name'), NULL) AS log_revision
+        FROM ({sources})
         WHERE JSON_VALUE(row_json, '$.resource.labels.service_name') = @source_service
           AND REGEXP_CONTAINS(text_payload, r'(request_user_metric_json|stream_terminal_json|tmcs_stage_latency_json)')
         ORDER BY source_ts"""
@@ -658,13 +682,12 @@ class HistoryRebuildJob:
             parsed = parse_telemetry_line(row.get("text_payload"), source_ts=row.get("source_ts"))
             if parsed is None:
                 continue
-            tag = parsed["payload"].get("space_id")
-            if tag == space:
-                records.append(parsed)
-            elif tag is None and space == "lcs":
-                period = self.settings.lcs_exclusive_window
-                if not self.settings.misw_logs_enabled or (period and period[0] <= row["source_ts"] < period[1]):
+            payload = parsed["payload"]
+            if "space_id" in payload or "spaceId" in payload:
+                if conversation_space(payload) == space:
                     records.append(parsed)
+            elif space == "lcs" and reviewed_log_time(row.get("log_revision"), row["source_ts"], payload):
+                records.append(parsed)
         return TelemetryIndex.from_records(records)
 
     def legacy_audits(self, *, start: datetime, end: datetime) -> list[dict[str, Any]]:
@@ -783,8 +806,8 @@ class HistoryRebuildJob:
             raw_request_id = str(audit.get("request_id") or "").strip()
             raw_key = raw_request_id or f"legacy:{trace_id}"
             request_id = scoped_id(raw_key, "lcs")
-            window = getattr(self.settings, "lcs_exclusive_window", None)
-            historical_space = "lcs" if window and window[0] <= event_ts < window[1] else "unattributed"
+            # The retired table has no Cloud Run resource identity.
+            historical_space = "unattributed"
             if (("trace_id", trace_id) in ambiguous or ("request_id", request_id) in ambiguous
                     or len(request_traces[raw_request_id]) > 1 or len(trace_requests[trace_id]) > 1
                     or len(trace_subjects[trace_id]) > 1 or telemetry.conflicts(raw_request_id, trace_id)):
@@ -981,10 +1004,8 @@ class HistoryRebuildJob:
             )
         legacy_audits = self.legacy_audits(start=start, end=end) if space == "lcs" else []
         if getattr(self.settings, "misw_logs_enabled", False):
-            period = self.settings.lcs_exclusive_window
-            # The retired audit table has no trusted BU field.
-            legacy_audits = [audit for audit in legacy_audits if period and
-                             (stamp := _timestamp(audit.get("event_ts"))) and period[0] <= stamp < period[1]]
+            # Retired rows have no trusted resource or BU field for a mixed-source join.
+            legacy_audits = []
         if progress is not None:
             progress("legacy_audits_deduplicated", len(legacy_audits))
 
@@ -1103,7 +1124,6 @@ class HistoryRebuildJob:
                     conversation_id=conversation_record.conversation_id,
                     conversation=conversation,
                     messages=messages,
-                    legacy_window=getattr(self.settings, "lcs_exclusive_window", None),
                     attempts=conversation_record.attempts,
                     telemetry=telemetry,
                     timezone_name=self.settings.monitor_timezone,
@@ -1116,7 +1136,6 @@ class HistoryRebuildJob:
                         roster_id=str(user["roster_id"]), user_id=user_id,
                         conversation_id=conversation_record.conversation_id,
                         conversation=conversation, messages=messages,
-                        legacy_window=getattr(self.settings, "lcs_exclusive_window", None),
                         timezone_name=self.settings.monitor_timezone,
                     )
                 except ProjectionDataError as exc:
@@ -1323,7 +1342,15 @@ class HistoryRebuildJob:
         ).result()
 
 
+def approved_credential_path(path):
+    # This operator CLI helper is source-only; deployed workers import the
+    # history compiler from the same module without credential overrides.
+    from scripts.credential_preflight import approved_credential_path as validate
+    return validate(path)
+
+
 def main() -> int:
+
     parser = argparse.ArgumentParser(description="Plan or run the one-time canonical Monitor history rebuild")
     parser.add_argument("--apply", action="store_true", help="write the compiled rows into the canonical fact tables")
     parser.add_argument("--confirm", default="")

@@ -109,7 +109,7 @@ def _stable_id(*parts: str) -> str:
 def project_conversation(
     *, roster_id: str, user_id: str, conversation_id: str,
     conversation: dict[str, Any], messages: list[dict[str, Any]],
-    timezone_name: str, legacy_window: tuple[datetime, datetime] | None = None,
+    timezone_name: str,
 ) -> dict[str, Any]:
     source = "misw" if conversation_space(conversation) == "misw" else "lcs"
     messages = [item for item in messages if accepts_child(item, source)]
@@ -125,7 +125,7 @@ def project_conversation(
     if first_active_at is None or last_active_at is None:
         raise ProjectionDataError("missing_conversation_timestamp")
     return {
-        "space_id": conversation_space(conversation, legacy_window),
+        "space_id": conversation_space(conversation),
         "event_id": "conversation:" + scoped_id(_stable_id(roster_id, conversation_id), conversation_space(conversation)),
         "conversation_id": conversation_id,
         "user_id": user_id,
@@ -193,7 +193,8 @@ def project_citations(
 ATTEMPT_EVIDENCE_SCHEMA = [
     (name, "STRING") for name in ("family", "event_id", "space_id", "user_id", "roster_id",
                                    "conversation_id", "turn_id", "request_id", "trace_id", "message_id", "mode", "receipt_failure")
-] + [("is_followup", "BOOL")]
+] + [("is_followup", "BOOL"), ("turn_receipt_verified", "BOOL"), ("message_persisted", "BOOL"),
+     ("assistant_error_present", "BOOL"), ("answer_date", "DATE")]
 
 
 TRUSTED_ROSTER_IDENTITY_SCHEMA = [("roster_id", "STRING"), ("user_id", "STRING")]
@@ -573,7 +574,6 @@ class FirestoreProjector:
                         conversation_rows.append(project_conversation(
                             roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
                             conversation=conversation, messages=messages,
-                            legacy_window=getattr(self._settings, "lcs_exclusive_window", None),
                             timezone_name=self._settings.monitor_timezone,
                         ))
                     except ProjectionDataError as exc:
@@ -589,14 +589,18 @@ class FirestoreProjector:
                         questions, answers = compile_conversation_history(
                             roster_id=user["roster_id"], user_id=user_id, conversation_id=conversation_doc.id,
                             conversation=conversation, messages=messages, attempts=receipts, telemetry=TelemetryIndex(),
-                            legacy_window=getattr(self._settings, "lcs_exclusive_window", None),
                             timezone_name=self._settings.monitor_timezone,
                         )
                         for family, rows in (("question", questions), ("answer", answers)):
                             for row in rows:
-                                if (row.get("mode_evidence_exact") is True and row.get("space_id") == space
+                                verified_turn = row.get("turn_receipt_verified") is True
+                                # A receipt from the verified legacy root may corroborate a
+                                # known LCS fact; the receipt itself does not establish a BU.
+                                matches_space = (row.get("space_id") == space or
+                                    (space == "lcs" and row.get("space_id") == "unattributed" and verified_turn))
+                                if (row.get("mode_evidence_exact") is True and matches_space
                                         and window_start <= row[f"{family}_ts"] < window_end
-                                        and (row.get("mode") in VALID_MODES or row.get("is_followup") is not None)):
+                                        and (verified_turn or row.get("mode") in VALID_MODES or row.get("is_followup") is not None)):
                                     attempt_evidence.append({"family": family, **{
                                         key: row.get(key) for key, _ in ATTEMPT_EVIDENCE_SCHEMA if key != "family"}})
                     citation_rows.extend(project_citations(

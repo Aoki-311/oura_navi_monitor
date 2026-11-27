@@ -1,7 +1,5 @@
 """Business-space attribution for the production chat source."""
 
-from datetime import datetime
-
 from google.api_core.exceptions import GoogleAPICallError
 
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -21,28 +19,15 @@ def read_verified_root(space, key, data):
     return VerifiedRoot(space, key, raw_subject.strip() if isinstance(raw_subject, str) else "", email)
 
 
-
-def conversation_space(conversation: dict, legacy_window: tuple[datetime, datetime] | None = None) -> str:
-    tags = {str(conversation[k]).strip() for k in ("space_id", "spaceId") if conversation.get(k)}
-    if tags:
-        return tags.pop() if len(tags) == 1 and tags <= {"lcs", "misw"} else "unattributed"
-    if legacy_window:
-        # Do not infer old history from the employee's current department or the last update.
-        try:
-            created = datetime.fromisoformat(str(conversation.get("createdAt")).replace("Z", "+00:00"))
-        except ValueError:
-            return "unattributed"
-        try:
-            updated = datetime.fromisoformat(str(conversation.get("updatedAt") or created).replace("Z", "+00:00"))
-        except ValueError:
-            return "unattributed"
-        if created.tzinfo and updated.tzinfo and legacy_window[0] <= created <= updated < legacy_window[1]:
-            return "lcs"
-    return "unattributed"
+def conversation_space(conversation: dict) -> str:
+    # A Firestore document has no Cloud Run revision. Dates alone cannot
+    # transfer a reviewed writer's exclusive window onto this conversation.
+    tags = {str(conversation[key]).strip() for key in ("space_id", "spaceId") if key in conversation}
+    return tags.pop() if len(tags) == 1 and tags <= {"lcs", "misw"} else "unattributed"
 
 
 def accepts_lcs_conversation(conversation: dict) -> bool:
-    tags = [str(conversation[key]).strip() for key in ("space_id", "spaceId") if conversation.get(key) is not None]
+    tags = [str(conversation[key]).strip() for key in ("space_id", "spaceId") if key in conversation]
     return all(tag == "lcs" for tag in tags)
 
 
@@ -144,6 +129,6 @@ def _verified_subject_roots(collection, subject, options):
 
 
 def accepts_child(payload: dict, space: str) -> bool:
-    if all(payload.get(key) is None for key in ("spaceId", "space_id")):
+    if "spaceId" not in payload and "space_id" not in payload:
         return True
     return matches_chat_source(payload, space)

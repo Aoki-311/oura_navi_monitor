@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,7 +37,6 @@ from app.jobs.refresh_analytics import AnalyticsRefreshJob
 from app.refresh_policy import REFRESH_POLICY
 from app.repositories.user_directory import UserDirectoryRepository
 from app.settings import get_settings
-from scripts.credential_preflight import approved_credential_path
 
 FAMILIES = {
     "questions": ("question_events", "question_date", QUESTION_SCHEMA),
@@ -98,8 +98,31 @@ def event_selection(value: Any) -> dict[str, list[str]]:
     return {family: sorted(ids) for family, ids in value.items()}
 
 
+@dataclass
+class ConversationPage:
+    """One complete conversation per source. Resume by document name even if a prior row expires."""
+    after: str = ""
+    next_after: str | None = None
+
+    def read(self, conversations, options):
+        query = conversations.order_by("__name__")
+        if self.after:
+            query = query.start_after({"__name__": conversations.document(self.after)})
+        docs = list(query.limit(2).stream(**options))
+        if len(docs) == 2:
+            self.next_after = docs[0].id
+        return docs[:1]
+
+
+# A single conversation must be complete before reconstructing attempts/branches.
+# Keep an explicit partial for an exceptional oversized conversation; never construct
+# misleading facts from a truncated sequence. Raw events remain independently recoverable.
+CHILDREN_PER_CONVERSATION = 1500
+
+
 def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], start: datetime, end: datetime,
-                     selection: dict[str, list[str]] | None = None, source_space: str = "lcs", *, retain_issues: bool = False) -> HistoryRows:
+                     selection: dict[str, list[str]] | None = None, source_space: str = "lcs", *, retain_issues: bool = False,
+                     page: ConversationPage | None = None) -> HistoryRows:
     settings = confirmed_source_settings(settings, client)
     roots = production_roots(settings)
     if source_space not in roots:
@@ -109,6 +132,8 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
     def included(family: str, row: dict[str, Any]) -> bool:
         return selected_ids is None or row["event_id"] in selected_ids[family]
     read_args = {"retry": NO_INTERNAL_RETRY, "timeout": settings.monitor_firestore_read_timeout_seconds}
+    if page is not None:
+        read_args["timeout"] = min(12, settings.monitor_firestore_read_timeout_seconds)
     for user in users:
         state, root = resolve_root(client.collection(roots[source_space]), user, alternate=getattr(settings, "misw_logs_enabled", False),
                                    read_args=read_args)
@@ -120,25 +145,35 @@ def compile_selected(settings: Any, client: Any, users: list[dict[str, Any]], st
             raise ValueError("selected chat root is missing or does not match its verified roster identity")
         # Intentionally no updatedAt filter: dormant users' old conversations
         # are precisely what the incremental refresh cannot discover.
-        for document in list(root.collection("conversations").stream(**read_args)):
+        conversations = root.collection("conversations")
+        documents = page.read(conversations, read_args) if page is not None else list(conversations.stream(**read_args))
+        for document in documents:
             source = document.to_dict() or {}
             if not matches_chat_source(source, source_space):
                 if retain_issues:
                     rows.issues["invalid_conversation_space"] += 1
                     continue
                 raise ValueError("foreign business space in selected production root")
-            attempts = ([item.to_dict() or {} for item in document.reference.collection("message_attempts").stream(**read_args)]
+            attempt_query = document.reference.collection("message_attempts")
+            message_query = document.reference.collection("messages")
+            if page is not None:
+                attempt_query = attempt_query.limit(CHILDREN_PER_CONVERSATION + 1)
+                message_query = message_query.limit(CHILDREN_PER_CONVERSATION + 1)
+            attempts = ([item.to_dict() or {} for item in attempt_query.stream(**read_args)]
                         if source.get("attemptContractVersion") else [])
             messages = [{**(item.to_dict() or {}), "id": item.id}
-                        for item in document.reference.collection("messages").stream(**read_args)]
+                        for item in message_query.stream(**read_args)]
+            if page is not None and max(len(attempts), len(messages)) > CHILDREN_PER_CONVERSATION:
+                rows.issues["conversation_read_budget_exceeded"] += 1
+                continue
             if not messages:
                 continue
             context = dict(roster_id=user["roster_id"], user_id=user["user_id"],
                            conversation_id=document.id, messages=messages, timezone_name=settings.monitor_timezone)
             try:
-                conversation = project_conversation(**context, conversation=source, legacy_window=getattr(settings, "lcs_exclusive_window", None))
+                conversation = project_conversation(**context, conversation=source)
                 questions, answers = compile_conversation_history(
-                    **context, conversation=source, attempts=attempts, legacy_window=getattr(settings, "lcs_exclusive_window", None),
+                    **context, conversation=source, attempts=attempts,
                     telemetry=TelemetryIndex(), issues=rows.issues)
                 citations = project_citations(**context, space_id=conversation["space_id"])
             except ProjectionDataError as exc:
@@ -522,7 +557,15 @@ def verify_freeze(path: Path, settings: Any, region: str, credential_file: str) 
             raise ValueError("a refresh execution is still in flight")
 
 
+def approved_credential_path(path):
+    # This operator CLI helper is source-only; deployed workers import the
+    # history compiler from the same module without credential overrides.
+    from scripts.credential_preflight import approved_credential_path as validate
+    return validate(path)
+
+
 def main() -> int:
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--space", choices=("lcs", "misw"), default="lcs")
     parser.add_argument("--roster-id", action="append", required=True)

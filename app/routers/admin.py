@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app.contracts.admin import (
     LABEL_COLORS,
+    HistoryReplayRequest,
     IdentityResolution,
     LabelCreate,
     LabelDelete,
@@ -236,6 +238,28 @@ def list_users(
         service.list_users(include_inactive=include_inactive, include_deleted=include_deleted)
     )
     return {"users": [_user_payload(record) for record in records]}
+
+
+@router.post("/users/{roster_id}/history-replays", status_code=202)
+def schedule_history_replay(roster_id: str, payload: HistoryReplayRequest,
+                            admin: AdminIdentity = Depends(require_admin),
+                            directory=Depends(get_user_directory_repository)):
+    try:
+        return directory.enqueue_history_replay(roster_id, payload, admin.email)
+    except (ValueError, KeyError) as exc:
+        raise _translated(exc) from exc
+
+
+@router.get("/users/{roster_id}/history-replays")
+def list_history_replays(roster_id: str, before: UUID | None = None, _admin: AdminIdentity = Depends(require_admin),
+                         directory=Depends(get_user_directory_repository)):
+    if directory.get_user(roster_id) is None:
+        raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
+    try:
+        rows = directory.history_replays(roster_id, before=before, limit=51)
+    except ValueError as exc:
+        raise _translated(exc) from exc
+    return {"requests": rows[:50], "nextCursor": rows[49]["requestId"] if len(rows) > 50 else None}
 
 
 @router.get("/metadata", response_model=ManagementMetadataResponse)

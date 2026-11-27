@@ -60,10 +60,9 @@ def _publish_parameters(settings) -> list[Any]:
     return [
         *ReplayBatch("chat").parameters(),
         bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", window_start),
+        bigquery.ScalarQueryParameter("raw_replay_end", "TIMESTAMP", window_start),
         struct_array_parameter("attempt_evidence", ATTEMPT_EVIDENCE_SCHEMA, []),
         bigquery.ScalarQueryParameter("replay_timezone", "STRING", settings.monitor_timezone),
-        bigquery.ScalarQueryParameter("lcs_exclusive_start", "TIMESTAMP", settings.monitor_lcs_exclusive_start),
-        bigquery.ScalarQueryParameter("lcs_exclusive_end", "TIMESTAMP", settings.monitor_lcs_exclusive_end),
         bigquery.ScalarQueryParameter("misw_logs_enabled", "BOOL", settings.misw_logs_enabled),
         bigquery.ScalarQueryParameter("run_id", "STRING", "dry-run"),
         bigquery.ScalarQueryParameter("lease_id", "STRING", "dry-run-lease"),

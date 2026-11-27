@@ -156,6 +156,7 @@ WITH valid_trace_contract_registrations AS (
     source_ts
   FROM `${PROJECT_ID}.${DATASET_ID}.http_request_source` http
   WHERE http.source_ts >= TIMESTAMP_SUB(@raw_scan_start, INTERVAL 1 DAY) AND http.source_ts < @window_end
+    AND (http.source_ts >= @window_start OR http.source_ts < TIMESTAMP_ADD(@raw_replay_end, INTERVAL 1 DAY))
     AND (http.source_ts >= @window_start OR (
     EXISTS (SELECT 1 FROM UNNEST(@replay_targets)) AND EXISTS (
     SELECT 1 FROM source_question_correlation_rows event
@@ -282,6 +283,8 @@ WITH valid_trace_contract_registrations AS (
   SELECT 'persisted_fact_owner_conflict', COUNTIF(issue_code = 'persisted_fact_owner_conflict') FROM _run_event_issues
   UNION ALL
   SELECT 'persisted_fact_mode_conflict', COUNTIF(issue_code = 'persisted_fact_mode_conflict') FROM _run_event_issues
+  UNION ALL
+  SELECT 'persisted_fact_space_evidence_conflict', COUNTIF(issue_code = 'persisted_fact_space_evidence_conflict') FROM _run_event_issues
   UNION ALL
   SELECT 'history_attempt_identity_unresolved', COUNTIF(issue_code = 'history_attempt_identity_unresolved') FROM _run_event_issues
   UNION ALL
@@ -750,7 +753,7 @@ WITH valid_trace_contract_registrations AS (
         'source_event_invalid_timestamp',
         'source_event_ambiguous_roster',
         'unconnected_business_space',
-        'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict', 'ambiguous_conversation_snapshot', 'history_attempt_identity_unresolved',
+        'persisted_fact_owner_conflict', 'persisted_fact_mode_conflict', 'persisted_fact_space_evidence_conflict', 'ambiguous_conversation_snapshot', 'history_attempt_identity_unresolved',
         'unsupported_event_family',
         'source_question_without_roster',
         'source_answer_without_roster'

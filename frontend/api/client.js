@@ -175,6 +175,8 @@ export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/
 export const previewManagedUserScope = (body, options = {}) => requestJson("POST", "/api/admin/scope-preview", { body, ...options });
 export const createManagedUser = (body, options = {}) => requestJson("POST", "/api/admin/users", { body, ...options });
 export const updateManagedUser = (rosterId, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
+export const getHistoryReplays = (rosterId, options = {}) => requestJson("GET", `/api/admin/users/${encodeURIComponent(rosterId)}/history-replays`, options);
+export const scheduleHistoryReplay = (rosterId, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(rosterId)}/history-replays`, { body, ...options });
 export const resolveManagedIdentity = (rosterId, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(rosterId)}/resolve-identity`, { body, ...options });
 export const deleteManagedUser = (rosterId, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
 export const getManagedLabels = (params = {}, options = {}) => requestJson("GET", "/api/admin/labels", { params, ...options });

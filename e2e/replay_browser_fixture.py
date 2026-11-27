@@ -115,7 +115,7 @@ def read_turn_evidence(facts):
             facts[event_id].update(turn_linked=bool(linked), is_turn_start=bool(first))
 
 
-def news_owners(batch, raw):
+def news_owners(batch, raw, arrivals=None):
     """Execute the publisher's owner lookup with parameter arrays materialized as local tables."""
     sql = (Path(__file__).parents[1] / "sql/publish_news_usage.sql").read_text()
     candidates = sql.split("), email_candidates AS (", 1)[1].split("), normalized AS (", 1)[0]
@@ -138,13 +138,14 @@ def news_owners(batch, raw):
             CREATE TABLE extracted(source_event_hash, actor_email_hash, occurred_at, source_ts, user_id);
             CREATE TABLE _news_usage_scope_by_email_hash(actor_email_hash, email_roster_id, email_subject, email_verified_since, email_match_count);
             CREATE TABLE aliases(roster_id, user_id, email_hash, valid_from, valid_until);
-            CREATE TABLE _news_ready_replay_targets(roster_id, start_at, end_at);
+            CREATE TABLE _news_ready_replay_targets(roster_id, occurred_start, occurred_end, delivery_start, delivery_end);
             CREATE TABLE _news_usage_scope_by_subject(user_id, subject_match_count, subject_roster_id);
         """)
         for target in batch.targets:
             key = target.key
             db.execute("INSERT INTO _news_usage_scope_by_subject VALUES (?,1,?)", (key["user_id"], key["roster_id"]))
-            db.execute("INSERT INTO _news_ready_replay_targets VALUES (?,?,?)", (key["roster_id"], key["start_at"].isoformat(), key["end_at"].isoformat()))
+            bounds = [key[name].isoformat() for name in ("occurred_start", "occurred_end", "delivery_start", "delivery_end")]
+            db.execute("INSERT INTO _news_ready_replay_targets VALUES (?,?,?,?,?)", [key["roster_id"], *bounds])
             db.execute("INSERT INTO _news_usage_scope_by_email_hash VALUES (?,?,?,?,1)",
                        (key["email_hash"], key["roster_id"], key["user_id"], key["email_since"].isoformat()))
             for alias in target.aliases:
@@ -152,7 +153,8 @@ def news_owners(batch, raw):
                            alias["valid_from"].isoformat(), alias["valid_until"].isoformat()))
         for key, (at, subject, email) in raw.items():
             digest = hashlib.sha256(email.encode()).hexdigest() if email else None
-            db.execute("INSERT INTO extracted VALUES (?,?,?,?,?)", (key, digest, at.isoformat(), at.isoformat(), subject))
+            arrival = (arrivals or {}).get(key, at)
+            db.execute("INSERT INTO extracted VALUES (?,?,?,?,?)", (key, digest, at.isoformat(), arrival.isoformat(), subject))
         return {name: (rid, subject) for name, rid, subject in db.execute(query)}
 
 

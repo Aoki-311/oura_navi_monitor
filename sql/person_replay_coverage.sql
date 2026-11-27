@@ -33,5 +33,10 @@ SELECT t.roster_id, IFNULL((
       GREATEST(t.start_at, TIMESTAMP(day)), MICROSECOND)))
     FROM UNNEST(replay_retained_days) day
     WHERE day BETWEEN DATE(t.start_at) AND DATE(t.end_at)
-  ), 0) AS retained_micros
+  ), 0) AS retained_micros, IFNULL((
+    SELECT SUM(GREATEST(0, TIMESTAMP_DIFF(LEAST(t.delivery_end, TIMESTAMP_ADD(TIMESTAMP(day), INTERVAL 1 DAY)),
+      GREATEST(t.delivery_start, TIMESTAMP(day)), MICROSECOND)))
+    FROM UNNEST(replay_retained_days) day
+    WHERE day BETWEEN DATE(t.delivery_start) AND DATE(t.delivery_end)
+  ), 0) AS delivery_retained_micros
 FROM UNNEST(@replay_targets) t;

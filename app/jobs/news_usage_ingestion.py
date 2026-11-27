@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from app.jobs.person_replay import PersonReplay, ReplayBatch
+from app.jobs.person_replay import ReplayBatch
 from google.cloud import bigquery
 
 from app.refresh_policy import REFRESH_POLICY
@@ -115,17 +115,11 @@ class NewsUsageRefreshJob:
         settings: Settings,
         *,
         client: Any | None = None,
-        replay: PersonReplay | None = None,
         execution_id: str = "",
         trigger_source: str = "manual",
     ) -> None:
         self._settings = settings
         self._source_service, self._measurement_start = _validated_configuration(settings)
-        if replay is None and client is None:
-            from app.repositories.user_directory import UserDirectoryRepository
-            directory = UserDirectoryRepository(settings)
-            replay = PersonReplay(settings, directory, directory._client)
-        self._replay = replay
         self._client = client or bigquery.Client(project=settings.monitor_project_id)
         self._dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
         self._execution_id = str(execution_id or "").strip() or f"local-{uuid4().hex}"
@@ -134,6 +128,7 @@ class NewsUsageRefreshJob:
             "manual",
             "manual_backfill",
             "scheduler_hourly",
+            "person_replay",
         }:
             raise ValueError("unsupported refresh trigger source")
 
@@ -143,6 +138,8 @@ class NewsUsageRefreshJob:
             maximum_bytes_billed=self._settings.monitor_query_maximum_bytes,
             use_query_cache=False,
         )
+        if getattr(self, "_trigger_source", None) == "person_replay":
+            config.job_timeout_ms = 90_000
         return self._client.query(
             sql,
             job_config=config,
@@ -153,7 +150,8 @@ class NewsUsageRefreshJob:
         digest = hashlib.sha256(
             f"{self._execution_id}:news-usage-lease".encode("utf-8")
         ).hexdigest()[:32]
-        return f"news_usage_lease_{digest}"
+        return (f"history_{digest}" if getattr(self, "_trigger_source", None) == "person_replay"
+                else f"news_usage_lease_{digest}")
 
     def _run_id(
         self,
@@ -216,6 +214,7 @@ WHEN MATCHED AND target.source_service = @source_service
   AND (
     target.lease_run_id IS NULL
     OR target.lease_expires_at <= CURRENT_TIMESTAMP()
+    OR (STARTS_WITH(target.lease_run_id, 'history_') AND NOT STARTS_WITH(@lease_id, 'history_'))
     OR target.lease_run_id = @lease_id
   ) THEN UPDATE SET
   lease_run_id = @lease_id,
@@ -491,7 +490,14 @@ LIMIT 1
         *,
         now: datetime | None = None,
         sequence: int = 0,
+        prepared_batch: ReplayBatch | None = None,
+        replay_directory=None,
     ) -> dict[str, Any]:
+        batch = prepared_batch or ReplayBatch("news")
+        if prepared_batch is not None and (
+            self._trigger_source != "person_replay" or batch.source != "news" or len(batch.targets) != 1
+        ):
+            raise ValueError("historical writes require a single prepared News target")
         frozen_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         target_end = frozen_now - timedelta(minutes=REFRESH_POLICY.expected_delay_minutes)
         lease_id = self._lease_id()
@@ -504,14 +510,22 @@ LIMIT 1
                     "status": "before_start",
                     "measurementStart": self._measurement_start.isoformat(),
                 }
-            if watermark is not None and watermark >= target_end:
+            window_clock = frozen_now
+            if getattr(self, "_trigger_source", None) == "person_replay":
+                if watermark is None:
+                    self._release_lease(lease_id)
+                    return {"status": "awaiting_hourly_publication"}
+                # Historical work can replace a snapshot only at an already
+                # committed source boundary. The ordinary publisher owns new time.
+                window_clock = watermark + timedelta(minutes=REFRESH_POLICY.expected_delay_minutes)
+            elif watermark is not None and watermark >= target_end:
                 self._release_lease(lease_id)
                 return {
                     "status": "up_to_date",
                     "dataThrough": watermark.isoformat(),
                 }
             window_start, window_end = self.window(
-                now=frozen_now,
+                now=window_clock,
                 watermark=watermark,
             )
             run_id = self._run_id(
@@ -537,11 +551,16 @@ LIMIT 1
             run_started = True
             roster = self._read_roster_pointer()
             roster_snapshot_run_id = str(roster["roster_snapshot_run_id"])
-            replay = getattr(self, "_replay", None)
-            batch = replay.prepare("news", self._measurement_start, window_end) if replay else ReplayBatch("news")
+            if prepared_batch is not None and (
+                max(batch.targets[0].key["end_at"], batch.raw_replay_end(window_start)) > window_end or not batch.current(replay_directory)
+            ):
+                self._release_lease(lease_id)
+                self._mark_failed(run_id, ValueError("stale replay selection"))
+                return {"status": "selection_changed", "runId": run_id}
             self._renew_lease(lease_id)
             parameters = [
                 *batch.parameters(),
+                bigquery.ScalarQueryParameter("raw_replay_end", "TIMESTAMP", batch.raw_replay_end(window_start)),
                 bigquery.ScalarQueryParameter("raw_scan_start", "TIMESTAMP", batch.raw_scan_start(window_start)),
                 bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
                 bigquery.ScalarQueryParameter("lease_id", "STRING", lease_id),
@@ -607,9 +626,9 @@ LIMIT 1
                     raise publish_exc
                 summary = {}
                 publication_outcome = "reconciled_after_transport_error"
-            acknowledged = batch.finish(replay.directory, summary.get("person_replay", []), run_id) if replay else 0
             return {
-                "personReplayAcknowledged": acknowledged,
+                **({"personReplayReceipts": summary.get("person_replay", [])} if prepared_batch is not None else {}),
+                "personReplayAcknowledged": 0,
                 "runId": run_id,
                 "status": "succeeded",
                 "windowStart": window_start.isoformat(),

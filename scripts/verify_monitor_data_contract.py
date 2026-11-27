@@ -92,7 +92,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "measurement_profile",
     },
     "answer_events": {
-        "space_id", "latency_evidence", "history_identity_pending",
+        "space_id", "latency_evidence", "persistence_evidence", "history_identity_pending",
         "event_id",
         "analytics_contract_version",
         "classification_reason_codes",
@@ -296,6 +296,10 @@ def verify_data_contract(
         view = client.get_table(f"{dataset_ref}.{view_name}")
         if str(getattr(view, "table_type", "") or "").upper() != "VIEW":
             raise ValueError(f"{view_name} is not a view")
+        if view_name == "monitor_event_source":
+            fields = {column.name: column.field_type for column in view.schema}
+            if fields.get("space_id") != "STRING" or fields.get("legacy_lcs_proven") not in {"BOOL", "BOOLEAN"}:
+                raise ValueError("monitor_event_source lacks reviewed space attribution fields")
         verified_views.append(view_name)
 
     verified_routines: list[str] = []

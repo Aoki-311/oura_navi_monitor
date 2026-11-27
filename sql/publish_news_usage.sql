@@ -94,9 +94,9 @@ CREATE TEMP TABLE _news_ready_replay_targets AS
 SELECT * FROM _news_replay_snapshot_targets WHERE in_news_scope;
 
 CREATE TEMP TABLE _news_replay_keys AS
-SELECT roster_id, user_id, email_hash, start_at, end_at FROM _news_ready_replay_targets
+SELECT roster_id, user_id, email_hash, occurred_start, occurred_end, delivery_start, delivery_end FROM _news_ready_replay_targets
 UNION DISTINCT
-SELECT t.roster_id, t.user_id, alias.email_hash, t.start_at, t.end_at
+SELECT t.roster_id, t.user_id, alias.email_hash, t.occurred_start, t.occurred_end, t.delivery_start, t.delivery_end
 FROM _news_ready_replay_targets t JOIN UNNEST(@replay_email_aliases) alias USING (roster_id);
 
 CREATE TEMP TABLE _news_usage_source AS
@@ -120,9 +120,12 @@ WITH parsed AS (
     )))) AS event_content_hash
   FROM `${PROJECT_ID}.${DATASET_ID}.news_usage_event_source` source
   WHERE source.source_ts >= @raw_scan_start AND source.source_ts < @window_end
+    AND (source.source_ts >= @window_start OR source.source_ts < @raw_replay_end)
     AND (source.source_ts >= @window_start OR EXISTS (
       SELECT 1 FROM _news_replay_keys replay
-      WHERE source.source_ts >= replay.start_at AND source.source_ts < replay.end_at
+      WHERE source.source_ts >= replay.delivery_start AND source.source_ts < replay.delivery_end
+        AND COALESCE(source.event_ts, source.source_ts) >= replay.occurred_start
+        AND COALESCE(source.event_ts, source.source_ts) < replay.occurred_end
         AND (source.user_id = NULLIF(replay.user_id, '') OR source.actor_email_hash = replay.email_hash)
     ))
 ), extracted AS (
@@ -183,7 +186,8 @@ WITH parsed AS (
   FROM extracted e JOIN UNNEST(@replay_email_aliases) alias ON alias.email_hash = e.actor_email_hash
     AND e.occurred_at >= alias.valid_from AND e.occurred_at < alias.valid_until
   JOIN _news_ready_replay_targets replay ON replay.roster_id = alias.roster_id
-    AND e.source_ts >= replay.start_at AND e.source_ts < replay.end_at
+    AND e.source_ts >= replay.delivery_start AND e.source_ts < replay.delivery_end
+    AND e.occurred_at >= replay.occurred_start AND e.occurred_at < replay.occurred_end
   JOIN _news_usage_scope_by_subject owner ON owner.user_id = alias.user_id
     AND owner.subject_match_count = 1 AND owner.subject_roster_id = alias.roster_id
 ), email_for_event AS (
@@ -400,7 +404,8 @@ SELECT * FROM ranked;
 CREATE TEMP TABLE _news_replay_event_targets AS
 SELECT DISTINCT t.roster_id, s.source_event_hash
 FROM _news_usage_source s CROSS JOIN _news_replay_keys t
-WHERE s.source_ts >= t.start_at AND s.source_ts < t.end_at
+WHERE s.source_ts >= t.delivery_start AND s.source_ts < t.delivery_end
+  AND COALESCE(s.event_ts, s.source_ts) >= t.occurred_start AND COALESCE(s.event_ts, s.source_ts) < t.occurred_end
   AND (s.user_id = NULLIF(t.user_id, '') OR s.actor_email_hash = t.email_hash);
 
 CREATE TEMP TABLE _news_usage_issues AS
@@ -831,6 +836,7 @@ SET data_through = @window_end,
     lease_expires_at = NULL
 WHERE source = 'news_usage'
   AND lease_run_id = @lease_id
+  AND lease_expires_at > CURRENT_TIMESTAMP()
   AND source_service = @source_service
   AND measurement_start_at = @measurement_start
   AND (
@@ -861,6 +867,16 @@ WHERE run_id = @run_id
     AND CURRENT_DATE();
 ASSERT @@row_count = 1 AS 'news usage pipeline run row is missing';
 
+-- Freeze the final count with the same roster attribution and event writes.
+CREATE TEMP TABLE _replay_news_totals AS
+SELECT t.roster_id, COUNT(DISTINCT n.event_id) AS confirmed_canonical
+FROM _news_ready_replay_targets t
+LEFT JOIN (
+  SELECT ingested_roster_id, event_id, occurred_at FROM `${PROJECT_ID}.${DATASET_ID}.news_usage_events`
+  WHERE usage_date_jst BETWEEN DATE(@replay_count_start, '${MONITOR_TIMEZONE}') AND DATE(@replay_count_end, '${MONITOR_TIMEZONE}')
+) n ON n.ingested_roster_id = t.roster_id AND n.occurred_at >= t.occurred_start AND n.occurred_at < t.occurred_end
+WHERE t.final_counts GROUP BY t.roster_id;
+
 COMMIT TRANSACTION;
 
 SELECT
@@ -869,10 +885,12 @@ SELECT
       COUNT(DISTINCT IF(a.roster_id = t.roster_id, a.event_id, NULL)) AS raw_count,
       COUNT(DISTINCT IF(s.source_event_hash IS NOT NULL AND
         (a.event_id IS NULL OR COALESCE(a.roster_id, '') != t.roster_id), s.source_event_hash, NULL)) AS quarantined_count,
-      0 AS fallback_count, MIN(s.source_ts) AS first_observed,
+      0 AS fallback_count, ANY_VALUE(final.confirmed_canonical) AS confirmed_canonical, MIN(s.source_ts) AS first_observed,
       replay_oldest_partition AS oldest_partition, replay_expiration_days AS expiration_days,
-      ANY_VALUE(coverage.retained_micros) AS retained_micros
+      ANY_VALUE(coverage.retained_micros) AS retained_micros,
+      ANY_VALUE(coverage.delivery_retained_micros) AS delivery_retained_micros
     FROM UNNEST(@replay_targets) t LEFT JOIN _news_replay_snapshot_targets ready USING (roster_id)
+    LEFT JOIN _replay_news_totals final USING (roster_id)
     JOIN _person_replay_retention coverage USING (roster_id)
     LEFT JOIN _news_replay_event_targets k USING (roster_id)
     LEFT JOIN _news_usage_source s USING (source_event_hash)

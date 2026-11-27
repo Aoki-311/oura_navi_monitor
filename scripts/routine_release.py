@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.credential_preflight import approved_credential_path
+from scripts.configure_history_scheduler import NAME as HISTORY_SCHEDULER, URI as HISTORY_URI, validate_trigger
 from scripts.promotion_release_lock import (
     acquire_release_lock, release_release_lock, service_lock_document_id,
     _expected_lock, _matches_exact_lock,
@@ -155,12 +156,13 @@ def manifest_contract(value: dict) -> dict:
         raise ValueError("exact Monitor image digest required")
     if not re.fullmatch(r"[1-9][0-9]*", value["projectNumber"]):
         raise ValueError("project number required")
-    if set(value["schedulerAccounts"]) != {SCHEDULER, LEGACY_SCHEDULER}:
+    if set(value["schedulerAccounts"]) not in ({SCHEDULER, LEGACY_SCHEDULER},
+                                               {SCHEDULER, LEGACY_SCHEDULER, HISTORY_SCHEDULER}):
         raise ValueError("both existing Scheduler identities must be explicit")
     for account in [value["webServiceAccount"], value["jobServiceAccount"], *value["schedulerAccounts"].values()]:
         if not re.fullmatch(rf"[^@\s]+@{PROJECT}\.iam\.gserviceaccount\.com", account):
             raise ValueError("explicit project service account required")
-    if value["jobServiceAccount"] == value["schedulerAccounts"][SCHEDULER]:
+    if value["jobServiceAccount"] in value["schedulerAccounts"].values():
         raise ValueError("writer and Scheduler invoker identities must differ")
     if not value["previousRevision"].startswith(SERVICE + "-") or value["previousRevision"] == value["revision"]:
         raise ValueError("explicit previous production revision required")
@@ -252,17 +254,20 @@ def validate_schedulers(rows: list[dict], manifest: dict) -> dict[str, dict]:
     for row in rows:
         uri = str(row.get("httpTarget", {}).get("uri", ""))
         name = str(row.get("name", "")).rsplit("/", 1)[-1]
-        if JOB in uri or name in {SCHEDULER, LEGACY_SCHEDULER}:
-            if name not in manifest["schedulerAccounts"] or uri != JOB_URI:
+        if JOB in uri or name in {SCHEDULER, LEGACY_SCHEDULER, HISTORY_SCHEDULER}:
+            expected_uri = HISTORY_URI if name == HISTORY_SCHEDULER else JOB_URI
+            if name not in manifest["schedulerAccounts"] or uri != expected_uri:
                 raise ValueError("unknown actual Scheduler target; routine update refused")
             if row.get("state") not in {"ENABLED", "PAUSED"}:
                 raise ValueError("unexpected Scheduler state")
             if row.get("httpTarget", {}).get("oauthToken", {}).get("serviceAccountEmail") != manifest["schedulerAccounts"][name]:
                 raise ValueError("Scheduler invoker identity drift")
+            if name == HISTORY_SCHEDULER:
+                validate_trigger(row, manifest["schedulerAccounts"][name])
             if name in selected:
                 raise ValueError("duplicate Scheduler resource")
             selected[name] = row
-    if set(selected) != {SCHEDULER, LEGACY_SCHEDULER}:
+    if set(selected) != set(manifest["schedulerAccounts"]):
         raise ValueError("existing Scheduler inventory is incomplete")
     canonical = selected[SCHEDULER]
     if canonical.get("schedule") != "5 * * * *" or canonical.get("timeZone") != "Asia/Tokyo":

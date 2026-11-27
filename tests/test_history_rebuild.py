@@ -615,18 +615,18 @@ def test_production_history_reads_both_spaces_for_a_verified_management_only_emp
     assert len({q["event_id"] for q in rows.conversations}) == 2
 
 
-def test_retired_lcs_audit_request_namespace_cannot_collide_with_misw():
+def test_retired_untagged_audit_retains_safe_namespace_without_claiming_a_bu():
     from app.settings import Settings
 
     source = {"roster_id": "r", "email": "member@example.com", "user_id": "sub", "chat_user_id": "bound", "department": "DM専任"}
     job = _history_job(users=[source], snapshot=FullChatSnapshot(roots=[
         ChatRootRecord("bound", {"userEmail": source["email"], "subject": "sub", "identityVerified": True})]))
-    job.settings = Settings(monitor_lcs_exclusive_start="2026-08-01T00:00:00Z", monitor_lcs_exclusive_end="2026-09-01T00:00:00Z")
+    job.settings = Settings()
     job.legacy_audits = lambda **_kwargs: [{"event_ts": datetime(2026, 8, 20, tzinfo=timezone.utc), "trace_id": "trace",
         "request_id": "misw:q1", "user_id": "sub", "mode": "standard"}]
     rows = job.compile(start=datetime(2026, 8, 1, tzinfo=timezone.utc), end=datetime(2026, 9, 1, tzinfo=timezone.utc))
     assert rows.questions[0]["event_id"] == "question:lcs:misw:q1"
-    assert rows.questions[0]["space_id"] == "lcs"
+    assert rows.questions[0]["space_id"] == "unattributed"
     assert rows.answers[0]["event_id"] == "answer:lcs:misw:q1"
 
 

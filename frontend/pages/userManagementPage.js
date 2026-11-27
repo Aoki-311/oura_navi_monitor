@@ -3,6 +3,8 @@ import {
   createManagedUser,
   deleteManagedLabel,
   deleteManagedUser,
+  getHistoryReplays,
+  scheduleHistoryReplay,
   getManagedLabels,
   getManagedUsers,
   getManagementMetadata,
@@ -33,12 +35,15 @@ const dataStates = {
   unverified: "連携先を確認できません", source_pending: "記録元・公開待ち", used: "公開済み",
   unused_in_period: "連携済み・確認期間内の利用なし", no_confirmed_activity: "利用の有無を確認できません",
   outside_scope: "集計対象外", publication_pending: "公開済み名簿への反映待ち", completed: "補録完了", partial: "一部のみ補録", pending: "補録待ち",
-  running: "補録中", disabled: "記録元未接続",
+  superseded: "本人情報が変更されたため終了", running: "補録中", disabled: "記録元未接続",
 };
 const dataStateLabel = (state) => dataStates[state] || "未確認";
 
 function replayReason(code) {
   const names = {
+    publication_retry: "集計の書き込みを確認できません。最後に確認できた位置から再試行します",
+    awaiting_person_receipt: "個人分の書き込み結果を確認できないため、同じ範囲を再確認します",
+    identity_changed: "最新の本人情報を確認して再依頼してください",
     source_retention_unconfirmed: "原ログの保存期間未確認", source_partitions_start_later: "原ログの一部が保存期間外",
     unattributable_or_conflicting_evidence: "帰属不明または矛盾する記録あり",
     classification_or_products_without_evidence: "分類・製品に裏付けのない記録あり",
@@ -46,14 +51,19 @@ function replayReason(code) {
     news_actions_without_raw_event: "原ログのないNews操作は復元不可",
     news_measurement_disabled: "Newsの記録元未接続",
     raw_partition_coverage_incomplete: "確認期間に原ログの保存を確認できない日があります",
+    delivery_partition_coverage_incomplete: "遅れて届いたログの保存を確認できない期間があります",
     awaiting_published_roster: "変更後の名簿の公開を待っています",
     outside_published_news_scope: "この名簿ではNews集計の対象外です",
     historical_email_ownership_unconfirmed: "旧メールを本人が使用していた期間を確認できません",
     invalid_historical_email: "旧メールの記録に不備があります",
   };
-  const match = /^(lcs|misw)_(invalid_firestore_evidence|unavailable_firestore_evidence|firestore_temporarily_unavailable)$/.exec(code);
+  const match = /^(lcs|misw)_(invalid_firestore_evidence|unavailable_firestore_evidence|firestore_temporarily_unavailable|retry_shorter_date_interval|conversation_payload_budget_exceeded|conversation_read_budget_exceeded)$/.exec(code);
   if (match) {
-    const reasons = { invalid_firestore_evidence: "一部の会話記録を確認できません",
+    const reasons = {
+      retry_shorter_date_interval: "記録が多いため、期間を短くして再試行します",
+      conversation_payload_budget_exceeded: "短い期間に絞っても書き込み上限を超えた会話があります",
+      conversation_read_budget_exceeded: "会話内のメッセージまたは回答試行の件数が読取上限を超えています",
+      invalid_firestore_evidence: "一部の会話記録を確認できません",
       unavailable_firestore_evidence: "会話の所有者または原記録を確認できません",
       firestore_temporarily_unavailable: "会話を取得できません。次回の更新で再試行します" };
     return `${match[1] === "lcs" ? "LCS" : "MisW"}：${reasons[match[2]]}`;
@@ -65,11 +75,16 @@ function replayText(value) {
   if (!value || typeof value !== "object") return "補録結果なし";
   const from = value.from ? displayDateTime(value.from) : "";
   const through = value.through ? displayDateTime(value.through) : "";
-  const numbers = [["原ログ", value.rawCount], ["会話から復元", value.fallbackCount], ["隔離", value.quarantinedCount]]
+  const finalCount = Number.isInteger(value.canonicalCount);
+  const numbers = [["原ログ由来の確定イベント（重複除外）", value.canonicalCount],
+    [finalCount ? "会話から復元した確定イベント" : "会話からの補録処理", value.fallbackCount],
+    ["原ログの確認件数（処理区間別）", value.rawCount], ["隔離の確認件数", value.quarantinedCount]]
     .filter(([, count]) => Number.isInteger(count)).map(([label, count]) => `${label} ${count}件`);
   const coverage = Number.isFinite(value.rawPartitionCoverage)
     ? `原ログ保存を確認できた期間 ${(value.rawPartitionCoverage * 100).toFixed(1)}%` : "";
-  return [dataStateLabel(value.state), coverage, from && through ? `${from} ～ ${through}` : "", ...numbers,
+  const deliveries = value.deliveryThrough && value.deliveryHorizon
+    ? `到着ログを ${displayDateTime(value.deliveryThrough)} まで確認（対象 ${displayDateTime(value.deliveryHorizon)} まで）` : "";
+  return [dataStateLabel(value.state), coverage, deliveries, from && through ? `${from} ～ ${through}` : "", ...numbers,
     ...String(value.reason || "").split(", ").filter(Boolean).map(replayReason),
     ...(Array.isArray(value.unavailableFields) ? value.unavailableFields.map(replayReason) : [])].filter(Boolean).join(" / ");
 }
@@ -539,6 +554,54 @@ export class UserManagementPage {
     };
   }
 
+  bindHistoryReplays(panel, rosterId) {
+    const field = (id) => panel.querySelector("#" + id);
+    const notice = field("replayNotice"), rows = field("replayRequests");
+    const send = field("submitReplay"), refresh = field("refreshReplays");
+    const signal = this.signal;
+    const more = field("moreReplays");
+    let attempt, cursor, busy = false;
+    async function load(append = false) {
+      const model = await getHistoryReplays(rosterId, { params: append ? {before: cursor} : {}, signal });
+      if (!panel.isConnected) return;
+      if (!Array.isArray(model?.requests)) throw new Error("依頼一覧を確認できません。");
+      const items = model.requests.map((entry) => {
+        const li = document.createElement("li");
+        const progress = entry.progress?.state ? replayText(entry.progress) : dataStateLabel(entry.state);
+        li.textContent = `${entry.source === "news" ? "News" : "問答"}　${entry.startDate} ～ ${entry.endDate}　${progress}`;
+        return li;
+      });
+      if (append) rows.append(...items);
+      else rows.replaceChildren(...items);
+      cursor = model.nextCursor;
+      more.hidden = !cursor;
+      if (!rows.children.length) rows.textContent = "依頼はありません。";
+    }
+    async function run(action) {
+      if (busy) return;
+      busy = send.disabled = refresh.disabled = more.disabled = true;
+      notice.textContent = "";
+      try { await action(); }
+      catch (error) { if (panel.isConnected && !isCancellation(error)) notice.textContent = error.message; }
+      finally { busy = send.disabled = refresh.disabled = more.disabled = false; }
+    }
+    panel.addEventListener("toggle", () => { if (panel.open) void run(load); });
+    refresh.addEventListener("click", () => void run(load));
+    more.addEventListener("click", () => void run(() => load(true)));
+    send.addEventListener("click", () => void run(async () => {
+      const source = field("replaySource").value;
+      const startDate = field("replayStartDate").value, endDate = field("replayEndDate").value;
+      if (!startDate || !endDate || startDate > endDate) throw new Error("開始日と終了日を確認してください。");
+      const key = [source, startDate, endDate].join("|");
+      if (!attempt || attempt.key !== key) attempt = { key, id: crypto.randomUUID() };
+      const result = await scheduleHistoryReplay(rosterId, { source, startDate, endDate, requestId: attempt.id }, { signal });
+      if (result?.requestId !== attempt.id || result?.rosterId !== rosterId) throw new Error("再集計依頼の受付結果を確認できません。");
+      attempt = null;
+      await load();
+      notice.textContent = "再集計を受け付けました。進捗は依頼一覧で確認できます。";
+    }));
+  }
+
   openUser(user) {
     if (user === undefined || !this.metadata) return;
     this.dialogCleanup?.();
@@ -582,8 +645,17 @@ export class UserManagementPage {
       ${isNew ? '<label class="switchRow"><input name="is_active" type="checkbox" checked>登録時から有効</label>' : `<label class="switchRow"><input name="is_active" type="checkbox" ${user.isActive ? "checked" : ""}>このユーザーを有効にする</label>`}
       <p class="scopeImpact" id="scopeImpact" role="status"></p><p class="formError" id="userFormError" role="alert" hidden></p>
       <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.rosterId && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
-    </form></aside></div>`;
+    </form>${isNew ? "" : `<details id="historyReplays"><summary>期間を指定して履歴を再集計</summary>
+      <label>対象<select id="replaySource"><option value="chat">問答</option><option value="news">News</option></select></label>
+      <label>開始日（日本時間）<input type="date" id="replayStartDate"></label>
+      <label>終了日（日本時間）<input type="date" id="replayEndDate"></label>
+      <button type="button" class="primaryButton" id="submitReplay">指定期間を再集計</button>
+      <button type="button" class="ghostButton" id="refreshReplays">依頼一覧を更新</button>
+      <p id="replayNotice" role="status"></p><ul id="replayRequests" aria-label="再集計依頼"></ul>
+      <button type="button" class="ghostButton" hidden id="moreReplays">以前の依頼を表示</button></details>`}
+    </aside></div>`;
     const form = host.querySelector("#userForm");
+    if (user) this.bindHistoryReplays(host.querySelector("#historyReplays"), user.rosterId);
     host.querySelector("#copyRosterNumber")?.addEventListener("click", async () => {
       const input = form.querySelector("#rosterNumber");
       try {

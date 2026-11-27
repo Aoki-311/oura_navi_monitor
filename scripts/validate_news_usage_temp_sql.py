@@ -42,6 +42,9 @@ PARAMETERS = {
     "lease_id": ("STRING", "fixture-lease"),
     "expected_watermark": ("TIMESTAMP", None),
     "raw_scan_start": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
+    "replay_count_start": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
+    "replay_count_end": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
+    "raw_replay_end": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
     "window_start": ("TIMESTAMP", "2026-09-03T00:00:00Z"),
     "window_end": ("TIMESTAMP", "2026-09-03T01:00:00Z"),
     "measurement_start": ("TIMESTAMP", "2026-09-01T00:00:00Z"),
@@ -233,7 +236,7 @@ SELECT TO_JSON_STRING(state) AS serialized FROM `_SESSION.fixture_pipeline_state
 """
     source = _localize((SQL_DIR / "create_news_usage_source.sql").read_text(encoding="utf-8"))
     source = source.replace("CREATE OR REPLACE VIEW", "CREATE TEMP TABLE", 1)
-    publisher = ("CREATE TEMP TABLE _person_replay_retention AS SELECT t.roster_id, 0 AS retained_micros "
+    publisher = ("CREATE TEMP TABLE _person_replay_retention AS SELECT t.roster_id, 0 AS retained_micros, 0 AS delivery_retained_micros "
                  "FROM UNNEST(fixture_replay_targets) t;\n"
                  + _localize((SQL_DIR / "publish_news_usage.sql").read_text(encoding="utf-8")))
     assertions = """

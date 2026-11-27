@@ -50,6 +50,7 @@ class _Client:
         name = str(reference).rsplit(".", 1)[-1]
         source_views = {"monitor_event_source", "http_request_source"}
         columns = {
+            "monitor_event_source": {"space_id", "legacy_lcs_proven"},
             "pipeline_state": {
                 "source", "data_through", "published_run_id", "status",
                 "scope_policy_version", "global_roster_fingerprint",
@@ -83,7 +84,7 @@ class _Client:
                 "record_origin", "measurement_profile",
             },
             "answer_events": {
-                "space_id", "latency_evidence", "history_identity_pending",
+                "space_id", "latency_evidence", "persistence_evidence", "history_identity_pending",
                 "event_id", "analytics_contract_version", "classification_reason_codes",
                 "product_resolution_status", "product_resolution_reason_codes",
                 "record_origin", "measurement_profile", "measurement_available",
@@ -102,7 +103,8 @@ class _Client:
         selected.discard(self.missing_column)
         return SimpleNamespace(
             table_type="VIEW" if name in source_views else "TABLE",
-            schema=[SimpleNamespace(name=value) for value in sorted(selected)],
+            schema=[SimpleNamespace(name=value, field_type="BOOLEAN" if value == "legacy_lcs_proven" else "STRING")
+                    for value in sorted(selected)],
         )
 
     @staticmethod

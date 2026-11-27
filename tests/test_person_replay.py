@@ -29,6 +29,7 @@ def evidence(batch, *, raw=1, fallback=0, blocked=0, available=True):
     return [dict(roster_id=t.key["roster_id"], raw_count=raw, fallback_count=fallback,
                  quarantined_count=blocked, oldest_partition=t.first if available else None,
                  first_observed=t.key["start_at"], expiration_days=90,
+                 delivery_retained_micros=round((t.key.get("delivery_end", t.key["end_at"]) - t.key.get("delivery_start", t.key["start_at"])).total_seconds()*1_000_000) if available else 0,
                  retained_micros=round((t.key["end_at"]-t.key["start_at"]).total_seconds()*1_000_000) if available else 0)
             for t in batch.targets]
 

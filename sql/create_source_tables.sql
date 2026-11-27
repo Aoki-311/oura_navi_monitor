@@ -2,7 +2,9 @@
 -- view publishable before and after the stdout schema first gains jsonPayload:
 -- no query references a field that may not exist in the current raw schema.
 CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_event_source` AS
-WITH serialized AS (
+WITH reviewed_lcs_writers AS (
+  ${REVIEWED_LCS_WRITERS}
+), serialized AS (
   SELECT
     timestamp AS source_ts,
     TO_JSON_STRING(raw) AS raw_json
@@ -41,7 +43,29 @@ SELECT
   JSON_VALUE(event_payload, '$.message_id') AS message_id,
   JSON_VALUE(event_payload, '$.user_id') AS user_id,
   JSON_VALUE(event_payload, '$.mode') AS mode,
-  JSON_VALUE(event_payload, '$.space_id') AS space_id,
+  CASE
+    WHEN JSON_QUERY(event_payload, '$.space_id') IS NOT NULL
+      AND JSON_QUERY(event_payload, '$.spaceId') IS NOT NULL
+      AND JSON_VALUE(event_payload, '$.space_id') IS DISTINCT FROM JSON_VALUE(event_payload, '$.spaceId')
+      THEN 'invalid'
+    WHEN JSON_QUERY(event_payload, '$.space_id') IS NOT NULL
+      THEN COALESCE(JSON_VALUE(event_payload, '$.space_id'), 'invalid')
+    WHEN JSON_QUERY(event_payload, '$.spaceId') IS NOT NULL
+      THEN COALESCE(JSON_VALUE(event_payload, '$.spaceId'), 'invalid')
+  END AS space_id,
+  -- The archive proves only this writer and interval, not every service request on that date.
+  COALESCE(
+    JSON_VALUE(raw_json, '$.resource.type') = 'cloud_run_revision'
+    AND JSON_VALUE(raw_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
+    AND JSON_VALUE(raw_json, '$.resource.labels.location') = 'us-central1'
+    AND source_ts >= writer.valid_from AND source_ts < writer.valid_until
+    AND SAFE_CAST(JSON_VALUE(event_payload, '$.event_ts') AS TIMESTAMP) >= writer.valid_from
+    AND SAFE_CAST(JSON_VALUE(event_payload, '$.event_ts') AS TIMESTAMP) < writer.valid_until
+    AND (NULLIF(JSON_VALUE(event_payload, '$.revision_name'), '') IS NULL
+         OR JSON_VALUE(event_payload, '$.revision_name') = writer.revision)
+    AND (NULLIF(JSON_VALUE(event_payload, '$.git_sha'), '') IS NULL
+         OR JSON_VALUE(event_payload, '$.git_sha') IN (writer.git_sha, SUBSTR(writer.git_sha, 1, 7))),
+    FALSE) AS legacy_lcs_proven,
   JSON_VALUE(event_payload, '$.device_class') AS device_class,
   JSON_VALUE(event_payload, '$.endpoint_class') AS endpoint_class,
   JSON_VALUE(event_payload, '$.revision_name') AS revision_name,
@@ -49,6 +73,8 @@ SELECT
   JSON_VALUE(event_payload, '$.build_id') AS build_id,
   JSON_VALUE(event_payload, '$.payload_json') AS payload_json
 FROM normalized
+LEFT JOIN reviewed_lcs_writers writer
+  ON JSON_VALUE(raw_json, '$.resource.labels.revision_name') = writer.revision
 WHERE JSON_VALUE(event_payload, '$.monitor_event') = 'true'
   -- News/Society owns its source and validation. All other families, including
   -- missing or unknown ones, remain visible to the Chat pipeline's validator.

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from google.cloud import firestore
@@ -135,7 +136,125 @@ class UserDirectoryRepository:
             users = [user for user in users if user.get("is_deleted") is not True]
         return sorted(users, key=lambda item: (str(item.get("area") or ""), str(item.get("name") or "")))
 
-    def acknowledge_replay(self, roster_id, source, generation, previous_through, receipt):
+    def _replay_requests(self):
+        return self._client.collection("monitor_person_replay_requests")
+
+    @staticmethod
+    def _public_replay(item):
+        return {key: item[key] for key in ("requestId", "rosterId", "source", "startDate", "endDate",
+                "startAt", "endAt", "state", "createdAt", "progress")}
+
+    def enqueue_history_replay(self, roster_id, payload, actor):
+        from app.jobs.person_replay import generation_for, instant
+        from app.domain.roster_records import read_canonical_roster
+
+        now = datetime.now(timezone.utc)
+        tz = ZoneInfo("Asia/Tokyo")
+        if payload.startDate > payload.endDate or payload.endDate > now.astimezone(tz).date():
+            raise ValueError("日本時間で開始日から本日までの期間を指定してください。")
+        first = datetime.combine(payload.startDate, time.min, tz).astimezone(timezone.utc)
+        last = min(now, datetime.combine(payload.endDate + timedelta(days=1), time.min, tz).astimezone(timezone.utc))
+
+        source, request_id = payload.source, str(payload.requestId)
+        who = self._user_collection().document(roster_id)
+        requests = self._replay_requests()
+        ref = requests.document(request_id)
+        start_date, end_date = payload.startDate.isoformat(), payload.endDate.isoformat()
+        prefix = hashlib.sha256(roster_id.encode()).hexdigest()
+        slot = requests.document(f"range_{prefix}_{source}_{start_date}_{end_date}")
+
+        @firestore.transactional
+        def enqueue(tx):
+            existing = ref.get(transaction=tx).to_dict() or {}
+            if existing:
+                if (existing["rosterId"], existing["source"], existing["startDate"], existing["endDate"], existing["actor"]) != (
+                        roster_id, source, start_date, end_date, actor):
+                    raise ManagementError("update_conflict", "操作番号は他の再集計依頼に使われています。")
+                return existing
+            if source == "news":
+                if self._settings.news_usage_configuration_status != "enabled":
+                    raise ValueError("News の計測元が接続されていません。")
+                source_start = instant(self._settings.monitor_news_usage_start_at)
+            else:
+                source_start = instant(self._settings.monitor_analytics_start_at)
+            if source_start is None:
+                raise ValueError("計測開始時刻が設定されていません。")
+            if payload.startDate < source_start.astimezone(tz).date():
+                raise ValueError(f"記録開始日（{source_start.astimezone(tz).date()}）以降を指定してください。")
+            effective_start = max(first, source_start)
+            if effective_start >= last:
+                raise ValueError("指定した期間には計測対象の時刻がありません。")
+            user_doc = who.get(transaction=tx)
+            if not user_doc.exists:
+                raise KeyError("ユーザーが見つかりません。")
+            user = self._payload(user_doc, preserve_document_id=True)
+            record = read_canonical_roster(user)
+            generation = generation_for(user)
+            if not generation or user.get("is_deleted") or user.get("identity_review") or not record.identity_eligible:
+                raise ManagementError("verified_identity_conflict", "名簿と本人確認情報を確認してください。")
+            if source == "chat" and not (user.get("user_id") and user.get("chat_user_id")):
+                raise ManagementError("verified_identity_conflict", "問答の依頼には確認済みの会話連携が必要です。")
+            if source == "news" and not record.evaluation.membership.user_map_enabled:
+                raise ValueError("このユーザーは News 集計の対象外です。")
+            previous_id = (slot.get(transaction=tx).to_dict() or {}).get("requestId")
+            previous = requests.document(previous_id).get(transaction=tx).to_dict() if previous_id else None
+            if previous and previous.get("pendingSource") == source and previous.get("generation") == generation:
+                raise ManagementError("update_conflict", "同じ期間の再集計を受付済みです。依頼一覧を更新してください。")
+            # A single-field prefix range retrieves this employee's recent requests without a composite index.
+            item = {"rosterId": roster_id, "source": source, "requestId": request_id, "actor": actor,
+                    "generation": generation, "state": "pending", "pendingSource": source,
+                    "startDate": start_date, "endDate": end_date,
+                    "startAt": effective_start.isoformat(), "endAt": last.isoformat(),
+                    "createdAt": now.isoformat(), "historyKey": f"{prefix}/{now.isoformat()}/{request_id}",
+                    "revision": 0, "progress": {}}
+            tx.set(ref, item)
+            tx.set(slot, {"requestId": request_id})
+            return item
+        return self._public_replay(enqueue(self._client.transaction()))
+
+    def history_replays(self, roster_id, *, before=None, limit=50):
+        prefix = hashlib.sha256(roster_id.encode()).hexdigest() + "/"
+        until = prefix + "~"
+        if before:
+            cursor = self._replay_requests().document(str(before)).get().to_dict() or {}
+            if cursor.get("rosterId") != roster_id:
+                raise ValueError("指定されたユーザーの依頼履歴を再読込してください。")
+            until = cursor["historyKey"]
+        query = (self._replay_requests().where(filter=FieldFilter("historyKey", ">=", prefix))
+                 .where(filter=FieldFilter("historyKey", "<", until))
+                 .order_by("historyKey", direction=firestore.Query.DESCENDING).limit(limit))
+        return [self._public_replay(row.to_dict()) for row in query.stream()]
+
+    def pending_replay_requests(self, source):
+        query = self._replay_requests().where(filter=FieldFilter("pendingSource", "==", source))
+        return [row.to_dict() for row in query.stream()]
+
+    def replay_request_current(self, request_id, revision):
+        row = self._replay_requests().document(request_id).get().to_dict() or {}
+        return row.get("state") == "pending" and row.get("revision") == revision
+
+    def acknowledge_requested_replay(self, target, source, receipt):
+        from app.jobs.person_replay import generation_for
+
+        who = self._user_collection().document(target.key["roster_id"])
+        ref = self._replay_requests().document(target.request_id)
+
+        @firestore.transactional
+        def commit(tx):
+            stored = ref.get(transaction=tx).to_dict() or {}
+            if (stored.get("pendingSource"), stored.get("revision"), stored.get("rosterId"), stored.get("generation")) != (
+                    source, target.request_revision, target.key["roster_id"], target.generation):
+                return False
+            user = who.get(transaction=tx).to_dict() or {}
+            final = receipt
+            if not user or user.get("is_deleted") or user.get("identity_review") or generation_for(user) != target.generation:
+                final = {"state": "superseded", "reason": "identity_changed"}
+            tx.update(ref, {"state": final["state"], "revision": target.request_revision + 1,
+                            "progress": final, "pendingSource": source if final["state"] == "pending" else None})
+            return True
+        return commit(self._client.transaction())
+
+    def acknowledge_replay(self, roster_id, source, generation, previous_through, receipt, *, expected_run_id=...):
         """CAS against both the identity revision and the per-source cursor after BQ commit."""
         from app.jobs.person_replay import generation_for, replay_results
 
@@ -151,7 +270,8 @@ class UserDirectoryRepository:
             results = dict(replay_results(user))
             prior = results.get(source) if isinstance(results.get(source), dict) else {}
             current_through = prior.get("through") if prior.get("generation") == generation else None
-            if current_through != previous_through:
+            current_run = prior.get("runId") if prior.get("generation") == generation else None
+            if current_through != previous_through or (expected_run_id is not ... and current_run != expected_run_id):
                 return False
             results[source] = receipt
             patch = {"identity_replay_result": results}

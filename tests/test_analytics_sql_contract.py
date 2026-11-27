@@ -80,8 +80,8 @@ def test_source_predicates_route_news_separately_without_hiding_unknown_chat_fam
             ("create_source_tables.sql", expected_chat),
             ("create_news_usage_source.sql", expected_news),
         ):
-            first_view = _sql(source).split(";", maxsplit=1)[0]
-            predicate = first_view.rsplit("FROM normalized", maxsplit=1)[1]
+            first_view = _sql(source).split(";\n", maxsplit=1)[0]
+            predicate = "WHERE " + first_view.rsplit("WHERE ", maxsplit=1)[1]
             result = connection.execute(
                 "SELECT 1 FROM (SELECT ? AS event_payload) " + predicate,
                 (json.dumps(payload),),
@@ -152,7 +152,7 @@ def test_incremental_sql_uses_window_parameters_merge_and_no_plaintext_content_c
 
 
 def test_late_events_use_effective_event_partitions_not_ingestion_window_partitions() -> None:
-    sql = _sql("merge_incremental.sql").lower()
+    sql = (_sql("merge_incremental.sql") + _sql("finalize_answer_measurement.sql")).lower()
 
     assert "create temp table _run_monitor_source" in sql
     assert "create temp table _run_admissible_monitor_events" in sql
@@ -1037,7 +1037,7 @@ def test_cutover_publishes_additive_page_semantics_only_after_history() -> None:
 
 
 def test_complete_delivery_formula_and_failure_priority_have_one_sql_owner() -> None:
-    sql = _sql("merge_incremental.sql").lower()
+    sql = _sql("finalize_answer_measurement.sql").lower()
     required_fragments = [
         "terminal = 'final'",
         "runtime_status = 'completed'",
@@ -1304,24 +1304,29 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
     sql = _sql("merge_incremental.sql")
     conflict_query = sql.split("), compared AS (", 1)[1].split(";", 1)[0]
     db = sqlite3.connect(":memory:")
-    columns = "event_id TEXT, family TEXT, misw_root BOOL, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, mode TEXT"
-    db.execute(f"CREATE TABLE existing({columns})")
-    db.execute(f"CREATE TABLE candidates({columns}, source_event_hash TEXT)")
-    original = ("question:x", "question_received", False, "sub", "roster", "chat", "x", "internal")
-    db.execute("INSERT INTO existing VALUES (?,?,?,?,?,?,?,?)", original)
+    columns = "event_id TEXT, family TEXT, misw_root BOOL, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, mode TEXT, turn_id TEXT, space_id, message_id"
+    db.execute(f"CREATE TABLE existing({columns}, source_event_ts, canonical)")
+    db.execute(f"CREATE TABLE candidates({columns}, source_ts, publishes_scope, source_event_hash TEXT)")
+    original = ("question:x", "question_received", False, "sub", "roster", "chat", "x", "internal", "turn", "lcs", "m", 100, True)
+    db.execute("INSERT INTO existing VALUES (" + ",".join("?" for _ in original) + ")", original)
     for label, idx, replacement in [
         ("valid", 7, "internal"), ("other-user", 3, "another-sub"), ("other-roster", 4, "another-roster"),
         ("other-chat", 5, "different-chat"), ("other-request", 6, "another-request"), ("other-mode", 7, "websearch"),
-        ("old-receipt", 7, "unknown"), ("other-root", 2, True),
+        ("old-receipt", 7, "unknown"), ("other-root", 2, True), ("different-turn", 8, "another-turn"),
     ]:
         row = list(original)
         row[idx] = replacement
-        db.execute("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?)", (*row, label))
+        db.execute("INSERT INTO candidates VALUES (" + ",".join("?" for _ in (*row, label)) + ")", (*row, label))
+    for label, stamp, msg, publishing in [("exact-untagged", 100, "m", True), ("different-delivery", 200, "m", True),
+                                        ("different-message", 100, "other", True), ("persistence", 200, "m", False)]:
+        row = (*original[:9], None, msg, stamp, publishing, label)
+        db.execute("INSERT INTO candidates VALUES (" + ",".join("?" for _ in row) + ")", row)
     rows = dict(db.execute("WITH compared AS (" + conflict_query))
     assert rows == {
         "other-user": "persisted_fact_owner_conflict", "other-roster": "persisted_fact_owner_conflict",
         "other-chat": "persisted_fact_owner_conflict", "other-request": "persisted_fact_owner_conflict",
-        "other-mode": "persisted_fact_mode_conflict",
+        "other-mode": "persisted_fact_mode_conflict", "different-turn": "persisted_fact_owner_conflict",
+        "different-delivery": "persisted_fact_space_evidence_conflict", "different-message": "persisted_fact_space_evidence_conflict",
     }
     db.close()
     admission = sql.split("CREATE TEMP TABLE _run_admissible_monitor_events", 1)[1].split(";", 1)[0]
@@ -1365,15 +1370,15 @@ def test_hourly_receipt_repairs_only_the_existing_matching_fact_and_rerun_is_a_n
         db.create_function("IF", 3, lambda check, yes, no: yes if check else no)
         db.execute("""CREATE TABLE facts (question_date, event_id, request_id, user_id, roster_id, space_id,
             conversation_id, message_id, turn_id, trace_id, mode, is_followup, receipt_failure)""")
-        db.execute("""CREATE TABLE _accepted_attempt_evidence AS SELECT *, 'question' AS family FROM facts""")
+        db.execute("""CREATE TABLE _accepted_attempt_evidence AS SELECT *, 'question' AS family, 1 AS turn_receipt_verified FROM facts""")
         original = (2, "question:q", "q", "subject", "person", "lcs", "chat", "answer", "turn", "trace")
         for space, turn, mode in (("lcs", "turn", None), ("misw", "turn", None), ("lcs", "other", None),
                                   ("lcs", "turn", "internal")):
             row = list(original)
             row[5], row[8] = space, turn
             db.execute("INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (*row, mode, None, None))
-        db.execute("INSERT INTO _accepted_attempt_evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (*original, "websearch", 1, "failed", "question"))
+        db.execute("INSERT INTO _accepted_attempt_evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (*original, "websearch", 1, "failed", "question", 1))
         assert db.execute("UPDATE facts AS target " + update).rowcount == 1
         assert db.execute("UPDATE facts AS target " + update).rowcount == 0
         assert db.execute("SELECT mode,is_followup,receipt_failure FROM facts ORDER BY rowid").fetchall() == [
