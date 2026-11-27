@@ -1,17 +1,19 @@
 """Narrow Google adapters for single-document replacement in production stores."""
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from hashlib import sha256
+import json
+import re
 from urllib.parse import quote
 from uuid import uuid4
 
 import requests
 import google.auth
 from google.auth.transport.requests import AuthorizedSession
+from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
-from app.domain.rag_versions import VersionConflict, single_document
-
-APP_RESOURCE = "projects/lcs-developer-483404/locations/us-central1/services/lcs-rag-app"
+from app.domain.rag_versions import SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, single_document
 
 
 class VertexLibrary:
@@ -25,11 +27,15 @@ class VertexLibrary:
         credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
         return AuthorizedSession(credentials)
 
-    def _blob(self, uri, **params):
+    def _blob(self, uri, *, stream=False, **params):
         name = quote(self.library.object_name(uri), safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{self.library.bucket}/o/{name}"
-        response = self.http.get(url, params=params, timeout=12)
-        response.raise_for_status()
+        response = self.http.get(url, params=params, timeout=12, **({"stream": True} if stream else {}))
+        try:
+            response.raise_for_status()
+        except requests.HTTPError:
+            response.close()
+            raise
         return response
 
     def asset(self, uri):
@@ -47,7 +53,7 @@ class VertexLibrary:
             raise
 
     def keep_copy(self, source, version, target):
-        # GCS copies within the bucket; the worker never streams original files.
+        # GCS copies within the bucket; no download is needed for the archive.
         existing = self.existing_asset(target)
         if existing is None:
             prefix = f"https://storage.googleapis.com/storage/v1/b/{self.library.bucket}/o/"
@@ -69,13 +75,26 @@ class VertexLibrary:
             raise VersionConflict("保存済み原文と復旧用原文の内容が一致しません")
         return existing
 
-    def manifest(self, uri, document_id):
+    def verify_reader(self):
+        from app.repositories.rag_reader import verify_serving_reader
+        return verify_serving_reader(self.library, http=self.http)
+
+    def manifest(self, uri, document_id, *, allow_legacy=False):
         meta = self.asset(uri)
         if int(meta["size"]) > 120_000:
             raise VersionConflict("単一文書の manifest が大きすぎます")
         raw = self._blob(uri, alt="media", generation=meta["generation"]).content
-        row = self.library.validate_document(single_document(raw), document_id)
-        return {"row": row, "manifest": meta, "original": self.asset(row["content"]["uri"])}
+        row = self.library.validate_document(single_document(raw), document_id, allow_legacy=allow_legacy)
+        source = row["content"]["uri"]
+        original = self.asset(source)
+        if "content_sha256" in row["structData"]:
+            checksum = sha256()
+            with self._blob(source, alt="media", generation=original["generation"], stream=True) as response:
+                for part in response.iter_content(chunk_size=1024 * 1024):
+                    checksum.update(part)
+            if checksum.hexdigest() != row["structData"]["content_sha256"]:
+                raise VersionConflict("manifest の content_sha256 と原文の内容が一致しません")
+        return {"row": row, "manifest": meta, "original": original}
 
     def _api(self, method, path, **kwargs):
         response = self.http.request(method, self.base + path, timeout=15, **kwargs)
@@ -85,7 +104,26 @@ class VertexLibrary:
         return response.json() if response.content else {}
 
     def document(self, doc_id):
-        return self._api("GET", self.docs + "/" + doc_id)
+        record = self._api("GET", self.docs + "/" + doc_id)
+        if record is None:
+            return None
+        if record.get("name"):
+            if self._scoped_tail(record["name"]) != ["documents", doc_id]:
+                raise VersionConflict("索引が別の資料を返しました")
+            record.setdefault("id", doc_id)
+        if record.get("id") != doc_id:
+            raise VersionConflict("索引の文書 ID が一致しません")
+        if "jsonData" in record:
+            # Vertex Document supports two wire representations of the same metadata.
+            # Never substitute generated derivedStructData for the stored manifest.
+            try:
+                metadata = json.loads(record["jsonData"])
+            except (ValueError, TypeError) as exc:
+                raise VersionConflict("索引の jsonData を照合できません") from exc
+            if not isinstance(metadata, dict) or "structData" in record:
+                raise VersionConflict("索引のメタデータ形式が不正です")
+            record["structData"] = metadata
+        return record
 
     def delete(self, doc_id):
         self._api("DELETE", self.docs + "/" + doc_id)
@@ -98,12 +136,25 @@ class VertexLibrary:
         })
         return result["name"]
 
+    def _scoped_tail(self, name):
+        # Discovery Engine returns the numeric project and branch 0 as aliases for
+        # the configured project ID and default_branch in its own resource names.
+        parts = str(name or "").split("/")
+        store = self.library.resource.split("/")
+        if (len(parts) < 12 or parts[0] != "projects" or parts[1] not in {store[1], SEARCH_PROJECT_NUMBER}
+                or parts[2:8] != store[2:8] or parts[8] != "branches" or parts[9] not in {"0", "default_branch"}):
+            return []
+        return parts[10:]
+
     def operation(self, name):
-        if not isinstance(name, str) or "/operations/" not in name or not name.startswith("projects/") or ".." in name:
-            raise VersionConflict("処理番号が不正です")
-        op = self._api("GET", name)
+        tail = self._scoped_tail(name)
+        if len(tail) != 2 or tail[0] != "operations" or not re.fullmatch(r"[A-Za-z0-9_-]+", tail[1]):
+            raise VersionConflict("対象ライブラリの処理番号を確認できません")
+        # Resolve even a numeric alias through our configured project and branch.
+        path = self.library.resource + "/branches/0/operations/" + tail[1]
+        op = self._api("GET", path)
         if op is None:
-            raise VersionConflict("インポート処理を確認できません")
+            return "missing"
         if not op.get("done"):
             return "waiting"
         if op.get("error") or (op.get("response") or {}).get("errorSamples") or int((op.get("metadata") or {}).get("failureCount", 0)):
@@ -111,11 +162,10 @@ class VertexLibrary:
         return "done"
 
     def imports_pending(self):
-        # Includes earlier submissions whose HTTP response was lost. Never
-        # restore or discard a version while an import can still write it.
+        seen = set()
         page = ""
         while True:
-            path = self.library.resource + "/branches/default_branch/operations"
+            path = self.library.resource + "/branches/0/operations"
             result = self._api("GET", path, params={"pageToken": page, "pageSize": 100})
             if result is None:
                 raise VersionConflict("対象ライブラリの実行中操作を確認できません")
@@ -124,56 +174,156 @@ class VertexLibrary:
             page = result.get("nextPageToken", "")
             if not page:
                 return False
+            if page in seen:
+                raise VersionConflict("処理一覧を最後まで確認できません")
+            seen.add(page)
+
+    def _hit(self, item, doc_id):
+        # True/False require one consistent identity. None means this result
+        # cannot prove absence, even if another field appears to name a hit.
+        if not isinstance(item, dict):
+            return None
+        document, chunk = item.get("document", {}), item.get("chunk", {})
+        if not isinstance(document, dict) or not isinstance(chunk, dict):
+            return None
+        metadata = chunk.get("documentMetadata", {})
+        if not isinstance(metadata, dict):
+            return None
+        identities = set()
+        for record, key, chunk_name in ((document, "name", False), (chunk, "name", True),
+                                        (metadata, "document", False)):
+            if key not in record:
+                continue
+            value = record[key]
+            if not isinstance(value, str):
+                return None
+            token = r"([^/\s?#]+)"
+            pattern = (f"projects/{token}/locations/{token}/collections/{token}/dataStores/{token}"
+                       f"/branches/{token}/documents/{token}")
+            match = re.fullmatch(pattern + (r"/chunks/[^/\s?#]+" if chunk_name else ""), value)
+            if not match or any(part in {".", ".."} for part in value.split("/")):
+                return None
+            project, location, collection, store, branch, identified = match.groups()
+            project = "lcs-general" if project == SEARCH_PROJECT_NUMBER else project
+            branch = "default_branch" if branch == "0" else branch
+            identities.add((project, location, collection, store, branch, identified))
+        explicit = document.get("id")
+        if "id" in document and (not isinstance(explicit, str) or not re.fullmatch(r"[^/\s?#]+", explicit)):
+            return None
+        if not identities:
+            return explicit == doc_id if explicit else None
+        if len(identities) != 1:
+            return None
+        identity = identities.pop()
+        if explicit and explicit != identity[-1]:
+            return None
+        return identity == ("lcs-general", "global", "default_collection", self.library.id, "default_branch", doc_id)
 
     def searchable(self, row):
-        result = self._api("POST", self.library.resource + "/servingConfigs/default_config:search",
-                           json={"query": row["structData"]["title"], "pageSize": 50})
-        return any(item.get("document", {}).get("id") == row["id"] or
-                   item.get("chunk", {}).get("documentMetadata", {}).get("document", "").rsplit("/", 1)[-1] == row["id"]
-                   for item in result.get("results", []))
+        body = {"query": row["structData"]["title"], "pageSize": 50,
+                "contentSearchSpec": {"searchResultMode": "CHUNKS"}}
+        seen = set()
+        missing_identity = False
+        while True:
+            result = self._api("POST", self.library.resource + "/servingConfigs/default_config:search", json=body)
+            if not isinstance(result, dict) or not isinstance(result.get("results", []), list):
+                raise VersionConflict("検索結果の形式を照合できません")
+            for item in result.get("results", []):
+                match = self._hit(item, row["id"])
+                if match:
+                    return True
+                if match is None:
+                    missing_identity = True
+            page = result.get("nextPageToken")
+            if not page:
+                if missing_identity:
+                    raise VersionConflict("検索結果の文書 ID が不明または矛盾しています")
+                return False
+            if page in seen:
+                raise VersionConflict("検索結果の全ページを確認できません")
+            seen.add(page)
+            body = {**body, "pageToken": page}
 
 
 COMPLETE = {"completed", "restored", "cancelled"}
 
 
 class VersionJournal:
-    def __init__(self):
-        self.db = firestore.Client(project="lcs-developer-483404", database="lcs-user-data")
+    def __init__(self, db=None):
+        self.db = db if db is not None else firestore.Client(project="lcs-developer-483404", database="lcs-user-data")
         self.libraries = self.db.collection("monitor_rag_replacements")
-
-    def approval(self, plan_id):
-        # Published separately by the production reader release / acceptance process.
-        proof = self.db.collection("rag_reader_releases").document(plan_id).get().to_dict() or {}
-        if not proof:
-            return {}
-        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        with AuthorizedSession(credentials) as session:
-            response = session.get("https://run.googleapis.com/v2/" + APP_RESOURCE, timeout=12)
-            response.raise_for_status()
-            live = response.json()
-        revisions = {t.get("revision") for t in live.get("trafficStatuses", []) if t.get("percent", 0) > 0}
-        revisions = {str(r).rsplit("/", 1)[-1] for r in revisions}
-        return proof if revisions == {proof.get("revision")} else {}
 
     def current(self, library):
         doc = self.libraries.document(library).get().to_dict() or {}
         return doc.get("job")
 
     def create(self, job, actor):
-        root = self.libraries.document(job["request"]["library"])
-        entry = root.collection("jobs").document(job["runId"])
+        return self.registration(job["request"], job["id"], actor, candidate=job)
+
+    def enqueue_registration(self, ref, record):
+        body = record["body"]
+        root = self.libraries.document(body["request"]["library"])
 
         @firestore.transactional
-        def create(tx):
-            current = root.get(transaction=tx).to_dict() or {}
-            if current.get("job") and current["job"]["stage"] not in COMPLETE:
-                if current["job"]["id"] == job["id"]:
-                    return current["job"]
-                raise VersionConflict("このライブラリには処理中の換版があります")
-            tx.set(root, {"job": job})
-            tx.set(entry, {"job": job, "createdBy": actor})
-            return job
-        return create(self.db.transaction())
+        def enqueue(tx):
+            if ref.get(transaction=tx).to_dict() is not None:
+                raise AlreadyExists("Registration receipt exists")
+            current = (root.get(transaction=tx).to_dict() or {}).get("job")
+            fields = {**record, "registrationBaseline": current["runId"] if current else ""}
+            if current and current["stage"] not in COMPLETE:
+                if (current["id"], current["request"]) != (body["digest"], body["request"]):
+                    raise VersionConflict("このライブラリには処理中の換版があります")
+                fields["registrationRunId"] = current["runId"]
+            tx.create(ref, fields)
+        enqueue(self.db.transaction())
+
+    def registration(self, request, expected, actor, *, command_id=None, token=None, allow_new=True, candidate=None):
+        """Bind registration to an archived run in the same transaction that chooses or creates it."""
+        root = self.libraries.document(request["library"])
+        jobs = root.collection("jobs")
+        command = self.db.collection("monitor_rag_commands").document(command_id) if command_id else None
+
+        @firestore.transactional
+        def bind(tx):
+            receipt = {}
+            if command is not None:
+                receipt = command.get(transaction=tx).to_dict() or {}
+                if (receipt.get("kind"), receipt.get("actor"), receipt.get("body")) != (
+                    "register", actor, {"request": request, "digest": expected}
+                ):
+                    raise VersionConflict("登録コマンドと換版内容が一致しません")
+                bound = receipt.get("registrationRunId")
+                if bound:
+                    previous = (jobs.document(bound).get(transaction=tx).to_dict() or {}).get("job")
+                    if not previous or (previous.get("id"), previous.get("request"), previous.get("runId")) != (expected, request, bound):
+                        raise VersionConflict("登録コマンドの元の換版記録を確認できません")
+                    return previous
+                if not allow_new:
+                    raise VersionConflict("旧バージョンの登録結果を特定できません。現在の処理を再読込してください")
+                if not token or receipt.get("state") != "running" or receipt.get("token") != token:
+                    raise VersionConflict("登録処理の実行権を再確認してください")
+
+            current = (root.get(transaction=tx).to_dict() or {}).get("job")
+            # A distinct command queued against the same empty/terminal slot
+            # may first run AFTER its equivalent job was created and cancelled.
+            superseded = ("registrationBaseline" in receipt and
+                          (current["runId"] if current else "") != receipt["registrationBaseline"])
+            if superseded and (not current or current.get("registrationPredecessor") != receipt["registrationBaseline"]):
+                raise VersionConflict("登録後に別の換版が行われました。現在の処理を再読込してください")
+            if superseded or (current and current["stage"] not in COMPLETE):
+                if (current["id"], current["request"]) != (expected, request):
+                    raise VersionConflict("このライブラリには処理中の換版があります")
+                selected = current
+            elif candidate is None:
+                return None
+            else:
+                selected = {**candidate, "registrationPredecessor": current["runId"] if current else ""}
+                tx.set(root, {"job": selected})
+                tx.create(jobs.document(selected["runId"]), {"job": selected, "createdBy": actor})
+            if command is not None:
+                tx.update(command, {"registrationRunId": selected["runId"]})
+            return selected
+        return bind(self.db.transaction())
 
     def advance(self, library, job_id, run_id, actor, step):
         root = self.libraries.document(library)
@@ -187,15 +337,22 @@ class VersionJournal:
             if (job.get("id"), job.get("runId")) != (job_id, run_id):
                 raise VersionConflict("換版が見つかりません。画面を更新してください")
             if state.get("leaseUntil") and state["leaseUntil"] > now:
-                raise VersionConflict("別の操作を実行中です")
+                raise VersionPending("別の操作を実行中です")
             tx.update(root, {"token": token, "leaseUntil": now + timedelta(minutes=10)})
             return job
+
+        @firestore.transactional
+        def renew_lease(tx):
+            state = root.get(transaction=tx).to_dict() or {}
+            if state.get("token") != token:
+                raise VersionConflict("実行権が別の処理に移りました。状態を再読込してください")
+            tx.update(root, {"leaseUntil": datetime.now(timezone.utc) + timedelta(minutes=10)})
 
         job = claim(self.db.transaction())
         before = job["stage"]
         error = None
         try:
-            step(job)
+            step(job, lambda: renew_lease(self.db.transaction()))
         except Exception as exc:
             error = exc
 

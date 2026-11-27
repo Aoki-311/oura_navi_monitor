@@ -45,6 +45,7 @@ class Action(BaseModel):
     digest: str = Field(pattern="^[a-f0-9]{64}$")
     action: Literal["next", "restore", "cancel"]
     stage: str = Field(min_length=1, max_length=32)
+    revision: int | None = Field(default=None, ge=0, strict=True)
 
 
 @router.get("")
@@ -77,6 +78,11 @@ def resume(command_id: str = Path(pattern=r"^[a-f0-9]{32}$"), admin: AdminIdenti
     return checked(svc.wake_again, command_id, admin.email)
 
 
+@router.get("/activity")
+def activity(admin: AdminIdentity = Depends(require_admin), svc=Depends(service)):
+    return checked(svc.activity, admin.email)
+
+
 @router.get("/{library}")
 def current(library: str, svc=Depends(service)):
     if library not in LIBRARIES:
@@ -88,4 +94,6 @@ def current(library: str, svc=Depends(service)):
 def advance(library: str, body: Action, admin: AdminIdentity = Depends(require_admin), key=Depends(command_key), svc=Depends(service)):
     if library not in LIBRARIES:
         raise HTTPException(404, "対象外のライブラリです")
+    if body.revision is None:
+        raise HTTPException(409, "画面の段階番号がありません。資料管理ページを再読込してから操作してください")
     return checked(svc.enqueue, "advance", {"library": library, **body.model_dump()}, admin.email, key)

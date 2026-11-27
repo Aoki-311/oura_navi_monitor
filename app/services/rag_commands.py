@@ -1,5 +1,7 @@
 """Only the dedicated job talks to Search. The web service queues admin actions."""
 from datetime import datetime, timedelta, timezone
+import logging
+import time
 from uuid import uuid4
 
 from google.api_core.exceptions import AlreadyExists
@@ -8,8 +10,8 @@ from google.auth.transport.requests import AuthorizedSession
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.domain.rag_versions import Replacement, VersionConflict, digest
-from app.repositories.rag_versions import VersionJournal
+from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest
+from app.repositories.rag_versions import COMPLETE, VersionJournal
 from app.services.rag_versions import VersionService, public
 
 JOB = "projects/lcs-developer-483404/locations/us-central1/jobs/oura-navi-monitor-rag-versions"
@@ -26,6 +28,71 @@ class UnknownCommand(LookupError):
     pass
 
 
+# Persist between every destructive step. Slow imports continue in fresh Job
+# executions, with a bounded polling period per administrator action.
+DRIVE_SECONDS = 120
+POLL_SECONDS = 8
+MAX_MONITORING = timedelta(hours=1)
+FORWARD = {"deleted", "importing", "verify_new", "await_citation"}
+ROLLBACK = {"restore_start", "restoring", "verify_old", "remove_new", "await_old_citation"}
+
+
+def run_work(svc, item):
+    kind, original, actor = item["kind"], item["body"], item["actor"]
+    if kind == "register":
+        result = svc.register(Replacement.model_validate(original["request"]), original["digest"], actor,
+                              command_id=item["commandId"], token=item["claimToken"],
+                              allow_new=item.get("registrationProtocol") == 1)
+        return {"state": "done", "result": result}
+    if kind != "advance" or original["action"] == "cancel" or (
+        original["action"] == "next" and original["stage"] == "prepared"
+    ):
+        return {"state": "done", "result": execute(svc, kind, original, actor)}
+
+    if type(original.get("revision")) is not int or original["revision"] < 0:
+        raise VersionConflict("以前の操作は段階番号を確認できません。登録済みの換版を再読込してください")
+    if item.get("state") == "queued" and "cursor" not in item:
+        current = svc.journal.current(original["library"])
+        if current and (current["id"], current["runId"]) == (original["digest"], original["runId"]):
+            stale_stage = original["stage"] != current["stage"]
+            stale_revision = original["revision"] != current.get("revision", 0)
+            if stale_stage or stale_revision:
+                return {"state": "done", "result": public(current)}
+    restoring = original["action"] == "restore" or original["stage"] in ROLLBACK | {"restore_failed"}
+    allowed = ROLLBACK if restoring else FORWARD
+    cursor = item.get("cursor") or original
+    deadline = time.monotonic() + DRIVE_SECONDS
+    stop_at = item.get("monitorUntil") or (datetime.now(timezone.utc) + MAX_MONITORING)
+    while True:
+        try:
+            result = execute(svc, "advance", cursor, actor)
+        except VersionPending:
+            # A pending backend operation can be observed without re-authorizing
+            # deletion or retrying a previously failed import on its own.
+            if cursor["stage"] not in allowed | {"import_failed", "restore_failed"}:
+                raise
+            job = public(svc.journal.current(cursor["library"]))
+            if not job or (job["id"], job["runId"]) != (cursor["digest"], cursor["runId"]):
+                raise VersionConflict("換版の実行番号を再確認してください")
+            result = job
+            pending = result["stage"] == cursor["stage"] and result["revision"] == cursor.get("revision")
+        else:
+            pending = False
+        if not pending and result["stage"] not in allowed:
+            return {"state": "done", "result": result}
+        if datetime.now(timezone.utc) >= stop_at:
+            # Keep the registered run at its last verified stage. The next
+            # operator check starts another monitoring period without deleting again.
+            return {"state": "done", "result": {**result, "monitoringPaused": True}}
+        unchanged = (cursor["stage"], cursor.get("revision")) == (result["stage"], result["revision"])
+        if not pending:
+            cursor = {**original, "action": "next", "stage": result["stage"], "revision": result["revision"]}
+        if time.monotonic() >= deadline:
+            return {"state": "queued", "cursor": cursor, "monitorUntil": stop_at}
+        if unchanged:
+            time.sleep(POLL_SECONDS)
+
+
 class Commands:
     def __init__(self, journal=None, wake=wake_job):
         self.journal = journal or VersionJournal()
@@ -37,11 +104,44 @@ class Commands:
         status = self.status(command_id, actor)
         return {"commandId": command_id, "state": status["state"]}
 
+    def activity(self, actor):
+        """Recover registered runs and this administrator's outstanding commands across browsers."""
+        runs = []
+        for library in LIBRARIES:
+            job = self.journal.current(library)
+            if job:
+                stage = job.get("stage") if isinstance(job, dict) else None
+                if not isinstance(stage, str):
+                    stage = "unknown"
+                if stage not in COMPLETE:
+                    runs.append({"library": library, "stage": stage})
+
+        commands = []
+        pending = self.docs.where(filter=FieldFilter("state", "in", ["queued", "running"]))
+        for doc in pending.stream():
+            item = doc.to_dict()
+            if item.get("actor") != actor:
+                continue
+            kind, body = item.get("kind"), item.get("body")
+            if kind not in {"preview", "register", "advance"} or not isinstance(body, dict):
+                continue
+            request = body.get("request") if kind == "register" else body
+            if not isinstance(request, dict):
+                continue
+            library = request.get("library")
+            if isinstance(library, str) and library in LIBRARIES:
+                commands.append({"library": library, "commandId": doc.id, "kind": kind})
+        return {"runs": runs, "commands": commands}
+
     def enqueue(self, kind, body, actor, key):
         ref = self.docs.document(digest([actor, key])[:32])
+        record = {"kind": kind, "body": body, "actor": actor, "state": "queued",
+                  "createdAt": firestore.SERVER_TIMESTAMP}
         try:
-            ref.create({"kind": kind, "body": body, "actor": actor, "state": "queued",
-                        "createdAt": firestore.SERVER_TIMESTAMP})
+            if kind == "register":
+                self.journal.enqueue_registration(ref, record)
+            else:
+                ref.create(record)
         except AlreadyExists:
             previous = ref.get().to_dict() or {}
             if (previous.get("kind"), previous.get("body"), previous.get("actor")) != (kind, body, actor):
@@ -59,11 +159,18 @@ class Commands:
         item = self.docs.document(command_id).get().to_dict() or {}
         if not item or item.get("actor") != actor:
             raise UnknownCommand("この操作は見つかりません")
-        return {k: item[k] for k in ("state", "result", "detail") if k in item}
+        state = item.get("state")
+        result = {k: item[k] for k in ("state", "result", "detail") if k in item}
+        if state in {"queued", "running"}:
+            lease = item.get("leaseUntil")
+            result["canResume"] = state == "queued" or (
+                isinstance(lease, datetime) and lease.tzinfo is not None and lease <= datetime.now(timezone.utc)
+            )
+        return result
 
     def wake_again(self, command_id, actor):
         status = self.status(command_id, actor)
-        if status["state"] in {"queued", "running"}:
+        if status.get("canResume"):
             self.wake()
         return status
 
@@ -78,30 +185,48 @@ class Commands:
                 item.get("state") == "running" and item.get("leaseUntil") and item["leaseUntil"] <= now
             ):
                 return None
-            tx.update(ref, {"state": "running", "token": token, "leaseUntil": now + timedelta(minutes=12)})
+            item.setdefault("monitorUntil", now + MAX_MONITORING)
+            update = {"state": "running", "token": token, "leaseUntil": now + timedelta(minutes=12),
+                      "monitorUntil": item["monitorUntil"]}
+            if item["kind"] == "register":
+                if item["state"] == "queued":
+                    update["registrationProtocol"] = item["registrationProtocol"] = 1
+                item["commandId"] = ref.id
+                item["claimToken"] = token
+            tx.update(ref, update)
             return item
 
         item = claim(self.journal.db.transaction())
         if item is None:
             return
         try:
-            result = execute(svc, item["kind"], item["body"], item["actor"])
-            record = {"state": "done", "result": result}
+            record = run_work(svc, item)
         except VersionConflict as exc:
             record = {"state": "error", "detail": str(exc)}
         except Exception:
-            import logging
             logging.getLogger(__name__).exception("RAG command %s failed", ref.id)
             record = {"state": "error", "detail": "クラウドの応答を確認できません。現在の段階を再読込してください"}
 
         @firestore.transactional
         def finish(tx):
-            if (ref.get(transaction=tx).to_dict() or {}).get("token") == token:
-                tx.update(ref, {**record, "finishedAt": firestore.SERVER_TIMESTAMP})
-        finish(self.journal.db.transaction())
+            if (ref.get(transaction=tx).to_dict() or {}).get("token") != token:
+                return False
+            update = {**record, "token": firestore.DELETE_FIELD, "leaseUntil": firestore.DELETE_FIELD}
+            if record["state"] != "queued":
+                update["finishedAt"] = firestore.SERVER_TIMESTAMP
+            tx.update(ref, update)
+            return True
+        if finish(self.journal.db.transaction()) and record["state"] == "queued":
+            try:
+                self.wake()
+            except Exception:
+                # The next invocation or an authenticated browser's resume can
+                # reclaim the saved cursor even if Jobs.run was not acknowledged.
+                logging.getLogger(__name__).exception("RAG continuation is queued for %s", ref.id)
 
-    def drain(self):
-        svc = VersionService(self.journal)
+    def drain(self, svc=None):
+        if svc is None:
+            svc = VersionService(self.journal)
         # A repeated job execution can also take over after a terminated worker.
         stale = self.docs.where(filter=FieldFilter("state", "==", "running"))
         for doc in stale.stream():
@@ -117,5 +242,5 @@ def execute(svc, kind, body, actor):
     if kind == "register":
         return svc.register(Replacement.model_validate(body["request"]), body["digest"], actor)
     if kind == "advance":
-        return svc.advance(body["library"], body["digest"], body["runId"], actor, body["action"], body["stage"])
+        return svc.advance(body["library"], body["digest"], body["runId"], actor, body["action"], body["stage"], body.get("revision"))
     raise VersionConflict("未対応の操作です")

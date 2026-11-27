@@ -1,0 +1,51 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from app.domain.rag_versions import LIBRARIES
+from app.services.rag_commands import Commands
+
+
+def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
+    libraries = list(LIBRARIES)
+    owner, other = "owner@example.invalid", "other@example.invalid"
+    def command(key, actor, state, kind, body):
+        return SimpleNamespace(id=key, to_dict=lambda: {
+            "actor": actor, "state": state, "kind": kind, "body": body,
+        })
+    items = [
+        command("advance", owner, "running", "advance", {"library": libraries[1]}),
+        command("register", owner, "queued", "register", {"request": {"library": libraries[0]}}),
+        command("closed", owner, "done", "advance", {"library": libraries[0]}),
+        command("someone-else", other, "queued", "advance", {"library": libraries[0]}),
+        command("retired", owner, "queued", "advance", {"library": "retired-library"}),
+        command("incomplete", owner, "queued", "register", {}),
+    ]
+
+    def where(*, filter):
+        assert filter.field_path == "state" and filter.op_string == "in"
+        return SimpleNamespace(stream=lambda: (item for item in items if item.to_dict()["state"] in filter.value))
+
+    stages = {libraries[0]: {"stage": "completed"}, libraries[1]: {"stage": "import_failed"}}
+    docs = SimpleNamespace(where=where)
+    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get)
+    svc = Commands(journal=journal)
+    assert svc.activity(owner) == {
+        "runs": [{"library": libraries[1], "stage": "import_failed"}],
+        "commands": [
+            {"library": libraries[1], "commandId": "advance", "kind": "advance"},
+            {"library": libraries[0], "commandId": "register", "kind": "register"},
+        ],
+    }
+
+
+def test_status_is_read_only_and_resuming_never_wakes_an_active_worker():
+    item = {"actor": "owner", "state": "running"}
+    snapshot = SimpleNamespace(to_dict=lambda: item)
+    docs = SimpleNamespace(document=lambda _: SimpleNamespace(get=lambda: snapshot))
+    wake = []
+    svc = Commands(journal=SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs)), wake=lambda: wake.append(True))
+    item["leaseUntil"] = datetime.now(timezone.utc) + timedelta(minutes=5)
+    assert not svc.wake_again("current", "owner")["canResume"] and not wake
+    item["leaseUntil"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+    assert svc.status("current", "owner")["canResume"] and not wake
+    assert svc.wake_again("current", "owner")["canResume"] and len(wake) == 1

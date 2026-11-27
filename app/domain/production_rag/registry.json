@@ -1,0 +1,780 @@
+{
+  "commit": "e4e74d48c40638eba8d4216af082acea0adb05df",
+  "registry_ref": {
+    "schema_version": "entity_registry_snapshot_v1",
+    "package_name": "tmcs_ontology_runtime",
+    "package_version": "tmcs_ontology_runtime_v0_1_draft",
+    "crosswalk_sha256": "9a5d315a64bc62a99ad312b14b25beb01c302f97a173cb43fffa1b5eb4c177ca",
+    "active_entity_count": 64,
+    "active_product_entity_count": 49,
+    "active_competitor_entity_count": 15,
+    "competitor_scope_sha256": "ae1466484133123a327e3197156856ce6a13fa695cc380478142a66ae128ec84",
+    "competitor_aliases_sha256": "",
+    "component_relations_sha256": "fcf01efcbc8acdd232ca4438c83a04d90240a666453bf1d0e38ed2de53d96706",
+    "governed_relationship_count": 260
+  },
+  "identities": [
+    {
+      "entity_id": "011MS03",
+      "product_code": "011MS03",
+      "jan_code": "4987892134814",
+      "answer_group_id": "legacy_none",
+      "family_id": "inhouse_paid_inspection",
+      "official_name": "院内機器有償点検(フィット等)",
+      "sale_name": "院内機器有償点検(フィット等)",
+      "governed_aliases": [
+        "院内機器有償点検(フィット等)"
+      ]
+    },
+    {
+      "entity_id": "011MSA01",
+      "product_code": "011MSA01",
+      "jan_code": "4987892099717",
+      "answer_group_id": "legacy_none",
+      "family_id": "fit_pro2_periodic_inspection",
+      "official_name": "定期点検フィットプロⅡ",
+      "sale_name": "定期点検フィットプロⅡ",
+      "governed_aliases": [
+        "定期点検フィットプロⅡ"
+      ]
+    },
+    {
+      "entity_id": "05MS07",
+      "product_code": "05MS07",
+      "jan_code": "4987892095818",
+      "answer_group_id": "fit_pro2_stand",
+      "family_id": "medisafe_fit_pro2_stand",
+      "official_name": "フィットプロⅡ専用台",
+      "sale_name": "フィットプロⅡ専用台",
+      "governed_aliases": [
+        "フィットプロⅡ専用台"
+      ]
+    },
+    {
+      "entity_id": "05MS11",
+      "product_code": "05MS11",
+      "jan_code": "4987892095856",
+      "answer_group_id": "fit_pro2_battery",
+      "family_id": "medisafe_fit_pro2_battery_set",
+      "official_name": "フィットプロⅡ電池セット",
+      "sale_name": "フィットプロⅡ電池セット",
+      "governed_aliases": [
+        "フィットプロⅡ電池セット"
+      ]
+    },
+    {
+      "entity_id": "MS-CSH",
+      "product_code": "MS-CSH",
+      "jan_code": "4987350373595",
+      "answer_group_id": "fit_control_solution",
+      "family_id": "medisafe_fit_control_solution",
+      "official_name": "メディセーフフィットコントロール液H",
+      "sale_name": "メディセーフフィットコントロール液H",
+      "governed_aliases": [
+        "メディセーフフィットコントロール液H"
+      ]
+    },
+    {
+      "entity_id": "MS-CSL",
+      "product_code": "MS-CSL",
+      "jan_code": "4987350373557",
+      "answer_group_id": "fit_control_solution",
+      "family_id": "medisafe_fit_control_solution",
+      "official_name": "メディセーフフィットコントロール液L",
+      "sale_name": "メディセーフフィットコントロール液L",
+      "governed_aliases": [
+        "メディセーフフィットコントロール液L"
+      ]
+    },
+    {
+      "entity_id": "MS-CSM",
+      "product_code": "MS-CSM",
+      "jan_code": "4987350373571",
+      "answer_group_id": "fit_control_solution",
+      "family_id": "medisafe_fit_control_solution",
+      "official_name": "メディセーフフィットコントロール液M",
+      "sale_name": "メディセーフフィットコントロール液M",
+      "governed_aliases": [
+        "メディセーフフィットコントロール液M"
+      ]
+    },
+    {
+      "entity_id": "MS-CSS",
+      "product_code": "MS-CSS",
+      "jan_code": "4987892073977",
+      "answer_group_id": "fit_control_solution",
+      "family_id": "medisafe_fit_control_solution",
+      "official_name": "メディセーフフィットコントロール液S",
+      "sale_name": "メディセーフフィットコントロール液S",
+      "governed_aliases": [
+        "メディセーフフィットコントロール液S"
+      ]
+    },
+    {
+      "entity_id": "MS-FC025",
+      "product_code": "MS-FC025",
+      "jan_code": "4987350475756",
+      "answer_group_id": "fit_chip",
+      "family_id": "medisafe_fit_chip",
+      "official_name": "メディセーフフィットチップ(フィットチップ25個入り)",
+      "sale_name": "メディセーフフィットチップ",
+      "governed_aliases": [
+        "メディセーフフィットチップ"
+      ]
+    },
+    {
+      "entity_id": "MS-FC030",
+      "product_code": "MS-FC030",
+      "jan_code": "4987350373519",
+      "answer_group_id": "fit_chip",
+      "family_id": "medisafe_fit_chip",
+      "official_name": "メディセーフフィットチップ(フィットチップ30個入り)",
+      "sale_name": "メディセーフフィットチップ",
+      "governed_aliases": [
+        "メディセーフフィットチップ"
+      ]
+    },
+    {
+      "entity_id": "MS-FC100",
+      "product_code": "MS-FC100",
+      "jan_code": "4987350373533",
+      "answer_group_id": "fit_chip",
+      "family_id": "medisafe_fit_chip",
+      "official_name": "メディセーフフィットチップ(フィットチップ100個入り)",
+      "sale_name": "メディセーフフィットチップ",
+      "governed_aliases": [
+        "メディセーフフィットチップ"
+      ]
+    },
+    {
+      "entity_id": "MS-FD08030",
+      "product_code": "MS-FD08030",
+      "jan_code": "4987350966094",
+      "answer_group_id": "finetouch_dispo",
+      "family_id": "finetouch_dispo",
+      "official_name": "メディセーフファインタッチディスポ(0.8mm針/ピンク箱)",
+      "sale_name": "メディセーフファインタッチディスポ",
+      "governed_aliases": [
+        "メディセーフファインタッチディスポ"
+      ]
+    },
+    {
+      "entity_id": "MS-FD15030",
+      "product_code": "MS-FD15030",
+      "jan_code": "4987350966117",
+      "answer_group_id": "finetouch_dispo",
+      "family_id": "finetouch_dispo",
+      "official_name": "メディセーフファインタッチディスポ(1.5mm針/青箱)",
+      "sale_name": "メディセーフファインタッチディスポ",
+      "governed_aliases": [
+        "メディセーフファインタッチディスポ"
+      ]
+    },
+    {
+      "entity_id": "MS-FKP02",
+      "product_code": "MS-FKP02",
+      "jan_code": "4987892073939",
+      "answer_group_id": "fit_pro2_meter",
+      "family_id": "medisafe_fit_pro2",
+      "official_name": "メディセーフフィットプロⅡ",
+      "sale_name": "メディセーフフィットプロII",
+      "governed_aliases": [
+        "メディセーフフィットプロII"
+      ]
+    },
+    {
+      "entity_id": "MS-FKP02Z",
+      "product_code": "MS-FKP02Z",
+      "jan_code": "4987892095795",
+      "answer_group_id": "legacy_none",
+      "family_id": "medisafe_fit_pro2_repair",
+      "official_name": "メディセーフフィットプロⅡ本体ユニット修理",
+      "sale_name": "メディセーフフィットプロⅡ本体ユニット修理",
+      "governed_aliases": [
+        "メディセーフフィットプロⅡ本体ユニット修理"
+      ]
+    },
+    {
+      "entity_id": "MS-FP01",
+      "product_code": "MS-FP01",
+      "jan_code": "4987350255419",
+      "answer_group_id": "finetouch_pro_device",
+      "family_id": "medisafe_finetouch_pro",
+      "official_name": "メディセーフファインタッチプロ",
+      "sale_name": "メディセーフファインタッチプロ",
+      "governed_aliases": [
+        "メディセーフファインタッチプロ"
+      ]
+    },
+    {
+      "entity_id": "MS-FR201B",
+      "product_code": "MS-FR201B",
+      "jan_code": "4987350373434",
+      "answer_group_id": "fit_meter",
+      "family_id": "medisafe_fit",
+      "official_name": "メディセーフフィットリーダー",
+      "sale_name": "メディセーフフィット",
+      "governed_aliases": [
+        "メディセーフフィット"
+      ]
+    },
+    {
+      "entity_id": "MS-FR501W",
+      "product_code": "MS-FR501W",
+      "jan_code": "4987350968555",
+      "answer_group_id": "fit_smile_meter",
+      "family_id": "medisafe_fit_smile",
+      "official_name": "メディセーフフィットスマイル",
+      "sale_name": "メディセーフフィットスマイル",
+      "governed_aliases": [
+        "メディセーフフィットスマイル"
+      ]
+    },
+    {
+      "entity_id": "MS-FSFC60B",
+      "product_code": "MS-FSFC60B",
+      "jan_code": "4987350619235",
+      "answer_group_id": "fit_starter_set",
+      "family_id": "medisafe_fit",
+      "official_name": "メディセーフフィットスターターセット(フィットリーダー・チップ60個)",
+      "sale_name": "メディセーフフィットスターターセット",
+      "governed_aliases": [
+        "メディセーフフィットスターターセット"
+      ]
+    },
+    {
+      "entity_id": "MS-FSFT30B",
+      "product_code": "MS-FSFT30B",
+      "jan_code": "4987892065651",
+      "answer_group_id": "fit_starter_set",
+      "family_id": "medisafe_fit",
+      "official_name": "メディセーフフィットスターターセット(フィットリーダー・チップ30個・ファインタッチⅡ・ファインタッチ用針30本)",
+      "sale_name": "メディセーフフィットスターターセット（ファインタッチⅡ）",
+      "governed_aliases": [
+        "メディセーフフィットスターターセット（ファインタッチⅡ）"
+      ]
+    },
+    {
+      "entity_id": "MS-FSNP60B",
+      "product_code": "MS-FSNP60B",
+      "jan_code": "4987350420213",
+      "answer_group_id": "fit_starter_set",
+      "family_id": "medisafe_fit",
+      "official_name": "メディセーフフィットスターターセット(フィットリーダー・チップ60個・ファインタッチプロ・ファインタッチプロ用針60本)",
+      "sale_name": "メディセーフフィットスターターセット（ファインタッチプロ）",
+      "governed_aliases": [
+        "メディセーフフィットスターターセット（ファインタッチプロ）"
+      ]
+    },
+    {
+      "entity_id": "MS-FT2R",
+      "product_code": "MS-FT2R",
+      "jan_code": "4987350000019",
+      "answer_group_id": "finetouch2_device",
+      "family_id": "medisafe_finetouch_2",
+      "official_name": "メディセーフファインタッチⅡ",
+      "sale_name": "メディセーフファインタッチII",
+      "governed_aliases": [
+        "メディセーフファインタッチII"
+      ]
+    },
+    {
+      "entity_id": "MS-GN4530",
+      "product_code": "MS-GN4530",
+      "jan_code": "4987350244437",
+      "answer_group_id": "finetouch2_needle",
+      "family_id": "medisafe_finetouch_2",
+      "official_name": "メディセーフ針（ファインタッチII 専用）",
+      "sale_name": "メディセーフ針（ファインタッチⅡ用）",
+      "governed_aliases": [
+        "メディセーフ針（ファインタッチⅡ用）"
+      ]
+    },
+    {
+      "entity_id": "MS-NP30",
+      "product_code": "MS-NP30",
+      "jan_code": "4987350255433",
+      "answer_group_id": "finetouch_pro_needle",
+      "family_id": "medisafe_finetouch_pro",
+      "official_name": "メディセーフ針ファインタッチPro用",
+      "sale_name": "メディセーフ針（ファインタッチプロ用）",
+      "governed_aliases": [
+        "メディセーフ針（ファインタッチプロ用）"
+      ]
+    },
+    {
+      "entity_id": "MS-PC100",
+      "product_code": "MS-PC100",
+      "jan_code": "4987892073953",
+      "answer_group_id": "fit_pro_chip",
+      "family_id": "medisafe_fit_pro2",
+      "official_name": "メディセーフフィットプロチップ(100個入り)",
+      "sale_name": "メディセーフフィットプロチップ",
+      "governed_aliases": [
+        "メディセーフフィットプロチップ"
+      ]
+    },
+    {
+      "entity_id": "MS-SPPC200",
+      "product_code": "MS-SPPC200",
+      "jan_code": "4987892105371",
+      "answer_group_id": "fit_pro2_starter_set",
+      "family_id": "medisafe_fit_pro2",
+      "official_name": "メディセーフフィットプロII 試験紙同梱品(プロII本体・メディセーフフィットプロチップ200個)",
+      "sale_name": "メディセーフフィットプロIIスターターセット",
+      "governed_aliases": [
+        "メディセーフフィットプロIIスターターセット"
+      ]
+    },
+    {
+      "entity_id": "MS-SSFC60B",
+      "product_code": "MS-SSFC60B",
+      "jan_code": "4987350305558",
+      "answer_group_id": "fit_smile_starter_set",
+      "family_id": "medisafe_fit_smile",
+      "official_name": "メディセーフフィットスマイルスターターセット(フィットスマイルリーダー・チップ60個)",
+      "sale_name": "メディセーフフィットスマイルスターターセット",
+      "governed_aliases": [
+        "メディセーフフィットスマイルスターターセット"
+      ]
+    },
+    {
+      "entity_id": "MS-SSFT30B",
+      "product_code": "MS-SSFT30B",
+      "jan_code": "4987892065675",
+      "answer_group_id": "fit_smile_starter_set",
+      "family_id": "medisafe_fit_smile",
+      "official_name": "メディセーフフィットスマイルスターターセット(フィットスマイルリーダー・チップ30個・ファインタッチⅡ・ファインタッチ用針30本)",
+      "sale_name": "メディセーフフィットスマイルスターターセット（ファインタッチⅡ）",
+      "governed_aliases": [
+        "メディセーフフィットスマイルスターターセット（ファインタッチⅡ）"
+      ]
+    },
+    {
+      "entity_id": "XX-STMS01",
+      "product_code": "XX-STMS01",
+      "jan_code": "4987350289896",
+      "answer_group_id": "legacy_none",
+      "family_id": "medisafe_collection_bottle",
+      "official_name": "メディセーフ回収ボトル(OTC向け・使用済みチップ・針の回収用ボトル)",
+      "sale_name": "仕様済みチップ・針の回収用ボトル",
+      "governed_aliases": [
+        "仕様済みチップ・針の回収用ボトル"
+      ]
+    },
+    {
+      "entity_id": "hr_joint",
+      "answer_group_id": "hr_joint",
+      "family_id": "hr_joint",
+      "official_name": "HRジョイント",
+      "sale_name": "HRジョイント",
+      "governed_aliases": [
+        "HRジョイント"
+      ]
+    },
+    {
+      "entity_id": "ET-C217S",
+      "product_code": "ET-C217S",
+      "jan_code": "4987892116308",
+      "answer_group_id": "hr_joint_device_thermometer",
+      "family_id": "hr_joint_device_thermometer",
+      "official_name": "テルモ電子体温計C217",
+      "sale_name": "電子体温計C217",
+      "governed_aliases": [
+        "電子体温計C217"
+      ]
+    },
+    {
+      "entity_id": "NF-CS101DZ",
+      "product_code": "NF-CS101DZ",
+      "jan_code": "4987892134357",
+      "answer_group_id": "hr_joint_device_thermometer",
+      "family_id": "hr_joint_device_thermometer",
+      "official_name": "テルモ皮膚赤外線体温計CS101（HRジョイント対応）",
+      "sale_name": "皮膚赤外線体温計CS101",
+      "governed_aliases": [
+        "皮膚赤外線体温計CS101"
+      ]
+    },
+    {
+      "entity_id": "ES-H56D",
+      "product_code": "ES-H56D",
+      "jan_code": "4987892033858",
+      "answer_group_id": "hr_joint_device_blood_pressure_monitor",
+      "family_id": "hr_joint_device_blood_pressure_monitor",
+      "official_name": "テルモ電子血圧計H56エレマーノ2血圧計（HRジョイント対応）",
+      "sale_name": "電子血圧計H56エレマーノ2血圧計",
+      "governed_aliases": [
+        "電子血圧計H56エレマーノ2血圧計"
+      ]
+    },
+    {
+      "entity_id": "ES-H900D",
+      "product_code": "ES-H900D",
+      "jan_code": "4987892146329",
+      "answer_group_id": "hr_joint_device_blood_pressure_monitor",
+      "family_id": "hr_joint_device_blood_pressure_monitor",
+      "official_name": "テルモ電子血圧計H900D",
+      "sale_name": "電子血圧計H900D",
+      "governed_aliases": [
+        "電子血圧計H900D"
+      ]
+    },
+    {
+      "entity_id": "ZS-NS06",
+      "product_code": "ZS-NS06",
+      "jan_code": "4987892116940",
+      "answer_group_id": "hr_joint_device_pulse_oximeter",
+      "family_id": "hr_joint_device_pulse_oximeter",
+      "official_name": "テルモパルスオキシメータAファインパルスSP2（HRジョイント対応）",
+      "sale_name": "パルスオキシメータAファインパルスSP2",
+      "governed_aliases": [
+        "パルスオキシメータAファインパルスSP2"
+      ]
+    },
+    {
+      "entity_id": "medisafe_data_share_home",
+      "answer_group_id": "medisafe_data_share_home",
+      "family_id": "medisafe_data_share_home",
+      "official_name": "血糖値管理アプリ メディセーフデータシェア for Home(患者さん向け仕様)",
+      "sale_name": "メディセーフデータシェア for Home",
+      "governed_aliases": [
+        "メディセーフデータシェア for Home"
+      ]
+    },
+    {
+      "entity_id": "medisafe_data_share_hospital",
+      "answer_group_id": "medisafe_data_share_hospital",
+      "family_id": "medisafe_data_share_hospital",
+      "official_name": "血糖値管理アプリ メディセーフデータシェア for Hospital(医療機関向け仕様)",
+      "sale_name": "メディセーフデータシェア for Hospital",
+      "governed_aliases": [
+        "メディセーフデータシェア for Hospital"
+      ]
+    },
+    {
+      "entity_id": "medisafe_data_note",
+      "answer_group_id": "medisafe_data_note",
+      "family_id": "medisafe_data_note",
+      "official_name": "血糖値記録ソフト メディセーフデータノート",
+      "sale_name": "メディセーフデータノート",
+      "governed_aliases": [
+        "メディセーフデータノート"
+      ]
+    },
+    {
+      "entity_id": "TN-3305",
+      "product_code": "TN-3305",
+      "jan_code": "4987350070074",
+      "answer_group_id": "nanopass_needle",
+      "family_id": "nanopass_legacy",
+      "official_name": "ナノパス33(33G×5mm針)",
+      "sale_name": "ナノパスニードル",
+      "governed_aliases": [
+        "ナノパスニードル",
+        "ナノパスニードルII"
+      ]
+    },
+    {
+      "entity_id": "TN-3403",
+      "product_code": "TN-3403",
+      "jan_code": "4987892104695",
+      "answer_group_id": "nanopass_needle",
+      "family_id": "nanopass",
+      "official_name": "ナノパス34(34G×3mm針)",
+      "sale_name": "ナノパスニードルII",
+      "governed_aliases": [
+        "ナノパスニードルII"
+      ]
+    },
+    {
+      "entity_id": "TN-3404",
+      "product_code": "TN-3404",
+      "jan_code": "4987350607935",
+      "answer_group_id": "nanopass_needle",
+      "family_id": "nanopass",
+      "official_name": "ナノパス34(34G×4mm針)",
+      "sale_name": "ナノパスニードルII",
+      "governed_aliases": [
+        "ナノパスニードルII"
+      ]
+    },
+    {
+      "entity_id": "XX‐ST08TN",
+      "product_code": "XX‐ST08TN",
+      "jan_code": "4987350613073",
+      "answer_group_id": "legacy_none",
+      "family_id": "nanopass_disposal_bottle",
+      "official_name": "ナノパス廃棄ボトル",
+      "sale_name": "ナノパス廃棄ボトル",
+      "governed_aliases": [
+        "ナノパス廃棄ボトル"
+      ]
+    },
+    {
+      "entity_id": "018MZP01",
+      "product_code": "018MZP01",
+      "jan_code": "4987892109072",
+      "answer_group_id": "legacy_none",
+      "family_id": "medisafe_with_rental_fee",
+      "official_name": "メディセーフウィズレンタル料",
+      "sale_name": "メディセーフウィズレンタル料",
+      "governed_aliases": [
+        "メディセーフウィズレンタル料"
+      ]
+    },
+    {
+      "entity_id": "MZ-PC10",
+      "product_code": "MZ-PC10",
+      "jan_code": "4987892064111",
+      "answer_group_id": "with_cartridge",
+      "family_id": "medisafe_with_cartridge",
+      "official_name": "メディセーフウィズ(カートリッジ10個)",
+      "sale_name": "メディセーフウィズカートリッジ",
+      "governed_aliases": [
+        "メディセーフウィズカートリッジ"
+      ]
+    },
+    {
+      "entity_id": "MZ-PF01",
+      "product_code": "MZ-PF01",
+      "jan_code": "4987892064173",
+      "answer_group_id": "with_filler",
+      "family_id": "medisafe_with_filler",
+      "official_name": "メディセーフウィズ(充填器)",
+      "sale_name": "メディセーフウィズ充填器",
+      "governed_aliases": [
+        "メディセーフウィズ充填器"
+      ]
+    },
+    {
+      "entity_id": "MZ-PK10",
+      "product_code": "MZ-PK10",
+      "jan_code": "4987892135705",
+      "answer_group_id": "with_pump_set",
+      "family_id": "medisafe_with_set",
+      "official_name": "メディセーフウィズポンプセット(ウィズポンプ1個・カートリッジ10個・留置セット10個)",
+      "sale_name": "メディセーフウィズポンプセット",
+      "governed_aliases": [
+        "メディセーフウィズポンプセット"
+      ]
+    },
+    {
+      "entity_id": "MZ-PM01",
+      "product_code": "MZ-PM01",
+      "jan_code": "4987892147265",
+      "answer_group_id": "with_remote_control",
+      "family_id": "medisafe_with",
+      "official_name": "メディセーフウィズSmartリモコン",
+      "sale_name": "メディセーフウィズSmartリモコン",
+      "governed_aliases": [
+        "メディセーフウィズ"
+      ]
+    },
+    {
+      "entity_id": "MZ-PP01",
+      "product_code": "MZ-PP01",
+      "jan_code": "4987892064098",
+      "answer_group_id": "with_main_unit",
+      "family_id": "medisafe_with",
+      "official_name": "メディセーフウィズ(ポンプ本体)",
+      "sale_name": "メディセーフウィズポンプ本体",
+      "governed_aliases": [
+        "メディセーフウィズポンプ本体"
+      ]
+    },
+    {
+      "entity_id": "MZ-PS10",
+      "product_code": "MZ-PS10",
+      "jan_code": "4987892064135",
+      "answer_group_id": "with_infusion_set",
+      "family_id": "medisafe_with_infusion_set",
+      "official_name": "メディセーフウィズ(留置セット10個)",
+      "sale_name": "メディセーフウィズ留置セット",
+      "governed_aliases": [
+        "メディセーフウィズ留置セット"
+      ]
+    },
+    {
+      "entity_id": "competitor:arkray",
+      "entity_kind": "competitor_company",
+      "official_name": "ARKRAY",
+      "governed_aliases": [
+        "GLUCOCARD"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:ascensia_diabetes_care",
+      "entity_kind": "competitor_company",
+      "official_name": "Ascensia Diabetes Care",
+      "governed_aliases": [
+        "CONTOUR"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:lifescan",
+      "entity_kind": "competitor_company",
+      "official_name": "LifeScan",
+      "governed_aliases": [
+        "OneTouch"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:roche_diabetes_care",
+      "entity_kind": "competitor_company",
+      "official_name": "Roche Diabetes Care",
+      "governed_aliases": [
+        "Accu-Chek"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:sanwa_kagaku_kenkyusho",
+      "entity_kind": "competitor_company",
+      "official_name": "三和化学研究所",
+      "governed_aliases": [
+        "グルテスト"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:glooko",
+      "entity_kind": "competitor_company",
+      "official_name": "Glooko",
+      "governed_aliases": [
+        "Glooko platform"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:abbott",
+      "entity_kind": "competitor_company",
+      "official_name": "Abbott",
+      "governed_aliases": [
+        "FreeStyle Libre CGM"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:dexcom",
+      "entity_kind": "competitor_company",
+      "official_name": "Dexcom",
+      "governed_aliases": [
+        "Dexcom CGM"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:eli_lilly",
+      "entity_kind": "competitor_company",
+      "official_name": "Eli Lilly and Company",
+      "governed_aliases": [
+        "Mounjaro / Trulicity / Humalog / Zepbound"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:novo_nordisk",
+      "entity_kind": "competitor_company",
+      "official_name": "Novo Nordisk",
+      "governed_aliases": [
+        "Diabetes / obesity medicines"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:insulet",
+      "entity_kind": "competitor_company",
+      "official_name": "Insulet",
+      "governed_aliases": [
+        "Omnipod"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:medtronic",
+      "entity_kind": "competitor_company",
+      "official_name": "Medtronic",
+      "governed_aliases": [
+        "MiniMed"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:tandem_diabetes_care",
+      "entity_kind": "competitor_company",
+      "official_name": "Tandem Diabetes Care",
+      "governed_aliases": [
+        "t:slim X2 / Mobi"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:ypsomed",
+      "entity_kind": "competitor_company",
+      "official_name": "Ypsomed",
+      "governed_aliases": [
+        "mylife YpsoPump"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    },
+    {
+      "entity_id": "competitor:embecta",
+      "entity_kind": "competitor_company",
+      "official_name": "embecta",
+      "governed_aliases": [
+        "BD Micro-Fine / embecta Pen Needles"
+      ],
+      "lineage": [
+        "competitor_scope"
+      ]
+    }
+  ],
+  "recovery": {
+    "commit": "629c5267806b9741530f20c20d0a0a13c9aebf85",
+    "registry_ref": {
+      "schema_version": "entity_registry_snapshot_v1",
+      "package_name": "tmcs_ontology_runtime",
+      "package_version": "tmcs_ontology_runtime_v0_1_draft",
+      "crosswalk_sha256": "bd09b151af4346c9e68d9892b1afeb348421cb0c4abff6b73f97d9c41b37c595",
+      "active_entity_count": 64,
+      "active_product_entity_count": 49,
+      "active_competitor_entity_count": 15,
+      "competitor_scope_sha256": "ae1466484133123a327e3197156856ce6a13fa695cc380478142a66ae128ec84",
+      "competitor_aliases_sha256": "",
+      "component_relations_sha256": "fcf01efcbc8acdd232ca4438c83a04d90240a666453bf1d0e38ed2de53d96706",
+      "governed_relationship_count": 260
+    }
+  }
+}

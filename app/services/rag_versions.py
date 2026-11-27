@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from app.domain.rag_versions import LIBRARIES, VersionConflict, digest
-from app.repositories.rag_versions import VertexLibrary
+from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest, ownership_status
+from app.repositories.rag_versions import COMPLETE, VertexLibrary
 
 
 def matches(document, row):
@@ -12,7 +12,24 @@ def matches(document, row):
 def public(job):
     if not job:
         return None
-    return {key: job[key] for key in ("id", "runId", "request", "stage", "operation") if key in job}
+    result = {key: job[key] for key in ("id", "runId", "request", "stage", "operation") if key in job}
+    result["revision"] = job.get("revision", 0)
+    result["ownership"] = {}
+    # Old Monitor jobs were registered without an ownership check. Keep their
+    # state visible for cancellation/recovery even if the stored envelope is bad.
+    for which in ("old", "new"):
+        try:
+            status = ownership_status(job[which]["row"])
+        except (KeyError, TypeError, AttributeError, VersionConflict):
+            status = "unverified"
+        if which == "new" and status in {"legacy_registry", "legacy_missing"}:
+            status = "unverified"
+        result["ownership"][which] = status
+    return result
+
+
+def plan_inputs(job):
+    return {key: job[key] for key in ("request", "old", "new")}
 
 
 class VersionService:
@@ -22,7 +39,7 @@ class VersionService:
 
     def preview(self, req):
         cloud = self.gateway(LIBRARIES[req.library])
-        old = cloud.manifest(req.old_manifest, req.old_id)
+        old = cloud.manifest(req.old_manifest, req.old_id, allow_legacy=True)
         new = cloud.manifest(req.new_manifest, req.new_id)
         if old["row"]["content"]["uri"] == new["row"]["content"]["uri"]:
             raise VersionConflict("旧版の原文は復旧用に別パスで保持してください")
@@ -33,40 +50,182 @@ class VersionService:
         inputs = {"request": req.model_dump(), "old": old, "new": new}
         return {**inputs, "id": digest(inputs), "stage": "prepared"}
 
-    def register(self, req, expected, actor):
+    def register(self, req, expected, actor, *, command_id=None, token=None, allow_new=True):
+        request = req.model_dump()
+        if command_id:
+            current = self.journal.registration(request, expected, actor, command_id=command_id,
+                                                token=token, allow_new=allow_new)
+            if current is not None:
+                return public(current)
+        else:
+            current = self.journal.current(req.library)
+            if current and current["stage"] not in COMPLETE and current["id"] == expected and current["request"] == request:
+                return public(current)
         job = self.preview(req)
         if job["id"] != expected:
             raise VersionConflict("事前確認の後に入力が変更されました")
-        job.update(runId=uuid4().hex, createdAt=datetime.now(timezone.utc))
+        job.update(runId=uuid4().hex, revision=0, createdAt=datetime.now(timezone.utc))
+        if command_id:
+            return public(self.journal.registration(request, expected, actor, command_id=command_id,
+                                                    token=token, allow_new=allow_new, candidate=job))
         return public(self.journal.create(job, actor))
 
-    def _release(self, job, key):
-        evidence = self.journal.approval(job["id"])
-        until = evidence.get("validUntil")
-        if not (evidence.get("service") == "lcs-rag-app"
-                and evidence.get("library") == job["request"]["library"]
-                and evidence.get("planDigest") == job["id"]
-                and evidence.get("revision") and isinstance(until, datetime)
-                and until.tzinfo and until > datetime.now(timezone.utc)
-                and evidence.get("readerCompatible") is True):
-            raise VersionConflict("本番問答サービスの対象版・資料目録の照合待ちです")
-        if key:
-            proof = evidence.get(key) or {}
-            version = job["old" if key == "oldCitation" else "new"]["row"]
-            if (proof.get("runId") != job["runId"] or proof.get("documentId") != version["id"] or proof.get("url") != version["structData"]["url"]
-                    or not proof.get("requestId") or proof.get("revision") != evidence["revision"]):
-                raise VersionConflict("本番回答の文書 ID・引用 URL・リクエスト番号の確認待ちです")
+    def advance(self, library, job_id, run_id, actor, action, expected_stage, revision=None):
+        if type(revision) is not int or revision < 0:
+            raise VersionConflict("保存済みの段階番号を再読込してから操作してください")
+        if library not in LIBRARIES or action not in {"next", "restore", "cancel"}:
+            raise VersionConflict("対象外のライブラリまたは未対応の操作です")
 
-    def advance(self, library, job_id, run_id, actor, action, expected_stage):
-        def apply(job):
-            if job["stage"] != expected_stage:
-                return  # A duplicate of an already acknowledged action.
-            self._step(job, action)
+        def apply(job, renew):
+            before = job["stage"]
+            if job["request"]["library"] != library or digest(plan_inputs(job)) != job_id:
+                raise VersionConflict("登録した換版計画と一致しません")
+            if before != expected_stage or revision != job.get("revision", 0):
+                return
+            self._step(job, action, renew)
+            if job["stage"] != before:
+                job["revision"] = job.get("revision", 0) + 1
         return public(self.journal.advance(library, job_id, run_id, actor, apply))
 
-    def _step(self, job, action):
+    @staticmethod
+    def _backup(cloud, job, which, renew):
+        stored = job[which]
+        uri = stored["row"]["content"]["uri"]
+        bucket = LIBRARIES[job["request"]["library"]].bucket
+        name = "original" if which == "old" else "replacement"
+        target = f"gs://{bucket}/monitor_recovery/{job['id']}/{name}"
+        renew()
+        generation = cloud.keep_copy(uri, stored["original"], target)
+        job["recoveryUri" if which == "old" else "newRecoveryUri"] = target
+        job["archiveGeneration" if which == "old" else "newArchiveGeneration"] = generation
+
+    @staticmethod
+    def _import_source(cloud, job, which, renew):
+        stored = job[which]
+        uri = stored["row"]["content"]["uri"]
+        backup = job.get("recoveryUri" if which == "old" else "newRecoveryUri")
+        generation = job.get("archiveGeneration" if which == "old" else "newArchiveGeneration")
+        if backup and generation:
+            if cloud.asset(backup) != generation:
+                raise VersionConflict("保管した原文の世代が一致しません")
+            # Recreate a missing original at the manifest URI, never overwrite other bytes.
+            renew()
+            return cloud.keep_copy(backup, generation, uri)
+        if cloud.asset(uri) != stored["original"]:
+            raise VersionConflict("登録した原文と一致しません。検証済みの原文を確認してください")
+        return stored["original"]
+
+    @staticmethod
+    def _idle(cloud):
+        if cloud.imports_pending():
+            raise VersionPending("この庫では処理が進行中です。完了後に再確認してください")
+
+    def _prepare_delete(self, cloud, job, renew):
+        req = Replacement.model_validate(job["request"])
+        old = job["old"]["row"]
+        existing = cloud.document(old["id"])
+        if existing is None:
+            if job["stage"] == "deleting" and job.get("archiveGeneration"):
+                # A successful delete can precede loss of the HTTP or Firestore acknowledgement.
+                job["stage"] = "deleted"
+                return
+            raise VersionConflict("旧版が既に削除されています")
+        if not matches(existing, old) or cloud.document(req.new_id) is not None:
+            raise VersionConflict("削除対象の旧版、または新版 ID の状態が事前確認から変わりました")
+        for which in ("old", "new"):
+            stored = cloud.manifest(getattr(req, which + "_manifest"), getattr(req, which + "_id"),
+                                    allow_legacy=(which == "old"))
+            if stored != job[which]:
+                raise VersionConflict("登録後に manifest または原文が変更されました")
+        self._idle(cloud)
+        if job["stage"] == "prepared" or not job.get("newArchiveGeneration"):
+            for which in ("old", "new"):
+                self._backup(cloud, job, which, renew)
+            # The copies and the validated manifest snapshots must be durable BEFORE DELETE.
+            job["validatedPlan"] = job["id"]
+            job["stage"] = "deleting"
+            return
+        for uri, generation in ((job["recoveryUri"], job["archiveGeneration"]),
+                                (job["newRecoveryUri"], job["newArchiveGeneration"])):
+            if cloud.asset(uri) != generation:
+                raise VersionConflict("復旧用原文の確認が必要です")
+        job["readerBeforeDelete"] = cloud.verify_reader()
+        # Re-read both IDs after potentially slow metadata and reader checks.
+        if not matches(cloud.document(old["id"]), old) or cloud.document(req.new_id) is not None:
+            raise VersionConflict("削除直前に文書が変更されました。対象 ID を確認してください")
+        renew()
+        cloud.delete(old["id"])
+        job["stage"] = "deleted"
+
+    def _import(self, cloud, job, which, renew):
+        self._idle(cloud)
+        old, new = job["old"]["row"], job["new"]["row"]
+        if which == "new" and cloud.document(old["id"]) is not None:
+            raise VersionConflict("旧版の削除完了を確認できません")
+        row = job[which]["row"]
+        # Covers jobs imported from earlier Monitor versions without a reader receipt.
+        if job.get("validatedPlan") != job["id"]:
+            LIBRARIES[job["request"]["library"]].validate_document(row, row["id"], allow_legacy=(which == "old"))
+        job[which + "ImportSource"] = self._import_source(cloud, job, which, renew)
+        existing = cloud.document(row["id"])
+        if existing is not None:
+            if not matches(existing, row):
+                raise VersionConflict("既存の文書 ID が別の内容を指しています")
+            # A timeout may have hidden a successful submit; indexing can take
+            # longer than the LRO. Resubmit only after a confirmed failure.
+            index_error = (existing.get("indexStatus") or {}).get("errorSamples")
+            if job.get("failedImport") != which or (not index_error and cloud.searchable(row)):
+                job["stage"] = "verify_" + which
+                return
+        renew()
+        job["operation"] = cloud.submit(row)
+        job.pop("failedImport", None)
+        job["stage"] = "importing" if which == "new" else "restoring"
+
+    @staticmethod
+    def _ready(cloud, job, which):
+        row = job[which]["row"]
+        # Search can span several pages. Check the object and exact GET again
+        # after that search, before relying on the result for cleanup.
+        visible = cloud.searchable(row)
+        expected = job.get(which + "ImportSource")
+        if expected is None:
+            expected = (job.get("recoveredSource") if which == "old" else None) or job[which]["original"]
+        if which == "old" and job["stage"] in {"remove_new", "await_old_citation"}:
+            if cloud.existing_asset(row["content"]["uri"]) != expected:
+                # The same recovery plan can reinstate a missing original; a
+                # differently occupied path is never overwritten.
+                job["stage"] = "restore_failed"
+                return False
+        elif cloud.asset(row["content"]["uri"]) != expected:
+            raise VersionConflict("索引照合時の原文世代がインポート時と一致しません")
+        indexed = cloud.document(row["id"])
+        if indexed is None:
+            if which == "old" and job["stage"] in {"remove_new", "await_old_citation"}:
+                job["stage"] = "restore_failed"
+            return False
+        if not matches(indexed, row):
+            raise VersionConflict("索引の文書と登録した manifest が一致しません")
+        status = indexed.get("indexStatus") or {}
+        if status.get("errorSamples"):
+            job["failedImport"] = which
+            job["stage"] = "import_failed" if which == "new" else "restore_failed"
+            return False
+        return visible and not status.get("pendingMessage")
+
+    def _verify(self, cloud, job, which):
+        if which == "old":
+            if self._ready(cloud, job, which):
+                job["stage"] = "remove_new"
+            return
+        old = job["old"]["row"]
+        self._idle(cloud)
+        if cloud.document(old["id"]) is None and not cloud.searchable(old) and self._ready(cloud, job, "new"):
+            job["stage"] = "completed"
+
+    def _step(self, job, action, renew):
         stage = job["stage"]
-        if stage in {"completed", "restored", "cancelled"}:
+        if stage in COMPLETE:
             return
         if action == "cancel":
             if stage != "prepared":
@@ -74,93 +233,47 @@ class VersionService:
             job["stage"] = "cancelled"
             return
         cloud = self.gateway(LIBRARIES[job["request"]["library"]])
+        old, new = job["old"]["row"], job["new"]["row"]
         if action == "restore":
-            if stage == "deleting":
-                old = job["old"]["row"]
-                if matches(cloud.document(old["id"]), old):
-                    job["stage"] = "cancelled"
-                    return
+            if stage == "deleting" and matches(cloud.document(old["id"]), old):
+                job["stage"] = "cancelled"
+                return
             if stage not in {"deleting", "deleted", "import_failed", "verify_new", "await_citation"}:
                 raise VersionConflict("進行中の処理が確定してから復旧してください")
-            if cloud.imports_pending():
-                raise VersionConflict("ライブラリの処理が確定してから復旧してください")
+            self._idle(cloud)
             job["stage"] = "restore_start"
-            return
-        old, new = job["old"]["row"], job["new"]["row"]
-        if stage == "restore_start":
-            job["recoveredSource"] = cloud.keep_copy(
-                job["recoveryUri"], job["archiveGeneration"], old["content"]["uri"])
-        if stage not in {"importing", "restoring", "import_failed"}:
-            restoring = stage in {"restore_start", "verify_old", "remove_new", "await_old_citation"}
-            for key in ("old",) if restoring else ("old", "new"):
-                stored = job[key]
-                expected = job.get("recoveredSource", stored["original"]) if key == "old" else stored["original"]
-                if cloud.asset(stored["row"]["content"]["uri"]) != expected:
-                    raise VersionConflict("検証時の原文世代が変更されました")
-
-        if stage in {"prepared", "deleting"}:
-            self._release(job, None)
-            existing = cloud.document(old["id"])
-            if cloud.document(new["id"]) is not None:
-                raise VersionConflict("新版 ID が既に存在します")
-            if existing is not None and not matches(existing, old):
-                raise VersionConflict("削除対象が旧版 manifest と一致しません")
-            if stage == "prepared":
-                if existing is None:
-                    raise VersionConflict("旧版が既に削除されています")
-                bucket = LIBRARIES[job["request"]["library"]].bucket
-                backup = f"gs://{bucket}/monitor_recovery/{job['id']}/original"
-                job["archiveGeneration"] = cloud.keep_copy(old["content"]["uri"], job["old"]["original"], backup)
-                job["recoveryUri"] = backup
-                # Persist intent before the request that can remove the document.
-                job["stage"] = "deleting"
-            else:
-                if cloud.asset(job["recoveryUri"]) != job["archiveGeneration"]:
-                    raise VersionConflict("復旧用原文の確認が必要です")
-                if existing is not None:
-                    cloud.delete(old["id"])
-                job["stage"] = "deleted"
-        elif stage in {"deleted", "restore_start"}:
-            row = new if stage == "deleted" else old
-            if stage == "deleted":
-                self._release(job, None)
-                if cloud.document(old["id"]) is not None:
-                    raise VersionConflict("旧版の削除完了を確認できません")
-            existing = cloud.document(row["id"])
-            if existing is not None and not matches(existing, row):
-                raise VersionConflict("既存の文書 ID が別の内容を指しています")
-            job["operation"] = cloud.submit(row)
-            job["stage"] = "importing" if stage == "deleted" else "restoring"
+        elif stage in {"prepared", "deleting"}:
+            self._prepare_delete(cloud, job, renew)
+        elif stage in {"deleted", "import_failed", "restore_start", "restore_failed"}:
+            self._import(cloud, job, "old" if stage in {"restore_start", "restore_failed"} else "new", renew)
         elif stage in {"importing", "restoring"}:
             result = cloud.operation(job["operation"])
             if result == "done":
                 job["stage"] = "verify_new" if stage == "importing" else "verify_old"
-            elif result == "failed":
-                job["stage"] = "import_failed" if stage == "importing" else "restore_start"
-        elif stage in {"verify_new", "verify_old"}:
-            row = new if stage == "verify_new" else old
-            if matches(cloud.document(row["id"]), row) and cloud.searchable(row):
-                job["stage"] = "await_citation" if stage == "verify_new" else "remove_new"
-        elif stage == "remove_new":
-            if cloud.imports_pending():
-                raise VersionConflict("ライブラリの処理完了待ちです")
-            if not matches(cloud.document(old["id"]), old) or not cloud.searchable(old):
-                raise VersionConflict("旧版の復旧確認待ちです")
+            elif result in {"failed", "missing"}:
+                if result == "failed":
+                    job["failedImport"] = "new" if stage == "importing" else "old"
+                job["stage"] = "import_failed" if stage == "importing" else "restore_failed"
+        elif stage in {"verify_new", "await_citation", "verify_old"}:
+            self._verify(cloud, job, "old" if stage == "verify_old" else "new")
+        elif stage in {"remove_new", "await_old_citation"}:
+            self._idle(cloud)
             existing = cloud.document(new["id"])
-            if existing:
+            if existing is not None:
                 if not matches(existing, new):
                     raise VersionConflict("別の文書を削除できません")
-                cloud.delete(new["id"])
-            job["stage"] = "await_old_citation"
-        elif stage in {"await_citation", "await_old_citation"}:
-            restored = stage == "await_old_citation"
-            row, removed = (old, new) if restored else (new, old)
-            self._release(job, "oldCitation" if restored else "newCitation")
-            if (cloud.document(removed["id"]) is not None or cloud.searchable(removed)
-                    or not matches(cloud.document(row["id"]), row) or not cloud.searchable(row)):
-                raise VersionConflict("索引の最終照合待ちです")
-            job["stage"] = "restored" if restored else "completed"
-        elif stage == "import_failed":
-            raise VersionConflict("インポートが失敗しました。復旧を選択してください")
+                if not self._ready(cloud, job, "old"):
+                    return
+                # The target might have changed during the old version's search.
+                latest = cloud.document(new["id"])
+                if latest is not None:
+                    if not matches(latest, new):
+                        raise VersionConflict("削除直前に新版の内容が変更されました")
+                    renew()
+                    cloud.delete(new["id"])
+            # A previous read or the delete acknowledgment is insufficient proof
+            # of the final pair. Keep the run open if either index changed.
+            if cloud.document(new["id"]) is None and not cloud.searchable(new) and self._ready(cloud, job, "old"):
+                job["stage"] = "restored"
         else:
             raise VersionConflict("処理状態を確認できません")

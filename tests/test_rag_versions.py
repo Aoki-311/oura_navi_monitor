@@ -1,5 +1,4 @@
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 import json
 
 from fastapi.testclient import TestClient
@@ -12,17 +11,23 @@ from app.security.auth import AdminIdentity, require_admin
 from app.services.rag_commands import execute
 from app.services.rag_versions import VersionService
 
-LIB = LIBRARIES["misw-product-base_1795660923957"]
-ROOT = "gs://misw_rag_source/"
-LINK = "https://365terumo.sharepoint.com/sites/Teams-02164/Shared%20Documents/General/Oura%20navi作業用フォルダ/MISW_RAG_検証/"
+from app.domain.production_rag.registry import production_registry
+
+LIB = LIBRARIES["lcs-product-base_1791122993584"]
+ROOT = "gs://lcs_rag_source/"
+LINK = "https://365terumo.sharepoint.com/sites/Teams-00482/Shared%20Documents/lcs-rag-data/"
 REQ = Replacement(library=LIB.id, old_id="old", new_id="new",
                   old_manifest=ROOT + "manifests/old.jsonl", new_manifest=ROOT + "manifests/new.jsonl")
 
 
 def row(doc_id):
-    name = "01_Product_base/" + doc_id + ".pdf"
+    name = LIB.folder + "/" + doc_id + ".pdf"
+    provenance = {"source_id": doc_id, "doc_id": doc_id, "uri": ROOT + name, "title": doc_id, "source_scope": LIB.scope}
+    ownership = {"schema_version": "source_ownership_v1", "resolution_status": "unresolved",
+                 "provenance": provenance, "registry_ref": production_registry().snapshot.model_dump(mode="json")}
     return {"id": doc_id, "content": {"uri": ROOT + name, "mimeType": "application/pdf"},
-            "structData": {"url": LINK + name, "title": doc_id}}
+            "structData": {"url": LINK + name, "title": doc_id, "rag_alias": LIB.alias, "source_scope": LIB.scope,
+                           "source_ownership": ownership}}
 
 
 class Cloud:
@@ -38,12 +43,18 @@ class Cloud:
     def asset(self, uri):
         return {"generation": self.generations.get(uri, "1")}
 
+    def existing_asset(self, uri):
+        return self.asset(uri)
+
     def keep_copy(self, source, version, target):
         assert self.asset(source) == version
         return self.asset(target)
 
-    def manifest(self, uri, doc_id):
-        data = LIB.validate_document(row(doc_id), doc_id)
+    def verify_reader(self):
+        return {"service": "lcs-rag-app", "revisions": ["production-test"]}
+
+    def manifest(self, uri, doc_id, *, allow_legacy=False):
+        data = LIB.validate_document(row(doc_id), doc_id, allow_legacy=allow_legacy)
         return {"row": data, "manifest": self.asset(uri), "original": self.asset(data["content"]["uri"])}
 
     def document(self, doc_id):
@@ -73,10 +84,6 @@ class Cloud:
 class Journal:
     def __init__(self):
         self.job = None
-        self.evidence = {}
-
-    def approval(self, _):
-        return self.evidence
 
     def create(self, job, _):
         self.job = job
@@ -85,7 +92,7 @@ class Journal:
     def advance(self, _, job_id, run_id, actor, step):
         assert run_id == self.job["runId"]
         assert self.job["id"] == job_id
-        step(self.job)
+        step(self.job, lambda: None)
         return self.job
 
     def current(self, _):
@@ -98,32 +105,24 @@ def flow():
     svc = VersionService(journal, lambda _: cloud)
     job = svc.preview(REQ)
     svc.register(REQ, job["id"], "operator")
-    journal.evidence = {"service": "lcs-rag-app", "library": LIB.id, "planDigest": job["id"],
-                        "revision": "prod-1", "readerCompatible": True,
-                        "validUntil": datetime.now(timezone.utc) + timedelta(hours=1)}
     return svc, cloud, journal
 
 
 def step(flow, action="next"):
     svc, _, journal = flow
-    return svc.advance(LIB.id, journal.job["id"], journal.job["runId"], "admin", action, journal.job["stage"])["stage"]
+    return svc.advance(LIB.id, journal.job["id"], journal.job["runId"], "admin", action, journal.job["stage"], journal.job.get("revision", 0))["stage"]
 
 
-def cite(journal, which):
-    journal.evidence[which + "Citation"] = {
-        "runId": journal.job["runId"], "documentId": which, "requestId": "prod-answer", "revision": "prod-1", "url": row(which)["structData"]["url"]}
-
-
-def test_nine_fixed_libraries_and_single_row():
+def test_four_production_libraries_and_single_row():
     assert [lib.bu for lib in LIBRARIES.values()].count("lcs") == 4
-    assert [lib.bu for lib in LIBRARIES.values()].count("misw") == 5
+    assert [lib.bu for lib in LIBRARIES.values()].count("misw") == 0
     assert single_document(json.dumps(row("old")).encode()) == row("old")
     for raw in (b"{}\n{}", b"", b"invalid"):
         with pytest.raises(VersionConflict):
             single_document(raw)
     with pytest.raises(ValueError):
         Replacement(**{**REQ.model_dump(), "new_id": "old"})
-    for uri in ("gs://lcs_rag_source/file.jsonl", ROOT + "../file.jsonl", ROOT + "*.jsonl"):
+    for uri in ("gs://misw_rag_source/file.jsonl", ROOT + "../file.jsonl", ROOT + "*.jsonl"):
         with pytest.raises(ValueError):
             Replacement(**{**REQ.model_dump(), "new_manifest": uri})
 
@@ -132,7 +131,7 @@ def test_no_cross_store_documents_or_citations():
     for key in ("content", "structData"):
         data = row("old")
         field = "uri" if key == "content" else "url"
-        data[key][field] = data[key][field].replace("01_Product_base", "02_Product_Knowledge")
+        data[key][field] = data[key][field].replace("product_base", "product_knowledge")
         with pytest.raises(VersionConflict):
             LIB.validate_document(data, "old")
 
@@ -149,17 +148,33 @@ def test_source_change_and_conflicting_ids_stop_before_delete(flow):
     assert cloud.deleted == []
 
 
-@pytest.mark.parametrize("change", [{"service":"oura-navi-test"},{"readerCompatible": False},
-    {"planDigest":"other"},{"validUntil":datetime(2020, 1, 1, tzinfo=timezone.utc)}])
-def test_production_reader_must_recognize_this_exact_plan(flow, change):
+def test_changed_live_reader_blocks_delete_but_not_recovery_after_delete(flow, monkeypatch):
     _, cloud, journal = flow
-    journal.evidence.update(change)
-    with pytest.raises(VersionConflict):
+    verify = cloud.verify_reader
+    assert step(flow) == "deleting"
+    def unavailable():
+        raise VersionConflict("reader changed")
+    monkeypatch.setattr(cloud, "verify_reader", unavailable)
+    with pytest.raises(VersionConflict, match="reader changed"):
         step(flow)
-    assert list(cloud.docs) == ["old"] and cloud.submitted == []
+    assert list(cloud.docs) == ["old"] and cloud.deleted == []
+    assert journal.job["newArchiveGeneration"]
+    monkeypatch.setattr(cloud, "verify_reader", verify)
+    assert step(flow) == "deleted"
+    monkeypatch.setattr(cloud, "verify_reader", unavailable)
+    # The staged manifests survive even when their GCS objects move.
+    monkeypatch.setattr(cloud, "manifest", lambda *a, **kw: pytest.fail("reread manifest after delete"))
+    assert step(flow) == "importing"
+    cloud.result = "failed"
+    assert step(flow) == "import_failed"
+    cloud.result = "done"
+    assert step(flow) == "importing"
+    assert step(flow) == "verify_new"
+    assert step(flow) == "completed"
+    assert cloud.deleted == ["old"] and cloud.submitted == ["new", "new"]
 
 
-def test_normal_replacement_waits_for_index_and_real_citation(flow):
+def test_normal_replacement_waits_for_index_and_checks_stale_old_hits(flow):
     _, cloud, journal = flow
     assert step(flow) == "deleting"
     assert step(flow) == "deleted"
@@ -171,13 +186,8 @@ def test_normal_replacement_waits_for_index_and_real_citation(flow):
     cloud.search = False
     assert step(flow) == "verify_new"
     cloud.search = True
-    assert step(flow) == "await_citation"
-    with pytest.raises(VersionConflict):
-        step(flow)
-    cite(journal, "new")
     cloud.stale.add("old")
-    with pytest.raises(VersionConflict):
-        step(flow)
+    assert step(flow) == "verify_new"
     cloud.stale.clear()
     assert step(flow) == "completed"
     assert step(flow) == "completed"
@@ -199,10 +209,67 @@ def test_failed_import_can_restore_without_deleting_other_materials(flow):
     with pytest.raises(VersionConflict):
         step(flow)
     cloud.docs["new"] = row("new")
-    assert step(flow) == "await_old_citation"
-    cite(journal, "old")
     assert step(flow) == "restored"
     assert set(cloud.docs) == {"old"}
+
+
+def test_manifest_change_after_confirm_blocks_both_irreversible_steps(flow):
+    _, cloud, journal = flow
+    cloud.generations[REQ.new_manifest] = "2"
+    with pytest.raises(VersionConflict):
+        step(flow)
+    cloud.generations.clear()
+    assert step(flow) == "deleting"
+    cloud.generations[REQ.old_manifest] = "2"
+    with pytest.raises(VersionConflict):
+        step(flow)
+    assert journal.job["stage"] == "deleting" and not cloud.deleted
+
+
+def test_ack_lost_after_delete_and_import_recovers_without_duplicate_operations(flow, monkeypatch):
+    svc, cloud, journal = flow
+    assert step(flow) == "deleting"
+    real_delete = cloud.delete
+    def delete_then_timeout(doc):
+        real_delete(doc)
+        raise TimeoutError("delete acknowledgement lost")
+    monkeypatch.setattr(cloud, "delete", delete_then_timeout)
+    with pytest.raises(TimeoutError):
+        step(flow)
+    monkeypatch.setattr(cloud, "verify_reader", lambda: pytest.fail("renewed side-effect approval"))
+    assert step(flow) == "deleted"
+    def import_then_timeout(data):
+        cloud.docs[data["id"]] = deepcopy(data)
+        cloud.submitted.append(data["id"])
+        raise TimeoutError("import acknowledgement lost")
+    monkeypatch.setattr(cloud, "submit", import_then_timeout)
+    with pytest.raises(TimeoutError):
+        step(flow)
+    monkeypatch.setattr(cloud, "imports_pending", lambda: True)
+    with pytest.raises(VersionConflict):
+        step(flow)
+    monkeypatch.setattr(cloud, "imports_pending", lambda: False)
+    assert svc.register(REQ, journal.job["id"], "admin")["runId"] == journal.job["runId"]
+    assert step(flow) == "verify_new"
+    assert step(flow) == "completed"
+    assert cloud.deleted == ["old"] and cloud.submitted == ["new"]
+
+
+def test_failed_restore_or_index_retry_uses_only_the_exact_staged_ids(flow):
+    svc, cloud, journal = flow
+    for _ in range(3):
+        step(flow)
+    cloud.result = "failed"
+    assert step(flow) == "import_failed"
+    stale = journal.job["revision"]
+    assert step(flow) == "importing"
+    assert step(flow) == "import_failed"
+    svc.advance(LIB.id, journal.job["id"], journal.job["runId"], "admin", "restore", "import_failed", stale)
+    assert journal.job["stage"] == "import_failed"
+    cloud.docs["new"] = dict(row("new"), structData={"title": "another document"})
+    with pytest.raises(VersionConflict):
+        step(flow)
+    assert cloud.submitted == ["new", "new"] and cloud.deleted == ["old"]
 
 
 def test_admin_routes_use_reviewed_inputs_and_same_plan(flow):
@@ -216,11 +283,15 @@ def test_admin_routes_use_reviewed_inputs_and_same_plan(flow):
         app.dependency_overrides[service] = LocalCommands
         try:
             client.headers["X-Command-Key"] = "valid-qa-command-key"
-            assert len(client.get("/api/admin/rag-versions").json()) == 9
+            assert len(client.get("/api/admin/rag-versions").json()) == 4
             result = client.post("/api/admin/rag-versions/preview", json=REQ.model_dump()).json()
             assert result["stage"] == "prepared"
             res = client.post("/api/admin/rag-versions/register", json={"request":REQ.model_dump(), "digest":"a" * 64})
             assert res.status_code == 409
+            stale_page = client.post(f"/api/admin/rag-versions/{LIB.id}", json={
+                "runId": "b" * 32, "digest": "a" * 64, "action": "next", "stage": "deleting",
+            })
+            assert stale_page.status_code == 409 and "再読込" in stale_page.json()["detail"]
             assert client.get("/dashboard/materials").status_code == 200
             assert cloud.deleted == []
         finally:
@@ -230,7 +301,7 @@ def test_admin_routes_use_reviewed_inputs_and_same_plan(flow):
 def test_redelivery_cannot_advance_two_steps(flow):
     svc, cloud, journal = flow
     assert step(flow) == "deleting"
-    svc.advance(LIB.id, journal.job["id"], journal.job["runId"], "qa", "next", "prepared")
+    svc.advance(LIB.id, journal.job["id"], journal.job["runId"], "qa", "next", "prepared", 0)
     assert cloud.deleted == []
 
 
@@ -238,6 +309,7 @@ def test_brackets_in_original_object_name_are_literal():
     data = row("old")
     data["content"]["uri"] = data["content"]["uri"].replace("old.pdf", "研修資料[2025].pdf")
     data["structData"]["url"] = data["structData"]["url"].replace("old.pdf", "研修資料%5B2025%5D.pdf")
+    data["structData"]["source_ownership"]["provenance"]["uri"] = data["content"]["uri"]
     assert LIB.validate_document(data, "old") == data
 
 
@@ -268,3 +340,199 @@ def test_recovery_copy_does_not_overwrite_an_unrelated_object():
     with pytest.raises(VersionConflict):
         gateway.keep_copy(ROOT + "v25", {"generation": "1", "size": "2", "crc32c": "original"}, ROOT + "backup")
     assert "http" not in gateway.__dict__
+
+
+def test_retry_old_restore_after_failed_operation(flow):
+    _, cloud, journal = flow
+    assert step(flow) == "deleting"
+    assert step(flow) == "deleted"
+    assert step(flow, "restore") == "restore_start"
+    assert step(flow) == "restoring"
+    cloud.result = "failed"
+    assert step(flow) == "restore_failed"
+    assert step(flow) == "restoring"
+    cloud.result = "done"
+    assert step(flow) == "verify_old"
+    assert step(flow) == "remove_new"
+    assert step(flow) == "restored"
+    assert cloud.submitted == ["old", "old"] and cloud.deleted == ["old"]
+
+
+def test_confirmed_index_error_allows_same_frozen_manifest_retry(flow):
+    _, cloud, journal = flow
+    for _ in range(4):
+        step(flow)
+    assert journal.job["stage"] == "verify_new"
+    cloud.docs["new"]["indexStatus"] = {"errorSamples": [{"message": "bad index"}]}
+    assert step(flow) == "import_failed"
+    # A stale Search hit does not make an explicit index error successful.
+    assert cloud.search
+    assert step(flow) == "importing"
+    assert cloud.submitted == ["new", "new"] and cloud.deleted == ["old"]
+
+
+def test_acknowledged_import_absent_operation_and_index_lag_avoid_duplicate_submit(flow):
+    _, cloud, journal = flow
+    for _ in range(3):
+        step(flow)
+    cloud.result = "missing"
+    cloud.docs["new"] = row("new")
+    cloud.search = False
+    assert step(flow) == "import_failed"
+    assert step(flow) == "verify_new"
+    assert step(flow) == "verify_new"
+    cloud.search = True
+    assert step(flow) == "completed"
+    assert cloud.submitted == ["new"]
+
+
+def test_vertex_operation_scope_and_one_row_error_samples():
+    from app.repositories.rag_versions import VertexLibrary
+    gateway = VertexLibrary(LIB)
+    base = LIB.resource + "/branches/0/operations/"
+    calls = []
+    def finished(method, path):
+        calls.append(path)
+        return {"done": True, "response": {"errorSamples": [{"code": 7}]}}
+    gateway._api = finished
+    for foreign in [base.replace("lcs-general", "another-project"), base.replace(LIB.id, "another-store"),
+                    base.replace("lcs-general", "123456789"), base.replace("/0/", "/3/")]:
+        with pytest.raises(VersionConflict):
+            gateway.operation(foreign + "import-documents-123")
+    assert not calls
+    assert gateway.operation(base.replace("lcs-general", "944550244370") + "import-documents-123") == "failed"
+    assert calls == [base + "import-documents-123"]
+    gateway._api = lambda *_: {"done": True, "metadata": {"failureCount": "1"}, "response": {}}
+    assert gateway.operation(base + "import-documents-123") == "failed"
+
+
+def test_chunk_search_matches_actual_document_and_checks_remaining_pages():
+    from app.repositories.rag_versions import VertexLibrary
+    gateway = VertexLibrary(LIB)
+    owner = LIB.resource.replace("lcs-general", "944550244370") + "/branches/0/documents/"
+    foreign = owner.replace("944550244370", "123456789") + "new/chunks/1"
+    calls = []
+    def search(method, path, *, json):
+        calls.append((method, path, json.copy()))
+        if "pageToken" not in json:
+            return {"results": [{"chunk": {"name": foreign}}, {"chunk": {"name": owner + "unrelated/chunks/2"}}],
+                    "nextPageToken": "more"}
+        return {"results": [{"chunk": {"name": owner + "new/chunks/55", "documentMetadata": {"document": owner + "new"}}}]}
+    gateway._api = search
+    assert gateway.searchable(row("new"))
+    assert not gateway.searchable(row("old"))
+    assert len(calls) == 4
+    assert all(method == "POST" and path == LIB.resource + "/servingConfigs/default_config:search"
+               and body["contentSearchSpec"]["searchResultMode"] == "CHUNKS" for method, path, body in calls)
+
+
+def test_repeated_search_token_is_not_treated_as_a_negative_result():
+    from app.repositories.rag_versions import VertexLibrary
+    gateway = VertexLibrary(LIB)
+    gateway._api = lambda *args, **kwargs: {"results": [], "nextPageToken": "same"}
+    with pytest.raises(VersionConflict):
+        gateway.searchable(row("old"))
+
+
+def test_index_get_reads_stored_data_representations_with_exact_document_identity():
+    from app.repositories.rag_versions import VertexLibrary
+    from app.services.rag_versions import matches
+    gateway = VertexLibrary(LIB)
+    manifest = row("new")
+    record = {"name": LIB.resource + "/branches/0/documents/new", "content": manifest["content"],
+              "schemaId": "default_schema", "derivedStructData": {"title": "derived"}, "indexStatus": {},
+              "jsonData": json.dumps(manifest["structData"])}
+    gateway._api = lambda *_: deepcopy(record)
+    assert matches(gateway.document("new"), manifest)
+    record["name"] = record["name"].replace(LIB.id, "another-store")
+    with pytest.raises(VersionConflict):
+        gateway.document("new")
+    record["name"] = LIB.resource + "/branches/0/documents/new"
+    record.pop("jsonData")
+    assert not matches(gateway.document("new"), manifest)
+
+
+def test_search_without_document_id_cannot_certify_old_absence():
+    from app.repositories.rag_versions import VertexLibrary
+    gateway = VertexLibrary(LIB)
+    gateway._api = lambda *args, **kwargs: {"results": [{"chunk": {"content": "unidentified"}}]}
+    with pytest.raises(VersionConflict):
+        gateway.searchable(row("old"))
+
+def test_revisionless_historical_command_cannot_restore_a_later_attempt(flow):
+    svc, cloud, journal = flow
+    journal.job.update(stage="import_failed", revision=6)
+    body = {"action": "restore", "digest": journal.job["id"], "runId": journal.job["runId"],
+            "library": LIB.id, "stage": "import_failed"}
+    with pytest.raises(VersionConflict):
+        execute(svc, "advance", body, "admin")
+    assert journal.job["stage"] == "import_failed" and cloud.submitted == []
+
+
+def reach_rollback_cleanup(flow):
+    _, cloud, _ = flow
+    assert step(flow) == "deleting"
+    assert step(flow) == "deleted"
+    cloud.docs["new"] = row("new")
+    assert step(flow, "restore") == "restore_start"
+    assert step(flow) == "restoring"
+    assert step(flow) == "verify_old"
+    assert step(flow) == "remove_new"
+
+
+@pytest.mark.parametrize("change", ["source_generation", "index_error", "pending", "record_gone", "old_title_stale"])
+def test_rollback_retains_new_if_confirmed_old_changes_before_cleanup(flow, change):
+    _, cloud, journal = flow
+    reach_rollback_cleanup(flow)
+    if change == "source_generation":
+        cloud.generations[row("old")["content"]["uri"]] = "replaced"
+        assert step(flow) == "restore_failed"
+    else:
+        if change == "index_error":
+            cloud.docs["old"]["indexStatus"] = {"errorSamples": [{"code": 7}]}
+        elif change == "pending":
+            cloud.docs["old"]["indexStatus"] = {"pendingMessage": "reindexing"}
+        elif change == "record_gone":
+            del cloud.docs["old"]
+        else:
+            cloud.search = False
+        assert step(flow) in {"restore_failed", "remove_new"}
+    assert journal.job["stage"] != "restored" and cloud.docs["new"] == row("new")
+    assert cloud.deleted == ["old"]
+
+
+def test_final_rollback_check_observes_old_index_failure_after_new_delete(flow, monkeypatch):
+    _, cloud, journal = flow
+    reach_rollback_cleanup(flow)
+    delete = cloud.delete
+    def delete_and_change(doc_id):
+        delete(doc_id)
+        cloud.docs["old"]["indexStatus"] = {"errorSamples": [{"code": 7}]}
+    monkeypatch.setattr(cloud, "delete", delete_and_change)
+    assert step(flow) == "restore_failed"
+    assert cloud.deleted == ["old", "new"]
+    assert journal.job["failedImport"] == "old"
+
+
+@pytest.mark.parametrize("case", ["malformed_name", "contradictory_doc", "contradictory_chunk",
+                                  "foreign_and_local", "wrong_kind", "non_string", "missing"])
+def test_uncertain_search_identity_cannot_certify_old_absence(case):
+    from app.repositories.rag_versions import VertexLibrary
+    gateway = VertexLibrary(LIB)
+    prefix = LIB.resource + "/branches/0/documents/"
+    local = prefix + "old"
+    foreign = local.replace(LIB.id, "other-store")
+    items = {
+        "malformed_name": {"document": {"id": "old", "name": "malformed"}},
+        "contradictory_doc": {"document": {"id": "old", "name": prefix + "other"}},
+        "contradictory_chunk": {"chunk": {"name": local + "/chunks/15", "documentMetadata": {"document": prefix + "other"}}},
+        "foreign_and_local": {"chunk": {"name": foreign + "/chunks/15", "documentMetadata": {"document": local}}},
+        "wrong_kind": {"chunk": {"name": local}},
+        "non_string": {"chunk": {"name": 123}},
+        "missing": None,
+    }
+    gateway._api = lambda *args, **kwargs: {"results": [items[case]]}
+    with pytest.raises(VersionConflict):
+        gateway.searchable(row("old"))
+    assert gateway._hit({"document": {"id": "old", "name": foreign}}, "old") is False
+    assert gateway._hit({"document": {"id": "old", "name": local}}, "old") is True

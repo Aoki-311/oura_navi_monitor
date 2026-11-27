@@ -2,28 +2,66 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+from pathlib import PurePosixPath
+import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from .production_rag.registry import production_registry
+from .production_rag.wire import EntityRegistrySnapshot, SourceOwnershipError, validate_source_ownership_preflight
+
+SEARCH_PROJECT_NUMBER = "944550244370"
+SHAREPOINT_PATH = "/sites/Teams-00482/Shared Documents/lcs-rag-data/"
+SHAREPOINT_HOST = "365terumo.sharepoint.com"
+# backend/metadata/manifest_generator.py at the reviewed reader release.
+MIME_TYPES = {
+    ".pdf": "application/pdf", ".txt": "text/plain",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 
 
 class VersionConflict(ValueError):
     """The operation cannot safely advance with the current evidence."""
 
 
+class VersionPending(VersionConflict):
+    """A transient operation or lease is still in progress."""
+
+
+def ownership_status(row):
+    """Public status of a validated manifest row; historic bindings are not current."""
+    envelope = row["structData"].get("source_ownership")
+    if envelope is None:
+        return "legacy_missing"
+    if not isinstance(envelope, dict):
+        raise VersionConflict("source_ownership の形式が不正です")
+    try:
+        ref = EntityRegistrySnapshot.model_validate(envelope.get("registry_ref"))
+    except ValidationError as exc:
+        raise VersionConflict("source_ownership の登録版が不正です") from exc
+    if ref == production_registry(historical=True).snapshot:
+        return "legacy_registry"
+    return envelope.get("resolution_status", "unresolved")
+
+
 @dataclass(frozen=True)
 class Library:
     id: str
     folder: str
+    alias: str
+    scope: str
 
     @property
     def bu(self):
-        return self.id.split("-", 1)[0]
+        return "lcs"
 
     @property
     def bucket(self):
-        return f"{self.bu}_rag_source"
+        return "lcs_rag_source"
 
     @property
     def resource(self):
@@ -34,40 +72,70 @@ class Library:
         if not isinstance(uri, str) or not uri.startswith(prefix):
             raise VersionConflict("対象ライブラリの原文バケットを指定してください")
         name = uri[len(prefix):]
-        if not name or any(part in ("", ".", "..") for part in name.split("/")) or any(c in name for c in "\r\n"):
+        if not name or any(part in ("", ".", "..") for part in name.split("/")) or any(ord(c) < 32 for c in name):
             raise VersionConflict("単一のオブジェクトを指定してください")
         return name
 
-    def validate_document(self, row, expected_id):
+    def validate_document(self, row, expected_id, *, allow_legacy=False):
         if not isinstance(row, dict) or row.get("id") != expected_id:
             raise VersionConflict("manifest の文書 ID が一致しません")
-        content, meta = row.get("content"), row.get("structData")
-        if not isinstance(content, dict) or not isinstance(meta, dict):
-            raise VersionConflict("manifest の content / structData が不足しています")
+        if set(row) != {"id", "content", "structData"}:
+            raise VersionConflict("manifest の行は id / content / structData で指定してください")
+        content, meta = row["content"], row["structData"]
+        if not isinstance(content, dict) or not isinstance(meta, dict) or set(content) != {"uri", "mimeType"}:
+            raise VersionConflict("manifest の content / structData を確認してください")
         name = self.object_name(content.get("uri"))
-        if not name.startswith(self.folder + "/") or not content.get("mimeType"):
+        if not name.startswith(self.folder + "/") or MIME_TYPES.get(PurePosixPath(name).suffix.lower(), "") != content["mimeType"] or not content["mimeType"]:
             raise VersionConflict("原文のフォルダまたは形式が一致しません")
-        url = urlsplit(str(meta.get("url") or ""))
-        if url.scheme != "https" or url.netloc.lower() != "365terumo.sharepoint.com" or not meta.get("title"):
+        if meta.get("rag_alias") != self.alias or meta.get("source_scope") != self.scope:
+            raise VersionConflict("manifest の rag_alias / source_scope が対象ライブラリと一致しません")
+        if "content_sha256" in meta and not re.fullmatch(r"[0-9a-f]{64}", str(meta["content_sha256"])):
+            raise VersionConflict("content_sha256 は SHA-256 の16進表記で指定してください")
+        url, title = meta.get("url"), meta.get("title")
+        if not isinstance(title, str) or not title.strip() or not isinstance(url, str):
             raise VersionConflict("引用用の SharePoint URL とタイトルが必要です")
-        path = unicodedata.normalize("NFC", unquote(url.path))
-        expected = ("/sites/Teams-02164/Shared Documents/General/Oura navi作業用フォルダ/MISW_RAG_検証/"
-                    if self.bu == "misw" else "/sites/Teams-00482/Shared Documents/lcs-rag-data/")
-        if path != expected + unicodedata.normalize("NFC", name):
+        try:
+            link = urlsplit(url)
+        except ValueError as exc:
+            raise VersionConflict("SharePoint URL が不正です") from exc
+        if link.scheme != "https" or link.netloc.lower() != SHAREPOINT_HOST:
+            raise VersionConflict("引用用の SharePoint URL とタイトルが必要です")
+        def nfc(text):
+            return unicodedata.normalize("NFC", text)
+
+        if nfc(unquote(link.path)) != SHAREPOINT_PATH + nfc(name):
             raise VersionConflict("引用先と対象原文が一致しません")
-        return {"id": expected_id, "structData": meta, "content": content}
+        for key, expected in (("source_relative_path", name), ("source_filename", PurePosixPath(name).name), ("source_url", url)):
+            if key in meta and (not isinstance(meta[key], str) or nfc(meta[key]) != nfc(expected)):
+                raise VersionConflict(f"{key} が対象原文と一致しません")
+
+        if allow_legacy and "source_ownership" not in meta:
+            return row
+        registry = production_registry(historical=allow_legacy and ownership_status(row) == "legacy_registry")
+        try:
+            envelope = validate_source_ownership_preflight(row, registry=registry)
+        except SourceOwnershipError as exc:
+            raise VersionConflict("source_ownership の形式・登録版・製品の帰属を確認してください") from exc
+        provenance = envelope.provenance
+        if (provenance.source_id != expected_id or provenance.doc_id != expected_id
+                or provenance.uri != content["uri"] or provenance.source_scope != self.scope
+                or provenance.title != title or provenance.product_scope_label != meta.get("product_scope_label", "")
+                or provenance.document_linkage_scope != meta.get("document_linkage_scope", "")):
+            raise VersionConflict("source_ownership の文書 ID・原文・範囲・タイトルが manifest と一致しません")
+        if envelope.owner and envelope.owner.identity.product_code:
+            for key in ("product_codes", "applicable_product_codes"):
+                declared = meta.get(key)
+                if declared and (not isinstance(declared, list) or envelope.owner.identity.product_code not in declared):
+                    raise VersionConflict(f"source_ownership の製品と {key} が一致しません")
+        return row
 
 
+# The production reader selects these four dataStores. No search-engine IDs.
 LIBRARIES = {entry.id: entry for entry in (
-    Library("lcs-product-base_1791122993584", "product_base"),
-    Library("lcs-product-knowledge_1779621185614", "product_knowledge"),
-    Library("lcs-common-knowledge_1779621304899", "lcs_common_knowledge"),
-    Library("lcs-competitor_1779621411205", "lcs_competitor"),
-    Library("misw-product-base_1795660923957", "01_Product_base"),
-    Library("misw-product-knowledge_1795661003488", "02_Product_Knowledge"),
-    Library("misw-training-package_1795661058404", "03_Training_Package"),
-    Library("misw-product-competitor_1795661103371", "04_Product_competitor"),
-    Library("misw-internal-operation_1795661149850", "05_Internal_Operation"),
+    Library("lcs-product-base_1791122993584", "product_base", "rag1", "lcs_product_base"),
+    Library("lcs-product-knowledge_1779621185614", "product_knowledge", "rag2", "lcs_product_knowledge"),
+    Library("lcs-common-knowledge_1779621304899", "lcs_common_knowledge", "rag3", "lcs_common_knowledge"),
+    Library("lcs-competitor_1779621411205", "lcs_competitor", "rag4", "lcs_competitor"),
 )}
 
 
@@ -95,11 +163,24 @@ def digest(obj):
     return sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate manifest field")
+        result[key] = value
+    return result
+
+
 def single_document(raw):
-    lines = [line for line in raw.decode("utf-8-sig").splitlines() if line.strip()]
-    if len(lines) != 1:
-        raise VersionConflict("manifest は 1 資料 1 行のみ指定できます")
     try:
-        return json.loads(lines[0])
-    except ValueError as exc:
-        raise VersionConflict("manifest の JSON が不正です") from exc
+        lines = [line for line in raw.decode("utf-8-sig").split("\n") if line.strip()]
+        if len(lines) != 1:
+            raise VersionConflict("manifest は 1 資料 1 行のみ指定できます")
+        doc = json.loads(lines[0], object_pairs_hook=_unique_object)
+        json.dumps(doc, allow_nan=False)
+        return doc
+    except VersionConflict:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise VersionConflict("manifest の JSON または UTF-8 が不正です") from exc
