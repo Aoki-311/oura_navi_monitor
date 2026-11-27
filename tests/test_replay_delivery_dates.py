@@ -126,3 +126,27 @@ def test_final_receipt_counts_unique_committed_facts_after_late_replacement():
         db.execute("INSERT INTO question_events SELECT * FROM question_events WHERE event_id='q1'")
         assert db.execute(local(select), params).fetchone() == ("r1",1,1)
         assert db.execute(local(news_select), params).fetchone() == ("r1",1)
+
+
+def test_chat_replay_quarantine_counts_real_issues_once_without_runtime_family_notices():
+    sql = render_sql("person_replay_chat_receipt.sql", Settings())
+    expr = sql.split(" AS quarantined_count", 1)[0].rsplit("COUNT(DISTINCT IF(", 1)[1]
+    expr = "COUNT(DISTINCT IIF(" + expr
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE events(source_event_hash, event_family);
+            CREATE TABLE issues(source_event_hash, disposition, issue_code);
+            INSERT INTO events VALUES ('step','runtime_operation'), ('bad-step','runtime_operation'),
+              ('new','future_family'), ('q','question_received'), ('null-family',NULL);
+            INSERT INTO issues VALUES
+              ('step','row_quarantined','unsupported_event_family'),
+              ('bad-step','row_quarantined','unsupported_event_family'),
+              ('bad-step','row_quarantined','source_event_ambiguous_roster'),
+              ('new','row_quarantined','unsupported_event_family'),
+              ('q','row_quarantined','source_event_without_roster'),
+              ('q','row_quarantined','source_event_without_roster'),
+              ('null-family','row_quarantined','source_event_missing_event_family');
+        """)
+        counts = dict(db.execute(f"SELECT s.source_event_hash, {expr} FROM events s "
+                                 "JOIN issues i USING(source_event_hash) GROUP BY s.source_event_hash"))
+        assert counts == {"step": 0, "bad-step": 1, "new": 1, "q": 1, "null-family": 1}

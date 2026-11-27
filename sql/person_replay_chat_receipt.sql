@@ -9,7 +9,12 @@ SET chat_replay_receipts = ARRAY(
                         a.event_id, NULL)) AS raw_durations,
       COUNT(DISTINCT IF(a.event_family = 'answer_completed' AND NULLIF(JSON_VALUE(a.payload_json, '$.terminal'), '') IS NOT NULL,
                         a.event_id, NULL)) AS raw_terminals,
-      COUNT(DISTINCT IF(i.disposition = 'row_quarantined', s.source_event_hash, NULL)) AS quarantined_count,
+      -- Runtime steps stay in the pipeline issue ledger. Their unsupported-family
+      -- notice alone does not mean a person's question or answer is missing.
+      COUNT(DISTINCT IF(i.disposition = 'row_quarantined'
+        AND NOT (COALESCE(s.event_family, '') = 'runtime_operation'
+                 AND COALESCE(i.issue_code, '') = 'unsupported_event_family'),
+        s.source_event_hash, NULL)) AS quarantined_count,
       MIN(s.source_ts) AS first_observed
     FROM UNNEST(@replay_targets) t LEFT JOIN _run_monitor_source s
       ON s.user_id = t.user_id AND s.source_ts >= t.delivery_start AND s.source_ts < t.delivery_end

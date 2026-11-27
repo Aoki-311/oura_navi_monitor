@@ -94,7 +94,7 @@ class LocalPublisher:
         self.db.execute("INSERT INTO _run_scope_by_user VALUES (?,?,1)", [SUBJECT,RID])
         self.db.execute("CREATE TABLE _history_attempt_decisions (family VARCHAR,old_id VARCHAR,user_id VARCHAR,"
                         "roster_id VARCHAR,conversation_id VARCHAR,space_id VARCHAR,resolved BOOLEAN,fact_date DATE)")
-        self.db.execute("CREATE TABLE _run_event_issues (source_event_hash VARCHAR,disposition VARCHAR)")
+        self.db.execute("CREATE TABLE _run_event_issues (source_event_hash VARCHAR,disposition VARCHAR,issue_code VARCHAR)")
         self.db.execute("CREATE TABLE _conversation_repair_issues (roster_id VARCHAR, event_id VARCHAR)")
         return [], self.news
 
