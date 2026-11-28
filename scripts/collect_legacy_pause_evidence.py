@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.credential_preflight import approved_credential_path
 from app.refresh_policy import REFRESH_POLICY
+from scripts.configure_history_scheduler import NAME as HISTORY, URI as HISTORY_URI, CRON as HISTORY_CRON, validate_trigger
 from scripts.routine_release import DATASET, JOB, JOB_URI, PROJECT, REGION, SCHEDULER, stamp
 from scripts.scheduler_execution_provenance import validate_natural_refreshes
 
@@ -72,7 +73,7 @@ def execution_fields(execution):
 def receipt_log(entry, kind):
     """Keep linkage fields from the source entry. Exclude env, tokens and application details."""
     result = pick(entry, "timestamp receiveTimestamp logName resource labels insertId severity")
-    if kind in {"attempts", "starts"}:
+    if kind in {"attempts", "starts", "historyAttempts", "historyStarts"}:
         result["httpRequest"] = pick(entry.get("httpRequest", {}), "status")
         result["jsonPayload"] = pick(entry.get("jsonPayload", {}),
                                      "@type jobName targetType targetUrl url status debugInfo scheduledTime")
@@ -106,7 +107,7 @@ def receipt_log(entry, kind):
     return result
 
 
-def verify_scheduler_dispatch(raw, executions):
+def verify_scheduler_dispatch(raw, executions, *, job=SCHEDULER, uri=JOB_URI, minutes=(5,), check_source=False):
     # Force-running a Scheduler uses the same service account and target as cron.
     # Its RunJob is an Admin Activity event; scan all project events to avoid
     # depending on one spelling of project name/number or one API version.
@@ -116,16 +117,32 @@ def verify_scheduler_dispatch(raw, executions):
                    if (m := re.search(r"(?:^|/)locations/([^/]+)/jobs/([^/]+)$", name))]
         if labels.get("job_id"):
             targets.append((labels.get("location") or labels.get("location_id"), labels["job_id"]))
-        if not targets or any(job == SCHEDULER and region in (None, REGION) for region, job in targets):
+        if not targets or any(target == job and region in (None, REGION) for region, target in targets):
             raise ValueError("manual Scheduler RunJob request for this job or an unidentified target")
 
     starts, finishes = raw["starts"], raw["attempts"]
     if len(starts) != len(finishes) or len(starts) != len(executions):
         raise ValueError("expected one Scheduler start and finish for every execution")
+    if check_source:
+        from scripts.scheduler_execution_provenance import _attempt_succeeded, _scheduler_region_matches
+        for kind, rows in (("AttemptStarted", starts), ("AttemptFinished", finishes)):
+            for row in rows:
+                resource = row.get("resource", {})
+                labels, payload = resource.get("labels", {}), row["jsonPayload"]
+                if (resource.get("type") != "cloud_scheduler_job" or labels.get("project_id") != PROJECT
+                        or not _scheduler_region_matches(labels, REGION) or labels.get("job_id") != job
+                        or row.get("logName") != f"projects/{PROJECT}/logs/cloudscheduler.googleapis.com%2Fexecutions"
+                        or payload.get("@type") != "type.googleapis.com/google.cloud.scheduler.logging." + kind
+                        or payload.get("jobName") != f"{PARENT}/{job}" or (payload.get("url") or payload.get("targetUrl")) != uri
+                        or (kind == "AttemptFinished" and not _attempt_succeeded(row))):
+                    raise ValueError("Scheduler dispatch source, target or result conflicts")
     seen = set()
     for execution in executions:
         created = stamp(execution["createTime"])
-        tick = created.replace(minute=int(REFRESH_POLICY.scheduler_cron.split()[0]), second=0, microsecond=0)
+        slots = [created.replace(minute=m, second=0, microsecond=0) for m in minutes]
+        tick = next((slot for slot in slots if slot <= created <= slot + timedelta(minutes=2)), None)
+        if tick is None:
+            raise ValueError("execution falls outside its Scheduler cadence")
         deadline = tick + timedelta(minutes=2)
         near = [r for r in starts if tick <= stamp(r["timestamp"]) <= deadline]
         done = [r for r in finishes if tick <= stamp(r["timestamp"]) <= deadline]
@@ -134,14 +151,85 @@ def verify_scheduler_dispatch(raw, executions):
         started, finished = near[0], done[0]
         payload = started["jsonPayload"]
         scheduled = stamp(payload.get("scheduledTime"))
+        # Cloud Logging emits start and HTTP response records asynchronously.
+        # Bind both to the planned dispatch; their log timestamps can be reversed.
         ids = {started.get("insertId"), finished.get("insertId")}
         if (None in ids or "" in ids or len(ids) != 2 or ids & seen
-                or payload.get("jobName") != f"{PARENT}/{SCHEDULER}"
-                or (payload.get("url") or payload.get("targetUrl")) != JOB_URI
+                or payload.get("jobName") != f"{PARENT}/{job}"
+                or (payload.get("url") or payload.get("targetUrl")) != uri
                 or not tick <= scheduled <= created <= deadline
-                or not scheduled <= stamp(started["timestamp"]) <= stamp(finished["timestamp"])):
+                or stamp(started["timestamp"]) < scheduled or stamp(finished["timestamp"]) < created):
             raise ValueError("Scheduler start, planned time and execution disagree")
         seen.update(ids)
+
+
+def executions_since(http, start, end):
+    # executions.list orders by creation time descending, including across page tokens.
+    params = {"pageSize": 50, "showDeleted": "true"}
+    rows, seen, tokens = [], set(), set()
+    prior = None
+    while True:
+        page = get_json(http, RUN + "/executions", params)
+        for execution in page.get("executions", []):
+            created = stamp(execution["createTime"])
+            if prior is not None and created > prior:
+                raise ValueError("execution inventory changed order; collect again")
+            prior = created
+            if created < start:
+                return rows
+            if created > end or execution["name"] in seen or execution.get("deleteTime"):
+                raise ValueError("execution inventory changed or is ambiguous; collect again")
+            seen.add(execution["name"])
+            rows.append(execution_fields(execution))
+        token = page.get("nextPageToken")
+        if not token:
+            return rows
+        if token in tokens:
+            raise ValueError("repeated execution inventory page")
+        tokens.add(token)
+        params["pageToken"] = token
+
+
+def verify_history_executions(receipt, *, image, writer, invoker):
+    """Only proved scheduled history workers may share the writer's execution stream."""
+    from scripts.scheduler_execution_provenance import (
+        _audit_execution_name, _audit_succeeded, _execution_creator, _terminal_system_event,
+    )
+    from scripts.validate_refresh_job import validate_refresh_execution
+    raw = receipt["raw"]
+    workers = raw.get("historyExecutions", [])
+    starts, finishes = raw.get("historyStarts", []), raw.get("historyAttempts", [])
+    history_dispatch = {"starts": starts, "attempts": finishes, "schedulerRunRequests": raw["schedulerRunRequests"]}
+    verify_scheduler_dispatch(history_dispatch, workers, job=HISTORY, uri=HISTORY_URI,
+                              minutes=tuple(map(int, HISTORY_CRON.split()[0].split(","))), check_source=True)
+    if not (workers or starts or finishes):
+        return
+    schedule = receipt.get("historyScheduler")
+    if not schedule or schedule.get("name") != f"{PARENT}/{HISTORY}" or schedule.get("state") != "ENABLED" or not invoker:
+        raise ValueError("history execution has no governed enabled Scheduler")
+    validate_trigger(schedule, invoker)
+    ids = {ex["uid"] for ex in raw["executions"]}
+    for worker in workers:
+        name = worker["name"].rsplit("/", 1)[-1]
+        spec = worker["template"]
+        validate_refresh_execution(worker, expected_image=image, expected_service_account=writer)
+        if (worker["name"] != f"{PARENT}/{JOB}/executions/{name}" or not worker.get("uid") or worker["uid"] in ids
+                or _execution_creator(worker) != invoker or worker.get("taskCount") != 1 or spec.get("timeout") != "600s"
+                or [c.get("state") for c in worker.get("conditions", []) if c.get("type") == "Completed"] != ["CONDITION_SUCCEEDED"]
+                or [c.get("command") for c in spec["containers"]] != [["python"]]
+                or [c.get("args") for c in spec["containers"]] != [["-m", "app.jobs.history_replay", "--apply"]]
+                or any(worker.get(k) for k in ("retriedCount", "cancelledCount", "runningCount"))
+                or stamp(worker["completionTime"]) > stamp(receipt["capturedAt"])):
+            raise ValueError("history execution identity, command or terminal state differs")
+        ids.add(worker["uid"])
+        _terminal_system_event(raw["systemEvents"], worker, project=PROJECT, region=REGION, job=JOB, invoker=invoker)
+        adjacent = [e for e in raw["audits"]
+                    if abs(stamp(e["timestamp"])-stamp(worker["createTime"])) <= timedelta(minutes=2)]
+        if adjacent:
+            proto = adjacent[0]["protoPayload"]
+            if (len(adjacent) != 1 or not _audit_succeeded(proto) or _audit_execution_name(adjacent[0]) != name
+                    or proto.get("authenticationInfo", {}).get("principalEmail") != invoker):
+                raise ValueError("history RunJob audit contradicts the scheduled execution")
 
 
 def read_bq(client, sql, params=()):
@@ -155,7 +243,9 @@ def read_bq(client, sql, params=()):
     return rows, {"jobId": job.job_id, "sha256": hashlib.sha256(sql.encode()).hexdigest()}
 
 
-def collect(credential_file: str | Path, *, expected_image: str | None = None) -> dict:
+def collect(credential_file: str | Path, *, expected_image: str | None = None,
+            release_execution: str | None = None, release_mode=False,
+            history_invoker=SCHEDULER_ACCOUNT, restored_at=None) -> dict:
     from google.auth.transport.requests import AuthorizedSession
     from google.cloud import bigquery
     from google.oauth2 import service_account
@@ -166,21 +256,48 @@ def collect(credential_file: str | Path, *, expected_image: str | None = None) -
     with AuthorizedSession(credentials) as http:
         scheduler = get_json(http, SCHEDULE)
         job = get_json(http, RUN)
-        rows = get_json(http, RUN + "/executions", {"pageSize": 8}).get("executions", [])
-        executions = [execution_fields(x) for x in sorted(rows, key=lambda x: stamp(x["createTime"]))[-3:]]
-        if len(executions) != 3:
-            raise ValueError("three hourly executions are required")
+        count = 1 if release_execution else 3
+        end = datetime.now(timezone.utc)
+        history_workers, history_scheduler = [], None
+        if release_mode:
+            latest_tick = end.replace(minute=int(REFRESH_POLICY.scheduler_cron.split()[0]), second=0, microsecond=0)
+            if latest_tick > end:
+                latest_tick -= timedelta(hours=1)
+            start = (latest_tick - timedelta(hours=count-1)).replace(minute=0)
+            if restored_at:
+                start = max(start, stamp(restored_at))
+            rows = executions_since(http, start, end)
+            executions = []
+            for ex in reversed(rows):
+                if [c.get("args") for c in ex["template"]["containers"]] == [["-m", "app.jobs.history_replay", "--apply"]]:
+                    history_workers.append(ex)
+                else:
+                    executions.append(ex)  # Unknown commands must fail the hourly verification.
+            if history_workers:
+                scheduler_row = get_json(http, f"https://cloudscheduler.googleapis.com/v1/{PARENT}/{HISTORY}")
+                validate_trigger(scheduler_row, history_invoker)
+                history_scheduler = pick(scheduler_row, "name schedule state timeZone attemptDeadline retryConfig")
+                target = scheduler_row["httpTarget"]
+                history_scheduler["httpTarget"] = {**pick(target, "uri httpMethod body"),
+                                                   "oauthToken": pick(target["oauthToken"], "serviceAccountEmail")}
+        else:
+            rows = get_json(http, RUN + "/executions", {"pageSize": 8}).get("executions", [])
+            executions = [execution_fields(x) for x in sorted(rows, key=lambda x: stamp(x["createTime"]))[-count:]]
+        if len(executions) != count:
+            raise ValueError(f"{count} hourly executions required")
+        if release_execution and executions[-1]["name"].rsplit("/", 1)[-1] != release_execution:
+            raise ValueError("selected execution is not the latest governed hourly execution")
         image = job["template"]["template"]["containers"][0]["image"]
         if not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", image) or (expected_image and image != expected_image):
             raise ValueError("live refresh Job image does not match an immutable expected digest")
         latest = job.get("latestCreatedExecution", {})
-        if latest.get("name", "").rsplit("/", 1)[-1] != executions[-1]["name"].rsplit("/", 1)[-1]:
+        last_execution = max(executions + history_workers, key=lambda x: stamp(x["createTime"]))
+        if latest.get("name", "").rsplit("/", 1)[-1] != last_execution["name"].rsplit("/", 1)[-1]:
             raise ValueError("Job and recent execution inventory differ; collect again")
-        end = datetime.now(timezone.utc)
-        # Look from the first tick's hour, covering failed as well as successful attempts.
-        start = stamp(executions[0]["createTime"]).replace(minute=0, second=0, microsecond=0)
-        if end - start > timedelta(hours=4) or start > end:
-            raise ValueError("latest three executions fall outside the recent hours")
+        if not release_mode:
+            start = stamp(executions[0]["createTime"]).replace(minute=0, second=0, microsecond=0)
+        if end - start > timedelta(hours=count + 1) or start > end:
+            raise ValueError("selected executions fall outside the recent hours")
         window = f'timestamp>="{start.isoformat()}" AND timestamp<="{end.isoformat()}"'
         attempts = (f'log_id("cloudscheduler.googleapis.com/executions") AND resource.type="cloud_scheduler_job" '
                     f'AND resource.labels.job_id="{SCHEDULER}" AND '
@@ -202,9 +319,14 @@ def collect(credential_file: str | Path, *, expected_image: str | None = None) -
             "publicationLogs": f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB}" '
                                'AND jsonPayload.monitor_pipeline_event=true',
         }
+        if release_mode:
+            filters["historyStarts"] = filters["starts"].replace(SCHEDULER, HISTORY)
+            filters["historyAttempts"] = filters["attempts"].replace(SCHEDULER, HISTORY)
         raw = {kind: [receipt_log(row, kind) for row in read_entries(http, f"{window} AND {query}")]
                for kind, query in filters.items()}
         verify_scheduler_dispatch(raw, executions)
+        if release_mode:
+            raw["historyExecutions"] = history_workers
 
     with bigquery.Client(project=PROJECT, credentials=credentials, location="US") as client:
         sql = f"""SELECT {RUN_COLUMNS} FROM `{PROJECT}.{DATASET}.pipeline_runs`
@@ -222,7 +344,7 @@ def collect(credential_file: str | Path, *, expected_image: str | None = None) -
                newsRuns=[r for r in records if r["source"] == "news_usage"])
     target = scheduler.get("httpTarget", {})
     receipt = {
-        "schema": "monitor.three-natural-publications.v1", "project": PROJECT, "region": REGION,
+        "schema": ("monitor.release-natural-publication.v1" if release_execution else "monitor.three-natural-publications.v1"), "project": PROJECT, "region": REGION,
         "capturedAt": end.isoformat(), "job": JOB, "scheduler": SCHEDULER,
         "runtimeAccount": RUNTIME_ACCOUNT, "schedulerAccount": SCHEDULER_ACCOUNT,
         "expectedJobUri": JOB_URI, "image": image, "raw": raw,
@@ -232,10 +354,13 @@ def collect(credential_file: str | Path, *, expected_image: str | None = None) -
         "latestPublication": {r["source"]: r for r in state},
         "bqQueries": {"runRows": runs_job, "ptr": state_job}, "sourceFilters": filters,
     }
+    if release_mode:
+        receipt["historyScheduler"] = history_scheduler
     proof = validate_natural_refreshes(
         receipt, project=PROJECT, region=REGION, job=JOB, scheduler=SCHEDULER,
         scheduler_service_account=SCHEDULER_ACCOUNT, expected_job_uri=JOB_URI, expected_image=image,
-        expected_job_service_account=RUNTIME_ACCOUNT)
+        expected_job_service_account=RUNTIME_ACCOUNT, expected_count=count,
+        allow_history=release_mode, history_invoker=history_invoker)
     inventory = {x["name"].rsplit("/", 1)[-1]: x for x in executions}
     receipt["runs"] = [{"execution": r["execution_id"], "createTime": inventory[r["execution_id"]]["createTime"],
                         "completionTime": inventory[r["execution_id"]]["completionTime"],

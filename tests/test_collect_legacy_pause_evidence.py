@@ -90,3 +90,34 @@ def test_ambiguous_or_mismatched_start_is_rejected(natural_dispatch, bad):
         raw["starts"][0]["insertId"] = raw["attempts"][1]["insertId"]
     with pytest.raises(ValueError):
         verify_scheduler_dispatch(raw, executions)
+
+
+def test_read_full_execution_window_across_pages_and_stop_after_cutoff(monkeypatch):
+    from datetime import datetime, timezone
+    from scripts import collect_legacy_pause_evidence as source
+    pages = {None: [("10:30", "a"), ("10:20", "b")], "next": [("10:05", "c"), ("09:50", "old")]}
+    calls = []
+    def fetch(http, url, params):
+        token = params.get("pageToken")
+        calls.append(token)
+        assert params["showDeleted"] == "true"
+        return {"nextPageToken": "next" if token is None else "unused", "executions": [
+            {"createTime": f"2026-11-28T{clock}:00Z", "name": name, "template": {"containers": []}}
+            for clock, name in pages[token]]}
+    monkeypatch.setattr(source, "get_json", fetch)
+    start = datetime(2026,11,28,10,tzinfo=timezone.utc)
+    rows = source.executions_since(None, start, start.replace(hour=11))
+    assert [r["name"] for r in rows] == ["a","b","c"] and calls == [None,"next"]
+
+
+def test_late_start_log_for_real_2305_dispatch_does_not_make_it_a_manual_run(natural_dispatch):
+    raw, executions = natural_dispatch
+    row, finish, ex = raw["starts"][-1], raw["attempts"][-1], executions[-1]
+    row["jsonPayload"]["scheduledTime"] = "2026-11-28T14:05:08.316190Z"
+    ex["createTime"] = "2026-11-28T14:05:08.494042Z"
+    finish["timestamp"] = "2026-11-28T14:05:15.861113826Z"
+    row["timestamp"] = "2026-11-28T14:05:16.579600178Z"
+    verify_scheduler_dispatch(raw, executions)
+    finish["timestamp"] = "2026-11-28T14:05:08.200Z"
+    with pytest.raises(ValueError, match="planned time"):
+        verify_scheduler_dispatch(raw, executions)

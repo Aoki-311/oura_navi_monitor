@@ -277,25 +277,161 @@ def proof(m, live, trigger="scheduler_hourly"):
             "attempts": [{"timestamp": "2026-11-17T00:05:03Z", "insertId": "attempt", "severity": "INFO", "resource": {"type": "cloud_scheduler_job", "labels": {"project_id": r.PROJECT, "location_id": r.REGION, "job_id": r.SCHEDULER}}, "jsonPayload": {"@type": "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished", "jobName": f"projects/{r.PROJECT}/locations/{r.REGION}/jobs/{r.SCHEDULER}", "targetUrl": r.JOB_URI, "status": "OK"}}]}
 
 
-@pytest.mark.parametrize("drift", ["valid", "historic", "manual", "chat-execution", "news-pointer", "event", "audit", "attempt-time", "duplicate-attempt"])
-def test_one_natural_run_requires_live_exact_provenance(tmp_path, drift):
+def release_proof(m, live, hour):
+    # Reuse the provider-shaped three-hour evidence and select the single new writer execution.
+    from test_scheduler_execution_provenance import _three_natural_hours, IMAGE, JOB_SA, SCHEDULER_SA, PROJECT
+    receipt = _three_natural_hours()
+    name = r.JOB + "-abcde"
+    mapping = {IMAGE: m["image"], JOB_SA: m["jobServiceAccount"], SCHEDULER_SA: m["schedulerAccounts"][r.SCHEDULER],
+               "execution-3": name, "chat-3": live["pipeline"]["published"]["published_run_id"],
+               "news-3": live["pipeline"]["news_usage"]["published_run_id"], PROJECT: r.PROJECT,
+               "2026-08-30T03:": hour}
+    data = json.dumps(receipt)
+    for before, after in mapping.items():
+        data = data.replace(before, after)
+    receipt = json.loads(data)
+    raw = receipt["raw"]
+    for k in ("executions", "runs", "newsRuns", "attempts", "systemEvents", "publicationLogs"):
+        raw[k] = raw[k][-1:]
+    finished = raw["attempts"][0]
+    finished["timestamp"] = hour + "05:02Z"
+    start = copy.deepcopy(finished)
+    start.update(timestamp=hour + "05:01Z", insertId="dispatch-start")
+    start["jsonPayload"].update(scheduledTime=hour + "05:00Z")
+    start["jsonPayload"]["@type"] = "type.googleapis.com/google.cloud.scheduler.logging.AttemptStarted"
+    raw.update(starts=[start], schedulerRunRequests=[])
+    receipt["latestPublication"] = copy.deepcopy(live["pipeline"])
+    event = raw["publicationLogs"][0]["jsonPayload"]
+    for source, rows, payload in (("published", raw["runs"], event), ("news_usage", raw["newsRuns"], event["newsUsage"])):
+        rows[0]["window_end"] = payload["windowEnd"] = live["pipeline"][source]["data_through"]
+    return receipt
+
+
+@pytest.mark.parametrize("drift", ["valid", "historic", "manual", "chat-execution", "news-pointer", "event", "system",
+                                   "attempt-time", "duplicate-attempt", "run-now", "other-selected", "v2", "other-watermark", "next-hour-missed", "started-before-restore"])
+def test_one_natural_run_requires_live_exact_provenance(tmp_path, monkeypatch, drift):
+    from scripts import collect_legacy_pause_evidence as source
     m = manifest(tmp_path)
     live = inventory(m)
-    p = proof(m, live)
+    hour = "2026-11-17T00:"
+    for row in live["pipeline"].values():
+        row["data_through"] = hour + "03:00Z"
+    p = release_proof(m, live, hour)
+    raw = p["raw"]
     cloud = FakeCloud(m, live)
-    cloud.execution_proof = lambda *a, **kw: p
-    state = {"manifest": m, "restoredAt": "2026-11-17T00:00:00Z"}
-    if drift == "historic": p["execution"]["metadata"]["creationTimestamp"] = "2026-11-16T00:00:00Z"
-    elif drift == "manual": p["execution"]["metadata"]["annotations"]["run.googleapis.com/creator"] = m["actor"]
-    elif drift == "chat-execution": p["runs"][0]["execution_id"] = "other"
+    cloud.credential = "isolated"
+    monkeypatch.setattr(source, "collect", lambda *args, **kwargs: p)
+    state = {"manifest": m, "restoredAt": hour + "00:00Z"}
+    name = r.JOB + "-abcde"
+    if drift == "historic": state["restoredAt"] = hour + "06:00Z"
+    elif drift == "manual": raw["executions"][0]["creator"] = m["actor"]
+    elif drift == "chat-execution": raw["runs"][0]["execution_id"] = "other"
     elif drift == "news-pointer": live["pipeline"]["news_usage"]["roster_snapshot_run_id"] = "old"
-    elif drift == "event": p["events"] = []
-    elif drift == "audit": p["audits"][0]["protoPayload"]["authenticationInfo"]["principalEmail"] = m["actor"]
-    elif drift == "attempt-time": p["attempts"][0]["timestamp"] = "2026-11-17T00:09:00Z"
-    elif drift == "duplicate-attempt": p["attempts"].append(copy.deepcopy(p["attempts"][0]))
-    if drift == "valid": assert r.validate_natural(cloud, state, live, {"executionName": r.JOB + "-abcde"}) == p
+    elif drift == "event": raw["publicationLogs"] = []
+    elif drift == "system": raw["systemEvents"][0]["protoPayload"]["response"]["metadata"]["uid"] = "other"
+    elif drift == "attempt-time": raw["attempts"][0]["timestamp"] = hour + "09:00Z"
+    elif drift == "duplicate-attempt": raw["attempts"].append(copy.deepcopy(raw["attempts"][0]))
+    elif drift == "run-now": raw["schedulerRunRequests"] = [{"targets": [p["schedulerReadback"]["name"]]}]
+    elif drift == "other-selected": name = r.JOB + "-other"
+    elif drift == "next-hour-missed": p["capturedAt"] = "2026-11-17T01:06:00Z"
+    elif drift == "started-before-restore": state["restoredAt"] = hour + "05:00.500Z"
+    elif drift == "v2":
+        for row in p["latestPublication"].values(): row["scope_policy_version"] = r.PREVIOUS_SCOPE_POLICY_VERSION
+    elif drift == "other-watermark": live["pipeline"]["news_usage"]["data_through"] = hour + "02:00Z"
+    if drift == "valid":
+        assert r.validate_natural(cloud, state, live, {"executionName": name}) == p
     else:
-        with pytest.raises(ValueError): r.validate_natural(cloud, state, live, {"executionName": r.JOB + "-abcde"})
+        with pytest.raises(ValueError): r.validate_natural(cloud, state, live, {"executionName": name})
+
+
+@pytest.mark.parametrize("change", ["valid", "enabled", "omitted", "wrong-target", "manual-v2", "conflicting-v2", "changed-sql", "changed-owner"])
+def test_software_requires_exact_disabled_four_table_owner(monkeypatch, change):
+    from scripts import monitor_legacy_dts as dts
+    sql = "exact existing four-table owner"
+    monkeypatch.setattr(dts, "LEGACY_QUERY_SHA256", r.hashlib.sha256(sql.encode()).hexdigest())
+    transfer = {"name": dts.TRANSFER, "displayName": "oura_navi_monitor_aggregate_refresh", "disabled": True,
+                "dataSourceId": "scheduled_query", "ownerInfo": {"email": dts.OWNER}, "params": {"query": sql},
+                "schedule": "every 15 minutes", "scheduleOptionsV2": {"timeBasedSchedule": {"schedule": "every 15 minutes"}},
+                "updateTime": "2026-11-28T12:29:50Z"}
+    if change == "enabled": transfer["disabled"] = False
+    elif change == "omitted": del transfer["disabled"]
+    elif change == "wrong-target": transfer["name"] += "-other"
+    elif change == "manual-v2": transfer["scheduleOptionsV2"] = {"manualSchedule": {}}
+    elif change == "conflicting-v2": transfer["scheduleOptionsV2"]["timeBasedSchedule"]["schedule"] = "every 5 minutes"
+    elif change == "changed-sql": transfer["params"]["query"] += " different"
+    elif change == "changed-owner": transfer["ownerInfo"]["email"] = "other"
+    if change == "valid":
+        assert r.require_retired_transfer(transfer)["disabled"]
+    else:
+        with pytest.raises(ValueError): r.require_retired_transfer(transfer)
+
+
+@pytest.mark.parametrize("drift", ["ok", "manual", "unknown", "wrong-slot", "old-image", "system-event", "retry",
+                                   "forged-target", "unseen-execution", "person-replay", "extra-hourly", "no-history-manifest", "history-direct"])
+def test_proved_interleaved_history_worker_may_be_latest_job_but_never_the_chat_news_publisher(tmp_path, drift):
+    import base64
+    from scripts import configure_history_scheduler as history
+    m = manifest(tmp_path)
+    live = inventory(m)
+    for row in live["pipeline"].values():
+        row["data_through"] = "2026-11-17T03:03:00Z"
+    hour = "2026-11-17T03:"
+    receipt = release_proof(m, live, hour)
+    receipt["capturedAt"] = hour + "39:00Z"
+    raw = receipt["raw"]
+    invoker = m["schedulerAccounts"][r.SCHEDULER]
+    path = f"projects/{r.PROJECT}/locations/{r.REGION}/jobs/"
+    target = path + history.NAME
+    receipt["historyScheduler"] = {"name": target, "state": "ENABLED", "schedule": history.CRON,
+        "timeZone": "Asia/Tokyo", "attemptDeadline": "60s", "httpTarget": {"httpMethod": "POST",
+        "uri": history.URI, "oauthToken": {"serviceAccountEmail": invoker},
+        "body": base64.b64encode(json.dumps(history.BODY).encode()).decode()}}
+    raw.update(historyStarts=[], historyAttempts=[], historyExecutions=[])
+    for minute in (20, 35):
+        short = r.JOB + f"-h{minute}"
+        ex = copy.deepcopy(raw["executions"][0])
+        ex.update(name=path+r.JOB+"/executions/"+short, uid=f"history-{minute}",
+                  createTime=hour+f"{minute}:01Z", completionTime=hour+f"{minute+1}:30Z", taskCount=1)
+        ex["template"]["timeout"] = "600s"
+        ex["template"]["containers"][0]["args"] = ["-m","app.jobs.history_replay","--apply"]
+        raw["historyExecutions"].append(ex)
+        sys_event = copy.deepcopy(raw["systemEvents"][0])
+        proto = sys_event["protoPayload"]
+        proto["resourceName"] = f"namespaces/{r.PROJECT}/executions/{short}"
+        proto["response"]["metadata"].update(name=short, uid=ex["uid"])
+        proto["response"]["status"]["completionTime"] = ex["completionTime"]
+        sys_event["insertId"] = ex["uid"] + "-complete"
+        raw["systemEvents"].append(sys_event)
+        for key, typ, second in (("historyStarts","AttemptStarted","02"), ("historyAttempts","AttemptFinished","03")):
+            event = copy.deepcopy(raw["attempts"][0])
+            event["resource"]["labels"]["job_id"] = history.NAME
+            event.update(insertId=ex["uid"]+typ, timestamp=hour+f"{minute}:{second}Z")
+            event["jsonPayload"] = {"@type":"type.googleapis.com/google.cloud.scheduler.logging."+typ,
+                                   "scheduledTime":hour+f"{minute}:00Z", "jobName":target, "url":history.URI}
+            raw[key].append(event)
+    receipt["jobReadback"]["latestCreatedExecution"]["name"] = ex["name"]
+    if drift == "manual": raw["schedulerRunRequests"].append({"targets": [target]})
+    elif drift == "unknown": ex["template"]["containers"][0]["args"] = ["-m","other"]
+    elif drift == "wrong-slot": ex["createTime"] = hour+"21:00Z"
+    elif drift == "old-image": ex["template"]["containers"][0]["image"] = "old"
+    elif drift == "system-event": proto["response"]["metadata"]["uid"] = "other"
+    elif drift == "retry": ex["retriedCount"] = 1
+    elif drift == "forged-target": raw["historyStarts"][0]["resource"]["labels"]["job_id"] = r.SCHEDULER
+    elif drift == "unseen-execution": receipt["jobReadback"]["latestCreatedExecution"]["name"] += "-other"
+    elif drift == "person-replay": receipt["latestPublication"]["published"]["published_run_id"] = "person-replay-new"
+    elif drift == "extra-hourly": raw["executions"].append(copy.deepcopy(raw["executions"][0]))
+    elif drift == "history-direct":
+        raw["audits"].append({"timestamp":ex["createTime"], "protoPayload":{"authenticationInfo":{"principalEmail":"manual"}}})
+    else:
+        assert drift in {"ok", "no-history-manifest"}
+    def verify():
+        return r.release_refresh_proof(receipt, live["pipeline"], image=m["image"], invoker=invoker,
+            writer=m["jobServiceAccount"], execution=r.JOB+"-abcde", restored_at=hour+"00:00Z",
+            history_invoker=None if drift=="no-history-manifest" else invoker)
+    if drift == "ok":
+        assert verify()["matched"] == 1
+    else:
+        with pytest.raises(ValueError): verify()
 
 
 def test_old_reader_allocation_is_never_accepted_after_promotion(tmp_path, monkeypatch):

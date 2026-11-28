@@ -79,10 +79,10 @@ MONITOR_ADMIN_ALLOWLIST=2401145@tc.terumo.co.jp \
 - 历史原始来源 `run_googleapis_com_requests`、stdout、stderr 与 LCS Firestore
   不删除。旧 `monitor_answer_events` 只有在历史编译、数量核对和正式事实验收后
   才能删除；它的旧成功标志不会迁移成“完整交付率”。
-- 本次核对的旧 DTS 仍启用、观察状态为 `FAILED`，仅写四张旧表。实际 BigQuery
-  对象的依赖核对已证明它与当前 canonical API、增量 Chat/News 发布链分离。
-  日常更新保留 DTS 配置，并重新验证精确查询和依赖证明；这不代表初次迁移完成。
-  不调用仍读取旧 `monitor_answer_events` 的 `rebuild_history`；原始云端证据不入 Git。
+- 生产旧 BigQuery 定时查询已于 2026-11-28 暂停，四张旧表继续保留。
+  软件发布核对旧查询的标识、SQL、停用状态以及现役问答和 News 的数据来源。
+  小时刷新由 Cloud Scheduler 单独触发。软件发布保持旧 15 分钟 Scheduler 暂停。
+  历史重建工具 `rebuild_history` 仍读取 `monitor_answer_events`，需要单独安排。
 - 构建成功、候选 revision、IAP 登录验收、业务验收和生产流量是六个不同
   状态，不能互相代替。
 

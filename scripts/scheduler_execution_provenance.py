@@ -164,12 +164,15 @@ def _published_row(rows, run_id, source, created, completed):
 
 def validate_natural_refreshes(receipt, *, project, region, job, scheduler,
                               scheduler_service_account, expected_job_uri, expected_image,
-                              expected_job_service_account):
+                              expected_job_service_account, expected_count=3, allow_history=False, history_invoker=None):
     """Reconstruct consecutive hourly Chat and News publications from their raw cloud records."""
     raw = receipt["raw"]
     executions = sorted(raw["executions"], key=lambda ex: _time(ex["createTime"]))
-    if len(executions) != 3 or len({ex["name"] for ex in executions}) != 3:
-        raise ValueError("three distinct Cloud Run executions are required")
+    if expected_count not in (1, 3):
+        raise ValueError("expected one release execution or three preflight executions")
+    count = "three" if expected_count == 3 else "one"
+    if len(executions) != expected_count or len({ex["name"] for ex in executions}) != expected_count:
+        raise ValueError(f"{count} distinct Cloud Run executions required")
     proof = []
     scheduler_path = f"projects/{project}/locations/{region}/jobs/{scheduler}"
     job_path = f"projects/{project}/locations/{region}/jobs/{job}"
@@ -182,10 +185,17 @@ def validate_natural_refreshes(receipt, *, project, region, job, scheduler,
         "oauthServiceAccount": scheduler_service_account,
     }.items()):
         raise ValueError("refresh Scheduler configuration does not match the governed target")
+    workers = raw.get("historyExecutions", [])
+    if allow_history:
+        from scripts.collect_legacy_pause_evidence import verify_history_executions
+        verify_history_executions(receipt, image=expected_image, writer=expected_job_service_account, invoker=history_invoker)
+    elif workers:
+        raise ValueError("unexpected history executions in three-run DTS evidence")
+    newest = max(executions + workers, key=lambda ex: _time(ex["createTime"]))
     job_state = receipt["jobReadback"]
     if (job_state.get("name") != job_path or not job_state.get("generation")
             or job_state.get("generation") != job_state.get("observedGeneration")
-            or _short_name(job_state.get("latestCreatedExecution", {}).get("name")) != _short_name(executions[-1]["name"])
+            or _short_name(job_state.get("latestCreatedExecution", {}).get("name")) != _short_name(newest["name"])
             or job_state.get("latestCreatedExecution", {}).get("completionStatus") != "EXECUTION_SUCCEEDED"):
         raise ValueError("the latest governed Job execution has not succeeded")
     # Inspect the full collection window, including failed runs that have no
@@ -204,15 +214,15 @@ def validate_natural_refreshes(receipt, *, project, region, job, scheduler,
                 and payload.get("@type") == "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished"
                 and start <= _time(entry.get("timestamp")) <= end):
             scheduled_attempts.append(entry)
-    if len(scheduled_attempts) != 3:
-        raise ValueError("expected exactly three Scheduler AttemptFinished records across the collection window")
+    if len(scheduled_attempts) != expected_count:
+        raise ValueError(f"expected exactly {count} Scheduler AttemptFinished records across the collection window")
     scheduled_runs = {}
     for source, rows in (("published", raw["runs"]), ("news_usage", raw["newsRuns"])):
         scheduled_runs[source] = [r for r in rows if r.get("source") == source
                                   and r.get("trigger_source") == "scheduler_hourly"
                                   and start <= _time(r.get("started_at")) <= end]
-        if len(scheduled_runs[source]) != 3:
-            raise ValueError(f"expected exactly three {source} scheduler_hourly runs across the collection window")
+        if len(scheduled_runs[source]) != expected_count:
+            raise ValueError(f"expected exactly {count} {source} scheduler_hourly runs across the collection window")
 
     used_ids = set()
     for execution in executions:

@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 
 from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
 from scripts.credential_preflight import approved_credential_path
-from scripts.monitor_legacy_dts import LEGACY_QUERY_SHA256
+from scripts.monitor_legacy_dts import LEGACY_QUERY_SHA256, TRANSFER, transfer_state
 from scripts.configure_history_scheduler import NAME as HISTORY_SCHEDULER, URI as HISTORY_URI, validate_trigger
 from scripts.promotion_release_lock import (
     acquire_release_lock, release_release_lock, service_lock_document_id,
@@ -111,6 +111,7 @@ def verify_operator_source(sha: str) -> None:
              "scripts/release_workloads.py", "scripts/csv_rollback.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
              "scripts/validate_refresh_job.py", "scripts/credential_preflight.py", "scripts/monitor_legacy_dts.py",
+             "scripts/collect_legacy_pause_evidence.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",
              "scripts/promotion_receipt_state.py", "scripts/verify_candidate_service.py",
              "scripts/verify_service_access_contract.py", "scripts/scheduler_execution_provenance.py"]
@@ -258,7 +259,23 @@ def transfer_contract(value: dict) -> dict:
     return {key: value.get(key) for key in ("name", "disabled", "displayName", "dataSourceId", "destinationDatasetId", "schedule", "scheduleOptions", "scheduleOptionsV2", "serviceAccountName", "ownerInfo", "userId", "params")}
 
 
+def require_retired_transfer(transfer: dict) -> dict:
+    state = transfer_state(transfer)
+    if not state["disabled"]:
+        raise ValueError("the production four-table DTS must remain disabled")
+    schedule_v2 = transfer.get("scheduleOptionsV2")
+    if schedule_v2 and set(schedule_v2) != {"timeBasedSchedule"}:
+        raise ValueError("unexpected retired DTS schedule type")
+    if schedule_v2 and schedule_v2["timeBasedSchedule"].get("schedule") != transfer["schedule"]:
+        raise ValueError("conflicting retired DTS schedules")
+    return state
+
+
 def validate_legacy_dependencies(manifest: dict, transfer: dict, definitions: dict) -> None:
+    if manifest["protocol"] == SOFTWARE_PROTOCOL:
+        if manifest["legacyTransferResource"] != TRANSFER:
+            raise ValueError("software release must inventory the retired production DTS")
+        require_retired_transfer(transfer)
     evidence = load(manifest["legacyDependencyEvidence"])
     closure = evidence.get("canonicalDependencyClosure", {})
     if (evidence.get("readOnly") is not True or evidence.get("transferResource") != manifest["legacyTransferResource"]
@@ -744,7 +761,7 @@ class Cloud:
     def logs(self, query: str) -> list[dict]:
         return self.gcloud("logging", "read", query, "--limit=100", "--order=asc")
 
-    def execution_proof(self, name: str, start: str, *, natural: bool = False) -> dict:
+    def execution_proof(self, name: str, start: str) -> dict:
         name = execution_short_name(name)
         start = stamp(start).isoformat()
         end = now()
@@ -755,9 +772,6 @@ class Cloud:
             "runs": self.publication_runs(start),
             "events": self.logs(f'{bounded} AND resource.type="cloud_run_job" AND resource.labels.project_id="{PROJECT}" AND resource.labels.location="{REGION}" AND resource.labels.job_name="{JOB}" AND labels."run.googleapis.com/execution_name"="{name}" AND jsonPayload.monitor_pipeline_event=true AND jsonPayload.status="succeeded"'),
         }
-        if natural:
-            proof["attempts"] = self.logs(f'{bounded} AND resource.type="cloud_scheduler_job" AND resource.labels.project_id="{PROJECT}" AND resource.labels.location_id="{REGION}" AND resource.labels.job_id="{SCHEDULER}" AND jsonPayload."@type"="type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished"')
-            proof["audits"] = self.logs(f'{bounded} AND protoPayload.serviceName="run.googleapis.com" AND protoPayload.authenticationInfo.principalEmail="{self.m["schedulerAccounts"][SCHEDULER]}" AND (protoPayload.methodName="/Jobs.RunJob" OR protoPayload.methodName="google.cloud.run.v2.Jobs.RunJob")')
         return proof
 
 
@@ -821,6 +835,9 @@ def check_invariant(state: dict, live: dict, *, reader_promoted: bool, new_job: 
                          expected_service_account=m["jobServiceAccount"], project_id=PROJECT,
                          dataset_id=DATASET, location="US", source_service="lcs-rag-app",
                          timeout_minutes=30, expected_news_environment=news_usage_environment())
+    if (m["protocol"] == SOFTWARE_PROTOCOL
+            and live["legacyTransfer"].get("updateTime") != base["legacyTransfer"].get("updateTime")):
+        raise ValueError("the retired DTS was modified during the software release")
     if transfer_contract(live["legacyTransfer"]) != transfer_contract(base["legacyTransfer"]):
         raise ValueError("legacy DTS changed during a routine release")
     validate_legacy_dependencies(m, live["legacyTransfer"], live["dependencyDefinitions"])
@@ -1173,44 +1190,87 @@ def validate_publication_proof(proof: dict, manifest: dict, inventory: dict, *, 
     return name
 
 
+def release_refresh_proof(receipt: dict, pipeline: dict, *, image: str, invoker: str, writer: str,
+                          execution: str | None = None, restored_at: str | None = None,
+                          history_invoker: str | None = None) -> dict:
+    """Recompute the proof from Cloud records; only a new v3 run can complete a release."""
+    from scripts.collect_legacy_pause_evidence import verify_scheduler_dispatch
+    from scripts.scheduler_execution_provenance import validate_natural_refreshes
+
+    verify_scheduler_dispatch(receipt["raw"], receipt["raw"]["executions"], check_source=True)
+    verified = validate_natural_refreshes(
+        receipt, project=PROJECT, region=REGION, job=JOB, scheduler=SCHEDULER,
+        scheduler_service_account=invoker, expected_job_uri=JOB_URI, expected_image=image,
+        expected_job_service_account=writer, expected_count=1 if execution else 3,
+        allow_history=True, history_invoker=history_invoker,
+    )
+    current = receipt["latestPublication"]
+    policy = SCOPE_POLICY_VERSION if execution else current["published"].get("scope_policy_version")
+    if policy not in (PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
+        raise ValueError("unsupported production publication policy")
+    if publication_pair(pipeline, policy) != publication_pair(current, policy):
+        raise ValueError("publication changed between release inventory and natural proof")
+    last = verified["runs"][-1]
+    created, captured = stamp(last["created_at"]), stamp(receipt["capturedAt"])
+    # Once the following tick is due, require that newer successful publication.
+    from app.refresh_policy import REFRESH_POLICY
+    tick = created.replace(minute=int(REFRESH_POLICY.scheduler_cron.split()[0]), second=0, microsecond=0)
+    if captured >= tick + timedelta(minutes=REFRESH_POLICY.cadence_minutes):
+        raise ValueError("a later hourly refresh is due; wait for its publication")
+    if execution and (last["execution_id"] != execution or not restored_at
+                      or stamp(receipt["raw"]["starts"][0]["jsonPayload"]["scheduledTime"]) < stamp(restored_at)):
+        raise ValueError("selected execution must follow Scheduler restoration")
+    return verified
+
+
 def validate_natural(cloud: Cloud, state: dict, inventory: dict, evidence: dict) -> dict:
-    """Selection is local; all success/provenance evidence is read live here."""
-    from scripts.scheduler_execution_provenance import _audit_execution_name, _audit_succeeded
+    """The operator selects one execution. Source records always come from production."""
+    from scripts.collect_legacy_pause_evidence import collect
     if set(evidence) != {"executionName"}:
         raise ValueError("natural evidence selects exactly one executionName; proof is fetched live")
+    name = execution_short_name(evidence["executionName"])
     m = state["manifest"]
-    proof = cloud.execution_proof(execution_short_name(evidence["executionName"]), state["restoredAt"], natural=True)
-    name = validate_publication_proof(proof, m, inventory, start=state["restoredAt"], trigger="scheduler_hourly", creator=m["schedulerAccounts"][SCHEDULER])
-    start, end = stamp(state["restoredAt"]), stamp(proof["capturedAt"])
-    audits = []
-    for entry in proof["audits"]:
-        proto = entry.get("protoPayload", {})
-        if (proto.get("serviceName") == "run.googleapis.com" and proto.get("methodName") in {"/Jobs.RunJob", "google.cloud.run.v2.Jobs.RunJob"}
-                and proto.get("authenticationInfo", {}).get("principalEmail") == m["schedulerAccounts"][SCHEDULER]
-                and proto.get("resourceName") in {f"projects/{PROJECT}/locations/{REGION}/jobs/{JOB}", f"namespaces/{PROJECT}/jobs/{JOB}"}
-                and _audit_succeeded(proto) and start <= stamp(entry.get("timestamp")) <= end
-                and _audit_execution_name(entry) == name):
-            audits.append(entry)
-    if len(audits) != 1:
-        raise ValueError("natural run requires one exact successful Scheduler RunJob audit")
-    audit_at = stamp(audits[0]["timestamp"])
-    attempts = []
-    for entry in proof["attempts"]:
-        payload, resource = entry.get("jsonPayload", {}), entry.get("resource", {})
-        labels, result = resource.get("labels", {}), payload.get("status")
-        ok = result.get("code") == 0 if isinstance(result, dict) else str(result).upper() in {"OK", "SUCCESS"}
-        if (resource.get("type") == "cloud_scheduler_job" and labels.get("project_id") == PROJECT
-                and labels.get("location_id") == REGION and labels.get("job_id") == SCHEDULER
-                and payload.get("@type") == "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished"
-                and payload.get("jobName") == f"projects/{PROJECT}/locations/{REGION}/jobs/{SCHEDULER}"
-                and (payload.get("url") or payload.get("targetUrl")) == JOB_URI and ok
-                and entry.get("severity") in {"DEFAULT", "INFO", "NOTICE"} and entry.get("insertId")
-                and start <= stamp(entry.get("timestamp")) <= end
-                and abs(stamp(entry["timestamp"]) - audit_at) <= timedelta(minutes=2)):
-            attempts.append(entry)
-    if len(attempts) != 1:
-        raise ValueError("natural run requires one unique successful Scheduler attempt in its RunJob window")
-    return proof
+    history_invoker = m["schedulerAccounts"].get(HISTORY_SCHEDULER)
+    observed = collect(cloud.credential, expected_image=m["image"], release_execution=name, release_mode=True,
+                       history_invoker=history_invoker, restored_at=state["restoredAt"])
+    release_refresh_proof(observed, inventory["pipeline"], image=m["image"], invoker=m["schedulerAccounts"][SCHEDULER],
+                          writer=m["jobServiceAccount"], execution=name, restored_at=state["restoredAt"],
+                          history_invoker=history_invoker)
+    return observed
+
+
+def preflight_schedulers(credential: str) -> dict:
+    """Read only the production schedules, immutable execution records and publication pointers."""
+    from google.auth.transport.requests import AuthorizedSession
+    from google.oauth2 import service_account
+    from scripts.collect_legacy_pause_evidence import collect, get_json, RUNTIME_ACCOUNT, SCHEDULER_ACCOUNT
+    from scripts.monitor_legacy_dts import DTS
+
+    credentials = service_account.Credentials.from_service_account_file(
+        approved_credential_path(credential), scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as http:
+        old = require_retired_transfer(get_json(http, DTS))
+        rows, params = [], {"pageSize": 100}
+        while True:
+            page = get_json(http, f"https://cloudscheduler.googleapis.com/v1/projects/{PROJECT}/locations/{REGION}/jobs", params)
+            rows.extend(page.get("jobs", []))
+            if not page.get("nextPageToken"):
+                break
+            params["pageToken"] = page["nextPageToken"]
+    accounts = {SCHEDULER: SCHEDULER_ACCOUNT, LEGACY_SCHEDULER: RUNTIME_ACCOUNT}
+    if any(r["name"].rsplit("/", 1)[-1] == HISTORY_SCHEDULER for r in rows):
+        accounts[HISTORY_SCHEDULER] = SCHEDULER_ACCOUNT
+    schedules = validate_schedulers(rows, {"schedulerAccounts": accounts})
+    if schedules[LEGACY_SCHEDULER]["state"] != "PAUSED" or schedules[SCHEDULER]["state"] != "ENABLED":
+        raise ValueError("preflight requires paused legacy trigger and enabled hourly Scheduler")
+    receipt = collect(credential, release_mode=True, history_invoker=accounts.get(HISTORY_SCHEDULER))
+    matched = release_refresh_proof(receipt, receipt["latestPublication"], image=receipt["image"],
+                                    invoker=SCHEDULER_ACCOUNT, writer=RUNTIME_ACCOUNT, history_invoker=accounts.get(HISTORY_SCHEDULER))
+    return {"stage": "preflight-schedulers", "capturedAt": receipt["capturedAt"],
+            "retiredTransfer": {"name": TRANSFER, **old}, "schedulerStates": {n: r["state"] for n, r in schedules.items()},
+            "publicationPolicy": receipt["latestPublication"]["published"]["scope_policy_version"],
+            "publications": matched, "sourceEvidence": receipt}
+
 
 
 def main() -> int:
@@ -1237,7 +1297,20 @@ def main() -> int:
     rollback.add_argument("--manifest", required=True, type=Path)
     rollback.add_argument("--credential-file", required=True)
     rollback.add_argument("--evidence-dir", required=True, type=Path)
+    check = sub.add_parser("preflight-schedulers", help="read-only production scheduler and publication check before building")
+    check.add_argument("--credential-file", required=True)
+    check.add_argument("--evidence-dir", required=True, type=Path)
     args = parser.parse_args()
+    if args.action == "preflight-schedulers":
+        receipt_path = args.evidence_dir / "release-scheduler-preflight.json"
+        if not args.evidence_dir.is_dir() or receipt_path.exists():
+            raise ValueError("use an existing evidence directory and a new scheduler receipt")
+        receipt = preflight_schedulers(args.credential_file)
+        with receipt_path.open("x", encoding="utf-8") as handle:
+            json.dump(receipt, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(json.dumps({k: v for k, v in receipt.items() if k != "sourceEvidence"}))
+        return 0
     if args.action == "rag-rollback-check":
         manifest = load(args.manifest)
         if manifest.get("protocol") != SOFTWARE_PROTOCOL or not args.evidence_dir.is_dir():

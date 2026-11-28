@@ -13,7 +13,7 @@ from scripts import routine_release as release
 from scripts import release_workloads as workloads
 from scripts.dry_run_monitor_sql import writer_dry_runs
 from scripts.verify_monitor_data_contract import verify_storage_contract
-from test_routine_release import acceptance, proof, real_invariant_fixture
+from test_routine_release import acceptance, release_proof, real_invariant_fixture
 from test_monitor_data_contract_verifier import _Client
 
 
@@ -176,11 +176,6 @@ class Provider:
                 "newsUsage": {"publishedRunId": pair["newsPublishedRunId"], "dataThrough": pair["newsDataThrough"]},
                 "scopePolicyVersion": expected_scope_policy, "fixture": True}
 
-    def execution_proof(self, name, start, *, natural):
-        assert natural
-        receipt = proof(self.m, self.live)
-        return json.loads(json.dumps(receipt).replace("2026-11-17T00:", "2026-11-28T03:"))
-
     def gcloud(self, *args):
         self.commands.append(list(args))
         verb = args[:3]
@@ -240,7 +235,8 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
         m.pop(key)
     (tmp_path / "roster.xlsx").unlink()
     m.update(protocol=release.SOFTWARE_PROTOCOL, ragJob=workloads.RAG_JOB,
-             ragServiceAccount=workloads.RAG_ACCOUNT, iapAudience="/projects/12345/global/backendServices/56789",
+             ragServiceAccount=workloads.RAG_ACCOUNT, projectNumber="643644246736",
+             iapAudience="/projects/643644246736/global/backendServices/56789",
              exportBucket="private-monitor-test-export")
     service, revision = live["service"], live["revision"]
     if first:
@@ -303,7 +299,18 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
     live["ragJob"] = document_job("previous") if existing else None
     live["iapBackend"] = {"id": "56789", "iapEnabled": True, "service": release.SERVICE, "region": release.REGION}
     live["schedulers"][release.SCHEDULER]["state"] = "ENABLED"
+    from scripts import collect_legacy_pause_evidence as collector, monitor_legacy_dts as legacy
     cloud = Provider(m, live)
+    cloud.credential = "isolated"
+    monkeypatch.setattr(collector, "collect", lambda *a, **kw: release_proof(m, live, "2026-11-28T03:"))
+    monkeypatch.setattr(legacy, "LEGACY_QUERY_SHA256", release.LEGACY_QUERY_SHA256)
+    m["legacyTransferResource"] = legacy.TRANSFER
+    live["legacyTransfer"].update(name=legacy.TRANSFER, disabled=True, updateTime="2026-11-28T02:00:00Z",
+                                  displayName="oura_navi_monitor_aggregate_refresh", dataSourceId="scheduled_query",
+                                  ownerInfo={"email": legacy.OWNER})
+    dep = Path(m["legacyDependencyEvidence"])
+    dep.write_text(json.dumps(release.load(dep) | {"transferResource": legacy.TRANSFER}))
+    m["legacyDependencyEvidenceSha256"] = release.file_digest(dep)
     locks = []
     monkeypatch.setattr(release, "Cloud", lambda *_: cloud)
     monkeypatch.setattr(release, "verify_operator_source", lambda sha: None)
