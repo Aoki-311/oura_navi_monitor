@@ -1,3 +1,32 @@
+-- Read compatibility for facts written before BU identity was persisted.
+CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts` AS
+SELECT fact.* REPLACE (
+  COALESCE(fact.space_id, proof.space_id) AS space_id,
+  COALESCE(NULLIF(fact.turn_id, ''), proof.turn_id) AS turn_id
+)
+FROM `${PROJECT_ID}.${DATASET_ID}.question_events` fact
+LEFT JOIN `${PROJECT_ID}.${DATASET_ID}.monitor_legacy_event_identity` proof
+  ON fact.space_id IS NULL AND fact.record_origin = 'canonical_event'
+  AND proof.event_family = 'question_received' AND fact.event_id = proof.event_id
+  AND fact.source_event_ts = proof.source_ts AND fact.question_ts = proof.event_ts
+  AND fact.user_id = proof.user_id AND fact.request_id = proof.request_id
+  AND fact.conversation_id = proof.conversation_id
+  AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id);
+
+CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_answer_read_facts` AS
+SELECT fact.* REPLACE (
+  COALESCE(fact.space_id, proof.space_id) AS space_id,
+  COALESCE(NULLIF(fact.turn_id, ''), proof.turn_id) AS turn_id
+)
+FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` fact
+LEFT JOIN `${PROJECT_ID}.${DATASET_ID}.monitor_legacy_event_identity` proof
+  ON fact.space_id IS NULL AND fact.record_origin = 'canonical_event'
+  AND proof.event_family = 'answer_completed' AND fact.event_id = proof.event_id
+  AND fact.source_event_ts = proof.source_ts AND fact.answer_ts = proof.event_ts
+  AND fact.user_id = proof.user_id AND fact.request_id = proof.request_id
+  AND fact.conversation_id = proof.conversation_id
+  AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id);
+
 -- A turn belongs to its first valid accepted request, even when a retry falls
 -- into a later reporting period. This bounded index reads only identity columns.
 CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_turn_index`(
@@ -14,7 +43,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_turn_ind
           conversation_id, COALESCE(NULLIF(request_id, ''), event_id)
         ORDER BY question_ts, event_id
       ) AS request_sequence
-    FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
+    FROM `${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts`
     WHERE question_date BETWEEN p_history_start AND p_end_date
       AND NOT COALESCE(history_identity_pending, FALSE) AND valid_question AND endpoint_class IN ('ask', 'ask_stream')
   ), attempts AS (
@@ -48,7 +77,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
 ) AS (
   WITH canonical_answers AS (
     SELECT *
-    FROM `${PROJECT_ID}.${DATASET_ID}.answer_events`
+    FROM `${PROJECT_ID}.${DATASET_ID}.monitor_answer_read_facts`
     WHERE NOT COALESCE(history_identity_pending, FALSE) AND answer_date BETWEEN DATE_SUB(p_start_date, INTERVAL 1 DAY)
       AND DATE_ADD(p_end_date, INTERVAL 1 DAY)
     QUALIFY ROW_NUMBER() OVER (
@@ -75,7 +104,7 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_events_v
           ELSE 'partially_resolved'
         END
       ) AS effective_product_resolution_status
-    FROM `${PROJECT_ID}.${DATASET_ID}.question_events` q
+    FROM `${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts` q
     WHERE q.question_date BETWEEN p_start_date AND p_end_date
       AND q.endpoint_class IN ('ask', 'ask_stream')
       AND q.valid_question AND NOT COALESCE(q.history_identity_pending, FALSE)
@@ -292,12 +321,28 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_user_lis
     FROM `${PROJECT_ID}.${DATASET_ID}.user_scope`
     WHERE snapshot_run_id = p_run_id
       AND is_active = TRUE AND user_map_scope_enabled = TRUE
+  ), publication AS (
+    -- v2 never wrote the new column. v3 stamps each row in its atomic snapshot.
+    -- This stays bound to the requested run even after the hourly pointer advances.
+    SELECT CASE
+      WHEN COUNTIF(COALESCE(snapshot_scope_policy_version, 'summary_department_v2') != 'summary_department_v2') = 0 THEN TRUE
+      WHEN COUNTIF(COALESCE(snapshot_scope_policy_version, '') != 'summary_department_v3') = 0 THEN FALSE
+      ELSE ERROR('Mixed or unsupported Monitor roster snapshot policy')
+    END AS use_previous_count
+    FROM current_scope
   ), question_facts AS (
+    -- The running v2 web already publishes an accepted-request count in this field.
+    -- Keep that exact contract while the current frozen roster was published by v2.
+    SELECT roster_id, question_date, question_ts, TRUE AS is_turn_start
+    FROM `${PROJECT_ID}.${DATASET_ID}.question_events`, publication
+    WHERE use_previous_count AND question_date BETWEEN p_history_start AND DATE(p_as_of, '${MONITOR_TIMEZONE}')
+      AND question_ts < p_as_of AND valid_question AND endpoint_class IN ('ask', 'ask_stream')
+    UNION ALL
     SELECT roster_id, question_date, question_ts, is_turn_start
     FROM `${PROJECT_ID}.${DATASET_ID}.dashboard_turn_index`(
       p_history_start, DATE(p_as_of, '${MONITOR_TIMEZONE}')
-    )
-    WHERE question_ts < p_as_of
+    ), publication
+    WHERE NOT use_previous_count AND question_ts < p_as_of
   ), metrics AS (
     SELECT
       roster_id,

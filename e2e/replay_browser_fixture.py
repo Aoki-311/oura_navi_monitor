@@ -100,8 +100,8 @@ class LocalNews:
 def read_turn_evidence(facts):
     """Run the production turn index on the actual question facts from replay."""
     body = (Path(__file__).parents[1] / "sql/create_api_views.sql").read_text()
-    body = body.split(") AS (", 1)[1].split("\n);", 1)[0]
-    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.question_events`", "questions")
+    body = body.split(".dashboard_turn_index`(", 1)[1].split(") AS (", 1)[1].split("\n);", 1)[0]
+    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts`", "questions")
     body = body.replace("p_history_start", ":start").replace("p_end_date", ":end")
     keys = ("event_id", "request_id", "user_id", "roster_id", "space_id", "conversation_id", "turn_id",
             "question_ts", "question_date", "is_followup", "history_identity_pending")

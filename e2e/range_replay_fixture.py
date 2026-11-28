@@ -77,8 +77,11 @@ class LocalPublisher:
         for rec in self.records + self.records:  # redelivery of identical producer IDs
             self.db.execute("INSERT INTO run_googleapis_com_stdout VALUES (?, ?, ?, ?)",
                             [rec["timestamp"], rec["insertId"], json.dumps(rec["resource"]), json.dumps(rec["jsonPayload"])])
-        view = render_sql("create_source_tables.sql", settings).split("CREATE OR REPLACE VIEW", 2)[1]
-        self.sql("CREATE OR REPLACE VIEW" + view)
+        source_views = render_sql("create_source_tables.sql", settings).split("CREATE OR REPLACE VIEW")[1:]
+        for view in source_views:
+            if view.startswith(f" `{self.dataset}.http_request_source`"):
+                continue  # This fixture seeds application logs only.
+            self.sql("CREATE OR REPLACE VIEW" + view)
         self.sql(render_news_usage_sql("create_news_usage_source.sql", settings))
         ddl = render_sql("create_fact_tables.sql", settings)
         for table, extras in (
@@ -90,6 +93,8 @@ class LocalPublisher:
             for column, dtype in extras.items():
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {dtype}")
             self.db.execute(f"CREATE UNIQUE INDEX idx_{table} ON {table}(event_id)")
+        read_views = render_sql("create_api_views.sql", settings).split("CREATE OR REPLACE TABLE FUNCTION", 1)[0]
+        self.sql(read_views)
         self.db.execute("CREATE TABLE _run_scope_by_user (user_id VARCHAR,roster_id VARCHAR,roster_match_count INTEGER)")
         self.db.execute("INSERT INTO _run_scope_by_user VALUES (?,?,1)", [SUBJECT,RID])
         self.db.execute("CREATE TABLE _history_attempt_decisions (family VARCHAR,old_id VARCHAR,user_id VARCHAR,"
@@ -183,7 +188,7 @@ class LocalPublisher:
         fields = api.split("AS question_measurement_profile,",1)[1].split("  FROM axis_owned_questions",1)[0]
         join = api.split("LEFT JOIN canonical_answers answer",1)[1].split("  LEFT JOIN `",1)[0]
         self.sql("CREATE OR REPLACE TEMP VIEW local_activity AS SELECT q.*, " + fields
-                 + " FROM question_events q LEFT JOIN answer_events answer " + join)
+                 + " FROM monitor_question_read_facts q LEFT JOIN monitor_answer_read_facts answer " + join)
         rows = self.db.execute("SELECT * FROM local_activity ORDER BY event_id")
         names = [c[0] for c in rows.description]
         events = {}

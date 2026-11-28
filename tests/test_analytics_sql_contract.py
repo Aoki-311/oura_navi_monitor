@@ -1337,8 +1337,8 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
 
 
 def test_turn_index_assigns_first_observed_day_after_request_dedup_and_preserves_owner():
-    body = _sql("create_api_views.sql").split(") AS (", 1)[1].split("\n);", 1)[0]
-    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.question_events`", "questions")
+    body = _sql("create_api_views.sql").split(".dashboard_turn_index`(", 1)[1].split(") AS (", 1)[1].split("\n);", 1)[0]
+    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts`", "questions")
     body = body.replace("p_history_start", ":start").replace("p_end_date", ":end")
     rows = [
         # Repeated delivery and a next-day regeneration of the same logical turn.
@@ -1412,3 +1412,42 @@ def test_registered_and_legacy_attempts_without_a_turn_keep_their_verified_reque
         assert "NULLIF(turn_id, '') IS NOT NULL" in anchor
     assert merge.count("turn_id = COALESCE(NULLIF(source.turn_id, ''), target.turn_id)") == 2
     assert "'registered_attempt_missing_turn'," in quality.split("-- The semantic views")[1]
+
+
+def test_old_roster_keeps_its_own_count_contract_after_the_next_publication():
+    duckdb = pytest.importorskip("duckdb")
+    sqlglot = pytest.importorskip("sqlglot")
+    body = _sql("create_api_views.sql").split(".dashboard_user_list_v2`(", 1)[1].split(") AS (", 1)[1].rsplit("\n);", 1)[0]
+    body = body.replace("`${PROJECT_ID}.${DATASET_ID}.", "`").replace("${MONITOR_TIMEZONE}", "Asia/Tokyo")
+    body = re.sub(r"\b(p_as_of|p_history_start|p_run_id)\b", r"@\1", body)
+    with duckdb.connect() as db:
+        db.execute("""CREATE TABLE user_scope(
+            snapshot_run_id VARCHAR, snapshot_scope_policy_version VARCHAR, roster_id VARCHAR,
+            is_active BOOLEAN DEFAULT TRUE, user_map_scope_enabled BOOLEAN DEFAULT TRUE,
+            area_key VARCHAR, area VARCHAR, role VARCHAR, department VARCHAR)""")
+        db.execute("""CREATE TABLE question_events AS
+            SELECT 'one' AS roster_id, DATE '2026-11-20' AS question_date,
+                TIMESTAMPTZ '2026-11-20 02:00:00+00' AS question_ts,
+                TRUE AS valid_question, 'ask' AS endpoint_class, starts AS is_turn_start
+            FROM (VALUES (TRUE), (FALSE)) AS attempts(starts)""")
+        db.execute("""CREATE MACRO dashboard_turn_index(lo, hi) AS TABLE
+            SELECT * FROM question_events WHERE question_date BETWEEN lo AND hi""")
+        sql = sqlglot.transpile(body, read="bigquery", write="duckdb")[0]
+        def count(run):
+            result = db.execute(sql, {"p_as_of": "2026-11-21T00:00:00Z",
+                                      "p_history_start": "2026-11-19", "p_run_id": run})
+            return result.fetchone()[-1]
+        def publish(run, version, employee="one"):
+            db.execute("INSERT INTO user_scope(snapshot_run_id, snapshot_scope_policy_version, roster_id) VALUES (?,?,?)",
+                       [run, version, employee])
+        publish("old", None)
+        assert count("old") == 2
+        publish("current", "summary_department_v3")
+        assert count("current") == 1
+        assert count("old") == 2
+        publish("old", "summary_department_v3", "two")
+        with pytest.raises(duckdb.Error, match="Mixed or unsupported"):
+            count("old")
+        publish("unknown", "unreviewed")
+        with pytest.raises(duckdb.Error, match="Mixed or unsupported"):
+            count("unknown")

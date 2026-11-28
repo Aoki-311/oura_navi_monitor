@@ -115,7 +115,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "role",
         "department",
         "mr_experience",
-        "hire_year", "email_verified_since", "roster_export_scope_json",
+        "hire_year", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version",
         "label_ids_json",
         "labels_json",
         "global_scope_enabled",
@@ -125,8 +125,13 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "user_map_label_catalog_status",
     },
 }
-REQUIRED_SOURCE_VIEWS = {"monitor_event_source", "http_request_source"}
+READ_FACT_VIEWS = {"monitor_question_read_facts": "question_events", "monitor_answer_read_facts": "answer_events"}
+REQUIRED_SOURCE_VIEWS = {"monitor_event_source", "http_request_source", "monitor_legacy_event_identity", *READ_FACT_VIEWS}
 SOURCE_COLUMNS = {
+    "monitor_legacy_event_identity": {
+        **dict.fromkeys(("event_family", "event_id", "user_id", "request_id", "conversation_id", "turn_id", "space_id"), "STRING"),
+        "source_ts": "TIMESTAMP", "event_ts": "TIMESTAMP",
+    },
     "monitor_event_source": {
         **dict.fromkeys(("insert_id", "event_id", "event_family", "monitor_contract_version", "cloud_trace",
                          "cloud_span_id", "trace_id", "request_id", "conversation_id", "turn_id", "message_id",
@@ -338,7 +343,7 @@ def verify_storage_contract(client, dataset_ref: str, *, include_news: bool):
             observed = field_type(field)
             if observed != expected:
                 raise ValueError(f"{table_name}.{column} type mismatch: expected {expected}, got {observed}")
-            if (column in {"space_id", "user_message_id", "persistence_evidence", "hire_year", "email_verified_since", "roster_export_scope_json"}
+            if (column in {"space_id", "user_message_id", "persistence_evidence", "hire_year", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version"}
                     and getattr(field, "mode", "") == "REQUIRED"):
                 raise ValueError(f"{table_name}.{column} must allow legacy rows without a value")
         verified_tables[table_name] = sorted(required_columns)
@@ -349,7 +354,8 @@ def verify_storage_contract(client, dataset_ref: str, *, include_news: bool):
         if str(getattr(view, "table_type", "") or "").upper() != "VIEW":
             raise ValueError(f"{view_name} is not a view")
         actual = {field.name: field_type(field) for field in view.schema}
-        for column, expected in SOURCE_COLUMNS.get(view_name, {}).items():
+        columns = expected_types[READ_FACT_VIEWS[view_name]] if view_name in READ_FACT_VIEWS else SOURCE_COLUMNS.get(view_name, {})
+        for column, expected in columns.items():
             if actual.get(column) != expected:
                 raise ValueError(f"{view_name}.{column} type mismatch: expected {expected}, got {actual.get(column)}")
         verified_views.append(view_name)

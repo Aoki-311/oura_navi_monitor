@@ -262,6 +262,7 @@ SET OPTIONS (partition_expiration_days = NULL);
 
 CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
   snapshot_run_id STRING NOT NULL,
+  snapshot_scope_policy_version STRING,
   snapshot_created_at TIMESTAMP NOT NULL,
   roster_id STRING NOT NULL,
   user_id STRING,
@@ -293,7 +294,9 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
 )
 CLUSTER BY snapshot_run_id, roster_id, area_key, department;
 ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.user_scope`
-ADD COLUMN IF NOT EXISTS hire_year INT64,ADD COLUMN IF NOT EXISTS snapshot_run_id STRING,
+ADD COLUMN IF NOT EXISTS hire_year INT64,
+ADD COLUMN IF NOT EXISTS snapshot_scope_policy_version STRING,
+ADD COLUMN IF NOT EXISTS snapshot_run_id STRING,
 ADD COLUMN IF NOT EXISTS snapshot_created_at TIMESTAMP,
 ADD COLUMN IF NOT EXISTS name STRING,
 ADD COLUMN IF NOT EXISTS email STRING,

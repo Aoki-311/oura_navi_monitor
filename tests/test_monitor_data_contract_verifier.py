@@ -8,7 +8,7 @@ import pytest
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
 from scripts.verify_monitor_data_contract import (
     API_READ_MAXIMUM_BYTES,
-    REQUIRED_API_OUTPUT_COLUMNS,
+    REQUIRED_API_OUTPUT_COLUMNS, REQUIRED_SOURCE_VIEWS, READ_FACT_VIEWS,
     verify_data_contract,
     _verify_news_usage_contract, declared_column_types, SOURCE_COLUMNS,
 )
@@ -50,10 +50,10 @@ class _Client:
 
     def get_table(self, reference):
         name = str(reference).rsplit(".", 1)[-1]
-        source_views = {"monitor_event_source", "http_request_source"}
+        source_views = REQUIRED_SOURCE_VIEWS
         columns = {} if name.startswith("news_usage_") else declared_column_types().get(name, {})
         if name in source_views:
-            columns = SOURCE_COLUMNS[name]
+            columns = declared_column_types()[READ_FACT_VIEWS[name]] if name in READ_FACT_VIEWS else SOURCE_COLUMNS[name]
         schema = [
             SimpleNamespace(name=key, field_type=typ.removeprefix("ARRAY<").removesuffix(">"),
                             mode="REPEATED" if typ.startswith("ARRAY<") else "NULLABLE")

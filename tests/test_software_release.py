@@ -52,7 +52,8 @@ def test_writers_compile_in_strict_dry_run():
 
 
 @pytest.mark.parametrize("column,wrong_type", [("email_verified_since", "STRING"), ("roster_export_scope_json", "INT64"),
-                                                ("hire_year", "STRING"), ("space_id", "BOOL"), ("persistence_evidence", "BOOL")])
+                                                ("hire_year", "STRING"), ("space_id", "BOOL"), ("persistence_evidence", "BOOL"),
+                                                ("snapshot_scope_policy_version", "INT64")])
 def test_preflight_rejects_wrong_field_types(column, wrong_type):
     client = _Client()
     get = client.get_table
