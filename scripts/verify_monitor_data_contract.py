@@ -11,7 +11,7 @@ from typing import Any
 from google.cloud import bigquery
 from google.oauth2 import service_account
 
-from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
 from app.repositories.news_usage_repository import NewsUsageRepository
 from app.services.news_usage_service import NewsUsageService
 from app.settings import Settings
@@ -373,7 +373,10 @@ def verify_data_contract(
     git_sha: str,
     image: str,
     expected_news_environment: dict[str, str] | None = None,
+    expected_scope_policy: str = SCOPE_POLICY_VERSION,
 ) -> dict[str, Any]:
+    if expected_scope_policy not in (PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
+        raise ValueError("unsupported release scope policy")
     dataset_ref = f"{project}.{dataset}"
     dataset_object = client.get_dataset(dataset_ref)
     actual_location = str(getattr(dataset_object, "location", "") or "").upper()
@@ -414,7 +417,7 @@ def verify_data_contract(
         raise ValueError("pipeline_state published row is not succeeded")
     if not str(published.get("published_run_id") or ""):
         raise ValueError("pipeline_state published row has no atomic run id")
-    if str(published.get("scope_policy_version") or "") != SCOPE_POLICY_VERSION:
+    if str(published.get("scope_policy_version") or "") != expected_scope_policy:
         raise ValueError("pipeline_state published row has no current scope policy")
     for field in (
         "global_roster_fingerprint",
@@ -523,7 +526,9 @@ def verify_data_contract(
         client, project=project, dataset=dataset, location=location,
         expected_environment=expected_news_environment,
     ) if expected_news_environment else None
-
+    if news_usage and (news_usage["scopePolicyVersion"] != expected_scope_policy
+                       or news_usage["rosterSnapshotRunId"] != published_run_id):
+        raise ValueError("News publication does not match the verified Chat scope and roster")
     return {
         "receiptType": "monitor_data_contract_v1",
         "project": project,
@@ -566,7 +571,7 @@ def _verify_news_usage_contract(
     if settings.news_usage_configuration_status != "enabled":
         raise ValueError("news usage release configuration is invalid")
     rows = list(client.query(
-        f"""SELECT source_service, measurement_start_at, published_run_id,
+        f"""SELECT source_service, measurement_start_at, scope_policy_version, published_run_id,
                    roster_snapshot_run_id, data_through, status,
                    lease_run_id, lease_expires_at
             FROM `{project}.{dataset}.pipeline_state`
@@ -607,7 +612,7 @@ def _verify_news_usage_contract(
         "readable": True, "sourceService": state["source_service"],
         "measurementStartAt": _iso(start), "dataThrough": _iso(end),
         "publishedRunId": state["published_run_id"],
-        "rosterSnapshotRunId": state["roster_snapshot_run_id"],
+        "rosterSnapshotRunId": state["roster_snapshot_run_id"], "scopePolicyVersion": state.get("scope_policy_version"),
         "dashboardState": dashboard["state"], "dashboardTotals": dashboard["totals"],
     }
 

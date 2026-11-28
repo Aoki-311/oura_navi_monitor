@@ -37,7 +37,9 @@ class _Client:
         *,
         missing_column: str = "",
         missing_api_output_column: str = "",
+        scope_policy: str = SCOPE_POLICY_VERSION,
     ) -> None:
+        self.scope_policy = scope_policy
         self.missing_column = missing_column
         self.missing_api_output_column = missing_api_output_column
         self.queries: list[str] = []
@@ -76,7 +78,7 @@ class _Client:
                         status="succeeded",
                         published_run_id="run-1",
                         data_through="2026-08-29T00:00:00Z",
-                        scope_policy_version=SCOPE_POLICY_VERSION,
+                        scope_policy_version=self.scope_policy,
                         global_roster_fingerprint="global-roster",
                         global_content_fingerprint="global-content",
                         user_map_roster_fingerprint="user-map-roster",
@@ -265,3 +267,15 @@ def test_data_contract_receipt_stops_when_a_real_api_read_has_wrong_output() -> 
                 + "b" * 64
             ),
         )
+
+def test_previous_scope_requires_an_explicit_readable_contract():
+    from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION
+    client = _Client(scope_policy=PREVIOUS_SCOPE_POLICY_VERSION)
+    options = dict(project="test-project", dataset="oura_navi_monitor", location="US", image="fixture", git_sha="a" * 40)
+    with pytest.raises(ValueError, match="scope policy"):
+        verify_data_contract(client, **options)
+    receipt = verify_data_contract(client, **options, expected_scope_policy=PREVIOUS_SCOPE_POLICY_VERSION)
+    assert receipt["scopePolicyVersion"] == PREVIOUS_SCOPE_POLICY_VERSION
+    assert receipt["apiRoutinesReadable"] and receipt["scopeProjectionRowCount"] == 2
+    with pytest.raises(ValueError, match="unsupported"):
+        verify_data_contract(client, **options, expected_scope_policy="v1")

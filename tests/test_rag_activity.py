@@ -27,11 +27,11 @@ def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
 
     stages = {libraries[0]: {"stage": "completed"}, libraries[1]: {"stage": "import_failed"}}
     docs = SimpleNamespace(where=where)
-    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get, parked=lambda _: [])
+    journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get, parked=lambda _: [], open_libraries=lambda: libraries[:1])
     svc = Commands(journal=journal)
     assert svc.activity(owner) == {
         "runs": [{"library": libraries[1], "stage": "import_failed"}],
-        "parked": [], "commands": [
+        "openLibraries": libraries[:1], "parked": [], "commands": [
             {"library": libraries[1], "commandId": "advance", "kind": "advance"},
             {"library": libraries[0], "commandId": "register", "kind": "register"},
         ],
@@ -43,7 +43,7 @@ def test_status_is_read_only_and_resuming_never_wakes_an_active_worker():
     snapshot = SimpleNamespace(to_dict=lambda: item)
     docs = SimpleNamespace(document=lambda _: SimpleNamespace(get=lambda: snapshot))
     wake = []
-    svc = Commands(journal=SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs)), wake=lambda: wake.append(True))
+    svc = Commands(journal=SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs)), wake=lambda: wake.append(True), require_ready=lambda: None)
     item["leaseUntil"] = datetime.now(timezone.utc) + timedelta(minutes=5)
     assert not svc.wake_again("current", "owner")["canResume"] and not wake
     item["leaseUntil"] = datetime.now(timezone.utc) - timedelta(seconds=1)

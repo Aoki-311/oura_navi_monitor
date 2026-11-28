@@ -8,13 +8,10 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
 from google.auth.exceptions import GoogleAuthError
-from starlette.background import BackgroundTask
-from starlette.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -23,6 +20,7 @@ from app.domain.analysis_scopes import display_department
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
+from app.export_download import download_response
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.repositories.export_files import ExportStorageUnavailable
 from app.repositories.export_jobs import ExportJobRepository
@@ -609,27 +607,7 @@ def get_export_job(job_id: str, admin: AdminIdentity = Depends(require_admin), r
 @router.get("/jobs/{job_id}/download")
 def download_export_job(job_id: str, admin: AdminIdentity = Depends(require_admin), repository: ExportJobRepository = Depends(get_export_job_repository)) -> Response:
     job = _owned_job(job_id, admin=admin, repository=repository)
-    headers = {
-        "Content-Disposition": (
-            "attachment; filename=monitor_export.csv; "
-            f"filename*=UTF-8''{quote(str(job['filename']))}"
-        ),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-    }
-    if "content" in job:  # Files created by the preceding release remain downloadable until expiry.
-        return Response(content=job["content"], media_type="text/csv; charset=utf-8", headers=headers)
-    try:
-        source = repository.files.open(job["file"])
-    except (requests.RequestException, GoogleAuthError, ExportStorageUnavailable) as exc:
-        raise HTTPException(503, "保存済みCSVを取得できません。時間をおいて再実行してください。") from exc
-    def chunks():
-        try:
-            yield from source.iter_content(chunk_size=128 * 1024)
-        finally:
-            source.close()
-    return StreamingResponse(chunks(), media_type="text/csv; charset=utf-8", headers=headers,
-                             background=BackgroundTask(source.close))
+    return download_response(job, repository)
 
 
 @router.delete("/jobs/{job_id}", status_code=204)

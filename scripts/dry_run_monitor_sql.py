@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from google.cloud import bigquery
 from google.oauth2 import service_account
@@ -199,6 +201,33 @@ def _dry_run(client, settings, *, label: str, sql: str, parameters: list[Any]):
         }
 
 
+def _statement(sql: str, header: str) -> str:
+    """Extract one top-level statement from the rendered writer, failing on drift."""
+    pattern = rf"^{re.escape(header)}(?=[ \n(])(.*?);[ \t]*$"
+    matches = re.findall(pattern, sql, re.MULTILINE | re.DOTALL)
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one writer statement starting with {header}")
+    return matches[0].strip()
+
+
+def _writer_probes(settings, chat_sql, news_sql, parameters):
+    # BigQuery stops a multi-statement dry run at control flow. Compile the exact
+    # snapshot insert and the source SELECTs on their own against live schemas.
+    dataset = f"{settings.monitor_project_id}.{settings.monitor_bq_dataset}"
+    insert = f"INSERT INTO `{dataset}.user_scope`"
+    roster = insert + " " + _statement(chat_sql, insert)
+    identities = _statement(chat_sql, "CREATE TEMP TABLE _run_scope_by_user AS")
+    events = _statement(chat_sql, "CREATE TEMP TABLE _run_monitor_source AS")
+    news_roster = _statement(news_sql, "CREATE TEMP TABLE _news_usage_roster_snapshot AS")
+    for name, sql in (
+        ("chat_roster_insert", roster),
+        ("chat_event_source", f"WITH _run_scope_by_user AS ({identities}) SELECT * FROM ({events})"),
+        ("news_roster_read", news_roster),
+    ):
+        names = set(re.findall(r"(?<!@)@(\w+)", sql))
+        yield name, sql, [parameters[key] for key in sorted(names)]
+
+
 def writer_dry_runs(client, settings):
     """Check the actual Chat and News writers without submitting any mutations."""
     from app.jobs.news_usage_ingestion import render_news_usage_sql
@@ -214,10 +243,26 @@ def writer_dry_runs(client, settings):
         bigquery.ScalarQueryParameter("measurement_start", "TIMESTAMP", settings.monitor_news_usage_start_at),
         bigquery.ScalarQueryParameter("roster_snapshot_run_id", "STRING", "dry-run"),
     ])
-    receipts = [_dry_run(client, settings, label=name, sql=sql, parameters=parameters)
-                for name, sql, parameters in (
-                    ("chat", render_publish_sql(settings), chat),
-                    ("news", render_news_usage_sql("publish_news_usage.sql", settings), news))]
+    from app.repositories.analytics_repository import AnalyticsRepository
+    chat_sql = render_publish_sql(settings)
+    news_sql = render_news_usage_sql("publish_news_usage.sql", settings)
+    parameters = {p.name: p for p in [*chat, *news]}
+    # Limit this schema probe to the same small window as the two writer dry runs.
+    read_settings = settings.model_copy(update={"monitor_analytics_start_at": params["window_start"].value.isoformat()})
+    repository = AnalyticsRepository(read_settings, client=client)
+    source, read_parameters = repository._events_source("dry-run")
+    day = params["window_end"].value.astimezone(ZoneInfo(settings.monitor_timezone)).date()
+    probes = [
+        ("chat", chat_sql, chat), ("news", news_sql, news),
+        *_writer_probes(settings, chat_sql, news_sql, parameters),
+        ("dashboard_turn_read",
+         f"SELECT user_id, space_id, latency_verified, turn_linked, is_turn_start FROM {source} "
+         "WHERE question_date BETWEEN @start_date AND @end_date LIMIT 1",
+         [*read_parameters, bigquery.ScalarQueryParameter("start_date", "DATE", day),
+          bigquery.ScalarQueryParameter("end_date", "DATE", day)]),
+    ]
+    receipts = [_dry_run(client, settings, label=label, sql=sql, parameters=bound)
+                for label, sql, bound in probes]
     failures = [item for item in receipts if item["status"] != "passed"]
     if failures:
         raise ValueError("writer SQL preflight failed: " + json.dumps(failures))

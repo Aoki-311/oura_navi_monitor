@@ -13,7 +13,7 @@ from google.auth.transport.requests import AuthorizedSession
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
-from app.domain.rag_versions import SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document
+from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document
 from app.domain.rag_diagnostics import rpc_diagnostic
 from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id, validated_tombstone_disposition
 
@@ -288,6 +288,13 @@ class VersionJournal:
         doc = self.libraries.document(library).get().to_dict() or {}
         return doc.get("job")
 
+    def intake(self, library):
+        return self.db.collection("monitor_rag_intake").document(library)
+
+    def open_libraries(self):
+        return [row.id for row in self.db.collection("monitor_rag_intake").stream()
+                if row.id in LIBRARIES and (row.to_dict() or {}).get("enabled") is True]
+
     def parked(self, library):
         return [doc.to_dict() for doc in self.libraries.document(library).collection("paused").stream()]
 
@@ -373,10 +380,24 @@ class VersionJournal:
             lock = lock_ref.get(transaction=tx).to_dict()
             if lock is not None and validated_tombstone_disposition(lock, expected_owner=owner) != "aborted_pre":
                 raise VersionConflict("Monitor のリリース中は新しい資料操作を登録できません。完了後に再試行してください")
+            body = record["body"]
+            library = body["request"]["library"] if record["kind"] == "register" else body["library"]
+            if library not in LIBRARIES:
+                raise VersionConflict("対象外のライブラリです")
+            root = self.libraries.document(library)
+            if (self.intake(library).get(transaction=tx).to_dict() or {}).get("enabled") is not True:
+                # Closing new intake preserves a verified, previously registered
+                # replacement, including a parked one that must first be recalled.
+                if record["kind"] != "advance":
+                    raise VersionConflict("このライブラリは新しい資料操作の受付を停止しています。")
+                if body["action"] == "recall":
+                    prior = root.collection("paused").document(body["runId"]).get(transaction=tx).to_dict() or {}
+                else:
+                    prior = (root.get(transaction=tx).to_dict() or {}).get("job") or {}
+                if (prior.get("id"), prior.get("runId")) != (body["digest"], body["runId"]):
+                    raise VersionConflict("このライブラリは登録済みの換版のみ再開できます。")
             fields = dict(record)
             if record["kind"] == "register":
-                body = record["body"]
-                root = self.libraries.document(body["request"]["library"])
                 current = (root.get(transaction=tx).to_dict() or {}).get("job")
                 fields["registrationBaseline"] = current["runId"] if current else ""
                 if current and current["stage"] not in FREE_SLOT:

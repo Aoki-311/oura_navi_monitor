@@ -36,7 +36,7 @@ def test_ambiguous_job_dispatch_survives_reload_and_duplicate_submit():
         raise ConnectionError("lost response")
     journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs),
                               enqueue_command=lambda ref, value: ref.create(value))
-    commands = Commands(journal=journal, wake=wake)
+    commands = Commands(journal=journal, wake=wake, require_ready=lambda: None)
     key = "example-command-0001"
     first = commands.enqueue("preview", {"old":"a"}, "one", key)
     assert first["wakePending"]

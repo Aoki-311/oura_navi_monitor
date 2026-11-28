@@ -6,6 +6,7 @@ let job = null;
 let busy = false;
 let currentKnown = false;
 let activeRuns = new Set();
+let openLibraries = new Set();
 let parkedRuns = [];
 let canResume = false;
 let pollTimer;
@@ -123,7 +124,9 @@ function render() {
     const hasParked = parkedRuns.some(item => item.library === option.value);
     option.textContent = catalog.get(option.value) + (activeRuns.has(option.value) ? "（処理中）" : hasParked ? "（保留あり）" : "");
   }
-  byId("libraryTarget").textContent = library() ? "データストア ID：" + library() : "";
+  const intakeClosed = !openLibraries.has(library());
+  byId("libraryTarget").textContent = library() ? "データストア ID：" + library() +
+    (intakeClosed ? "　新しい換版の受付は停止中です。" : "") : "";
   byId("details").dataset.stage = stage || "";
   byId("details").textContent = job ? [
     descriptions[stage] || "処理段階を確認できません。再読込してください。",
@@ -143,8 +146,8 @@ function render() {
   byId("currentNewManifest").value = job?.request.new_manifest || "";
   byId("currentDigest").value = job?.id || "";
   byId("currentRunId").value = job?.runId || "";
-  byId("preview").disabled = locked || active;
-  byId("register").disabled = locked || !versioned(preview) || active;
+  byId("preview").disabled = locked || intakeClosed || active;
+  byId("register").disabled = locked || intakeClosed || !versioned(preview) || active;
   byId("next").textContent = nextLabels[stage] || "次の段階へ";
   const actionLocked = locked || !job?.runId || !versioned(job);
   byId("next").disabled = actionLocked || !nextLabels[stage];
@@ -299,6 +302,7 @@ async function reload(resume = false, chooseActive = false) {
   job = null;
   const activity = await http("/activity");
   parkedRuns = activity.parked || [];
+  openLibraries = new Set(Array.isArray(activity.openLibraries) ? activity.openLibraries : []);
   activeRuns = new Set(activity.runs.map(item => item.library));
   for (const item of activity.commands) activeRuns.add(item.library);
   if (chooseActive && !activeRuns.has(library())) {

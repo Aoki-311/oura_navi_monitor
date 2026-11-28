@@ -23,7 +23,9 @@ def journal(monkeypatch):
     if os.environ.get("MONITOR_RAG_TEST_EMULATOR") == "1":
         assert os.environ["FIRESTORE_EMULATOR_HOST"].split(":")[0] == "127.0.0.1"
         client = firestore.Client(project="demo-rag-reg-" + uuid4().hex[:12], credentials=AnonymousCredentials())
-        return VersionJournal(db=client)
+        adapter = VersionJournal(db=client)
+        adapter.intake(LIB.id).set({"enabled": True})
+        return adapter
 
     store = {}
     def ref(path):
@@ -45,7 +47,9 @@ def journal(monkeypatch):
     tx = SimpleNamespace(**{name: (lambda doc, data, op=name: getattr(doc, op)(data)) for name in ("create", "set", "update")})
     tx.delete = lambda doc: doc.delete()
     monkeypatch.setattr(firestore, "transactional", lambda fn: fn)
-    return VersionJournal(db=SimpleNamespace(collection=ref, transaction=lambda: tx))
+    adapter = VersionJournal(db=SimpleNamespace(collection=ref, transaction=lambda: tx))
+    adapter.intake(LIB.id).set({"enabled": True})
+    return adapter
 
 
 def test_release_freeze_preserves_existing_receipts_and_blocks_every_new_command(journal):
@@ -55,7 +59,7 @@ def test_release_freeze_preserves_existing_receipts_and_blocks_every_new_command
     lock = journal.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner))
     service = VersionService(journal, lambda _: Cloud())
     wakes = []
-    commands = Commands(journal, wake=lambda: wakes.append(True))
+    commands = Commands(journal, wake=lambda: wakes.append(True), require_ready=lambda: None)
     plan = service.preview(REQ)["id"]
     payload = {"request": REQ.model_dump(), "digest": plan}
     first = commands.enqueue("register", payload, "operator", "already-accepted")
@@ -93,7 +97,7 @@ def test_actual_promotion_lock_and_material_enqueue_have_a_serial_order(journal)
                 "staticContractSha256": "b" * 64}
     lock = journal.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner))
     barrier = Barrier(2)
-    commands = Commands(journal, wake=lambda: None)
+    commands = Commands(journal, wake=lambda: None, require_ready=lambda: None)
     def compete(action):
         barrier.wait(timeout=10)
         return action()
@@ -185,7 +189,7 @@ def test_suspended_rollback_commands_never_adopt_a_later_revision(journal):
     journal.create(job, "operator")
     # Both documents exist and removing the new one would otherwise be possible.
     cloud.docs[REQ.new_id] = job["new"]["row"]
-    commands = Commands(journal, wake=lambda: None)
+    commands = Commands(journal, wake=lambda: None, require_ready=lambda: None)
     original = {"library": LIB.id, "runId": job["runId"], "digest": job["id"], "action": "next",
                 "stage": "remove_new", "revision": 3}
     refs = []
@@ -210,7 +214,7 @@ def test_suspended_rollback_commands_never_adopt_a_later_revision(journal):
 
 def test_registration_redelivery_reads_its_archived_run_after_cancellation_and_new_registration(journal):
     svc = VersionService(journal, lambda _: Cloud())
-    commands = Commands(journal=journal, wake=lambda: None)
+    commands = Commands(journal=journal, wake=lambda: None, require_ready=lambda: None)
     actor = "local-admin"
     plan = svc.preview(REQ)["id"]
     payload = {"request": REQ.model_dump(), "digest": plan}
@@ -244,7 +248,7 @@ def test_registration_redelivery_reads_its_archived_run_after_cancellation_and_n
 
 def test_unbound_preupgrade_running_register_cannot_reopen_a_cancelled_run(journal):
     svc = VersionService(journal, lambda _: Cloud())
-    commands = Commands(journal=journal, wake=lambda: None)
+    commands = Commands(journal=journal, wake=lambda: None, require_ready=lambda: None)
     actor = "local-admin"
     plan = svc.preview(REQ)["id"]
     original = svc.register(REQ, plan, actor)
@@ -261,7 +265,7 @@ def test_unbound_preupgrade_running_register_cannot_reopen_a_cancelled_run(journ
 
 def test_delayed_first_execution_never_reopens_or_adopts_a_later_generation(journal):
     svc = VersionService(journal, lambda _: Cloud())
-    commands = Commands(journal=journal, wake=lambda: None)
+    commands = Commands(journal=journal, wake=lambda: None, require_ready=lambda: None)
     actor = "local-admin"
     plan = svc.preview(REQ)["id"]
     payload = {"request": REQ.model_dump(), "digest": plan}

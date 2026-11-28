@@ -9,7 +9,7 @@ const input = {
 const preview = { id: "a".repeat(64), stage: "prepared", revision: 0, request: input };
 const prepared = { ...preview, runId: "b".repeat(32) };
 const catalog = [{ id: lib, bu: "lcs", folder: "product_base" }];
-const idle = { runs: [], commands: [] };
+const idle = { runs: [], commands: [], openLibraries: [lib] };
 const json = (route, payload, status = 200) => route.fulfill({
   status, contentType: "application/json", body: JSON.stringify(payload),
 });

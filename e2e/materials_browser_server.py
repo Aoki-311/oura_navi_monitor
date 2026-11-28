@@ -19,6 +19,7 @@ from app.domain.production_rag.registry import production_registry
 from app.domain.rag_versions import LIBRARIES
 from app.main import app
 from app.repositories.rag_reader import NAMESPACE, READER_IMAGE
+from app.repositories.rag_worker import verify_worker
 from app.repositories.rag_versions import VersionJournal, VertexLibrary
 from app.routers.rag_versions import service as materials_service
 from app.services.rag_commands import Commands
@@ -220,7 +221,18 @@ def main():
     window = timedelta(milliseconds=300) if restore_case else timedelta(minutes=15)
     worker = VersionService(journal, FixtureLibrary, restore_visibility_window=window)
     executor = ThreadPoolExecutor(max_workers=2)
-    commands = Commands(journal=journal, wake=lambda: executor.submit(commands.drain, svc=worker))
+    # Google control-plane and approvals are isolated to this fixture.
+    control_file = os.environ.get("MONITOR_FIXTURE_JOB_STATE")
+    if control_file:
+        from e2e.materials_worker_fixture import LocalWorkerControl
+        control = LocalWorkerControl(Path(control_file))
+        require_ready = lambda: verify_worker(control, control.revision)
+    else:
+        require_ready = lambda: None
+    for library in LIBRARIES:
+        journal.intake(library).set({"enabled": True})
+    commands = Commands(journal=journal, wake=lambda: executor.submit(commands.drain, svc=worker),
+                        require_ready=require_ready)
     app.dependency_overrides.update({get_settings: lambda: settings, materials_service: lambda: commands})
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18739")))
 

@@ -1,0 +1,12 @@
+*
+!requirements.txt
+!app/
+!app/export_download.py
+!app/settings.py
+!app/security/
+!app/security/auth.py
+!app/repositories/
+!app/repositories/export_jobs.py
+!app/repositories/export_files.py
+!scripts/
+!scripts/adapt_legacy_csv.py

@@ -1,0 +1,14 @@
+# First v2 upgrade only. Submit the same resolved Git commit as the candidate.
+# An approved operator stages the verified result only after this build succeeds.
+steps:
+  - id: build-csv-recovery
+    name: gcr.io/cloud-builders/docker
+    args: [build, -f, deploy/Dockerfile.csv-rollback, -t, 'us-central1-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/oura-navi-monitor-csv-rollback:$COMMIT_SHA', .]
+images:
+  - us-central1-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/oura-navi-monitor-csv-rollback:$COMMIT_SHA
+tags: ['first-csv-rollback', 'candidate-${_CANDIDATE_BUILD_ID}']
+substitutions:
+  _CANDIDATE_BUILD_ID: ''
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1200s

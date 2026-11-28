@@ -1,0 +1,10 @@
+# Production Monitor 6aa7864, as read back on 2026-11-28.
+FROM us-central1-docker.pkg.dev/lcs-developer-483404/cloud-run-source-deploy/oura-navi-monitor@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app/settings.py app/export_download.py ./app/
+COPY app/security/auth.py ./app/security/
+COPY app/repositories/export_files.py app/repositories/export_jobs.py ./app/repositories/
+COPY scripts/adapt_legacy_csv.py /tmp/adapt_legacy_csv.py
+RUN python /tmp/adapt_legacy_csv.py /app && rm /tmp/adapt_legacy_csv.py

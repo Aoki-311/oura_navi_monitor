@@ -69,9 +69,9 @@ def verify_ingress(service, iam, audience, backend=None):
         raise ValueError("IAP backend does not route the reviewed audience to the Monitor service")
 
 
-# Set only by the build that implements transactionally gated command intake.
+# v1 stops writes during a release. v2 also verifies the worker and per-library intake.
 RAG_FENCE_ENV = "MONITOR_RAG_COMMAND_FENCE"
-RAG_FENCE_VERSION = "service-lock-v1"
+RAG_FENCE_VERSION = "service-lock-v2"
 
 
 def has_rag_command_fence(revision):

@@ -13,9 +13,8 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest
 from app.domain.rag_diagnostics import exception_diagnostic
 from app.repositories.rag_versions import COMPLETE, VersionJournal
+from app.repositories.rag_worker import JOB, require_worker_ready
 from app.services.rag_versions import VersionService, public
-
-JOB = "projects/lcs-developer-483404/locations/us-central1/jobs/oura-navi-monitor-rag-versions"
 
 
 def wake_job():
@@ -95,10 +94,11 @@ def run_work(svc, item):
 
 
 class Commands:
-    def __init__(self, journal=None, wake=wake_job):
+    def __init__(self, journal=None, wake=wake_job, require_ready=require_worker_ready):
         self.journal = journal or VersionJournal()
         self.docs = self.journal.db.collection("monitor_rag_commands")
         self.wake = wake
+        self.require_ready = require_ready
 
     def lookup(self, key, actor):
         command_id = digest([actor, key])[:32]
@@ -134,16 +134,21 @@ class Commands:
             library = request.get("library")
             if isinstance(library, str) and library in LIBRARIES:
                 commands.append({"library": library, "commandId": doc.id, "kind": kind})
-        return {"runs": runs, "commands": commands, "parked": parked}
+        return {"runs": runs, "commands": commands, "parked": parked, "openLibraries": self.journal.open_libraries()}
 
     def enqueue(self, kind, body, actor, key):
         ref = self.docs.document(digest([actor, key])[:32])
         record = {"kind": kind, "body": body, "actor": actor, "state": "queued",
                   "createdAt": firestore.SERVER_TIMESTAMP}
-        try:
-            self.journal.enqueue_command(ref, record)
-        except AlreadyExists:
-            previous = ref.get().to_dict() or {}
+        # An accepted key remains readable across a worker outage or a release freeze.
+        previous = ref.get().to_dict()
+        if previous is None:
+            self.require_ready()
+            try:
+                self.journal.enqueue_command(ref, record)
+            except AlreadyExists:
+                previous = ref.get().to_dict() or {}
+        if previous is not None:
             if (previous.get("kind"), previous.get("body"), previous.get("actor")) != (kind, body, actor):
                 raise VersionConflict("同じ操作番号が異なる入力に使用されています")
             return {"commandId": ref.id, "state": previous["state"]}
@@ -182,6 +187,7 @@ class Commands:
     def wake_again(self, command_id, actor):
         status = self.status(command_id, actor)
         if status.get("canResume"):
+            self.require_ready()
             self._wake(self.docs.document(command_id))
             return self.status(command_id, actor)
         return status
