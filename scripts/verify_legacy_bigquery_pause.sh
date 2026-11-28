@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The standalone operational path changes only the reviewed DTS enable flag.
+# The original cutover path below retains its activation and release-lock protocol.
+if [[ "${1:-}" == "--operational-pause" ]]; then
+  shift
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  PYTHONPATH="${root}${PYTHONPATH:+:${PYTHONPATH}}" exec "${MONITOR_PYTHON:-python3}" -m scripts.operational_dts_pause verify "$@"
+fi
+
 PROJECT_ID=""
 DATASET_ID="oura_navi_monitor"
 LOCATION="US"

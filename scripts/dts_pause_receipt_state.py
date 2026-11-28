@@ -51,7 +51,7 @@ def _stable_transfer(
         raise ValueError("DTS transfer readback is not an object")
     if value.get("name") != transfer_config:
         raise ValueError("DTS transfer readback has another resource identity")
-    if not isinstance(value.get("disabled"), bool):
+    if not isinstance(value.get("disabled", False), bool):
         raise ValueError("DTS transfer readback has no exact disabled state")
     keys = (
         "name",
@@ -147,7 +147,7 @@ def classify(args: argparse.Namespace) -> str:
     before_contract = _stable_transfer(
         before, transfer_config=args.transfer_config
     )
-    if before.get("disabled") is not False:
+    if before.get("disabled", False) is not False:
         raise ValueError("DTS pause intent does not preserve the enabled pre-state")
     try:
         current = json.loads(os.environ["CURRENT_TRANSFER_JSON"])
@@ -183,7 +183,7 @@ def classify(args: argparse.Namespace) -> str:
         return "final"
     if state.get("state") != "intent":
         raise ValueError("DTS pause intent has an invalid state")
-    if current.get("disabled") is False:
+    if current.get("disabled", False) is False:
         return "pre"
     if current.get("disabled") is True:
         return "post"
@@ -207,9 +207,24 @@ def main() -> int:
     parser.add_argument("--dependency-receipt", required=True)
     parser.add_argument("--activation-receipt", required=True)
     parser.add_argument("--preflight-receipt", required=True)
+    parser.add_argument("--disable-with-credential", metavar="CREDENTIAL_FILE")
     args = parser.parse_args()
     try:
         result = classify(args)
+        if args.disable_with_credential:
+            if result != "pre":
+                raise ValueError("only an exact enabled pre-state can be paused")
+            from google.auth.transport.requests import AuthorizedSession
+            from google.oauth2 import service_account
+            from credential_preflight import approved_credential_path
+            from scripts.monitor_legacy_dts import disable, transfer_state
+
+            credentials = service_account.Credentials.from_service_account_file(
+                str(approved_credential_path(args.disable_with_credential)),
+                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            )
+            expected_before = transfer_state(json.loads(os.environ["CURRENT_TRANSFER_JSON"]))
+            disable(AuthorizedSession(credentials), args.transfer_config, expected_before)
     except (OSError, TypeError, ValueError) as exc:
         raise SystemExit("dts_pause_state_invalid: " + str(exc)) from exc
     print(result)

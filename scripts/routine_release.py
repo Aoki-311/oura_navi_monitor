@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
 from scripts.credential_preflight import approved_credential_path
+from scripts.monitor_legacy_dts import LEGACY_QUERY_SHA256
 from scripts.configure_history_scheduler import NAME as HISTORY_SCHEDULER, URI as HISTORY_URI, validate_trigger
 from scripts.promotion_release_lock import (
     acquire_release_lock, release_release_lock, service_lock_document_id,
@@ -63,7 +64,6 @@ SCHEDULER = "oura-navi-monitor-refresh-three-hour"
 LEGACY_SCHEDULER = "oura-navi-monitor-refresh-quarter-hour"
 JOB_URI = f"https://{REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/{PROJECT}/jobs/{JOB}:run"
 REFRESH_KEY = f"refresh-chain:{JOB}:{LEGACY_SCHEDULER}:{SCHEDULER}"
-LEGACY_QUERY_SHA256 = "8fa7ca443652060121c26c566caeb585ea1166769cb2e3804aeb7da7a0751024"
 LEGACY_TABLES = {f"{PROJECT}.{DATASET}.{name}" for name in (
     "monitor_answer_events", "monitor_user_daily", "monitor_system_hourly", "monitor_dashboard_snapshots")}
 PERMISSIONS = (
@@ -110,7 +110,7 @@ def verify_operator_source(sha: str) -> None:
              "scripts/stage_first_csv_rollback.py", "scripts/adapt_legacy_csv.py", "scripts/routine_release.py",
              "scripts/release_workloads.py", "scripts/csv_rollback.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
-             "scripts/validate_refresh_job.py", "scripts/credential_preflight.py",
+             "scripts/validate_refresh_job.py", "scripts/credential_preflight.py", "scripts/monitor_legacy_dts.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",
              "scripts/promotion_receipt_state.py", "scripts/verify_candidate_service.py",
              "scripts/verify_service_access_contract.py", "scripts/scheduler_execution_provenance.py"]

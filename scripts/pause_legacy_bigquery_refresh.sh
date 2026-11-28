@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The standalone operational path changes only the reviewed DTS enable flag.
+# The original cutover path below retains its activation and release-lock protocol.
+if [[ "${1:-}" == "--operational-pause" ]]; then
+  shift
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  PYTHONPATH="${root}${PYTHONPATH:+:${PYTHONPATH}}" exec "${MONITOR_PYTHON:-python3}" -m scripts.operational_dts_pause pause "$@"
+fi
+
 PROJECT_ID=""
 DATASET_ID="oura_navi_monitor"
 LOCATION="US"
@@ -317,7 +325,7 @@ if payload.get("name") and payload.get("name") != resource:
     raise SystemExit("transfer config readback has an unexpected resource name")
 if payload.get("dataSourceId") != "scheduled_query":
     raise SystemExit("transfer config is not a scheduled query")
-if not isinstance(payload.get("disabled"), bool):
+if not isinstance(payload.get("disabled", False), bool):
     raise SystemExit("transfer config disabled state is not a boolean")
 schedule = str(payload.get("schedule") or "").strip().lower()
 if not (
@@ -370,12 +378,14 @@ import json
 import os
 
 payload = json.loads(os.environ["TRANSFER_JSON"])
-print("true" if payload["disabled"] is True else "false")
+print("true" if payload.get("disabled", False) is True else "false")
 PY
 )"
 
 classify_pause_state() {
-  CURRENT_TRANSFER_JSON="$1" python3 "${ROOT_DIR}/scripts/dts_pause_receipt_state.py" \
+  local transfer="$1"
+  shift
+  CURRENT_TRANSFER_JSON="${transfer}" PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 "${ROOT_DIR}/scripts/dts_pause_receipt_state.py" \
     --path "${SNAPSHOT_OUTPUT}" \
     --project "${PROJECT_ID}" \
     --dataset "${DATASET_ID}" \
@@ -390,7 +400,7 @@ classify_pause_state() {
     --activation-job-service-account "${ACTIVATION_JOB_SERVICE_ACCOUNT}" \
     --dependency-receipt "${DEPENDENCY_RECEIPT}" \
     --activation-receipt "${ACTIVATION_RECEIPT}" \
-    --preflight-receipt "${PREFLIGHT_RECEIPT}"
+    --preflight-receipt "${PREFLIGHT_RECEIPT}" "$@"
 }
 
 SCHEDULER_JSON="$(gcloud --project="${PROJECT_ID}" scheduler jobs describe "${SCHEDULER_NAME}" --location="${REGION}" --format=json)"
@@ -773,7 +783,7 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 transfer_before = json.loads(os.environ["SNAPSHOT_TRANSFER_JSON"])
-if transfer_before.get("disabled") is not False:
+if transfer_before.get("disabled", False) is not False:
     raise SystemExit("a new DTS pause intent requires an enabled transfer config")
 payload = {
     "receipt_type": "monitor_legacy_dts_pause_intent_v1",
@@ -940,8 +950,7 @@ fi
 UPDATE_RETURN_CODE=-1
 if [[ "${PAUSE_STATE}" == "pre" ]]; then
   set +e
-  bq --project_id="${PROJECT_ID}" --location="${LOCATION}" update \
-    --transfer_config --no_auto_scheduling "${TRANSFER_CONFIG}"
+  classify_pause_state "${TRANSFER_JSON}" --disable-with-credential "${CREDENTIAL_FILE}"
   UPDATE_RETURN_CODE=$?
   set -e
 elif [[ "${PAUSE_STATE}" != "post" ]]; then

@@ -175,8 +175,14 @@ def validate_refresh_execution(
     if require_terminal_success:
         if succeeded < 1 or failed != 0:
             raise ValueError("refresh execution is not terminal-successful")
-        if completed is not None and str(completed.get("status") or "").lower() != "true":
-            raise ValueError("refresh execution Completed condition is not true")
+        if completed is not None:
+            valid = []
+            if "state" in completed:
+                valid.append(completed["state"] == "CONDITION_SUCCEEDED")
+            if "status" in completed:
+                valid.append(str(completed["status"]).lower() == "true")
+            if not valid or not all(valid):
+                raise ValueError("refresh execution Completed condition is not true")
 
     return {
         "name": name,

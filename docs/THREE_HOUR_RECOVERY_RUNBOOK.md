@@ -416,6 +416,31 @@ image digest、writer identity 和 terminal success。现实至少跨 6 小时�
 
 ### J. 只暂停旧 DTS 自动调度
 
+#### 现网已独立运行时的单项停用
+
+生产问答和 News 已由小时 Job 发布时，可以单独停用 `oura_navi_monitor_aggregate_refresh`。先核对该任务的四张输出表及其持续更新的使用方。仍有历史重建在读取冻结的旧表时，应保留该表。以下命令从仓库根目录运行，`CRED` 指向本次选定的凭据文件，`EVIDENCE` 指向本次持久保存回执的目录。
+
+```bash
+python -m scripts.collect_legacy_pause_evidence --credential-file "$CRED" \
+  --output "$EVIDENCE/three-natural.json"
+
+pause_args=(--operational-pause --credential-file "$CRED"
+  --natural-evidence "$EVIDENCE/three-natural.json"
+  --pause-snapshot "$EVIDENCE/operational-pause.json")
+bash scripts/pause_legacy_bigquery_refresh.sh "${pause_args[@]}"
+bash scripts/pause_legacy_bigquery_refresh.sh "${pause_args[@]}" --apply
+```
+
+第一条停用命令只读预检。获准的 `--apply` 只更新指定 DTS 的 `disabled` 字段；若进程中断，用同一组参数和原回执路径重新运行。观察期从云端确认暂停的时间起算。至少 45 分钟后，且下一次自然小时刷新已成功发布两条新水位时，再运行以下命令。
+
+```bash
+bash scripts/verify_legacy_bigquery_pause.sh --operational-pause \
+  --credential-file "$CRED" --pause-snapshot "$EVIDENCE/operational-pause.json" \
+  --receipt-output "$EVIDENCE/operational-observation.json"
+```
+
+#### 随完整生产切换一起办理时
+
 先运行完整只读 preflight。它会重新核对 transfer、query SHA、DTS writer、Job、Scheduler、
 三次正式 execution、成功的 `AttemptFinished`、在途 DTS run 和旧表 inventory，并生成一张
 不可覆盖的 preflight receipt；这一步不会调用 `bq update`：
@@ -439,7 +464,7 @@ image digest、writer identity 和 terminal success。现实至少跨 6 小时�
 preflight 成功后 60 分钟内，用完全相同的 target/identity/receipt 参数再次运行，加入
 `--preflight-receipt`、受控的 `--snapshot-output`、plan 输出的精确
 `--confirm-pause` 和 `--apply`。首次 apply 会先在该路径原子写入不可篡改的 intent，再调用
-`--no_auto_scheduling`；成功读回后，才在同一路径原子替换为 final receipt。apply 会再次执行
+带有 `updateMask=disabled` 的 DTS API；成功读回后，才在同一路径原子替换为 final receipt。apply 会再次执行
 全部只读门，不会因为已有 preflight 而跳过：
 
 ```bash
@@ -467,7 +492,7 @@ live readback 变化，都是 STOP，必须重新 preflight。若 DTS 已成功 
 当前 transfer 除 `disabled` 外的受控配置与 intent 完全一致，然后只读补齐 final，不要求已经
 过期的 preflight 重新变新，也不会再次暂停或自动回滚。已有完整 final 时，同样参数重跑只做
 幂等验收。intent/final 篡改、transfer 配置漂移、仍在途的 DTS run 或旧表变化都是 STOP。
-脚本只调用 `--no_auto_scheduling`；不删除 transfer config、旧表、raw、告警或日志指标。
+脚本将该 transfer config 的 `disabled` 设为 `true`，保留查询、调度表达式和四张输出表。
 
 暂停至少 45 分钟后运行：
 

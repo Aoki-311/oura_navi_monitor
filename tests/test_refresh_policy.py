@@ -1033,11 +1033,6 @@ elif [[ " $* " == *" query "* ]]; then
   printf '%s\\n' "${FAKE_GATE_JSON}"
 elif [[ " $* " == *" ls "* && " $* " == *"--transfer_run"* ]]; then
   printf '%s\\n' '[]'
-elif [[ " $* " == *" update "* ]]; then
-  if [[ "${FAKE_UPDATE_APPLIES:-true}" == "true" ]]; then
-    : > "${FAKE_UPDATE_MARKER}"
-  fi
-  exit "${FAKE_UPDATE_RETURN_CODE:-0}"
 elif [[ " $* " == *" show "* && " $* " != *"--transfer_config"* ]]; then
   resource="${@: -1}"
   table="${resource##*.}"
@@ -1094,6 +1089,34 @@ def _install_refresh_lock_firestore(tmp_path: Path) -> Path:
     package.mkdir(parents=True, exist_ok=True)
     oauth2 = modules / "google" / "oauth2"
     oauth2.mkdir(parents=True, exist_ok=True)
+    transport = modules / "google" / "auth" / "transport"
+    transport.mkdir(parents=True, exist_ok=True)
+    (transport / "requests.py").write_text(
+        '''import os
+from pathlib import Path
+
+class AuthorizedSession:
+    def __init__(self, credentials): pass
+
+    def get(self, url, *, timeout):
+        import json
+        state = json.loads(os.environ["FAKE_TRANSFER_BEFORE_JSON"])
+        assert url.endswith("/" + state["name"])
+        return type("Response", (), {"json": lambda _: state, "raise_for_status": lambda _: None})()
+
+    def patch(self, url, *, params, json, timeout):
+        assert url == "https://bigquerydatatransfer.googleapis.com/v1/" + json["name"]
+        assert params == {"updateMask": "disabled"}
+        assert json == {"name": json["name"], "disabled": True}
+        if os.environ["FAKE_UPDATE_APPLIES"] == "true":
+            Path(os.environ["FAKE_UPDATE_MARKER"]).touch()
+        return self
+
+    def raise_for_status(self):
+        code = int(os.environ["FAKE_UPDATE_RETURN_CODE"])
+        if code:
+            raise SystemExit(code)
+''', encoding="utf-8")
     (oauth2 / "__init__.py").write_text(
         "from . import service_account\n", encoding="utf-8"
     )
@@ -1168,11 +1191,23 @@ from google.oauth2 import service_account
 service_account.Credentials.from_service_account_file = staticmethod(
     lambda *args, **kwargs: object()
 )
-path = Path(__file__).parent / "google" / "cloud" / "firestore.py"
-spec = importlib.util.spec_from_file_location("google.cloud.firestore", path)
-module = importlib.util.module_from_spec(spec)
-sys.modules["google.cloud.firestore"] = module
-spec.loader.exec_module(module)
+for name in ("google.cloud.firestore", "google.auth.transport.requests"):
+    path = Path(__file__).parent.joinpath(*name.split(".")).with_suffix(".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+
+# The CLI integration exercises the real guarded PATCH against this synthetic target.
+import os
+if "FAKE_TRANSFER_BEFORE_JSON" in os.environ:
+    import hashlib, json
+    from scripts import monitor_legacy_dts as api
+    transfer = json.loads(os.environ["FAKE_TRANSFER_BEFORE_JSON"])
+    api.TRANSFER = transfer["name"]
+    api.DTS = "https://bigquerydatatransfer.googleapis.com/v1/" + api.TRANSFER
+    api.OWNER = transfer["ownerInfo"]["email"]
+    api.LEGACY_QUERY_SHA256 = hashlib.sha256(transfer["params"]["query"].encode()).hexdigest()
 ''',
         encoding="utf-8",
     )
@@ -1228,7 +1263,8 @@ CREATE OR REPLACE TABLE `test-project.oura_navi_monitor.monitor_dashboard_snapsh
         "name": transfer,
         "displayName": "oura_navi_monitor_aggregate_refresh",
         "dataSourceId": "scheduled_query",
-        "disabled": False,
+        "updateTime": "2026-08-20T00:00:00Z",
+        # Enabled DTS configs omit the default-false field in production.
         "schedule": "every 15 minutes",
         "destinationDatasetId": "",
         "ownerInfo": {"email": TEST_DTS_SERVICE_ACCOUNT},
