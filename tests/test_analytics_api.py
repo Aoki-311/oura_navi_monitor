@@ -156,14 +156,11 @@ class FakeAnalyticsService:
             "analyticsQuality": _analytics_quality(),
             "profile": {
                 "rosterId": roster_id,
-                "name": "利用者",
-                "email": "user@example.com",
                 "area": "関西",
                 "workplace": "大阪",
                 "role": "本社MR",
                 "department": "MR(DM)",
                 "mrExperience": "8年",
-                "labels": [],
             },
             "summary": {
                 "lastActiveAt": "",
@@ -409,8 +406,21 @@ def test_user_url_uses_roster_id_and_never_email() -> None:
             headers={"x-monitor-admin-email": "admin@example.com"},
         )
         assert response.status_code == 200
+        assert not {"name", "email", "labels"}.intersection(response.json()["profile"])
         assert response.json()["profile"]["rosterId"] == "roster_123"
         assert response.json()["contentDiagnostics"]["state"] == "complete"
         assert response.json()["modeMeasurement"]["measurementState"] == "no_usage"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_legacy_management_deep_links_cannot_select_or_search_the_analytic_identity():
+    client = TestClient(app, follow_redirects=False)
+    rid = "roster_11111111111111111111"
+    for query in [f"page=management&roster={rid}",
+                  f"page=management&user_q={rid}&overview_q={rid}&management_q=employee",
+                  "page=user&management_label=private&management_q=employee"]:
+        response = client.get("/dashboard?" + query)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/dashboard?" + query.split("&")[0]
+        assert response.headers["referrer-policy"] == "no-referrer"

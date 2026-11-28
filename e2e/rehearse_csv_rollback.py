@@ -32,6 +32,8 @@ def stage_source(destination):
                 continue
             for name in sources:
                 shutil.copyfile(ROOT / name, destination / target / Path(name).name)
+    subprocess.run(["patch", "-f", "-F", "0", "-p0", "-i", str(ROOT / "deploy/legacy-web-privacy.patch")],
+                   cwd=destination, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([sys.executable, "-B", ROOT / "scripts/adapt_legacy_csv.py", destination], check=True)
 
 
@@ -53,9 +55,13 @@ def main():
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--startup-timeout", type=int, default=400, metavar="SECONDS",
+                        help="Maximum wall time for each local fixture to become ready (default 400 seconds)")
     parser.add_argument("--manifest", type=Path, help="Exact candidate manifest for a local immutable-image rehearsal")
     parser.add_argument("--recovery-image", help="Verified recovery artifact digest, already available in local Docker")
     args = parser.parse_args()
+    if args.startup_timeout <= 0:
+        parser.error("--startup-timeout must be positive")
     args.output = args.output.resolve()
     args.scratch = args.scratch.resolve()
     if bool(args.manifest) != bool(args.recovery_image):
@@ -99,7 +105,8 @@ def main():
                 proc = subprocess.Popen([sys.executable, "-B", ROOT / "e2e/csv_rollback_fixture.py", mode, work],
                                         cwd=runtime, env=variables, stdout=log, stderr=log)
                 try:
-                    for _ in range(400):
+                    deadline = time.monotonic() + args.startup_timeout
+                    while time.monotonic() < deadline:
                         if proc.poll() is not None:
                             raise RuntimeError(f"{mode} web fixture failed; inspect its log")
                         try:
@@ -127,7 +134,7 @@ def main():
             for mode, runtime in (("candidate", candidate), ("recovery", recovery)):
                 with serve(mode, runtime):
                     subprocess.run(["node", ROOT / "e2e/csv-rollback-browser-check.cjs", mode, origin, args.output,
-                                    (work / "csv-project").read_text()], cwd=ROOT, env=env, check=True, timeout=720)
+                                    (work / "csv-project").read_text(), work / "csv-legacy-snapshots.json"], cwd=ROOT, env=env, check=True, timeout=720)
         path = args.output / "rollback.json"
         path.write_text(json.dumps(json.loads(path.read_text()) | binding, indent=2) + "\n")
 

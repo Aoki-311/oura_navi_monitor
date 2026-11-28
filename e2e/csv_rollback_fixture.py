@@ -1,5 +1,6 @@
 """Local subprocess fixtures for the two web versions sharing a Firestore and GCS emulator."""
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -32,6 +33,11 @@ def main():
         from e2e.local_browser_server import local_app
         fixture.local_export_files = lambda: files
         app = local_app(presentation="fresh")
+        from app.dependencies import get_export_job_repository
+        from e2e.legacy_export_snapshots import seed_legacy_exports
+        repo = app.dependency_overrides[get_export_job_repository]()
+        legacy = seed_legacy_exports(repo._client, repo._collection, files)
+        (args.state / "csv-legacy-snapshots.json").write_text(json.dumps(legacy))
         (args.state / "csv-project").write_text(f"demo-monitor-fixture-{os.getpid()}")
     else:
         from google.auth.credentials import AnonymousCredentials

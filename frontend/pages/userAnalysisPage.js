@@ -9,7 +9,7 @@ import {
 } from "../adapters/usersAdapter.js";
 import { barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, trendChart } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
-import { chips, escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
+import { escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
 import { MODE_LABELS } from "../viewModels/labels.js";
 import { normalizeDateRange, requestDateRange } from "../components/dateRangeControl.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
@@ -461,10 +461,10 @@ export class UserAnalysisPage {
     }
     const choices = this.root.querySelector("#userChoices");
     const pagination = this.root.querySelector("#userChooserPagination");
-    const cards = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.area)} · 雇用区分 ${escapeHtml(row.employmentType)} · 入社年度 ${row.hireYear ?? "-"}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small>${row.labels.length ? `<span class="chips">${chips(row.labels)}</span>` : ""}</span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーは0名です。", "empty");
+    const cards = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.area)} · 雇用区分 ${escapeHtml(row.employmentType)} · 入社年度 ${row.hireYear ?? "-"}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small></span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーは0名です。", "empty");
     if (!this.compactCollection.matches && page.total) {
       const headings = ["id", "area", "role", "employment", "year", "activity"].map((key) => sortHeader(key, this.sort)).join("");
-      const rowHtml = page.items.map((row) => `<tr><td><button class="userChoice linkButton" data-roster="${escapeHtml(row.rosterId)}">${escapeHtml(row.rosterId)}</button>${chips(row.labels)}</td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.role)}<small>${escapeHtml(row.department)}</small></td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${escapeHtml(row.activityLabel)}</td></tr>`).join("");
+      const rowHtml = page.items.map((row) => `<tr><td><button class="userChoice linkButton" data-roster="${escapeHtml(row.rosterId)}">${escapeHtml(row.rosterId)}</button></td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.role)}<small>${escapeHtml(row.department)}</small></td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${escapeHtml(row.activityLabel)}</td></tr>`).join("");
       choices.innerHTML = `<div class="tableScroll"><table><thead><tr>${headings}</tr></thead><tbody>${rowHtml}</tbody></table></div>`;
       choices.querySelectorAll("[data-user-sort]").forEach((button) => button.addEventListener("click", () => {
         const control = this.root.querySelector("#chooserSort");
@@ -597,9 +597,8 @@ export class UserAnalysisPage {
     const labelNotice = contentDiagnostics?.notice
       ? moduleMessage(contentDiagnostics.notice, "error")
       : "";
-    body.innerHTML = `${labelNotice}<div class="profileMain"><div><small>利用者番号</small><h3>${escapeHtml(profile.rosterId)}</h3>${profile.labels.length ? `<div class="chips">${chips(profile.labels)}</div>` : ""}</div><button id="editInManagement" class="primaryButton">ユーザー管理で編集</button></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>雇用区分</small>${escapeHtml(profile.employmentType)}</span><span><small>入社年度</small>${profile.hireYear ?? "-"}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
+    body.innerHTML = `${labelNotice}<div class="profileMain"><div><small>利用者番号</small><h3>${escapeHtml(profile.rosterId)}</h3></div></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>雇用区分</small>${escapeHtml(profile.employmentType)}</span><span><small>入社年度</small>${profile.hireYear ?? "-"}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
     body.closest(".panel").classList.add("profilePanel");
-    body.querySelector("#editInManagement").addEventListener("click", () => this.navigate("management", { roster: this.rosterId }));
   }
 
   renderSummary(summary, comparisons) {

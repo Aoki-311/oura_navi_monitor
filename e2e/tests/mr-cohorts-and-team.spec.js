@@ -1,6 +1,6 @@
 const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
-const { installApiMocks, overview, overviewUsers, regions, newsUsage, managedUsers } = require("./fixtures");
+const { openManagedUser, installApiMocks, overview, overviewUsers, regions, newsUsage, managedUsers } = require("./fixtures");
 
 const cohortPaths = [
   "/api/analytics/overview", "/api/analytics/regions", "/api/analytics/overview/users",
@@ -130,14 +130,14 @@ test("HCS team and MR experience save and reopen, and leaving HCS clears the tea
 test("an existing HCS user can save an empty optional team and legacy DM remains editable", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, managedUsersOverride: { users: [{ ...managedUsers.users[0], department: "MR(HCS)", team: "" }] } });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await expect(page.locator('[name="team"]')).toBeEnabled();
   await page.locator('[name="name"]').fill("HCS チーム未定");
   await page.locator("#userForm").getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.locator(".drawer")).toHaveCount(0);
   expect(requests.find((row) => row.method === "PATCH").body.team).toBe("");
   await installApiMocks(page, { managedUsersOverride: { users: [{ ...managedUsers.users[0], department: "DM専任" }] } });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await expect(page.locator('[name="department"]')).toHaveValue("MR(DM)");
   await expect(page.locator('[name="team"]')).toBeDisabled();
 });

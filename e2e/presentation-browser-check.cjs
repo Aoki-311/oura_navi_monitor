@@ -102,7 +102,8 @@ async function verify(browser, state, port) {
       usage: await daily(page, "usage", throughDay), news: await daily(page, "newsTrend", throughDay) };
     if (!stale) await page.locator('[data-module="usage"]').screenshot({path: path.join(out, "daily-partial.png")});
     const csv = await download(page, "#exportButton", state + "-overview.csv");
-    const person = csv.find(row => row.roster_id === "roster_11111111111111111111");
+    assert(csv.every(row => !("roster_id" in row)));
+    const person = csv.find(row => Number(row["期間内質問数"]) > 0);
     assert.equal(person["更新状態"], label);
     assert(person["途中集計日"].includes(throughDay));
     for (const [mode, n] of Object.entries({ "社内モード": 5, "社外モード": 7, "旧・標準": 1, "モード判定不可": 1 })) {

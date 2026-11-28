@@ -38,7 +38,7 @@ function parseUser(row) {
     ? row.rosterIssues.map((value) => requiredText(value, "roster issue"))
     : ["旧形式のため分析対象を再確認してください"];
   return {
-    rosterId: optionalText(row.rosterId, "rosterId"),
+    managementRef: optionalText(row.managementRef, "managementRef"),
     name: optionalText(row.name, "name") || "（氏名未設定）",
     email: optionalText(row.email, "email"),
     area: optionalText(row.area, "area"),

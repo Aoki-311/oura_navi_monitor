@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
 
+import pytest
 from fastapi.testclient import TestClient
+
+from app.security.management_refs import ManagementRefs, management_key
 
 from app.dependencies import get_user_management_service
 from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
@@ -8,6 +11,17 @@ from app.domain.management_errors import ManagementError
 from app.main import app
 from app.routers.admin import _label_payload, _user_payload
 from app.settings import get_settings
+
+
+_TEST_KEY = bytes(range(32))
+_REFS = ManagementRefs(_TEST_KEY, "admin@example.com")
+
+
+@pytest.fixture(autouse=True)
+def local_management_key():
+    app.dependency_overrides[management_key] = lambda: _TEST_KEY
+    yield
+    app.dependency_overrides.pop(management_key, None)
 
 
 class _AdminService:
@@ -118,10 +132,10 @@ def test_user_delete_contract_readback_and_default_exclusion() -> None:
     headers = {"x-monitor-admin-email": "admin@example.com"}
     payload = {"expected_updated_at": "2026-08-24T00:00:00+00:00", "expected_scope_policy_version": SCOPE_POLICY_VERSION}
     try:
-        assert client.request("DELETE", "/api/admin/users/roster_1", json=payload).status_code == 401
-        missing_receipt = client.request("DELETE", "/api/admin/users/roster_1", json={}, headers=headers)
+        assert client.request("DELETE", f"/api/admin/users/{_REFS.encode('roster_1')}", json=payload).status_code == 401
+        missing_receipt = client.request("DELETE", f"/api/admin/users/{_REFS.encode('roster_1')}", json={}, headers=headers)
         assert missing_receipt.status_code == 422
-        response = client.request("DELETE", "/api/admin/users/roster_1", json=payload, headers=headers)
+        response = client.request("DELETE", f"/api/admin/users/{_REFS.encode('roster_1')}", json=payload, headers=headers)
         assert response.status_code == 200
         result = response.json()
         assert result["isDeleted"] is True and result["isActive"] is False
@@ -131,7 +145,7 @@ def test_user_delete_contract_readback_and_default_exclusion() -> None:
         assert client.get("/api/admin/users", headers=headers).json()["users"] == []
         archived = client.get("/api/admin/users?include_deleted=true", headers=headers).json()["users"]
         assert len(archived) == 1 and archived[0]["isDeleted"] is True
-        repeated = client.request("DELETE", "/api/admin/users/roster_1", json=payload, headers=headers)
+        repeated = client.request("DELETE", f"/api/admin/users/{_REFS.encode('roster_1')}", json=payload, headers=headers)
         assert repeated.status_code == 409
         assert repeated.json()["detail"]["code"] == "user_deleted"
     finally:
@@ -182,7 +196,7 @@ def test_admin_contract_rejects_scope_flags_and_translates_label_conflict() -> N
         assert created.json()["scopePolicyVersion"] == SCOPE_POLICY_VERSION
 
         updated = client.patch(
-            "/api/admin/users/roster_1",
+            f"/api/admin/users/{_REFS.encode('roster_1')}",
             json={
                 "name": "更新後",
                 "expected_updated_at": "2026-08-24T00:00:00+00:00",
@@ -232,10 +246,11 @@ def test_management_payload_uses_document_id_to_expose_a_repairable_bad_roster()
             "department": "DM専任",
             "label_ids": [],
             "is_active": True,
-        }
+        }, _REFS
     )
 
-    assert payload["rosterId"] == "firestore_doc"
+    assert _REFS.resolve(payload["managementRef"]) == "firestore_doc"
+    assert "rosterId" not in payload
     assert payload["rosterIssues"] == ["missing_roster_id"]
 
 
@@ -309,7 +324,7 @@ def test_management_api_keeps_all_duplicate_identity_rows_visible_for_repair() -
 
     assert response.status_code == 200
     users = response.json()["users"]
-    assert [row["rosterId"] for row in users] == [
+    assert [_REFS.resolve(row["managementRef"]) for row in users] == [
         "duplicate_a",
         "duplicate_b",
         "safe",
@@ -372,7 +387,7 @@ def test_user_mutation_response_is_resolved_from_the_full_post_write_snapshot() 
             headers={"x-monitor-admin-email": "admin@example.com"},
         )
         updated = client.patch(
-            "/api/admin/users/roster_1",
+            f"/api/admin/users/{_REFS.encode('roster_1')}",
             json={
                 "name": "更新後",
                 "expected_updated_at": "2026-08-24T00:00:00+00:00",
@@ -483,8 +498,9 @@ def test_person_data_status_uses_verified_sources_receipts_and_published_facts_p
         client = TestClient(app)
         data = client.get("/api/admin/person-data-status", headers={"x-monitor-admin-email": "admin@example.com"})
         assert data.status_code == 200, data.text
-        people = {p["rosterId"]: p for p in data.json()["people"]}
-        assert people[""]["identity"] == "unrostered"
+        assert all("rosterId" not in p for p in data.json()["people"])
+        people = {p["email"].split("@")[0]: p for p in data.json()["people"]}
+        assert people["unrostered"]["identity"] == "unrostered"
         assert people["unbound"]["identity"] == "unbound"
         assert people["clash"]["identity"] == people["broken"]["identity"] == "identity_conflict"
         assert people["used"]["replayPending"]
@@ -493,5 +509,63 @@ def test_person_data_status_uses_verified_sources_receipts_and_published_facts_p
         for space in ("misw", "news"):
             assert people["zero"]["activity"][space] == {"state": "source_pending", "publishedEvents": None}
         assert people["pending"]["activity"]["lcs"] == {"state": "no_confirmed_activity", "publishedEvents": None}
+    finally:
+        app.dependency_overrides.clear()
+
+def test_management_refs_isolate_actors_targets_and_conflict_history_receipts():
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.dependencies import get_user_directory_repository
+    from app.security.management_refs import ManagementRefs
+
+    service = _AdminService()
+    owner = "roster_" + "1" * 20
+    duplicate = "roster_" + "2" * 20
+    other = ManagementRefs(_TEST_KEY, "different@example.com").encode(owner)
+    user = {**service._user(), "roster_id": owner,
+            "identity_review": {"code": "new_email_already_registered", "related_roster_ids": [duplicate]}}
+    service.list_users = lambda **kwargs: [user]
+    seen = []
+
+    def resolve(roster_id, payload, *, actor):
+        seen.append((roster_id, payload.duplicate_roster_id, payload.expected_updated_at,
+                     payload.duplicate_updated_at, actor))
+        return user
+
+    service.resolve_identity = resolve
+    receipt = {"requestId": str(uuid4()), "rosterId": owner, "source": "chat", "state": "completed",
+               "progress": {"state": "completed", "canonicalCount": 3, "pageAfter": {owner: duplicate}}}
+    directory = SimpleNamespace(get_user=lambda rid: user if rid == owner else None,
+                                history_replays=lambda *args, **kwargs: [receipt],
+                                enqueue_history_replay=lambda *args: receipt)
+    app.dependency_overrides.update({get_settings: _settings, get_user_management_service: lambda: service,
+                                    get_user_directory_repository: lambda: directory})
+    headers = {"x-monitor-admin-email": "admin@example.com"}
+    try:
+        with TestClient(app) as client:
+            users = client.get("/api/admin/users", headers=headers)
+            assert users.status_code == 200
+            assert all(value not in users.text for value in (owner, duplicate, "relatedRosterIds", '"rosterId"'))
+            row = users.json()["users"][0]
+            ref = row["managementRef"]
+            related = row["identityReview"]["relatedManagementRefs"]
+            assert ref == _REFS.encode(owner) and related == [_REFS.encode(duplicate)]
+            url = "/api/admin/users/" + ref
+            for invalid in (owner, "user@example.com", other, ref + "=", "mg1_invalid"):
+                assert client.get("/api/admin/users/" + invalid + "/history-replays", headers=headers).status_code == 404
+            payload = {"expected_updated_at": row["updatedAt"], "expected_scope_policy_version": SCOPE_POLICY_VERSION,
+                       "duplicate_updated_at": "duplicate-revision", "duplicate_ref": related[0]}
+            assert client.post(url + "/resolve-identity", json={**payload, "duplicate_ref": duplicate}, headers=headers).status_code == 404
+            assert client.post(url + "/resolve-identity", json=payload, headers=headers).status_code == 200
+            assert seen == [(owner, duplicate, row["updatedAt"], "duplicate-revision", "admin@example.com")]
+            request = {"source": "chat", "startDate": "2026-11-01", "endDate": "2026-11-02",
+                       "requestId": receipt["requestId"]}
+            accepted = client.post(url + "/history-replays", json=request, headers=headers)
+            listing = client.get(url + "/history-replays", headers=headers)
+            assert accepted.status_code == 202 and listing.status_code == 200
+            result = accepted.json()
+            assert result == listing.json()["requests"][0]
+            assert result["managementRef"] == ref and result["progress"] == {"state": "completed", "canonicalCount": 3}
+            assert owner not in accepted.text and duplicate not in accepted.text
     finally:
         app.dependency_overrides.clear()

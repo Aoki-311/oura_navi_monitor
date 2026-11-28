@@ -937,8 +937,7 @@ def test_label_catalog_failure_preserves_user_bodies_with_explicit_diagnostics()
     users = service.overview_users(window=_window(now))
     detail = service.user_detail("field_1", window=_window(now))
 
-    assert users["users"][0]["name"] == "利用者"
-    assert users["users"][0]["labels"] == []
+    assert not {"name", "email", "labels"}.intersection(users["users"][0])
     assert users["contentDiagnostics"] == {
         "state": "degraded",
         "labelCatalogStatus": "unavailable",
@@ -947,13 +946,12 @@ def test_label_catalog_failure_preserves_user_bodies_with_explicit_diagnostics()
         "rosterIssueCounts": {},
         "issues": ["label_catalog_unavailable"],
     }
-    assert detail["profile"]["name"] == "利用者"
-    assert detail["profile"]["labels"] == []
+    assert not {"name", "email", "labels"}.intersection(detail["profile"])
     assert detail["summary"]["questions"] == 0
     assert detail["contentDiagnostics"] == users["contentDiagnostics"]
 
 
-def test_unknown_and_duplicate_label_references_degrade_without_hiding_inactive_labels() -> None:
+def test_unknown_and_duplicate_label_references_keep_diagnostics_without_revealing_labels() -> None:
     now = datetime.now(timezone.utc)
     directory = _Directory()
     directory.users[0]["label_ids"] = [
@@ -978,9 +976,7 @@ def test_unknown_and_duplicate_label_references_degrade_without_hiding_inactive_
 
     payload = service.overview_users(window=_window(now))
 
-    assert payload["users"][0]["labels"] == [
-        {"labelId": "label_inactive", "name": "過去ラベル", "color": "#23d28f"}
-    ]
+    assert "labels" not in payload["users"][0]
     assert payload["contentDiagnostics"] == {
         "state": "degraded",
         "labelCatalogStatus": "partial",
@@ -1029,8 +1025,7 @@ def test_invalid_label_row_is_isolated_without_coercing_string_false_to_active()
 
     payload = service.overview_users(window=_window(now))
 
-    assert payload["users"][0]["name"] == "利用者"
-    assert payload["users"][0]["labels"] == []
+    assert not {"name", "email", "labels"}.intersection(payload["users"][0])
     assert payload["contentDiagnostics"] == {
         "state": "degraded",
         "labelCatalogStatus": "partial",
@@ -1069,7 +1064,7 @@ def test_one_structurally_invalid_roster_row_cannot_erase_valid_analytics() -> N
     assert overview["scopeUserCount"] == 1
     assert [row["rosterId"] for row in users["users"]] == ["field_1"]
     assert [row["areaKey"] for row in regions["regions"]] == ["関西"]
-    assert detail["profile"]["name"] == "利用者"
+    assert not {"name", "email", "labels"}.intersection(detail["profile"])
     for payload in (overview, users, regions, detail):
         diagnostics = payload["contentDiagnostics"]
         assert diagnostics["state"] == "degraded"
@@ -1113,10 +1108,8 @@ def test_normalized_duplicate_label_names_isolate_only_the_conflicting_labels() 
     users = service.overview_users(window=_window(now))
     detail = service.user_detail("field_1", window=_window(now))
 
-    assert users["users"][0]["labels"] == [
-        {"labelId": "label_safe", "name": "安全", "color": "#ffb340"}
-    ]
-    assert detail["profile"]["labels"] == users["users"][0]["labels"]
+    assert "labels" not in users["users"][0]
+    assert "labels" not in detail["profile"]
     assert users["contentDiagnostics"]["state"] == "degraded"
     assert users["contentDiagnostics"]["labelCatalogStatus"] == "partial"
     assert users["contentDiagnostics"]["issues"] == [
@@ -1164,7 +1157,7 @@ def test_duplicate_roster_identities_are_excluded_from_global_and_user_map_scope
     assert [row["roster_id"] for row in user_map_roster] == ["hq_1", "safe_summary"]
 
 
-def test_visible_label_definition_is_part_of_analytics_snapshot_identity() -> None:
+def test_private_label_definition_remains_part_of_the_published_receipt_only() -> None:
     now = datetime.now(timezone.utc)
     directory = _Directory()
     directory.users[0]["updated_at"] = "2026-08-29T00:00:00Z"
@@ -1193,7 +1186,7 @@ def test_visible_label_definition_is_part_of_analytics_snapshot_identity() -> No
     }
     after = service.overview_users(window=_window(now))
 
-    assert before["users"][0]["labels"][0]["name"] == "重点"
+    assert "labels" not in before["users"][0]
     assert after["users"] == before["users"]
     assert after["contentFingerprint"] == before["contentFingerprint"]
 
@@ -1204,7 +1197,7 @@ def test_visible_label_definition_is_part_of_analytics_snapshot_identity() -> No
         settings=Settings(),
     )
     next_published = next_service.overview_users(window=_window(now))
-    assert next_published["users"][0]["labels"][0]["name"] == "最重点"
+    assert "labels" not in next_published["users"][0]
     assert before["rosterFingerprint"] == next_published["rosterFingerprint"]
     assert before["contentFingerprint"] != next_published["contentFingerprint"]
 

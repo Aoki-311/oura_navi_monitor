@@ -180,11 +180,11 @@ export const getPersonDataStatus = (options = {}) => requestJson("GET", "/api/ad
 export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/admin/metadata", options);
 export const previewManagedUserScope = (body, options = {}) => requestJson("POST", "/api/admin/scope-preview", { body, ...options });
 export const createManagedUser = (body, options = {}) => requestJson("POST", "/api/admin/users", { body, ...options });
-export const updateManagedUser = (rosterId, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
-export const getHistoryReplays = (rosterId, options = {}) => requestJson("GET", `/api/admin/users/${encodeURIComponent(rosterId)}/history-replays`, options);
-export const scheduleHistoryReplay = (rosterId, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(rosterId)}/history-replays`, { body, ...options });
-export const resolveManagedIdentity = (rosterId, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(rosterId)}/resolve-identity`, { body, ...options });
-export const deleteManagedUser = (rosterId, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(rosterId)}`, { body, ...options });
+export const updateManagedUser = (managementRef, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
+export const getHistoryReplays = (managementRef, options = {}) => requestJson("GET", `/api/admin/users/${encodeURIComponent(managementRef)}/history-replays`, options);
+export const scheduleHistoryReplay = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/history-replays`, { body, ...options });
+export const resolveManagedIdentity = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/resolve-identity`, { body, ...options });
+export const deleteManagedUser = (managementRef, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
 export const getManagedLabels = (params = {}, options = {}) => requestJson("GET", "/api/admin/labels", { params, ...options });
 export const createManagedLabel = (body, options = {}) => requestJson("POST", "/api/admin/labels", { body, ...options });
 export const updateManagedLabel = (labelId, body, options = {}) => requestJson("PATCH", `/api/admin/labels/${encodeURIComponent(labelId)}`, { body, ...options });

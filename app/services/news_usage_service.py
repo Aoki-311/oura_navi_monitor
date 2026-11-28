@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
+from app.domain.user_identity import analytics_person_number, is_analytics_person_number
 from app.csv_safety import safe_csv_cell
 from app.domain.analytics_snapshot import roster_fingerprint
 from app.domain.analysis_scopes import (
@@ -668,8 +669,7 @@ class NewsUsageService:
                 item.get("content_source_id"),
                 item.get("content_category_key"),
                 item.get("content_domain_key"),
-                roster.get("roster_id"),
-                roster.get("name"),
+                analytics_person_number(roster),
                 roster.get("area"),
                 roster.get("area_key"),
                 roster.get("workplace"),
@@ -792,15 +792,13 @@ class NewsUsageService:
             events = events_by_user.get(roster_id, [])
             if needle:
                 roster_match = needle in " ".join(
-                    _search_text(item.get(field))
-                    for field in (
-                        "roster_id",
-                        "name",
-                        "area",
-                        "area_key",
-                        "workplace",
-                        "role",
-                        "department",
+                    _search_text(value) for value in (
+                        analytics_person_number(item),
+                        item.get("area"),
+                        item.get("area_key"),
+                        item.get("workplace"),
+                        item.get("role"),
+                        item.get("department"),
                     )
                 )
                 if not roster_match and not events:
@@ -808,8 +806,7 @@ class NewsUsageService:
             timestamps = [event["occurred_at"] for event in events]
             output.append(
                 {
-                    "rosterId": roster_id,
-                    "name": _text(item.get("name")),
+                    "rosterId": analytics_person_number(item),
                     "area": _text(item.get("area")),
                     "areaKey": _text(item.get("area_key")),
                     "workplace": _text(item.get("workplace")),
@@ -823,7 +820,6 @@ class NewsUsageService:
         output.sort(
             key=lambda row: (
                 -row["actions"],
-                row["name"],
                 row["rosterId"],
             )
         )
@@ -897,6 +893,8 @@ class NewsUsageService:
         cohort: SummaryCohort = SummaryCohort.ALL,
     ) -> dict[str, Any]:
         """Serve overview and personal cards from the same published fact owner."""
+        if roster_id and not is_analytics_person_number(roster_id):
+            raise KeyError("user not found")
         scope = AnalysisScope.USER_MAP if roster_id else AnalysisScope.GLOBAL
         payload = self.report(
             window=window, now=now, _scope=scope,
@@ -1190,10 +1188,12 @@ class NewsUsageService:
                     item for item in roster
                     if str(item.get("area_key") or "") == _area_key
                 ]
-            if _roster_id and not any(
-                _text(item.get("roster_id")) == _roster_id for item in roster
-            ):
-                raise KeyError("user not found")
+            storage_key = ""
+            if _roster_id:
+                user = next((row for row in roster if analytics_person_number(row) == _roster_id), None)
+                if user is None:
+                    raise KeyError("user not found")
+                storage_key = _text(user["roster_id"])
             raw_events = self._repository.published_events(
                 window=window,
                 published_run_id=_text(publication.get("published_run_id")),
@@ -1208,7 +1208,7 @@ class NewsUsageService:
                     _scope is AnalysisScope.GLOBAL
                     and publication["scope_policy_version"] == LEGACY_SCOPE_POLICY_VERSION
                 ) else _scope),
-                roster_id=_roster_id,
+                roster_id=storage_key,
                 area_key=_area_key,
             )
         except NewsUsageRepositoryError as error:
@@ -1255,7 +1255,7 @@ class NewsUsageService:
             item
             for item in events
             if _text(item.get("roster_id")) in roster_by_id
-            and (not _roster_id or _text(item.get("roster_id")) == _roster_id)
+            and (not storage_key or _text(item.get("roster_id")) == storage_key)
             and self._matches(item, selection, roster_by_id)
         ]
         active = [item for item in filtered if _is_active_event(item)]
@@ -1571,8 +1571,6 @@ class NewsUsageService:
             rows.append(
                 {
                     "record_type": "user",
-                    "key": item.get("rosterId"),
-                    "label": item.get("name"),
                     "channel": report.get("selection", {}).get("channel"),
                     "department": item.get("department"),
                     "region": item.get("area"),

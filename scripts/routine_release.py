@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import fcntl
 import hashlib
 import json
@@ -409,7 +410,8 @@ def require_reader_pair(receipt: dict, snapshot: dict) -> None:
 def validate_csv_rehearsal(path: Path, manifest: dict, rollback: dict) -> None:
     """Compare independently saved Chromium downloads from the isolated, same-origin rehearsal."""
     evidence = load(path)
-    required = {"gitSha": manifest["gitSha"], "candidateImage": manifest["image"],
+    required = {"verificationKind": "image-app-files-with-local-fixtures",
+                "gitSha": manifest["gitSha"], "candidateImage": manifest["image"],
                 "recoveryImage": rollback["image"], "baseImage": rollback["baseImage"], "expired": 410}
     if any(evidence.get(key) != value for key, value in required.items()) or not evidence.get("chromium"):
         raise ValueError("CSV rehearsal does not identify the reviewed browser, images or expiration result")
@@ -418,10 +420,11 @@ def validate_csv_rehearsal(path: Path, manifest: dict, rollback: dict) -> None:
     if (address.scheme not in {"http", "https"} or not address.hostname or address.username
             or address.password or address.query or address.fragment or address.path):
         raise ValueError("CSV rehearsal must identify one isolated origin")
-    records = [r for r in evidence.get("records", []) if r.get("label") in {"summary", "person"}]
-    if (sorted(r["label"] for r in records) != ["person", "summary"]
-            or len({r.get("jobId") for r in records}) != 2):
-        raise ValueError("CSV rehearsal needs distinct summary and personal downloads")
+    expected_labels = {"summary", "person", "legacy-inline", "legacy-object"}
+    records = evidence.get("records", [])
+    if (len(records) != len(expected_labels) or {r.get("label") for r in records} != expected_labels
+            or len({r.get("jobId") for r in records}) != len(records)):
+        raise ValueError("CSV rehearsal needs current downloads and projected inline/object legacy snapshots")
     for row in records:
         job_id = row.get("jobId", "")
         if (not re.fullmatch(r"export_[0-9a-f]{40}", job_id) or
@@ -440,10 +443,30 @@ def validate_csv_rehearsal(path: Path, manifest: dict, rollback: dict) -> None:
                 raise ValueError("recovered CSV differs from the issued attachment")
         if type(row.get("bytes")) is not int or row["bytes"] < 1:
             raise ValueError("CSV browser download was empty")
+        if row["label"].startswith("legacy-"):
+            if not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sourceSha256", ""))) or row["sourceSha256"] == row["sha256"]:
+                raise ValueError("legacy attachment must project the original identifying snapshot")
         for prefix in ("candidate", "recovery"):
             downloaded = path.parent / f"{prefix}-{row['label']}.csv"
             if not downloaded.is_file() or downloaded.stat().st_size != row["bytes"] or file_digest(downloaded) != row.get("sha256"):
                 raise ValueError(f"missing or changed {prefix} {row['label']} CSV download")
+            if row["label"].startswith("legacy-"):
+                personal = row["label"] == "legacy-inline"
+                expected_prefix = "monitor_user" if personal else "monitor_summary_all"
+                if row["filename"] != expected_prefix + "_2026-08-01_2026-08-01_JST.csv":
+                    raise ValueError("unexpected legacy filename")
+                with downloaded.open(encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.DictReader(stream, strict=True)
+                    metrics = list(reader)
+                if len(metrics) != 1 or not reader.fieldnames:
+                    raise ValueError("legacy rehearsal did not preserve its fixed employee metric")
+                expected = (metrics[0].get("セクション") == "個人サマリー" and
+                            metrics[0].get("項目") == "質問数" and metrics[0].get("値") == "37") if personal else (
+                                metrics[0].get("期間内質問数") == "37")
+                if (not expected or {"roster_id", "社員名", "メール", "利用者番号", "分析ラベル"}.intersection(reader.fieldnames)
+                        or any(marker in value for value in metrics[0].values()
+                               for marker in ("roster_", "旧版テスト社員", "@example.invalid"))):
+                    raise ValueError("legacy rehearsal contains identity data or lost its frozen metric")
 
 
 def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: str, *,

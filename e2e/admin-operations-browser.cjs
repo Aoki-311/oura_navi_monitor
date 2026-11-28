@@ -46,7 +46,8 @@ async function main() {
     const [created] = await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/admin/users") && r.request().method()==="POST"),form.locator('[type="submit"]').click()]);
     assert.equal(created.status(),201, await created.text());
     const user=await created.json();
-    assert.match(user.rosterId,/^roster_[a-f0-9]{20}$/);
+    assert.match(user.managementRef,/^mg1_/);
+    assert.equal(user.rosterId, undefined);
     assert.equal(user.area,"関東A");
     assert.equal(user.workplace,"新潟");
     receipt.branch = {invalidStatus:invalid.status(), canonical:user.workplace, area:user.area};
@@ -62,18 +63,21 @@ async function main() {
     await expect(search).toHaveAttribute("aria-invalid","true");
     await expect(page.locator("[data-roster-hint]").first()).toContainText("利用者番号");
     assert.ok(!page.url().includes("private"));
-    const wait=page.waitForResponse(r=>new URL(r.url()).searchParams.get("q")===user.rosterId);
-    await search.fill(user.rosterId);
+    const analysisNumber = await page.locator("[data-roster]:visible").evaluateAll(buttons =>
+      buttons.map(button => button.dataset.roster).find(number => /^roster_[a-f0-9]{20}$/.test(number)));
+    assert.ok(analysisNumber, "expected a published analytics number");
+    const wait=page.waitForResponse(r=>new URL(r.url()).searchParams.get("q")===analysisNumber);
+    await search.fill(analysisNumber);
     assert.equal((await wait).status(),200);
-    await expect(page).toHaveURL(new RegExp("overview_q="+user.rosterId));
+    await expect(page).toHaveURL(new RegExp("overview_q="+analysisNumber));
     await page.reload();
-    await expect(search).toHaveValue(user.rosterId);
+    await expect(search).toHaveValue(analysisNumber);
     await page.goto("/dashboard?page=user");
     const choice=page.locator("#userSearch");
     await choice.fill(ref);
     await expect(choice).toHaveAttribute("aria-invalid","true");
     await page.goBack();
-    await expect(search).toHaveValue(user.rosterId);
+    await expect(search).toHaveValue(analysisNumber);
     assert.ok(!sent.some(value=>value.includes(ref)));
     receipt.privateSearch = {legacyRedirect:303, privateInputTransmitted:false, validQueryAndHistory:true};
     const marker=page.locator('[data-area-key="本社・虎ノ門"].mapMarker');

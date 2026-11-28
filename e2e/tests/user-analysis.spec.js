@@ -585,3 +585,21 @@ test("personal analytics failure does not remove an available conversation journ
   await expect(page.locator('[data-module="profile"]')).toContainText("データを読み込めませんでした");
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 });
+
+test("an older identity-bearing response cannot display names or add a management shortcut", async ({ page }) => {
+  const oldFields = {
+    name: "管理専用の社員名", email: "private-marker@example.invalid",
+    labels: [{ labelId: "private", name: "管理専用のタグ", color: "#23d28f" }],
+  };
+  await installApiMocks(page, {
+    usersOverride: { users: users.users.map(row => ({ ...row, ...oldFields })) },
+    detailOverride: { profile: { ...detail.profile, ...oldFields } },
+  });
+  await page.goto("/dashboard");
+  await expect(page.locator("[data-module=users]")).toContainText("roster_1");
+  await expect(page.locator("main")).not.toContainText(/管理専用|private-marker/);
+  await page.locator('[data-module="users"] button[data-roster="roster_1"]').first().click();
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
+  await expect(page.locator("main")).not.toContainText(/管理専用|private-marker/);
+  await expect(page.locator("#editInManagement")).toHaveCount(0);
+});

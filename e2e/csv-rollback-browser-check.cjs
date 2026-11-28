@@ -2,11 +2,12 @@
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 
 (async () => {
-  const [mode, origin, dir, project] = process.argv.slice(2);
+  const [mode, origin, dir, project, legacyManifest] = process.argv.slice(2);
   assert(["candidate", "recovery"].includes(mode));
   assert.equal(new URL(origin).hostname, "127.0.0.1");
   assert.match(project, /^demo-monitor-fixture-\d+$/);
@@ -27,11 +28,40 @@ const path = require("node:path");
       await download.saveAs(dest);
       const bytes = await fs.readFile(dest);
       assert.deepEqual([...bytes.slice(0, 3)], [239, 187, 191]);
-      return { filename: download.suggestedFilename(), bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+      const filename = download.suggestedFilename();
+      const contents = bytes.toString("utf8");
+      for (const token of ["roster_", "local-02", "試験社員", "社員名", "利用者番号", "分析ラベル", "旧版テスト社員", "@example.invalid", "メール"]) {
+        assert(!contents.includes(token) && !filename.includes(token), "employee field in " + label);
+      }
+      if (label.startsWith("legacy-")) assert(contents.includes("37"), "legacy metric lost");
+      return { filename, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }
+    async function openSaved(url) {
+      await page.evaluate(href => {
+        const link = document.createElement("a");
+        link.id = "saved-export"; link.href = href; link.textContent = "保存したCSV"; document.body.prepend(link);
+      }, url);
+      const [file] = await Promise.all([page.waitForEvent("download"), page.locator("#saved-export").evaluate(a => a.click())]);
+      await page.locator("#saved-export").evaluate(a => a.remove());
+      return file;
+    }
+    function csvMetrics(label) {
+      const script = [
+        "import csv,json,sys",
+        "with open(sys.argv[1], encoding='utf-8-sig', newline='') as f: rows=list(csv.DictReader(f))",
+        "if sys.argv[2]=='summary': result=[(int(r['期間内質問数']),int(r['回答試行数'])) for r in rows if int(r['期間内質問数'])>0]",
+        "elif sys.argv[2]=='person': result=[[int(next(r['値'] for r in rows if r['セクション']=='個人サマリー' and r['項目']==k)) for k in ('質問数','回答試行数')]]",
+        "else: result=sum(int(r['actions'] or 0) for r in rows if r['record_type']=='user')",
+        "print(json.dumps(result))",
+      ].join("\n");
+      return JSON.parse(execFileSync("python3", ["-B", "-c", script, path.join(dir,"candidate-" + label + ".csv"), label], {encoding:"utf8"}));
     }
     let issued = [];
     if (mode === "candidate") {
+      const metrics = {};
       for (const [label, query] of [["summary", "preset=all"], ["person", "page=user&roster=roster_11111111111111111111&preset=all"]]) {
+        const expectedApi = label === "summary" ? "/api/analytics/overview/users" : "/api/analytics/users/roster_11111111111111111111";
+        const payloadResponse = page.waitForResponse(r => new URL(r.url()).pathname === expectedApi && r.ok());
         await page.goto("/dashboard?" + query, { waitUntil: "domcontentloaded" });
         const ready = page.locator("#exportButton:enabled");
         await ready.waitFor();
@@ -41,6 +71,11 @@ const path = require("node:path");
         ]);
         assert.equal(response.status(), 201);
         const job = await response.json(), item = await receipt(download, label);
+        const payload = await (await payloadResponse).json();
+        const values = label === "summary" ? payload.users.filter(r => r.userMessageCountInPeriod > 0).map(r => [r.userMessageCountInPeriod, r.answerAttempts])
+          : [[payload.summary.questions, payload.summary.answerAttempts]];
+        assert.deepEqual(csvMetrics(label), values);
+        metrics[label] = {questionCount: values[0][0], answerAttempts: values[0][1], publication: payload.publishedRunId};
         assert.equal(job.filename, item.filename);
         assert.equal(response.request().postDataJSON().kind, label === "summary" ? "overview_users" : "user_detail");
         const stored = await context.request.get(documents + "/" + job.jobId);
@@ -51,15 +86,36 @@ const path = require("node:path");
         if (label === "summary") assert(item.bytes > 1048576);
         issued.push({ label, url: new URL(job.downloadUrl, origin).href, jobId: job.jobId, rows: job.rowCount, ...item });
       }
-      const template = Buffer.from("\ufeffa,b\r\nold,1\r\n");
-      const id = "export_" + "9".repeat(40);
-      assert.equal((await context.request.patch(documents + "/" + id, { data: { fields: {
-        content: { stringValue: template.toString() }, filename: { stringValue: "old.csv" },
-        created_by: { stringValue: "admin@example.invalid" },
-        expires_at: { timestampValue: new Date(Date.now()+3600000).toISOString() },
-      } } })).status(), 200);
-      issued.push({ label:"legacy", jobId:id, url:origin + "/api/export/jobs/" + id + "/download",
-        bytes:template.length, sha256:createHash("sha256").update(template).digest("hex"), filename:"old.csv" });
+      for (const legacy of JSON.parse(await fs.readFile(legacyManifest, "utf8"))) {
+        const url = origin + "/api/export/jobs/" + legacy.jobId + "/download";
+        const response = await context.request.get(url.replace(/\/download$/, ""));
+        assert.equal(response.status(), 200);
+        const metadata = await response.json();
+        assert.equal(metadata.rowCount, legacy.rows);
+        const got = await receipt(await openSaved(url), legacy.label);
+        assert.notEqual(got.sha256, legacy.sourceSha256);
+        assert.equal(metadata.filename, got.filename);
+        issued.push({ ...legacy, url, ...got });
+      }
+      await page.goto("/dashboard?preset=last_7d&overview_q=roster_11111111111111111111", { waitUntil: "domcontentloaded" });
+      const [newsFile, newsResponse] = await Promise.all([page.waitForEvent("download"), page.waitForResponse(r => new URL(r.url()).pathname === "/api/news-usage/report.csv" && r.ok()), page.locator("[data-news-export]").click()]);
+      const news = await receipt(newsFile, "news");
+      const reportUrl = new URL(newsResponse.url());
+      reportUrl.pathname = "/api/news-usage/report";
+      reportUrl.searchParams.delete("expected_published_run_id");
+      reportUrl.searchParams.delete("expected_roster_fingerprint");
+      const reportResponse = await context.request.get(reportUrl.href);
+      assert.equal(reportResponse.status(), 200);
+      const report = await reportResponse.json();
+      const actions = report.organizations.users.reduce((total, user) => total + user.actions, 0);
+      assert.equal(csvMetrics("news"), actions);
+      assert.equal(actions, report.kpis.totalActions);
+      assert.deepEqual(metrics.summary, metrics.person);
+      metrics.news = {actions, publication: report.publishedRunId};
+      await fs.writeFile(path.join(dir,"csv-metrics.json"), JSON.stringify(metrics, null, 2));
+      const newsText = await fs.readFile(path.join(dir, "candidate-news.csv"), "utf8");
+      assert(/^user,,,/m.test(newsText), "News row must contain metrics without a user key or label");
+      await fs.writeFile(path.join(dir, "news.json"), JSON.stringify(news));
       await fs.writeFile(saved, JSON.stringify(issued, null, 2));
     } else {
       issued = JSON.parse(await fs.readFile(saved, "utf8"));
@@ -71,12 +127,12 @@ const path = require("node:path");
       await page.goto("/dashboard", { waitUntil:"domcontentloaded" });
       for (const job of issued) {
         assert.equal(new URL(job.url).origin, origin);
-        await page.evaluate(url => {
-          const a = document.createElement("a"); a.id = "saved-export"; a.href = url; document.body.prepend(a); a.textContent="Download saved CSV";
-        }, job.url);
-        const [file] = await Promise.all([page.waitForEvent("download"), page.locator("#saved-export").evaluate(a=>a.click())]);
-        await page.locator("#saved-export").evaluate(a=>a.remove());
-        const got = await receipt(file, job.label);
+        const info = await context.request.get(job.url.replace(/\/download$/, ""));
+        assert.equal(info.status(), 200);
+        const metadata = await info.json();
+        assert.equal(metadata.filename, job.filename);
+        assert.equal(metadata.rowCount, job.rows);
+        const got = await receipt(await openSaved(job.url), job.label);
         assert.equal(got.sha256, job.sha256);
         assert.equal(got.bytes, job.bytes);
         assert.equal(got.filename, job.filename);

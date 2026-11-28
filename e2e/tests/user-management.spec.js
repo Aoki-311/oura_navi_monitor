@@ -1,16 +1,15 @@
 const { test, expect } = require("@playwright/test");
-const { installApiMocks, makeManagedUsers, managedLabels, managedUsers } = require("./fixtures");
+const { openManagedUser, installApiMocks, makeManagedUsers, managedLabels, managedUsers } = require("./fixtures");
 
 test("user management edits roster fields, labels and active state without scope controls", async ({ page }) => {
-  const requests = []; await installApiMocks(page, { requests }); await page.goto("/dashboard?page=management&roster=roster_1");
+  const requests = []; await installApiMocks(page, { requests }); await openManagedUser(page);
   await expect(page.locator(".drawer")).toBeVisible();
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
   await expect(page.locator(".drawer")).not.toContainText("サーバーが判定");
   await expect(page.locator('input[name="scope"]')).toHaveCount(0);
   await expect(page.locator('input[name="email"]')).toHaveAttribute("readonly", "");
-  await expect(page.locator("#rosterNumber")).toHaveValue("roster_1");
-  await expect(page.locator("#rosterNumber")).toHaveAttribute("readonly", "");
-  await expect(page.locator("#copyRosterNumber")).toBeVisible();
+  await expect(page.locator("#rosterNumber, #copyRosterNumber")).toHaveCount(0);
+  await expect(page.locator("#managementPanel, .drawer").first()).not.toContainText("roster_1");
   await expect(page.locator('select[name="role"]')).toHaveValue("本社MR");
   await expect(page.locator("#employmentType")).toHaveText("社員");
   await page.locator('select[name="department"]').selectOption("DM本社");
@@ -24,8 +23,8 @@ test("user management edits roster fields, labels and active state without scope
   await page.locator('input[name="hire_year"]').fill("2018");
   await page.locator('input[name="name"]').fill("山田 太郎 更新");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
-  await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toBeTruthy();
-  const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1");
+  await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeTruthy();
+  const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
   expect(update.body).toMatchObject({
     name: "山田 太郎 更新",
     hire_year: 2018,
@@ -54,7 +53,7 @@ for (const repairCase of [
         }],
       },
     });
-    await page.goto("/dashboard?page=management&roster=roster_1");
+    await openManagedUser(page);
 
     await expect(page.locator('select[name="area"]')).toHaveValue("");
     await expect(page.locator('select[name="role"]')).toHaveValue("");
@@ -66,7 +65,7 @@ for (const repairCase of [
 
     await page.locator("#userForm").evaluate((form) => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     await expect(page.locator("#userFormError")).toContainText("要修正の名簿項目を選択するまで保存できません");
-    expect(requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toBeFalsy();
+    expect(requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeFalsy();
 
     await page.locator('select[name="area"]').selectOption("関西");
     await page.locator('select[name="role"]').selectOption("本社MR");
@@ -92,13 +91,13 @@ test("a mismatched save response becomes committed-unverified and never repeats 
     await route.fulfill({ json: managedUsers });
     readbacksCompleted += 1;
   });
-  await page.route("**/api/admin/users/roster_1", async (route) => {
+  await page.route("**/api/admin/users/manage_test_1", async (route) => {
     if (route.request().method() !== "PATCH") return route.fallback();
     patchCount += 1;
     updateBody = route.request().postDataJSON();
     return route.fulfill({ status: 200, json: { ...managedUsers.users[0], globalScopeEnabled: false } });
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
   await page.locator('input[name="name"]').fill("不一致を検出");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
@@ -135,7 +134,7 @@ test("a mismatched save response becomes committed-unverified and never repeats 
 test("role changes recompute summary membership through the server policy", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
   await page.locator('select[name="role"]').selectOption("本社メンバー");
   await expect(page.locator("#scopeImpact")).toContainText("ユーザー分析に含まれ、全体サマリーには含まれません");
@@ -145,14 +144,14 @@ test("role changes recompute summary membership through the server policy", asyn
 test("a label catalog failure cannot erase existing label assignments on save", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, failManagedLabels: true });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
   await expect(page.locator('#userForm input[name="label"]')).toHaveCount(0);
   await expect(page.locator("#userForm")).toContainText("現在の関係を変更せず保存");
   await page.locator('input[name="name"]').fill("ラベル保持更新");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
-  await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toBeTruthy();
-  const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1");
+  await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeTruthy();
+  const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
   expect(update.body.name).toBe("ラベル保持更新");
   expect(update.body).not.toHaveProperty("label_ids");
 });
@@ -160,20 +159,20 @@ test("a label catalog failure cannot erase existing label assignments on save", 
 test("a concurrent update keeps the drawer open with a stable inline error", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, managementUserConflict: true });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await page.locator('input[name="name"]').fill("競合中の編集");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await expect(page.locator(".drawer")).toBeVisible();
   await expect(page.locator("#userFormError")).toContainText("別の管理者が先に更新しました");
   await expect(page.locator('input[name="name"]')).toHaveValue("競合中の編集");
-  expect(requests.filter((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toHaveLength(1);
+  expect(requests.filter((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toHaveLength(1);
 });
 
 test("dirty user edits guard navigation, refresh, hidden date controls, history, and browser unload", async ({ page }) => {
   await installApiMocks(page);
   await page.goto("/dashboard");
   await page.getByRole("button", { name: "ユーザー管理" }).click();
-  await page.locator('[data-edit-user="roster_1"]').first().click();
+  await page.locator('[data-edit-user="manage_test_1"]').first().click();
   const name = page.locator('input[name="name"]');
   await name.fill("破棄していない編集");
   await page.evaluate(() => {
@@ -222,7 +221,7 @@ test("a user save is a hard leave barrier until its verified response and readba
   const readbackStarted = new Promise((resolve) => { markReadbackStarted = resolve; });
   const readbackReleased = new Promise((resolve) => { releaseReadback = resolve; });
   await installApiMocks(page);
-  await page.route("**/api/admin/users/roster_1", async (route) => {
+  await page.route("**/api/admin/users/manage_test_1", async (route) => {
     if (route.request().method() !== "PATCH") return route.fallback();
     markPatchStarted();
     await patchReleased;
@@ -243,7 +242,7 @@ test("a user save is a hard leave barrier until its verified response and readba
       updatedAt: "2026-08-24T01:00:01Z",
     }] } });
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await page.locator('input[name="name"]').fill("保存処理中");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await patchStarted;
@@ -282,7 +281,7 @@ test("a committed user write with a failed readback can only retry the GET verif
     updatedAt: "2026-08-24T01:00:02Z",
   };
   await installApiMocks(page);
-  await page.route("**/api/admin/users/roster_1", async (route) => {
+  await page.route("**/api/admin/users/manage_test_1", async (route) => {
     if (route.request().method() !== "PATCH") return route.fallback();
     patchCount += 1;
     committed = true;
@@ -296,7 +295,7 @@ test("a committed user write with a failed readback can only retry the GET verif
     }
     return route.fulfill({ status: 200, json: { users: [savedUser] } });
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await page.locator('input[name="name"]').fill("読込確認待ち");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
 
@@ -322,7 +321,7 @@ test("a readback_conflict response is treated as committed and can only retry ca
     updatedAt: "2026-08-24T01:00:03Z",
   };
   await installApiMocks(page);
-  await page.route("**/api/admin/users/roster_1", async (route) => {
+  await page.route("**/api/admin/users/manage_test_1", async (route) => {
     if (route.request().method() !== "PATCH") return route.fallback();
     patchCount += 1;
     committed = true;
@@ -342,7 +341,7 @@ test("a readback_conflict response is treated as committed and can only retry ca
     }
     return route.fulfill({ status: 200, json: { users: [savedUser] } });
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await page.locator('input[name="name"]').fill("409確認待ち");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
 
@@ -395,7 +394,7 @@ test("a normalized duplicate label can be repaired by renaming one exact row whi
   await page.goto("/dashboard?page=management&management_tab=labels");
 
   await page.getByRole("tab", { name: /ユーザー管理/ }).click();
-  await page.locator('[data-edit-user="roster_1"]').first().click();
+  await page.locator('[data-edit-user="manage_test_1"]').first().click();
   await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
   await expect(page.locator("#userForm")).toContainText("現在の関係を変更せず保存");
   await page.getByRole("button", { name: "キャンセル" }).click();
@@ -527,7 +526,7 @@ test("an inactive label already assigned to a user remains visible and retained"
       }],
     },
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   const retained = page.locator('input[name="label"][value="label_old"]');
   await expect(retained).toBeChecked();
   await expect(retained).toBeDisabled();
@@ -558,7 +557,7 @@ test("saving repairs dangling labels while preserving known inactive and selecte
       ],
     },
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
 
   await expect(page.locator("#userForm")).toContainText("label_missing");
   await expect(page.locator('input[name="label"][value="label_old"]')).toBeDisabled();
@@ -567,7 +566,7 @@ test("saving repairs dangling labels while preserving known inactive and selecte
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
 
   await expect.poll(() => requests.find(
-    (row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1",
+    (row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1",
   )?.body?.label_ids).toEqual(["label_1", "label_new", "label_old"]);
   await expect(page.locator(".drawer")).toHaveCount(0);
 });
@@ -580,7 +579,7 @@ test("frontend canonical text and email folding match the backend write owner", 
       users: [{ ...managedUsers.users[0], identityBound: false }],
     },
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
 
   const canonical = await page.evaluate(async () => {
     const module = await import("/dashboard-assets/contracts/canonicalText.js");
@@ -595,7 +594,7 @@ test("frontend canonical text and email folding match the backend write owner", 
   await page.locator('input[name="email"]').fill("USER1@EXAMPLE.COM");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await expect.poll(() => requests.find(
-    (row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1",
+    (row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1",
   )?.body?.email).toBe("USER1@EXAMPLE.COM");
   await expect(page.locator(".drawer")).toHaveCount(0);
 });
@@ -613,7 +612,7 @@ test("rolling old management rows remain visible while unverified scope edits st
   await expect(page.locator("#managementPanel")).toContainText("山田 太郎");
   await expect(page.locator("#managementPanel")).toContainText("対象判定未確認");
   await expect(page.locator("#managementPanel")).toContainText("旧形式のため分析対象を再確認してください");
-  const editButtons = page.locator('[data-edit-user="roster_1"]');
+  const editButtons = page.locator('[data-edit-user="manage_test_1"]');
   await expect(editButtons).toHaveCount(2);
   expect(await editButtons.evaluateAll((buttons) => buttons.every((button) => button.disabled))).toBeTruthy();
 });
@@ -621,13 +620,13 @@ test("rolling old management rows remain visible while unverified scope edits st
 test("a failed server scope preview cannot save an unverified roster change", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, failScopePreview: true });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
 
   await expect(page.locator("#scopeImpact")).toContainText("データを読み込めませんでした");
   await expect(page.locator("#userForm").getByRole("button", { name: "保存" })).toBeDisabled();
   await page.locator("#userForm").evaluate((form) => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
   await expect(page.locator("#userFormError")).toContainText("分析対象の確認が完了していないため保存できません");
-  expect(requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/roster_1")).toBeFalsy();
+  expect(requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeFalsy();
 });
 
 test("the 83-person management table keeps search focus and paginates", async ({ page }) => {

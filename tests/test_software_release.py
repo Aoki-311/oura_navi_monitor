@@ -99,16 +99,23 @@ CSV_BUILD = "71566b51-4aad-41e5-ad6e-c8691829fdeb"
 
 def rehearsed_csv(tmp_path, manifest, rollback):
     origin = "http://127.0.0.1:18080"
-    data = {"chromium": "CLI-rehearsal-fixture", "origin": origin, "expired": 410,
+    data = {"verificationKind": "image-app-files-with-local-fixtures", "chromium": "CLI-rehearsal-fixture", "origin": origin, "expired": 410,
             "gitSha": manifest["gitSha"], "candidateImage": manifest["image"],
             "baseImage": rollback["baseImage"], "recoveryImage": rollback["image"], "records": []}
-    for index, label in enumerate(("summary", "person")):
+    for index, label in enumerate(("summary", "person", "legacy-inline", "legacy-object")):
         job_id = f"export_{index:040x}"
         for phase in ("candidate", "recovery"):
             path = tmp_path / f"{phase}-{label}.csv"
-            path.write_text(f"kind,turns\n{label},2\n")
-        saved = {"filename": label + ".csv", "bytes": path.stat().st_size, "sha256": release.file_digest(path)}
-        data["records"].append({"label": label, "url": origin + f"/api/export/jobs/{job_id}/download",
+            data_by_label = {
+                "legacy-inline": "セクション,項目,値\n個人サマリー,質問数,37\n",
+                "legacy-object": "期間内質問数\n37\n",
+            }
+            path.write_text(data_by_label.get(label, f"kind,turns\n{label},2\n"))
+
+        filename = {"legacy-inline": "monitor_user_2026-08-01_2026-08-01_JST.csv",
+                    "legacy-object": "monitor_summary_all_2026-08-01_2026-08-01_JST.csv"}.get(label, label + ".csv")
+        saved = {"filename": filename, "bytes": path.stat().st_size, "sha256": release.file_digest(path)}
+        data["records"].append({"label": label, "sourceSha256": "a" * 64, "url": origin + f"/api/export/jobs/{job_id}/download",
                                 "jobId": job_id, "rows": 1, **saved, "recovery": saved,
                                 "foreignAdmin": 404, "unauthenticated": 401})
     path = tmp_path / "csv-rehearsal.json"
@@ -116,7 +123,7 @@ def rehearsed_csv(tmp_path, manifest, rollback):
     return {"path": str(path), "sha256": release.file_digest(path)}
 
 
-@pytest.mark.parametrize("corrupt", ["owner", "origin", "empty", "image", "bytes", "artifact", "missing-person"])
+@pytest.mark.parametrize("corrupt", ["owner", "origin", "empty", "image", "source-only", "bytes", "artifact", "missing-person"])
 def test_first_csv_gate_rechecks_same_origin_and_real_attachments(tmp_path, corrupt):
     manifest = {"gitSha": "a" * 40, "image": "candidate@sha256:" + "b"*64}
     rollback = {"image": "recovery@sha256:" + "c"*64, "baseImage": "legacy@sha256:" + "d"*64}
@@ -128,6 +135,8 @@ def test_first_csv_gate_rechecks_same_origin_and_real_attachments(tmp_path, corr
         person["foreignAdmin"] = 200
     elif corrupt == "origin":
         person["url"] = person["url"].replace("18080", "18081")
+    elif corrupt == "source-only":
+        evidence["verificationKind"] = "source-with-local-fixtures"
     elif corrupt == "empty":
         person["rows"] = 0
     elif corrupt == "image":

@@ -342,9 +342,9 @@ POST/GET /api/export/jobs...
 
 ### 停用人员会话的管理员只读核查
 
-1. 管理员登录 Monitor，在「ユーザー管理」的停用人员详情中取得档案号 `roster_id`。
-2. 在同一浏览器、同一 Monitor 域名打开 `/api/trace/conversations?view=inactive_management&space=lcs&roster_id=<档案号>`。选择返回记录中的 `conversationId`。已经配置的生产 MisW 来源使用 `space=misw`。
-3. 打开 `/api/trace/messages?view=inactive_management&space=lcs&roster_id=<档案号>&conversation_id=<会话ID>`。会话或消息超过一页时，把响应中的 `page.nextCursor` 作为同一路径的 `cursor` 参数进行 URL 编码后继续。翻页期间会话分支有变动时，重新读取第一页。
+1. 管理员登录 Monitor，读取同域的 `/api/admin/users?include_inactive=true`，按邮箱找到已停用的记录并取该行的 `managementRef`。此引用仅供当前管理员办理人员管理操作。
+2. 在同一浏览器、同一 Monitor 域名打开 `/api/trace/conversations?view=inactive_management&space=lcs&management_ref=<管理引用>`。选择返回记录中的 `conversationId`。已经配置的生产 MisW 来源使用 `space=misw`。
+3. 打开 `/api/trace/messages?view=inactive_management&space=lcs&management_ref=<管理引用>&conversation_id=<会话ID>`。会话或消息超过一页时，把响应中的 `page.nextCursor` 作为同一路径的 `cursor` 参数进行 URL 编码后继续。翻页期间会话分支有变动时，重新读取第一页。
 4. 两次查询都要求管理员身份、唯一的未删除人员档案和相符的 Firestore 身份绑定。普通分析页继续只显示在职分析对象。查询全程保留人员的停用状态和既有访问权限。
 
 ## 11. 唯一切换顺序

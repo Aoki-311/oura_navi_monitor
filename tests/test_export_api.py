@@ -49,14 +49,11 @@ class _Analytics:
             "users": [
                 {
                     "rosterId": "roster_1",
-                    "name": "利用者",
-                    "email": "user@example.com",
                     "role": "本社MR",
                     "department": "MR(DM)",
                     "area": "関西",
                     "areaKey": "関西",
                     "workplace": "=危険な式",
-                    "labels": [],
                     "lastActiveAt": "2026-08-24T00:00:00Z",
                     "activeDays7": 2,
                     "userMessageCount7": 4,
@@ -130,14 +127,11 @@ class _Analytics:
             },
             "profile": {
                 "rosterId": roster_id,
-                "name": "利用者",
-                "email": "user@example.com",
                 "area": "関西",
                 "workplace": "大阪",
                 "role": "本社MR",
                 "department": "MR(DM)",
                 "mrExperience": "8年",
-                "labels": [],
             },
             "summary": {
                 "lastActiveAt": "2026-08-24T00:00:00Z",
@@ -301,7 +295,8 @@ def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:
         job_id = response.json()["jobId"]
         download = client.get(f"/api/export/jobs/{job_id}/download", headers=headers)
         assert download.status_code == 200
-        assert "利用者" in download.text
+        assert "利用者" not in download.text
+        assert "roster_1" not in download.text and "user@example.com" not in download.text
         assert "'=危険な式" in download.text
         assert "過去データに項目なし" in download.text
         assert "no-store" in download.headers["cache-control"]
@@ -449,6 +444,8 @@ def test_user_detail_csv_contains_all_analytics_axes_without_conversation_text()
         assert response.status_code == 201
         download = client.get(response.json()["downloadUrl"], headers=headers)
         assert download.status_code == 200
+        assert "roster_1" not in download.text + download.headers["content-disposition"] + response.json()["filename"]
+        assert "利用者" not in download.text and "user@example.com" not in download.text
         for expected in (
             "P95応答時間",
             "回答成功率",
@@ -556,10 +553,10 @@ def test_custom_export_range_uses_inclusive_jst_date_and_empty_csv_stays_machine
                                  require_current_as_of=False)
     filename = _report_filename("monitor_summary_all", window, row_count=0, data_through="2026-08-18T14:11:03Z")
     assert filename == "monitor_summary_all_2026-08-17_2026-08-18_0rows_asof-20260818T231103_JST.csv"
-    job = {"job_id": "empty", "filename": filename, "row_count": 0,
+    job = {"job_id": "export_" + "0" * 40, "kind": "overview_users", "filename": filename, "row_count": 0,
            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
            "snapshot_metadata": {"window_start": "2026-08-16T15:00:00Z", "window_end": "2026-08-18T15:00:00Z",
                                  "data_through": "2026-08-18T14:11:03Z"}}
-    assert "対象者は0件" in _job_response(job)["emptyNotice"]
-    assert "2026-08-18 23:11:03" in _job_response(job)["emptyNotice"]
+    assert "対象者は0件" in _job_response(job, _Exports(), job["job_id"])["emptyNotice"]
+    assert "2026-08-18 23:11:03" in _job_response(job, _Exports(), job["job_id"])["emptyNotice"]
     assert list(csv.DictReader(io.StringIO(_csv_text(["roster_id"], []).lstrip("\ufeff")))) == []

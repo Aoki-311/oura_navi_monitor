@@ -1,5 +1,7 @@
 """New departments share one population across Chat, News and CSV consumers."""
+import csv
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -9,6 +11,7 @@ from app.domain.analysis_scopes import (
     AnalysisScope, Department, SCOPE_POLICY_VERSION, membership_for,
 )
 from app.domain.published_roster import validated_published_roster
+from app.domain.user_identity import analytics_person_number
 from app.main import app
 from app.routers.news_usage import get_news_usage_service
 from app.settings import Settings, get_settings
@@ -31,6 +34,10 @@ POPULATION = [
     ("sales", "セールスマーケ本社", True, 7),
     ("hq", "DM本社", True, 8), ("admin", "管理者", True, 9),
 ]
+
+
+def person_number(key):
+    return analytics_person_number({"roster_id": key, "name": key})
 
 
 def chat_service():
@@ -113,9 +120,11 @@ def test_chat_global_is_the_disjoint_union_and_misw_has_no_personal_statistics()
     assert delivery["value"] == 4 / 7  # DM 1/1 + HCS 0/2 + block 3/4.
     assert delivery["value"] != sum(group["kpis"]["completeDelivery"]["value"] for group in groups)
     mapped = {user["rosterId"] for user in service.users(window=window)["users"]}
-    assert mapped == {key for key, _, active, _ in POPULATION if active} - {"misw", "admin"}
+    eligible = {key for key, _, active, _ in POPULATION if active} - {"misw", "admin"}
+    assert mapped == {person_number(key) for key in eligible}
+    assert mapped.isdisjoint(key for key, _, _, _ in POPULATION)
     with pytest.raises(KeyError):
-        service.user_detail("misw", window=window)
+        service.user_detail(person_number("misw"), window=window)
 
 
 @pytest.mark.parametrize("cohort,population,active,actions", [
@@ -134,8 +143,10 @@ def test_news_v3_uses_the_same_population_and_weighted_rate(cohort, population, 
 
 def test_news_misw_is_excluded_from_personal_reports_and_sales_hq_remains_available():
     with pytest.raises(KeyError):
-        _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id="misw")
-    personal = _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id="sales")
+        _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("misw"))
+    with pytest.raises(KeyError):
+        _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id="sales")
+    personal = _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("sales"))
     assert personal["scope"] == AnalysisScope.USER_MAP.value
     assert personal["totals"]["contentClicks"] == 7
 
@@ -189,7 +200,17 @@ def test_block_news_routes_and_csv_return_the_selected_population():
             "expected_roster_fingerprint": report.json()["rosterFingerprint"],
         }, headers=headers)
         assert download.status_code == 200
-        assert "block" in download.text
-        assert "misw@example.com" not in download.text
+        reader = csv.DictReader(StringIO(download.content.decode("utf-8-sig")))
+        assert {"name", "email", "roster_id", "rosterId", "user_id", "managementRef"}.isdisjoint(reader.fieldnames)
+        rows = list(reader)
+        people = [row for row in rows if row["record_type"] == "user"]
+        assert len(people) == 3
+        assert {row["department"] for row in people} == {Department.BLOCK_FIELD.value}
+        assert sorted(int(row["actions"]) for row in people) == [0, 1, 3]
+        assert sum(int(row["active_users"]) for row in people) == 2
+        assert all(row["key"] == row["label"] == "" for row in people)
+        forbidden_values = {value for key, _, _, _ in POPULATION
+                            for value in (key, f"{key}@example.com", person_number(key))}
+        assert all(forbidden_values.isdisjoint(row.values()) for row in rows)
     finally:
         app.dependency_overrides.clear()

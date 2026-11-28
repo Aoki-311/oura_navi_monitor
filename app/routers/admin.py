@@ -15,6 +15,7 @@ from app.contracts.admin import (
     LabelListResponse,
     LabelPatch,
     LabelView,
+    ManagementIdentityResolution,
     ManagementMetadataResponse,
     ScopePreviewRequest,
     ScopePreviewResponse,
@@ -34,6 +35,7 @@ from app.domain.label_records import (
     read_canonical_label,
     read_canonical_label_collection,
 )
+from app.security.management_refs import ManagementRefs, management_refs
 from app.security.auth import AdminIdentity, require_admin
 from app.domain.roster_records import (
     CanonicalRosterRecord,
@@ -50,7 +52,7 @@ def _iso(value: Any) -> Any:
 
 
 def _user_payload(
-    value: dict[str, Any] | CanonicalRosterRecord,
+    value: dict[str, Any] | CanonicalRosterRecord, refs: ManagementRefs,
 ) -> dict[str, Any]:
     record = (
         value
@@ -64,7 +66,7 @@ def _user_payload(
 
     evaluation = record.evaluation
     return {
-        "rosterId": str(value.get("roster_id") or ""),
+        "managementRef": refs.encode(str(value.get("roster_id") or "")),
         "name": str(value.get("name") or ""),
         "email": str(value.get("email") or ""),
         "area": str(value.get("area") or ""),
@@ -87,7 +89,7 @@ def _user_payload(
         ),
         "identityReview": {"code": review["code"], "detectedAt": str(_iso(review.get("detected_at")) or ""),
                            "verifiedEmail": str(review.get("verified_email") or ""),
-                           "relatedRosterIds": [str(rid) for rid in review["related_roster_ids"]]
+                           "relatedManagementRefs": [refs.encode(rid) for rid in review["related_roster_ids"] if isinstance(rid, str) and rid]
                            if isinstance(review.get("related_roster_ids"), list) else []} if review else None,
         "replayPending": bool(value.get("identity_replay_pending")),
         "globalScopeEnabled": bool(
@@ -202,7 +204,7 @@ def _translated(exc: Exception) -> HTTPException:
     if isinstance(exc, KeyError):
         return HTTPException(
             status_code=404,
-            detail={"code": "not_found", "message": str(exc.args[0] if exc.args else "not found")},
+            detail={"code": "not_found", "message": "対象のデータが見つかりません。"},
         )
     if isinstance(exc, ManagementError):
         status_code = 409 if exc.code in {
@@ -231,35 +233,62 @@ def _translated(exc: Exception) -> HTTPException:
 def list_users(
     include_inactive: bool = Query(default=True),
     include_deleted: bool = Query(default=False),
-    _admin: AdminIdentity = Depends(require_admin),
+    refs: ManagementRefs = Depends(management_refs),
     service: UserManagementService = Depends(get_user_management_service),
 ) -> dict[str, Any]:
     records = read_canonical_roster_collection(
         service.list_users(include_inactive=include_inactive, include_deleted=include_deleted)
     )
-    return {"users": [_user_payload(record) for record in records]}
+    return {"users": [_user_payload(record, refs) for record in records]}
 
 
-@router.post("/users/{roster_id}/history-replays", status_code=202)
-def schedule_history_replay(roster_id: str, payload: HistoryReplayRequest,
+_REPLAY_DISPLAY_FIELDS = (
+    "state", "from", "through", "canonicalCount", "fallbackCount", "rawCount",
+    "quarantinedCount", "rawPartitionCoverage", "deliveryThrough", "deliveryHorizon",
+    "reason", "unavailableFields",
+)
+
+
+def _replay_progress(progress):
+    if not isinstance(progress, dict):
+        return {}
+    return {field: progress[field] for field in _REPLAY_DISPLAY_FIELDS if field in progress}
+
+
+def _replay_payload(row, refs):
+    return {
+        **{field: row[field] for field in ("requestId", "source", "startDate", "endDate", "startAt", "endAt", "state", "createdAt") if field in row},
+        "managementRef": refs.encode(row["rosterId"]),
+        "progress": _replay_progress(row.get("progress")),
+    }
+
+
+@router.post("/users/{management_ref}/history-replays", status_code=202)
+def schedule_history_replay(management_ref: str, payload: HistoryReplayRequest,
                             admin: AdminIdentity = Depends(require_admin),
+                            refs: ManagementRefs = Depends(management_refs),
                             directory=Depends(get_user_directory_repository)):
+    roster_id = refs.resolve(management_ref)
     try:
-        return directory.enqueue_history_replay(roster_id, payload, admin.email)
+        result = directory.enqueue_history_replay(roster_id, payload, admin.email)
+        return _replay_payload(result, refs)
     except (ValueError, KeyError) as exc:
         raise _translated(exc) from exc
 
 
-@router.get("/users/{roster_id}/history-replays")
-def list_history_replays(roster_id: str, before: UUID | None = None, _admin: AdminIdentity = Depends(require_admin),
+@router.get("/users/{management_ref}/history-replays")
+def list_history_replays(management_ref: str, before: UUID | None = None,
+                         refs: ManagementRefs = Depends(management_refs),
                          directory=Depends(get_user_directory_repository)):
+    roster_id = refs.resolve(management_ref)
     if directory.get_user(roster_id) is None:
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
     try:
         rows = directory.history_replays(roster_id, before=before, limit=51)
     except ValueError as exc:
         raise _translated(exc) from exc
-    return {"requests": rows[:50], "nextCursor": rows[49]["requestId"] if len(rows) > 50 else None}
+    return {"requests": [_replay_payload(row, refs) for row in rows[:50]],
+            "nextCursor": rows[49]["requestId"] if len(rows) > 50 else None}
 
 
 @router.get("/metadata", response_model=ManagementMetadataResponse)
@@ -280,7 +309,12 @@ def get_person_data_status(
     users = directory.list_users(include_inactive=True, include_deleted=True)
     roots, states, source_profile = directory.connection_roots()
     publications = {family: analytics.published_person_activity(family) for family in ("chat", "news")}
-    return person_data_status(users, roots, states, publications, source_profile)
+    result = person_data_status(users, roots, states, publications, source_profile)
+    for person in result["people"]:
+        person.pop("rosterId")
+        person["replay"] = {family: _replay_progress(progress) for family, progress in person["replay"].items()
+                            if family in {"chat", "news"}}
+    return result
 
 
 @router.post("/scope-preview", response_model=ScopePreviewResponse)
@@ -297,38 +331,40 @@ def scope_preview(
 
 
 @router.post("/users", status_code=status.HTTP_201_CREATED, response_model=UserView)
-def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
         stored = service.create_user(payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored))
+        return _user_payload(_post_write_user_record(service, stored), refs)
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
 
-@router.patch("/users/{roster_id}", response_model=UserView)
-def update_user(roster_id: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+@router.patch("/users/{management_ref}", response_model=UserView)
+def update_user(management_ref: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
-        stored = service.update_user(roster_id, payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored))
+        stored = service.update_user(refs.resolve(management_ref), payload, actor=admin.email)
+        return _user_payload(_post_write_user_record(service, stored), refs)
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
 
-@router.post("/users/{roster_id}/resolve-identity", response_model=UserView)
-def resolve_identity(roster_id: str, payload: IdentityResolution, admin: AdminIdentity = Depends(require_admin),
-                     service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+@router.post("/users/{management_ref}/resolve-identity", response_model=UserView)
+def resolve_identity(management_ref: str, payload: ManagementIdentityResolution, admin: AdminIdentity = Depends(require_admin),
+                     refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
-        stored = service.resolve_identity(roster_id, payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored))
+        request = IdentityResolution(**payload.model_dump(exclude={"duplicate_ref"}),
+                                     duplicate_roster_id=refs.resolve(payload.duplicate_ref))
+        stored = service.resolve_identity(refs.resolve(management_ref), request, actor=admin.email)
+        return _user_payload(_post_write_user_record(service, stored), refs)
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
 
-@router.delete("/users/{roster_id}", response_model=UserView)
-def delete_user(roster_id: str, payload: UserDelete, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+@router.delete("/users/{management_ref}", response_model=UserView)
+def delete_user(management_ref: str, payload: UserDelete, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
-        stored = service.delete_user(roster_id, payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored))
+        stored = service.delete_user(refs.resolve(management_ref), payload, actor=admin.email)
+        return _user_payload(_post_write_user_record(service, stored), refs)
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 

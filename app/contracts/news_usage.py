@@ -155,7 +155,6 @@ class NewsUsageSummaryBehavior(NewsUsageModel):
 
 class NewsUsageUserRow(NewsUsageModel):
     rosterId: str
-    name: str
     area: str
     areaKey: str
     workplace: str

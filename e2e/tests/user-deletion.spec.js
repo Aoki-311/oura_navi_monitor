@@ -1,5 +1,5 @@
 const { test, expect } = require("@playwright/test");
-const { installApiMocks, managedUsers, makeManagedUsers, managementMetadata } = require("./fixtures");
+const { openManagedUser, installApiMocks, managedUsers, makeManagedUsers, managementMetadata } = require("./fixtures");
 
 function deferred() {
   let resolve;
@@ -51,7 +51,7 @@ async function installDeletionApi(page, users = managedUsers.users) {
     exposeDeleted: false,
     onDelete: null,
     archive(id) {
-      const user = this.users.find((row) => row.rosterId === id);
+      const user = this.users.find((row) => row.managementRef === id);
       Object.assign(user, {
         isDeleted: true, isActive: false, globalScopeEnabled: false, userMapScopeEnabled: false,
         deletedAt: "2026-11-17T01:00:00Z", updatedAt: "2026-11-17T01:00:00Z",
@@ -90,8 +90,8 @@ async function installDeletionApi(page, users = managedUsers.users) {
   return state;
 }
 
-async function openDeletion(page, rosterId = "roster_1") {
-  await page.goto(`/dashboard?page=management&roster=${rosterId}`);
+async function openDeletion(page, managementRef = "manage_test_1") {
+  await openManagedUser(page, managementRef);
   await page.getByRole("button", { name: "ユーザーを削除", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "ユーザーを削除しますか？" })).toBeVisible();
 }
@@ -117,17 +117,17 @@ test("verified deletion preserves the current filter and page", async ({ page })
   await page.goto("/dashboard?page=management");
   await page.locator("#userSearch").fill("利用者");
   await page.locator('[data-page-action="next"]').click();
-  await page.locator('[data-edit-user="roster_21"]').first().click();
+  await page.locator('[data-edit-user="manage_test_21"]').first().click();
   await page.getByRole("button", { name: "ユーザーを削除", exact: true }).click();
   await page.locator("#confirmDeleteUser").click();
   await expect(page.locator("#deleteUserForm")).toHaveCount(0);
   await expect(page.locator("#toast")).toContainText("ユーザーを削除しました");
   await expect(page).toHaveURL(/management_page=2/);
   await expect(page.locator("#userSearch")).toHaveValue("利用者");
-  await expect(page.locator('[data-edit-user="roster_21"]')).toHaveCount(0);
+  await expect(page.locator('[data-edit-user="manage_test_21"]')).toHaveCount(0);
   await expect(page.locator(".managementScopeSummary")).toContainText("名簿 44名");
   expect(state.deletions).toEqual([{
-    id: "roster_21",
+    id: "manage_test_21",
     body: { expected_updated_at: "2026-08-23T01:00:00Z", expected_scope_policy_version: "summary_department_v2" },
   }]);
   expect(state.reads.slice(-2)).toEqual([true, false]);
@@ -218,7 +218,7 @@ test("permission failure keeps the user and allows cancellation", async ({ page 
   await page.locator("#confirmDeleteUser").click();
   await expect(page.locator("#deleteUserError")).toContainText("アクセス権限");
   await page.locator("#cancelDeleteUser").click();
-  await expect(page.locator('[data-edit-user="roster_1"]').first()).toBeVisible();
+  await expect(page.locator('[data-edit-user="manage_test_1"]').first()).toBeVisible();
   expect(state.users[0].isDeleted).not.toBe(true);
 });
 
@@ -281,7 +281,7 @@ test("an uncommitted failure permits a verified return to the list without retry
   await expect(page.locator("#confirmDeleteUser")).toBeDisabled();
   await page.getByRole("button", { name: "最新の一覧に戻る" }).click();
   await expect(page.locator("#deleteUserForm")).toHaveCount(0);
-  await expect(page.locator('[data-edit-user="roster_1"]').first()).toBeVisible();
+  await expect(page.locator('[data-edit-user="manage_test_1"]').first()).toBeVisible();
   await expect(page.locator("#toast")).toContainText("削除完了は確認できていません");
   expect(state.deletions).toHaveLength(1);
   expect(state.users[0].isDeleted).not.toBe(true);
@@ -298,7 +298,7 @@ test("new department form choices retain block MR experience and use the server 
       scopePolicyVersion: state.metadata.scopePolicyVersion,
     } });
   });
-  await page.goto("/dashboard?page=management&roster=roster_1");
+  await openManagedUser(page);
   await page.locator('select[name="department"]').selectOption("MR(ブロック)");
   await expect(page.locator('input[name="mr_experience"]')).toBeEnabled();
   await expect(page.locator('input[name="mr_experience"]')).toHaveValue("10年");

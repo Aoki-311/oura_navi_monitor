@@ -4,6 +4,7 @@ from app.dependencies import (
     get_conversation_history_repository,
     get_user_directory_repository,
 )
+from app.domain.user_identity import analytics_person_number
 from app.main import app
 from app.settings import get_settings
 
@@ -197,7 +198,7 @@ def test_trace_fails_closed_for_duplicate_identity_but_keeps_other_users() -> No
             assert response.status_code == 404
 
         response = client.get(
-            "/api/trace/messages?roster_id=safe&conversation_id=conv_1",
+            "/api/trace/messages", params={"roster_id": analytics_person_number({"roster_id": "safe"}), "conversation_id": "conv_1"},
             headers=headers,
         )
         assert response.status_code == 200
@@ -209,13 +210,43 @@ def test_trace_fails_closed_for_duplicate_identity_but_keeps_other_users() -> No
 def test_admin_can_read_inactive_history_without_changing_employee_status():
     app.dependency_overrides[get_settings] = _local_settings
     app.dependency_overrides[get_conversation_history_repository] = _Conversations
-    url = "/api/trace/messages?roster_id=roster_1&conversation_id=conv_1&view=inactive_management"
+    from app.security.management_refs import ManagementRefs
+    key = bytes(range(32))
+    ref = ManagementRefs(key, "admin@example.com").encode("roster_1")
+    url = f"/api/trace/messages?management_ref={ref}&conversation_id=conv_1&view=inactive_management"
+    legacy_url = "/api/trace/messages?roster_id=roster_1&conversation_id=conv_1&view=inactive_management"
     headers = {"x-monitor-admin-email": "admin@example.com"}
     try:
         client = TestClient(app)
         for is_active, expected in ((False, 200), (True, 404), ("false", 404)):
-            app.dependency_overrides[get_user_directory_repository] = lambda: _Directory("DM専任", is_active=is_active)
+            directory = _Directory("DM専任", is_active=is_active)
+            directory.management_reference_key = key
+            app.dependency_overrides[get_user_directory_repository] = lambda: directory
+            assert client.get(legacy_url, headers=headers).status_code == 404
             assert client.get(url, headers=headers).status_code == expected
         assert client.get(url).status_code in (401, 403)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_analysis_title_omits_owner_identity_and_preserves_other_conversation_titles():
+    class History(_Conversations):
+        def conversation_page(self, **_kwargs):
+            titles = ["試験 社員　甲 のメモ", "USER@EXAMPLE.COMの履歴", "商品説明"]
+            return {"status": "ready", "page": {"nextCursor": ""}, "conversations": [
+                {"conversationId": str(index), "title": title, "messageCount": 1,
+                 "updatedAt": "", "updatedAtJst": ""}
+                for index, title in enumerate(titles)
+            ]}
+
+    employee = {**_Directory("DM本社").get_user("roster_1"), "name": "試験社員甲"}
+    app.dependency_overrides[get_settings] = _local_settings
+    app.dependency_overrides[get_user_directory_repository] = lambda: _CollectionDirectory([employee])
+    app.dependency_overrides[get_conversation_history_repository] = History
+    try:
+        response = TestClient(app).get("/api/trace/conversations?roster_id=roster_1",
+                                       headers={"x-monitor-admin-email": "admin@example.com"})
+        assert response.status_code == 200
+        assert [row["title"] for row in response.json()["conversations"]] == ["", "", "商品説明"]
     finally:
         app.dependency_overrides.clear()

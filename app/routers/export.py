@@ -20,7 +20,7 @@ from app.domain.analysis_scopes import display_department
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
-from app.export_download import download_response
+from app.export_download import CSV_PRIVACY_VERSION, download_filename, download_response, download_row_count
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.repositories.export_files import ExportStorageUnavailable
 from app.repositories.export_jobs import ExportJobRepository
@@ -286,8 +286,8 @@ def _create_content(
             partial_days = "; ".join(partial_local_days(window.start_utc, end, window.timezone))
         rows = [
             [
-                item.rosterId, item.name, item.email, item.role, display_department(item.department),
-                item.area, item.workplace, "; ".join(label.name for label in item.labels),
+                item.role, display_department(item.department),
+                item.area, item.workplace,
                 item.lastActiveAt,
                 item.activeDaysInPeriod, item.userMessageCountInPeriod,
                 _percent(item.completeDelivery.value),
@@ -318,7 +318,7 @@ def _create_content(
         return (
             _report_filename(f"monitor_summary_{request.cohort}", window, row_count=len(rows), data_through=through),
             _csv_text([
-                "roster_id", "社員名", "メール", "役割", "部門", "エリア", "勤務地", "分析ラベル",
+                "役割", "部門", "エリア", "勤務地",
                 "最終利用", "期間内利用日数", "期間内質問数", "回答成功率", "measurement_state",
                 "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
@@ -392,10 +392,10 @@ def _create_content(
         ])
 
     for item, value in (
-        ("社員名", profile.name), ("メール", profile.email), ("役割", profile.role),
-        ("利用者番号", profile.rosterId), ("雇用区分", profile.employmentType),
+        ("役割", profile.role),
+        ("雇用区分", profile.employmentType),
         ("入社年度", profile.hireYear), ("部門", display_department(profile.department)), ("エリア", profile.area), ("勤務地", profile.workplace),
-        ("MR経験", profile.mrExperience), ("分析ラベル", "; ".join(label.name for label in profile.labels)),
+        ("MR経験", profile.mrExperience),
     ):
         add("プロフィール", item, value)
     if profile.rosterId != request.rosterId:
@@ -455,7 +455,7 @@ def _create_content(
         add_measurement(section, "計測範囲", "", measurement)
     add("除外事項", "会話本文", "通常の分析CSVには含めません")
     return (
-        _report_filename(f"monitor_user_{request.rosterId}", window, row_count=len(rows), data_through=payload.freshness.dataThrough),
+        _report_filename("monitor_user", window, row_count=len(rows), data_through=payload.freshness.dataThrough),
         _csv_text([
             "セクション", "項目", "値", "measurement_state", "計測状態",
             "measurement_reason", "計測理由", "計測済み件数", "対象件数", "補足",
@@ -481,8 +481,9 @@ def _mode_counts(rows: list[DistributionRow], total: int | None) -> list[int | N
     return [*known, unknown]
 
 
-def _job_response(job: dict[str, object]) -> dict[str, object]:
-    job_id = str(job["job_id"])
+def _job_response(job: dict[str, object], repository: ExportJobRepository, job_id: str) -> dict[str, object]:
+    if job.get("job_id") != job_id or not re.fullmatch(r"export_[0-9a-f]{40}", job_id):
+        raise HTTPException(409, "保存済みCSVの参照を確認できません。画面から再作成してください。")
     expires_at = job["expires_at"]
     if not isinstance(expires_at, datetime):
         raise RuntimeError("export job has an invalid expiration")
@@ -503,9 +504,9 @@ def _job_response(job: dict[str, object]) -> dict[str, object]:
     return {
         "jobId": job_id,
         "status": "ready",
-        "filename": str(job["filename"]),
+        "filename": download_filename(job),
         "emptyNotice": notice,
-        "rowCount": int(job["row_count"]),
+        "rowCount": download_row_count(job, repository),
         "expiresAt": expires_at.isoformat(),
         "downloadUrl": f"/api/export/jobs/{job_id}/download",
     }
@@ -545,7 +546,7 @@ def create_export_job(
                     "message": "同じCSV作成キーが別の条件で使われました。画面を再読込してください。",
                 },
             )
-        return _job_response(existing)
+        return _job_response(existing, repository, job_id)
 
     try:
         filename, content, row_count, snapshot_metadata = _create_content(
@@ -570,6 +571,7 @@ def create_export_job(
         "created_at": now,
         "expires_at": now + timedelta(hours=1),
         "kind": request.kind,
+        "csv_privacy_version": CSV_PRIVACY_VERSION,
         "request_hash": request_hash,
         "snapshot_metadata": snapshot_metadata,
     }
@@ -585,13 +587,15 @@ def create_export_job(
                 "message": "同じCSV作成キーが別の条件で使われました。画面を再読込してください。",
             },
         )
-    return _job_response(job)
+    return _job_response(job, repository, job_id)
 
 
 def _owned_job(job_id: str, *, admin: AdminIdentity, repository: ExportJobRepository) -> dict:
+    if not re.fullmatch(r"export_[0-9a-f]{40}", job_id):
+        raise HTTPException(404, "export job not found")
     job = repository.get(job_id)
     owner = admin.email.strip().lower()
-    if job is None or str(job.get("created_by") or "").strip().lower() != owner:
+    if job is None or job.get("job_id") != job_id or str(job.get("created_by") or "").strip().lower() != owner:
         raise HTTPException(status_code=404, detail="export job not found")
     if repository.is_expired(job):
         raise HTTPException(status_code=410, detail="export job expired")
@@ -601,7 +605,7 @@ def _owned_job(job_id: str, *, admin: AdminIdentity, repository: ExportJobReposi
 @router.get("/jobs/{job_id}", response_model=ExportJobResponse)
 def get_export_job(job_id: str, admin: AdminIdentity = Depends(require_admin), repository: ExportJobRepository = Depends(get_export_job_repository)) -> dict:
     job = _owned_job(job_id, admin=admin, repository=repository)
-    return _job_response(job)
+    return _job_response(job, repository, job_id)
 
 
 @router.get("/jobs/{job_id}/download")

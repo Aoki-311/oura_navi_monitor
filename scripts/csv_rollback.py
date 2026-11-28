@@ -25,10 +25,11 @@ ROLLBACK_REPOSITORY = REPOSITORY + "-csv-rollback"
 # fingerprints when later Monitor commits change unrelated downloads or settings.
 RECIPE_FILES = (
     "deploy/Dockerfile.csv-rollback", "deploy/Dockerfile.csv-rollback.dockerignore",
+    "deploy/legacy-web-privacy.patch", "app/security/management_refs.py", "app/domain/user_identity.py",
     "requirements.txt", "scripts/adapt_legacy_csv.py", "app/settings.py", "app/export_download.py",
     "app/security/auth.py", "app/repositories/export_files.py", "app/repositories/export_jobs.py",
 )
-APPROVED_RECIPE = "1622a2f6832d0f6d1e2a1984c839722792e60d7bb873149c3bcf8789734b5b1c"
+APPROVED_RECIPE = "463e162a430335fa037eed24e254231d83a76b0dd100eed11e9d230ee6cccb8b"
 GIT_URL = "https://github.com/Aoki-311/oura_navi_monitor.git"
 
 

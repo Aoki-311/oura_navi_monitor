@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app.domain.user_identity import ROSTER_LINK_PATTERN, ROSTER_SEARCH_PATTERN
+from app.domain.user_identity import ROSTER_LINK_PATTERN
 from app.routers.admin import router as admin_router
 from app.routers.analytics import router as analytics_router
 from app.routers.export import router as export_router
@@ -51,9 +51,15 @@ if frontend_dir.exists():
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next) -> Response:
     pairs = request.query_params.multi_items()
-    clean = [(key, value) for key, value in pairs if key != "management_q" and
-             (key not in {"overview_q", "user_q"} or re.fullmatch(ROSTER_SEARCH_PATTERN, value)) and
-             (key != "roster" or re.fullmatch(ROSTER_LINK_PATTERN, value))]
+    page = request.query_params.get("page", "overview")
+    clean = [
+        (key, value) for key, value in pairs
+        if key != "management_q"
+        and (page == "management" or not key.startswith("management_"))
+        and (page != "management" or not key.startswith(("overview_", "user_")))
+        and (key not in {"overview_q", "user_q"} or re.fullmatch(ROSTER_LINK_PATTERN, value))
+        and (key != "roster" or (page == "user" and re.fullmatch(ROSTER_LINK_PATTERN, value)))
+    ]
     if request.url.path in {"/", "/dashboard", "/dashboard/materials"} and pairs != clean:
         query = urlencode(clean)
         request.scope["query_string"] = query.encode("ascii")

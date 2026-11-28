@@ -205,6 +205,7 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     monkeypatch.setattr("app.repositories.conversation_history.firestore.transactional", lambda run: run)
     from fastapi.testclient import TestClient
     from app.dependencies import get_conversation_history_repository, get_user_directory_repository
+    from app.domain.user_identity import analytics_person_number
     from app.main import app
     from app.repositories.conversation_history import ConversationHistoryRepository
     from app.settings import get_settings
@@ -228,8 +229,10 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     try:
         endpoint = TestClient(app)
         headers = {"x-monitor-admin-email": "operator@example.com"}
+        public_id = analytics_person_number(user)
+        assert endpoint.get("/api/trace/conversations", params={"roster_id": user["roster_id"]}, headers=headers).status_code == 404
         for space in ("lcs", "misw"):
-            args = {"space": space, "roster_id": "member"}
+            args = {"space": space, "roster_id": public_id}
             listing = endpoint.get("/api/trace/conversations", params=args, headers=headers)
             assert listing.status_code == 200, listing.text
             assert listing.json()["sourceWarnings"] == [{"code": "invalid_message_count" if space == "lcs" else "space_mismatch", "count": 1}]
@@ -237,10 +240,10 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
             assert [row["conversationId"] for row in rows] == (["shared", "old"] if space == "lcs" else ["shared"])
             messages = endpoint.get("/api/trace/messages", params={**args, "conversation_id": "shared"}, headers=headers)
             assert messages.json()["messages"][0]["content"] == space
-        blocked = endpoint.get("/api/trace/messages", params={"space": "misw", "roster_id": "member", "conversation_id": "old"}, headers=headers)
+        blocked = endpoint.get("/api/trace/messages", params={"space": "misw", "roster_id": public_id, "conversation_id": "old"}, headers=headers)
         assert blocked.status_code == 422
         app.dependency_overrides[get_conversation_history_repository] = lambda: ConversationHistoryRepository(Settings(), client=client)
-        pending = endpoint.get("/api/trace/conversations", params={"space": "misw", "roster_id": "member"}, headers=headers)
+        pending = endpoint.get("/api/trace/conversations", params={"space": "misw", "roster_id": public_id}, headers=headers)
         assert pending.json()["status"] == "source_pending"
     finally:
         app.dependency_overrides.clear()

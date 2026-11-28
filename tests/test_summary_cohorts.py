@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.domain.analysis_scopes import AnalysisScope, SCOPE_POLICY_VERSION
+from app.domain.user_identity import analytics_person_number
 from app.main import app
 from app.settings import Settings, get_settings
 from app.services.analytics_service import AnalyticsService as ProductionAnalyticsService, AnalyticsSnapshotConflictError
@@ -20,6 +21,10 @@ from test_analytics_service import AnalyticsService, _Analytics, _Directory, _Pi
 from test_export_api import _Analytics as ExportAnalytics, _Exports, _EXPORT_SNAPSHOT, _settings
 from test_news_usage_dashboard import repository as news_repository, news_event, NOW
 from test_news_usage_service import _roster, _service, _window as news_window, _Repository, _publication
+
+
+def personnel_number(storage_key):
+    return analytics_person_number({"roster_id": storage_key, "name": storage_key})
 
 
 def chat_service():
@@ -73,7 +78,7 @@ def test_summary_cohort_is_shared_by_all_panels_and_zero_usage_denominators(coho
     assert sum(row["questions"] for row in regions["regions"]) == questions
     assert sum(row["count"] for row in environment["deviceDistribution"]) == questions
     assert trend["usageTrend"] == overview["usageTrend"]
-    assert {row["rosterId"] for row in users["users"]} == ids
+    assert {row["rosterId"] for row in users["users"]} == {personnel_number(key) for key in ids}
     assert sum(row["userMessageCountInPeriod"] for row in users["users"]) == questions
 
 
@@ -87,9 +92,9 @@ def test_cohort_composes_with_area_and_preserves_publication_identity():
     assert hcs["rosterFingerprint"] == all_users["rosterFingerprint"]
     assert hcs["contentFingerprint"] == all_users["contentFingerprint"]
     users = service.overview_users(window=window, cohort="hcs", area_key="関東A")
-    assert [row["rosterId"] for row in users["users"]] == ["hcs_idle"]
+    assert [row["rosterId"] for row in users["users"]] == [personnel_number("hcs_idle")]
     # The second page continues to contain headquarters users.
-    assert "hq" in {row["rosterId"] for row in service.users(window=window)["users"]}
+    assert personnel_number("hq") in {row["rosterId"] for row in service.users(window=window)["users"]}
 
 
 @pytest.mark.parametrize("has_usage", [False, True])
@@ -249,10 +254,10 @@ def test_frozen_v1_publication_serves_every_summary_panel_with_current_membershi
     assert sum(row["count"] for row in payloads[1]["deviceDistribution"]) == population
     assert sum(row["questions"] for row in payloads[3]["regions"]) == population
     assert {row["rosterId"] for row in payloads[4]["users"]} == (
-        {"dm", "employee"} if population else set()
+        {personnel_number("dm"), personnel_number("employee")} if population else set()
     )
     assert {row["rosterId"] for row in service.users(window=window)["users"]} == {
-        "dm", "employee", "hq",
+        personnel_number(key) for key in ("dm", "employee", "hq")
     }
     # The verified raw publication remains immutable, including legacy flags.
     assert service._analytics.published_roster_rows == legacy_rows()
@@ -299,7 +304,7 @@ def test_legacy_summary_preserves_label_diagnostics_for_newly_included_employees
     # Also frozen using the predecessor's content_fingerprint implementation.
     publication["user_map_content_fingerprint"] = "b546f43f29ac8c5390b52f4b4ff67b4e414d476c1f4f97911c40a79724ec9861"
     payload = service.overview_users(window=window)
-    assert {row["rosterId"] for row in payload["users"]} == {"dm", "employee"}
+    assert {row["rosterId"] for row in payload["users"]} == {personnel_number("dm"), personnel_number("employee")}
     assert payload["contentDiagnostics"]["state"] == "degraded"
     assert payload["contentDiagnostics"]["labelCatalogStatus"] == "partial"
     assert "unknown_label_reference" in payload["contentDiagnostics"]["issues"]
@@ -337,7 +342,7 @@ def test_news_frozen_v1_receipts_keep_current_summary_and_user_map_population(co
     assert report["scopePolicyVersion"] == SCOPE_POLICY_VERSION
     assert report["publicationScopePolicyVersion"] == "summary_role_v1"
     assert report["rosterFingerprint"] == LEGACY_RECEIPTS["global_roster_fingerprint"]
-    personal = _service(LegacyNewsRepository()).dashboard(window=news_window(), now=NOW, roster_id="hq")
+    personal = _service(LegacyNewsRepository()).dashboard(window=news_window(), now=NOW, roster_id=personnel_number("hq"))
     assert personal["scope"] == "user_map"
     assert personal["totals"]["contentClicks"] == 1
 
@@ -457,7 +462,7 @@ def test_filter_and_sort_are_identical_in_summary_api_and_administrative_csv():
         assert result.status_code == 200, result.text
         payload = result.json()
         ids = [row["rosterId"] for row in payload["users"]]
-        assert ids == ["hcs", "dm", "hcs_idle"]
+        assert ids == [personnel_number(key) for key in ("hcs", "dm", "hcs_idle")]
         assert "コントラクト" in payload["filterOptions"]["employmentType"]
         assert client.get("/api/analytics/overview/users", params={**params, "filters": "{"}, headers=headers).status_code == 422
         body = {"kind": "overview_users", "filters": filters, "sort": params["sort"], "idempotencyKey": "filter-id-1"}
@@ -467,11 +472,17 @@ def test_filter_and_sort_are_identical_in_summary_api_and_administrative_csv():
         job = client.post("/api/export/jobs", json=body, headers=headers)
         assert job.status_code == 201, job.text
         download = client.get(job.json()["downloadUrl"], headers=headers)
-        rows = list(csv.DictReader(io.StringIO(download.text.lstrip("\ufeff"))))
-        assert [row["roster_id"] for row in rows] == ids
+        assert download.status_code == 200
+        reader = csv.DictReader(io.StringIO(download.text.lstrip("\ufeff")))
+        assert {"roster_id", "利用者番号", "社員名", "メール", "分析ラベル"}.isdisjoint(reader.fieldnames)
+        rows = list(reader)
+        assert [(row["役割"], row["エリア"], int(row["期間内質問数"])) for row in rows] == [
+            (row["role"], row["area"], row["userMessageCountInPeriod"]) for row in payload["users"]
+        ]
         assert all(row["雇用区分"] == "社員" and row["入社年度"] == "" for row in rows)
-        assert all(row["メール"] for row in rows)
-        # Alphabetical ties are broken by the existing roster ID.
+        assert all(number not in download.text for number in ids)
+        assert "@example.com" not in download.text
+        # Employees with equal sort values stay ordered by their public numbers.
         ties = service.overview_users(window=window, sort="employment_desc")["users"]
         assert [r["rosterId"] for r in ties if r["employmentType"] == "社員"] == sorted(ids)
     finally:

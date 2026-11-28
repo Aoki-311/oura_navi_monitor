@@ -16,7 +16,7 @@ async function verify() {
   const errors = [], journal = [];
   page.on("pageerror", err => errors.push(err.message));
   page.on("response", res => { if (res.status() >= 400) errors.push([res.status(), res.url()]); });
-  const endpoint = "/api/admin/users/roster_11111111111111111111/history-replays";
+  let endpoint;
   async function result(response) {
     assert(response.ok(), response.status() + " " + await response.text());
     return response.json();
@@ -61,7 +61,9 @@ async function verify() {
   }
   try {
     await page.goto("/dashboard?page=management");
-    await page.locator('[data-edit-user="roster_11111111111111111111"]:visible').click();
+    const edit = page.locator('[data-edit-user]:visible').first();
+    endpoint = "/api/admin/users/" + await edit.getAttribute("data-edit-user") + "/history-replays";
+    await edit.click();
     await page.locator("#historyReplays > summary").click();
     for (const available of [false, true, true]) {
       await runRange("chat", available);
@@ -109,11 +111,11 @@ async function verify() {
       const rows = await download("#exportButton", "range-" + kind + ".csv");
       if (kind === "summary") {
         assert.equal(rows.length, 1);
-        for (const [k,v] of Object.entries({"roster_id":"roster_11111111111111111111","期間内質問数":"2","回答試行数":"4","質問との対応未確認":"1",
+        for (const [k,v] of Object.entries({"期間内質問数":"2","回答試行数":"4","質問との対応未確認":"1",
           "回答成功率":"66.7%","計測済み件数":"3","対象件数":"4","P95応答時間（ミリ秒）":"3000"}))
           assert.equal(rows[0][k],v,k);
         const news = await download("[data-news-export]", "range-news.csv");
-        assert.equal(news.find(r => r.record_type === "user" && r.key === "roster_11111111111111111111").actions, "2");
+        assert.equal(news.find(r => r.record_type === "user" && !r.key && !r.label && Number(r.actions)).actions, "2");
       } else {
         const values = Object.fromEntries(rows.map(row => [row["項目"], row["値"]]));
         for (const [k,v] of Object.entries({"質問数":"2","回答試行数":"4","質問との対応未確認":"1",

@@ -100,8 +100,8 @@ const overview = {
 };
 
 const users = { ...scopeMetadata("user_map"), contentDiagnostics: completeContentDiagnostics, scopeUserCount: 80, freshness, users: [
-  { rosterId: "roster_1", name: "山田 太郎", email: "user1@example.com", role: "本社MR", department: "MR(DM)", workplace: "大阪", area: "関西", areaKey: "関西", labels: [{ labelId: "label_1", name: "重点", color: "#23d28f" }], lastActiveAt: "2026-08-23T01:00:00Z", activeDays7: 4, userMessageCount7: 12, activeDaysInPeriod: 4, userMessageCountInPeriod: 12, completeDelivery: measurement(.92, 11, 12), activity: "high", activityLabel: "高アクティブ" },
-  { rosterId: "roster_2", name: "佐藤 花子", email: "user2@example.com", role: "コントラクトMR", department: "MR(DM)", workplace: "虎ノ門", area: "本社", areaKey: "本社・虎ノ門", labels: [], lastActiveAt: "", activeDays7: 0, userMessageCount7: 0, activeDaysInPeriod: 0, userMessageCountInPeriod: 0, completeDelivery: measurement(null, 0, 0), activity: "dormant", activityLabel: "休眠ユーザー" },
+  { rosterId: "roster_1", role: "本社MR", department: "MR(DM)", workplace: "大阪", area: "関西", areaKey: "関西", lastActiveAt: "2026-08-23T01:00:00Z", activeDays7: 4, userMessageCount7: 12, activeDaysInPeriod: 4, userMessageCountInPeriod: 12, completeDelivery: measurement(.92, 11, 12), activity: "high", activityLabel: "高アクティブ" },
+  { rosterId: "roster_2", role: "コントラクトMR", department: "MR(DM)", workplace: "虎ノ門", area: "本社", areaKey: "本社・虎ノ門", lastActiveAt: "", activeDays7: 0, userMessageCount7: 0, activeDaysInPeriod: 0, userMessageCountInPeriod: 0, completeDelivery: measurement(null, 0, 0), activity: "dormant", activityLabel: "休眠ユーザー" },
 ] };
 const overviewUsers = { ...users, ...scopeMetadata("global"), scopeUserCount: 69 };
 
@@ -115,7 +115,7 @@ const detail = {
   contentDiagnostics: completeContentDiagnostics,
   freshness,
   analyticsQuality: analyticsQuality(18, 20),
-  profile: { rosterId: "roster_1", name: "山田 太郎", email: "user1@example.com", area: "関西", workplace: "大阪", role: "本社MR", department: "MR(DM)", mrExperience: "10年", labels: users.users[0].labels },
+  profile: { rosterId: "roster_1", area: "関西", workplace: "大阪", role: "本社MR", department: "MR(DM)", mrExperience: "10年" },
   summary: { lastActiveAt: "2026-08-23T01:00:00Z", activeDays: 5, questions: 20, questionsPerActiveDay: 4, completeDelivery: measurement(.9, 18, 20), p95Latency: { valueMs: 72000, ...measurement(null, 18, 20) } },
   comparisons: {
     area: { label: "関西", peerCount: 10, averageQuestions: 8.2, averageActiveDays: 3.1, averageCompleteDelivery: measurement(.84, 8, 10) },
@@ -146,7 +146,7 @@ const newsUsage = {
 };
 
 const conversations = { status: "ready", conversations: [{ conversationId: "conv_1", title: "製品情報の確認", messageCount: 4, updatedAt: "2026-08-23T01:00:00Z", updatedAtJst: "2026-08-23 10:00:00" }] };
-const managedUsers = { users: [{ rosterId: "roster_1", name: "山田 太郎", email: "user1@example.com", area: "関西", areaKey: "関西", workplace: "大阪", role: "本社MR", department: "MR(DM)", mrExperience: "10年", labelIds: ["label_1"], isActive: true, identityBound: true, globalScopeEnabled: true, userMapScopeEnabled: true, scopePolicyVersion: "summary_department_v2", rosterIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com" }] };
+const managedUsers = { users: [{ managementRef: "manage_test_1", name: "山田 太郎", email: "user1@example.com", area: "関西", areaKey: "関西", workplace: "大阪", role: "本社MR", department: "MR(DM)", mrExperience: "10年", labelIds: ["label_1"], isActive: true, identityBound: true, globalScopeEnabled: true, userMapScopeEnabled: true, scopePolicyVersion: "summary_department_v2", rosterIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com" }] };
 const managedLabels = { labels: [{ labelId: "label_1", name: "重点", color: "#23d28f", usageCount: 1, isActive: true, labelIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com" }] };
 const managementMetadata = { areas: ["北海道東北", "関東A", "関東B", "首都圏A", "首都圏B", "東海北陸", "関西", "中四国", "九州", "本社"], workplaces: ["大阪", "虎ノ門"], branchAreas: { 大阪: "関西", 新潟: "関東A", 沖縄: "九州" }, roles: ["社員MR", "本社MR", "コントラクトMR", "本社メンバー"], summaryRoles: ["社員MR", "本社MR", "コントラクトMR"], departments: ["MR(DM)", "MR(HCS)", "ヘルスケア本社", "DM本社", "管理者"], scopePolicyVersion: "summary_department_v2", labelColors: ["#23d28f", "#386dff", "#ffb340", "#ff5b74", "#7c5cff", "#27d9d2", "#5f6285"] };
 
@@ -157,14 +157,11 @@ const canonicalEmail = (value) => String(value ?? "").normalize("NFKC").trim().t
 function makeAnalyticsUsers(count = 80) {
   return Array.from({ length: count }, (_, index) => ({
     rosterId: `roster_${index + 1}`,
-    name: `利用者 ${String(index + 1).padStart(2, "0")}`,
-    email: `user${index + 1}@example.com`,
     role: index % 5 === 0 ? "コントラクトMR" : "本社MR",
     department: "MR(DM)",
     workplace: index % 5 === 0 ? "虎ノ門" : "大阪",
     area: index % 5 === 0 ? "本社" : "関西",
     areaKey: index % 5 === 0 ? "本社・虎ノ門" : "関西",
-    labels: index % 4 === 0 ? [{ labelId: "label_1", name: "重点", color: "#23d28f" }] : [],
     lastActiveAt: index < 60 ? `2026-08-${String(23 - (index % 7)).padStart(2, "0")}T01:00:00Z` : "",
     activeDays7: index % 7,
     activeDaysInPeriod: index % 7,
@@ -178,7 +175,7 @@ function makeAnalyticsUsers(count = 80) {
 
 function makeManagedUsers(count = 83) {
   return Array.from({ length: count }, (_, index) => ({
-    rosterId: `roster_${index + 1}`,
+    managementRef: `manage_test_${index + 1}`,
     name: `利用者 ${String(index + 1).padStart(2, "0")}`,
     email: `user${index + 1}@example.com`,
     area: index % 5 === 0 ? "本社" : "関西",
@@ -343,17 +340,17 @@ async function installApiMocks(page, {
       });
       const userMatch = url.pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
       if (userMatch && request.method() === "PATCH") {
-        const rosterId = decodeURIComponent(userMatch[1]);
-        const index = managedUserRows.findIndex((row) => row.rosterId === rosterId);
-        const saved = userFields(request.postDataJSON(), managedUserRows[index] || { rosterId, identityBound: false });
-        saved.rosterId = rosterId;
+        const managementRef = decodeURIComponent(userMatch[1]);
+        const index = managedUserRows.findIndex((row) => row.managementRef === managementRef);
+        const saved = userFields(request.postDataJSON(), managedUserRows[index] || { managementRef, identityBound: false });
+        saved.managementRef = managementRef;
         saved.identityBound = Boolean(managedUserRows[index]?.identityBound);
         if (index >= 0) managedUserRows[index] = saved; else managedUserRows.push(saved);
         return route.fulfill({ status: 200, json: saved });
       }
       if (url.pathname === "/api/admin/users" && request.method() === "POST") {
         const saved = userFields(request.postDataJSON(), {
-          rosterId: `roster_created_${managementSequence + 1}`,
+          managementRef: `manage_new_${managementSequence + 1}`,
           identityBound: false,
         });
         managedUserRows.push(saved);
@@ -440,7 +437,13 @@ async function installApiMocks(page, {
   return requests;
 }
 
+async function openManagedUser(page, managementRef = "manage_test_1") {
+  await page.goto("/dashboard?page=management");
+  await page.locator(`[data-edit-user="${managementRef}"]:visible`).click();
+}
+
 module.exports = {
+  openManagedUser,
   overview, users, overviewUsers, regions, detail, conversations, managedUsers, managedLabels,
   managementMetadata, makeAnalyticsUsers, makeManagedUsers, installApiMocks, newsUsage,
 };

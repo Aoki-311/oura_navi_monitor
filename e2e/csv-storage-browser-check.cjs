@@ -62,13 +62,14 @@ async function main() {
         "import csv,json,sys",
         "with open(sys.argv[1], encoding='utf-8-sig', newline='') as f:",
         " r=csv.DictReader(f); rows=list(r)",
-        " print(json.dumps({'rows':len(rows),'headers':len(r.fieldnames),'unique':len({x.get('roster_id') for x in rows})}))",
+        " print(json.dumps({'rows':len(rows),'headers':len(r.fieldnames),'private':bool({'roster_id','社員名','メール','利用者番号','分析ラベル'} & set(r.fieldnames))}))",
       ].join("\n"), target], { encoding: "utf8" });
       assert.equal(probe.status, 0, probe.stderr);
       const result = JSON.parse(probe.stdout);
       assert.equal(result.rows, job.rowCount);
       if (expectedRows !== null) assert.equal(result.rows, expectedRows);
-      if (raw.kind === "overview_users") assert.equal(result.unique, result.rows);
+      assert.equal(result.private, false);
+      assert(!bytes.toString("utf8").includes(roster));
       const metadataUrl = "http://" + emulator + "/v1/projects/" + project + "/databases/(default)/documents/monitor_export_jobs/" + job.jobId;
       const meta = await context.request.get(metadataUrl);
       assert.equal(meta.status(), 200);
@@ -82,7 +83,7 @@ async function main() {
     }
     const results = { chromium: browser.version(), mode, files: receipts };
     if (mode !== "periods") {
-      const large = await save("large", { preset: "all" }, 1702);
+      const large = await save("large", { preset: "all" }, 4402);
       assert(large.bytes.length > 1048576);
       const repeated = await context.request.get(large.job.downloadUrl);
       assert((await repeated.body()).equals(large.bytes));

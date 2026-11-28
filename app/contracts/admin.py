@@ -75,11 +75,20 @@ class IdentityResolution(BaseModel):
     duplicate_updated_at: str = Field(max_length=80)
 
 
+class ManagementIdentityResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    expected_updated_at: str = Field(max_length=80)
+    expected_scope_policy_version: str = Field(min_length=1, max_length=80)
+    duplicate_ref: str = Field(min_length=1, max_length=2048)
+    duplicate_updated_at: str = Field(max_length=80)
+
+
 class IdentityReview(BaseModel):
     code: str
     detectedAt: str
     verifiedEmail: str
-    relatedRosterIds: list[str]
+    relatedManagementRefs: list[str]
 
 
 class UserDelete(BaseModel):
@@ -129,7 +138,7 @@ class LabelDelete(BaseModel):
 class UserView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    rosterId: str
+    managementRef: str
     name: str
     email: str
     area: str

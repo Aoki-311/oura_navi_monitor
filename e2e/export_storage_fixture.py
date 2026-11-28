@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import requests
@@ -12,7 +13,7 @@ import requests
 from app.repositories.export_files import ExportFiles
 
 
-def local_export_files():
+def local_export_files(*, download_chunk_delay=0):
     temporary = tempfile.TemporaryDirectory(prefix="monitor-export-objects-")
     bucket = "monitor-export-browser"
     pattern = re.compile(r"exports/v1/export_[0-9a-f]{40}/([0-9a-f]{32})\.csv")
@@ -23,7 +24,16 @@ def local_export_files():
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
-            self.wfile.write(content)
+            if mime.startswith("text/csv") and download_chunk_delay:
+                try:
+                    for offset in range(0, len(content), 32768):
+                        self.wfile.write(content[offset:offset + 32768])
+                        self.wfile.flush()
+                        time.sleep(download_chunk_delay)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The browser cancellation deliberately closes the media connection.
+            else:
+                self.wfile.write(content)
 
         def object_path(self, name):
             match = pattern.fullmatch(name)
@@ -74,12 +84,12 @@ def local_export_files():
     return ExportFiles(bucket, session=requests.Session(), endpoint=f"http://127.0.0.1:{server.server_port}")
 
 
-def seed_export_roster(seed, collection, client, count=1700):
+def seed_export_roster(seed, collection, client, count=4400):
     batch = client.batch()
     for index in range(count):
         rid = f"roster_{index:020x}"
         batch.set(collection.document(rid), {
-            **seed, "roster_id": rid, "name": "利用者" + "あ" * 100 + str(index),
+            **seed, "roster_id": rid, "name": "利用者" + str(index),
             "email": f"{rid}@example.invalid", "user_id": "", "chat_user_id": "",
         })
         if (index + 1) % 250 == 0:

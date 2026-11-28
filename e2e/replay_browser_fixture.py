@@ -72,7 +72,7 @@ class LocalNews:
         self.start = start
         self.roster = [{**user, "snapshot_run_id": "browser-local", "user_map_scope_enabled": True,
                         "global_scope_enabled": True, "roster_diagnostic_fingerprint": "fixture",
-                        "label_ids_json": "[]", "roster_isolated_count": 0, "roster_issue_counts_json": "{}"}]
+                        "label_ids_json": json.dumps(user.get("label_ids") or []), "roster_isolated_count": 0, "roster_issue_counts_json": "{}"}]
         self.events = events
         self.publication = {"source": "news_usage", "status": "succeeded", "measurement_start_at": start,
             "data_through": now, "published_run_id": "news-local", "roster_snapshot_run_id": "browser-local",

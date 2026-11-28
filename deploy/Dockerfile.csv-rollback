@@ -4,7 +4,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app/settings.py app/export_download.py ./app/
-COPY app/security/auth.py ./app/security/
+COPY app/security/auth.py app/security/management_refs.py ./app/security/
+COPY app/domain/user_identity.py ./app/domain/
 COPY app/repositories/export_files.py app/repositories/export_jobs.py ./app/repositories/
 COPY scripts/adapt_legacy_csv.py /tmp/adapt_legacy_csv.py
+COPY deploy/legacy-web-privacy.patch /tmp/legacy-web-privacy.patch
+RUN apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/* \
+    && patch --batch --forward --fuzz=0 -p0 -i /tmp/legacy-web-privacy.patch && rm /tmp/legacy-web-privacy.patch
 RUN python /tmp/adapt_legacy_csv.py /app && rm /tmp/adapt_legacy_csv.py

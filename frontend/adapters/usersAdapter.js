@@ -35,17 +35,6 @@ function requiredBoolean(value, key) {
   return value;
 }
 
-function labels(value) {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((row) => {
-    try {
-      return [{ labelId: requiredText(row?.labelId, "ラベルID"), name: requiredText(row?.name, "ラベル名"), color: requiredText(row?.color, "ラベル色") }];
-    } catch (_error) {
-      return [];
-    }
-  });
-}
-
 export function contentDiagnosticsModel(payload) {
   return parseContentDiagnostics(payload);
 }
@@ -99,7 +88,6 @@ export function usersModel(payload, expectedScope = "user_map") {
         workplace: workplace || "未取得",
         role: role || "未設定",
         department: displayDepartment(department) || "未取得",
-        labels: labels(row?.labels),
         lastActiveAt: optionalText(row?.lastActiveAt),
         activeDays7,
         userMessageCount7,
@@ -181,7 +169,6 @@ export function userProfileModel(payload) {
     role: legacyText(profile.role, "役割"),
     department: displayDepartment(legacyText(profile.department, "部門")),
     mrExperience: legacyText(profile.mrExperience, "MR経験"),
-    labels: labels(profile.labels),
     issues,
   };
 }

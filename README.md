@@ -140,7 +140,8 @@ Cloud Build 创建无流量候选 Web 版本。正式软件发布独立读回网
 
 用户管理区分有効、停用和删除。停用用户仍在默认名册中；删除确认后归档名册记录，
 保留身份约束、历史日志及删除审计，默认列表隐藏该用户。删除不撤销OurA-Navi登录权限。
-管理员 `DELETE /api/admin/users/{roster_id}` 必须携带当前 `expected_updated_at`
+管理 API 给浏览器返回当前管理员专用的 `managementRef`，用于编辑、归档、解决绑定冲突和申请补录。分析页显示既有分析编号。首次授权访问管理名单时，网页运行账号在 Monitor Firestore 的 `monitor_web_configuration/management_refs_v1` 建立一份随机密钥配置。各网页实例共享这份配置，长期保留以支持已打开的编辑页和回退版。
+管理员 `DELETE /api/admin/users/{management_ref}` 必须携带当前 `expected_updated_at`
 和 `expected_scope_policy_version`；并发变更拒绝覆盖，归档与审计在同一事务提交。
 `include_deleted=true` 可读取删除记录，普通PATCH、身份绑定及Excel同步不能恢复它。
 前端确认归档标记及默认列表均读回一致后显示成功；分析页在下一次成功发布快照后排除。

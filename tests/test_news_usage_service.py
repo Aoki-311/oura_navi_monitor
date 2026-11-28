@@ -231,6 +231,7 @@ def test_all_six_behavior_groups_and_current_roster_are_reported() -> None:
         "automaticUsers": 1,
     }
     assert report["organizations"]["users"][0]["rosterId"] == "roster-1"
+    assert not {"name", "email", "userId", "labelIds"}.intersection(report["organizations"]["users"][0])
     assert report["diagnostics"]["unmatchedEventCount"] == 2
     assert repository.diagnostic_kwargs["publication_data_through"] == datetime(
         2026, 9, 6, tzinfo=timezone.utc
@@ -495,7 +496,7 @@ def test_csv_protects_formula_cells_and_unions_both_visible_article_lists() -> N
     )
 
     user = next(row for row in rows if row["record_type"] == "user")
-    assert user["label"] == "'=HYPERLINK(\"bad\")"
+    assert user["key"] == user["label"] == ""
     assert user["department"] == "'+SUM(1,1)"
     articles = [row for row in rows if row["record_type"] == "article"]
     assert {row["key"] for row in articles} == {
@@ -504,3 +505,15 @@ def test_csv_protects_formula_cells_and_unions_both_visible_article_lists() -> N
     }
     assert len(articles) == 2
     assert all(row["business_unit"] == "diabetes" for row in articles)
+
+
+@pytest.mark.parametrize(("term", "count"), [
+    ("利用者 一郎", 0), ("user1@example.com", 0), ("roster-1", 6), ("関西", 6),
+])
+def test_news_report_filters_only_published_analytics_attributes(term, count):
+    report = _service(_Repository()).report(
+        window=_window(), query=NewsUsageQuery(query=term),
+        now=datetime(2026, 9, 6, tzinfo=timezone.utc),
+    )
+    assert report["kpis"]["totalActions"] == count
+    assert [person["rosterId"] for person in report["organizations"]["users"]] == (["roster-1"] if count else [])

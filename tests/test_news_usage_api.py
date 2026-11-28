@@ -168,7 +168,6 @@ def _payload() -> dict:
             "users": [
                 {
                     "rosterId": "roster-1",
-                    "name": "利用者 一郎",
                     "area": "関西",
                     "areaKey": "関西",
                     "workplace": "大阪",

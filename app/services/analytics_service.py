@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.domain.user_identity import analytics_person_number
 from app.contracts.analytics import UserFilters
 from app.domain.export_scope import export_scope_confirmed
 from app.domain.roster_values import display_workplace
@@ -379,21 +380,6 @@ def _return_rate(days_by_user: dict[str, set[str]], *, window: MetricsTimeWindow
     if active_users == 0 or len(_local_date_axis(window)) < 2:
         return None
     return _rate(sum(len(days) >= 2 for days in days_by_user.values()), active_users)
-
-
-def _analytics_labels(
-    label_ids: list[str],
-    labels: dict[str, dict[str, Any]],
-) -> list[dict[str, str]]:
-    return [
-        {
-            "labelId": str(labels[label_id]["label_id"]),
-            "name": str(labels[label_id]["name"]),
-            "color": str(labels[label_id]["color"]),
-        }
-        for label_id in label_ids
-        if label_id in labels
-    ]
 
 
 def _activity_level(
@@ -987,13 +973,13 @@ class AnalyticsService:
         }
 
     @staticmethod
-    def _label_catalog(
+    def _label_diagnostics(
         *,
         snapshot: _RosterSnapshot,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ) -> dict[str, Any]:
         issues = list(snapshot.label_catalog_issues)
         status = snapshot.label_catalog_status
-        return list(snapshot.labels), {
+        return {
             "state": (
                 "complete" if status == "available" and not issues else "degraded"
             ),
@@ -1315,16 +1301,16 @@ class AnalyticsService:
         ):
             if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True)):
                 completion_by_user[str(item.get("roster_id") or "")].append(item)
-        label_rows, label_diagnostics = self._label_catalog(
+        label_diagnostics = self._label_diagnostics(
             snapshot=scope_snapshot
         )
         content_diagnostics = self._content_diagnostics(
             roster=scope_snapshot,
             labels=label_diagnostics,
         )
-        labels = {str(item.get("label_id") or ""): item for item in label_rows}
         keyword = str(q or "").strip().lower()
         rows = []
+        selected_storage_keys = set()
         selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
         options: dict[str, set[str]] = {key: set() for key in UserFilters.model_fields}
         for user in roster:
@@ -1346,13 +1332,13 @@ class AnalyticsService:
             )
             if activity and activity != level:
                 continue
-            if keyword and keyword not in str(user["roster_id"]).lower():
+            number = analytics_person_number(user)
+            if keyword and keyword != number.lower():
                 continue
             selected_events = _attempt_rows(completion_by_user.get(str(user["roster_id"]), []))
+            selected_storage_keys.add(str(user["roster_id"]))
             rows.append({
-                "rosterId": user["roster_id"],
-                "name": user["name"],
-                "email": user["email"],
+                "rosterId": number,
                 "area": user["area"],
                 "areaKey": user["area_key"],
                 "employmentType": employment,
@@ -1360,7 +1346,6 @@ class AnalyticsService:
                 "workplace": display_workplace(user.get("workplace")),
                 "role": str(user.get("role") or ""),
                 "department": str(user.get("department") or ""),
-                "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
                 "lastActiveAt": (
                     parsed_last_active.isoformat()
                     if (parsed_last_active := _as_datetime(metric.get("last_active_at")))
@@ -1381,7 +1366,7 @@ class AnalyticsService:
         if scope_snapshot.isolated_count and scope is AnalysisScope.GLOBAL:
             content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
                 scope_snapshot.export_scopes, cohort=cohort, area_key=area_key,
-                filters=selected_filters, roster_ids=(row["rosterId"] for row in rows),
+                filters=selected_filters, roster_ids=selected_storage_keys,
             )
         # Stable secondary key, including rows with missing measurements.
         rows.sort(key=lambda row: row["rosterId"])
@@ -1473,19 +1458,21 @@ class AnalyticsService:
             (
                 item
                 for item in peer_roster
-                if str(item.get("roster_id") or "") == roster_id
+                if analytics_person_number(item) == roster_id
             ),
             None,
         )
         if user is None:
             raise KeyError("user not found")
+        number = roster_id
+        roster_id = str(user["roster_id"])
         events = self._analytics.user_detail_events(
             roster_id=roster_id,
             window=window,
             published_run_id=self._run_versioned_snapshot_id(publication),
         )
         events = [item for item in events if str(item.get("roster_id") or "") == roster_id and bool(item.get("valid_question", True))]
-        label_rows, label_diagnostics = self._label_catalog(
+        label_diagnostics = self._label_diagnostics(
             snapshot=peer_snapshot
         )
         content_diagnostics = self._content_diagnostics(
@@ -1500,7 +1487,6 @@ class AnalyticsService:
             content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
                 peer_snapshot.export_scopes, roster_ids=comparison_ids, user=user,
             )
-        labels = {str(item.get("label_id") or ""): item for item in label_rows}
         attempts = _attempt_rows(events)
         events = _turns(attempts)
         dates = {str(item.get("question_date") or "") for item in attempts}
@@ -1595,9 +1581,7 @@ class AnalyticsService:
                 source_pipeline=self._source_pipeline_quality(publication),
             ),
             "profile": {
-                "rosterId": roster_id,
-                "name": user["name"],
-                "email": user["email"],
+                "rosterId": number,
                 "area": user["area"],
                 "workplace": display_workplace(user["workplace"]),
                 "role": user["role"],
@@ -1605,7 +1589,6 @@ class AnalyticsService:
                 "hireYear": user.get("hire_year"),
                 "employmentType": employment_type(user.get("role"), user.get("department")),
                 "mrExperience": user.get("mr_experience") or "-",
-                "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
             },
             "summary": {
                 "lastActiveAt": last_active.isoformat() if last_active else "",

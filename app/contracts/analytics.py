@@ -162,12 +162,6 @@ class ProductResolution(AnalyticsModel):
     measurementReason: MeasurementReason
 
 
-class AnalyticsLabel(AnalyticsModel):
-    labelId: str
-    name: str
-    color: str
-
-
 class RegionRow(AnalyticsModel):
     areaKey: str
     area: str
@@ -194,8 +188,6 @@ class UserRow(AttemptCounts):
     attemptModes: list[DistributionRow] = Field(default_factory=list)
     p95Latency: LatencyMeasurement | None = None
     rosterId: str
-    name: str
-    email: str
     area: str
     areaKey: str
     workplace: str
@@ -203,7 +195,6 @@ class UserRow(AttemptCounts):
     department: str
     employmentType: str = "-"
     hireYear: int | None = None
-    labels: list[AnalyticsLabel]
     lastActiveAt: str
     activeDays7: int
     userMessageCount7: int
@@ -216,8 +207,6 @@ class UserRow(AttemptCounts):
 
 class UserProfile(AnalyticsModel):
     rosterId: str
-    name: str
-    email: str
     area: str
     workplace: str
     role: str
@@ -225,7 +214,6 @@ class UserProfile(AnalyticsModel):
     employmentType: str = "-"
     hireYear: int | None = None
     mrExperience: str
-    labels: list[AnalyticsLabel]
 
 
 class UserSummary(AttemptCounts):

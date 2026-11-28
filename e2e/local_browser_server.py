@@ -111,24 +111,33 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
 
 
 def first_batch_fixture(settings, directory, client, now):
-    for rid, name in [("roster_11111111111111111111", "試験社員甲"), ("local-02", "試験社員乙")]:
+    employee_key = ("legacy.employee@example.invalid" if os.environ.get("MONITOR_LOCAL_PRIVATE_PERSON") == "1"
+                    else "roster_11111111111111111111")
+    employee_chat = "legacy-employee-chat" if "@" in employee_key else employee_key
+    private_label = "label_private_marker"
+    client.collection(settings.monitor_firestore_label_collection).document(private_label).set({
+        "label_id": private_label, "name": "管理専用個人タグ", "color": "#23d28f", "is_active": True, "updated_at": now,
+    })
+    for rid, name, email in [(employee_key, "試験社員甲", "employee-a@example.invalid"),
+                             ("local-02", "試験社員乙", "employee-b@example.invalid")]:
+        chat_key = employee_chat if rid == employee_key else rid
         client.collection(settings.monitor_firestore_user_collection).document(rid).set({
-            "roster_id": rid, "name": name, "email": f"{rid}@example.invalid",
+            "roster_id": rid, "name": name, "email": email,
             "area": "関西", "area_key": "関西", "workplace": "大阪", "role": "社員MR",
-            "department": "MR(DM)", "mr_experience": "1年", "label_ids": [], "is_active": True,
-            "updated_at": now, "chat_user_id": rid, "user_id": f"sub-{rid}", "identity_bound_at": now,
+            "department": "MR(DM)", "mr_experience": "1年", "label_ids": [private_label] if name == "試験社員甲" else [], "is_active": True,
+            "updated_at": now, "chat_user_id": chat_key, "user_id": f"sub-{chat_key}", "identity_bound_at": now,
         })
-        client.collection("chat_users").document(rid).set({
-            "identityVerified": True, "subject": f"sub-{rid}", "userEmail": f"{rid}@example.invalid",
+        client.collection("chat_users").document(chat_key).set({
+            "identityVerified": True, "subject": f"sub-{chat_key}", "userEmail": email,
         })
     # An employee changed their verified address after a second, unbound row
     # was added. Run the actual binding pass to populate the management alert.
-    for rid, email, subject, root in [
-        ("merge-owner", "binding-old@example.invalid", "subject-merge", "merge-root"),
-        ("merge-duplicate", "binding-new@example.invalid", "", ""),
+    for rid, name, email, subject, root in [
+        ("merge-owner", "試験社員丙", "binding-old@example.invalid", "subject-merge", "merge-root"),
+        ("merge-duplicate", "試験社員丁", "binding-new@example.invalid", "", ""),
     ]:
         client.collection(settings.monitor_firestore_user_collection).document(rid).set({
-            "roster_id": rid, "name": rid, "email": email, "role": "社員MR", "department": "MR(DM)",
+            "roster_id": rid, "name": name, "email": email, "role": "社員MR", "department": "MR(DM)",
             "area": "関西", "area_key": "関西", "workplace": "大阪", "is_active": True, "label_ids": [],
             "user_id": subject, "chat_user_id": root, "updated_at": now,
         })
@@ -136,8 +145,8 @@ def first_batch_fixture(settings, directory, client, now):
         "identityVerified": True, "subject": "subject-merge", "userEmail": "binding-new@example.invalid",
     })
     FirestoreProjector(settings, firestore_client=client, directory=directory).resolve_chat_identities()
-    chat = client.collection("chat_users").document("roster_11111111111111111111").collection("conversations").document("edited")
-    chat.set({"title": "編集と再生成", "createdAt": now, "updatedAt": now, "messageCount": 2,
+    chat = client.collection("chat_users").document(employee_chat).collection("conversations").document("edited")
+    chat.set({"title": "試験 社員甲 の編集と再生成", "createdAt": now, "updatedAt": now, "messageCount": 2,
               "spaceId": "lcs", "attemptContractVersion": 1})
     history = [
         ("u-1", "t1", "user", "Q1 original"), ("a-1", "t1", "assistant", "A1 original"),
@@ -161,7 +170,7 @@ def first_batch_fixture(settings, directory, client, now):
     jst = timezone(timedelta(hours=9))
     midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
     timestamp = max(midnight, now - timedelta(seconds=90))
-    return [{"roster_id": "roster_11111111111111111111", "valid_question": True, "question_ts": timestamp,
+    return [{"roster_id": employee_key, "valid_question": True, "question_ts": timestamp,
                          "question_date": timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
                          "space_id": "lcs", "conversation_id": "edited", "turn_id": "t1", "request_id": "r1",
                          "mode": "internal", "device_class": "desktop"}]

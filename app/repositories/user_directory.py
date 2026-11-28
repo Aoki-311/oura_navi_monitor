@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+from functools import cached_property
+from secrets import token_bytes
 import unicodedata
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
+from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -68,6 +71,24 @@ class UserDirectoryRepository:
         self._labels = settings.monitor_firestore_label_collection
         self._changes = settings.monitor_firestore_admin_change_collection
         self._claims = settings.monitor_firestore_unique_claim_collection
+
+    @cached_property
+    def management_reference_key(self) -> bytes:
+        # One database-wide key survives restarts and simultaneous first access.
+        ref = self._client.collection("monitor_web_configuration").document("management_refs_v1")
+        snapshot = ref.get()
+        if not snapshot.exists:
+            candidate = token_bytes(32)
+            try:
+                ref.create({"key": candidate})
+            except AlreadyExists:
+                snapshot = ref.get()
+            else:
+                return candidate
+        key = (snapshot.to_dict() or {}).get("key")
+        if not isinstance(key, bytes) or len(key) != 32:
+            raise ValueError("invalid management reference configuration")
+        return key
 
     def _user_collection(self):
         return self._client.collection(self._users)

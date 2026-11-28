@@ -40,17 +40,28 @@ let renderedHistoryIndex = historyIndex;
 // Nonstandard legacy keys selected from an authenticated list remain usable
 // inside this tab; external links cannot introduce them into a detail request.
 const selectedInTab = new Map();
+const queriesInTab = new Map();
+function historyQuery(params, key) {
+  if (params.get("page") === "management") return "";
+  const shareable = params.get(key);
+  return linkableRoster(shareable) ? shareable : queriesInTab.get(window.history.state?.[HISTORY_INDEX_KEY])?.[key] || "";
+}
+
 function linkableRoster(value) {
-  return /^roster_(?:[a-f0-9]{20}|[0-9]{1,19})$/.test(String(value || ""));
+  return /^roster_(?:[a-f0-9]{20}|[a-f0-9]{40}|[0-9]{1,19})$/.test(String(value || ""));
 }
 function cleanDashboardSearch() {
   const url = new URL(window.location.href);
   url.searchParams.delete("management_q");
-  if (!linkableRoster(url.searchParams.get("roster"))) url.searchParams.delete("roster");
+  const management = url.searchParams.get("page") === "management";
+  for (const key of [...url.searchParams.keys()]) {
+    if (management ? /^(user_|overview_)/.test(key) : key.startsWith("management_")) url.searchParams.delete(key);
+  }
+  if (url.searchParams.get("page") !== "user" || !linkableRoster(url.searchParams.get("roster"))) url.searchParams.delete("roster");
   for (const key of ["overview_q", "user_q"]) {
     if (!url.searchParams.has(key)) continue;
     const value = analyticsRosterId(url.searchParams.get(key));
-    if (value) url.searchParams.set(key, value);
+    if (linkableRoster(value)) url.searchParams.set(key, value);
     else url.searchParams.delete(key);
   }
   if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
@@ -84,19 +95,19 @@ function stateFromUrl() {
   return {
     page,
     cohort: validCohorts.has(params.get("cohort")) ? params.get("cohort") : "all",
-    roster: page === "user" || page === "management" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
+    roster: page === "user" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
     area: page === "overview" ? (params.get("area") || "") : "",
     ...mainRange,
     environmentRange: readRange("env_", mainRange),
     trendRange: readRange("trend_", mainRange),
-    overviewQuery: analyticsRosterId(params.get("overview_q")),
+    overviewQuery: historyQuery(params, "overview_q"),
     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
     overviewSort: userSort(params.get("overview_sort"), "last_desc"),
     overviewFilters: parseFilters(params.get("overview_filters")),
     userFilters: parseFilters(params.get("user_filters")),
     userSort: userSort(params.get("user_sort")),
     overviewPage: pageNumber("overview_page"),
-    userQuery: analyticsRosterId(params.get("user_q")),
+    userQuery: historyQuery(params, "user_q"),
     userPage: pageNumber("user_page"),
     managementStatus: validManagementStatuses.has(params.get("management_status") || "all") ? (params.get("management_status") || "all") : "all",
     managementRole: params.get("management_role") || "",
@@ -112,7 +123,7 @@ function dashboardUrl(state) {
   const params = new URLSearchParams();
   if (state.page !== "overview") params.set("page", state.page);
   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
-  if (linkableRoster(state.roster) && (state.page === "user" || state.page === "management")) params.set("roster", state.roster);
+  if (linkableRoster(state.roster) && state.page === "user") params.set("roster", state.roster);
   if (state.area && state.page === "overview") params.set("area", state.area);
   const writeRange = (prefix, range, inherited) => {
     if (!range) return;
@@ -128,14 +139,14 @@ function dashboardUrl(state) {
   writeRange("env_", state.environmentRange, state);
   writeRange("trend_", state.trendRange, state);
   const optional = {
-    overview_q: analyticsRosterId(state.overviewQuery),
+    overview_q: linkableRoster(state.overviewQuery) ? state.overviewQuery : "",
     overview_filters: Object.keys(state.overviewFilters || {}).length ? JSON.stringify(state.overviewFilters) : "",
     user_filters: Object.keys(state.userFilters || {}).length ? JSON.stringify(state.userFilters) : "",
     user_sort: state.userSort !== "id_asc" ? state.userSort : "",
     overview_activity: state.overviewActivity,
     overview_sort: state.overviewSort !== "last_desc" ? state.overviewSort : "",
     overview_page: state.overviewPage > 1 ? state.overviewPage : "",
-    user_q: analyticsRosterId(state.userQuery),
+    user_q: linkableRoster(state.userQuery) ? state.userQuery : "",
     user_page: state.userPage > 1 ? state.userPage : "",
     management_status: state.managementStatus !== "all" ? state.managementStatus : "",
     management_role: state.managementRole,
@@ -145,14 +156,25 @@ function dashboardUrl(state) {
     management_page: state.managementPage > 1 ? state.managementPage : "",
     management_tab: state.managementSubtab !== "users" ? state.managementSubtab : "",
   };
-  Object.entries(optional).forEach(([key, value]) => { if (value !== "" && value != null) params.set(key, String(value)); });
+  for (const [key, value] of Object.entries(optional)) {
+    if ((state.page === "management") !== key.startsWith("management_")) continue;
+    if (value !== "" && value != null) params.set(key, String(value));
+  }
   const query = params.toString();
   return `/dashboard${query ? `?${query}` : ""}`;
 }
 
 function writeState(state, { replace = false } = {}) {
   const entry = replace ? historyIndex : historyIndex + 1;
-  if (state.roster && !linkableRoster(state.roster)) selectedInTab.set(entry, state.roster);
+  const local = {};
+  if (state.page !== "management") {
+    for (const [key, value] of [["overview_q", state.overviewQuery], ["user_q", state.userQuery]]) {
+      if (/^(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19}$/.test(value || "") && !linkableRoster(value)) local[key] = value;
+    }
+  }
+  if (Object.keys(local).length) queriesInTab.set(entry, local);
+  else queriesInTab.delete(entry);
+  if (state.page === "user" && state.roster && !linkableRoster(state.roster)) selectedInTab.set(entry, state.roster);
   else selectedInTab.delete(entry);
   if (replace) {
     window.history.replaceState(
@@ -178,7 +200,7 @@ function navigate(page, values = {}, options = {}) {
     end: values.end ?? current.end,
     environmentRange: values.environmentRange ?? current.environmentRange,
     trendRange: values.trendRange ?? current.trendRange,
-    roster: values.roster ?? ((page === current.page && (page === "user" || page === "management")) ? current.roster : ""),
+    roster: page === "user" ? (values.roster ?? (current.page === "user" ? current.roster : "")) : "",
     area: values.area ?? ((page === current.page && page === "overview") ? current.area : ""),
     overviewQuery: values.overviewQuery ?? current.overviewQuery,
     overviewActivity: values.overviewActivity ?? current.overviewActivity,
@@ -216,11 +238,6 @@ function navigate(page, values = {}, options = {}) {
   writeState(next, options);
   if (options.render !== false) void render({ focusMain: !options.focusCohort, focusCohort: Boolean(options.focusCohort) });
   return true;
-}
-
-function clearManagementRoster() {
-  const state = stateFromUrl();
-  if (state.page === "management" && state.roster) writeState({ ...state, roster: "" }, { replace: true });
 }
 
 function toast(message, type = "info") {
@@ -518,7 +535,6 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       const currentState = stateFromUrl();
       return navigate("overview", { preset: currentState.preset, area, overviewPage: 1 });
     },
-    clearManagementRoster,
     setLeaveGuard: (getState) => registerLeaveGuard(controller.signal, getState),
     setAnalyticsSnapshot: (metadata) => {
       if (!isCurrent()) return;
@@ -549,7 +565,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     ? new OverviewPage(root, shared)
     : state.page === "user"
       ? new UserAnalysisPage(root, { ...shared, rosterId: state.roster })
-      : new UserManagementPage(root, { ...shared, rosterId: state.roster });
+      : new UserManagementPage(root, shared);
   activePage = { name: state.page, preset: state.preset, analyticsAsOf, instance, controller, isCurrent };
   try {
     await instance.load();

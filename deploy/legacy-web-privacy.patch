@@ -1,0 +1,1328 @@
+diff --git app/contracts/admin.py app/contracts/admin.py
+index 9927ef5..2b9aa04 100644
+--- app/contracts/admin.py
++++ app/contracts/admin.py
+@@ -98,7 +98,7 @@ class LabelDelete(BaseModel):
+ class UserView(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+ 
+-    rosterId: str
++    managementRef: str
+     name: str
+     email: str
+     area: str
+diff --git app/contracts/analytics.py app/contracts/analytics.py
+index a0ee2a8..729cb27 100644
+--- app/contracts/analytics.py
++++ app/contracts/analytics.py
+@@ -171,14 +171,11 @@ class RegionRow(AnalyticsModel):
+ 
+ class UserRow(AnalyticsModel):
+     rosterId: str
+-    name: str
+-    email: str
+     area: str
+     areaKey: str
+     workplace: str
+     role: str
+     department: str
+-    labels: list[AnalyticsLabel]
+     lastActiveAt: str
+     activeDays7: int
+     userMessageCount7: int
+@@ -191,14 +188,11 @@ class UserRow(AnalyticsModel):
+ 
+ class UserProfile(AnalyticsModel):
+     rosterId: str
+-    name: str
+-    email: str
+     area: str
+     workplace: str
+     role: str
+     department: str
+     mrExperience: str
+-    labels: list[AnalyticsLabel]
+ 
+ 
+ class UserSummary(AnalyticsModel):
+diff --git app/contracts/news_usage.py app/contracts/news_usage.py
+index 78aff71..03a08f9 100644
+--- app/contracts/news_usage.py
++++ app/contracts/news_usage.py
+@@ -154,7 +154,6 @@ class NewsUsageSummaryBehavior(NewsUsageModel):
+ 
+ class NewsUsageUserRow(NewsUsageModel):
+     rosterId: str
+-    name: str
+     area: str
+     areaKey: str
+     workplace: str
+diff --git app/main.py app/main.py
+index ac037f1..59ecfe5 100644
+--- app/main.py
++++ app/main.py
+@@ -1,6 +1,9 @@
+ from __future__ import annotations
+ 
+ import logging
++import re
++from urllib.parse import urlencode
++from app.domain.user_identity import ROSTER_LINK_PATTERN
+ from pathlib import Path
+ 
+ from fastapi import Depends, FastAPI, Request
+@@ -45,10 +48,25 @@ if frontend_dir.exists():
+ 
+ @app.middleware("http")
+ async def add_security_headers(request: Request, call_next) -> Response:
+-    response = await call_next(request)
++    pairs = request.query_params.multi_items()
++    page = request.query_params.get("page", "overview")
++    clean = [
++        (key, value) for key, value in pairs
++        if key != "management_q"
++        and (page == "management" or not key.startswith("management_"))
++        and (page != "management" or not key.startswith(("overview_", "user_")))
++        and (key not in {"overview_q", "user_q"} or re.fullmatch(ROSTER_LINK_PATTERN, value))
++        and (key != "roster" or (page == "user" and re.fullmatch(ROSTER_LINK_PATTERN, value)))
++    ]
++    if request.url.path in {"/", "/dashboard", "/dashboard/materials"} and pairs != clean:
++        query = urlencode(clean)
++        request.scope["query_string"] = query.encode("ascii")
++        response = RedirectResponse(request.url.path + (f"?{query}" if query else ""), status_code=303)
++    else:
++        response = await call_next(request)
+     response.headers.setdefault("X-Content-Type-Options", "nosniff")
+     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
++    response.headers.setdefault("Referrer-Policy", "no-referrer")
+     response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+     if (
+         request.url.path == "/dashboard"
+diff --git app/repositories/user_directory.py app/repositories/user_directory.py
+index 85aa62d..08211e0 100644
+--- app/repositories/user_directory.py
++++ app/repositories/user_directory.py
+@@ -1,9 +1,12 @@
+ from __future__ import annotations
+ 
+ import hashlib
++from functools import cached_property
++from secrets import token_bytes
+ import unicodedata
+ from typing import Any
+ 
++from google.api_core.exceptions import AlreadyExists
+ from google.cloud import firestore
+ from google.cloud.firestore_v1.base_query import FieldFilter
+ 
+@@ -62,6 +65,24 @@ class UserDirectoryRepository:
+         self._changes = settings.monitor_firestore_admin_change_collection
+         self._claims = settings.monitor_firestore_unique_claim_collection
+ 
++    @cached_property
++    def management_reference_key(self) -> bytes:
++        # One database-wide key survives restarts and simultaneous first access.
++        ref = self._client.collection("monitor_web_configuration").document("management_refs_v1")
++        snapshot = ref.get()
++        if not snapshot.exists:
++            candidate = token_bytes(32)
++            try:
++                ref.create({"key": candidate})
++            except AlreadyExists:
++                snapshot = ref.get()
++            else:
++                return candidate
++        key = (snapshot.to_dict() or {}).get("key")
++        if not isinstance(key, bytes) or len(key) != 32:
++            raise ValueError("invalid management reference configuration")
++        return key
++
+     def _user_collection(self):
+         return self._client.collection(self._users)
+ 
+diff --git app/routers/admin.py app/routers/admin.py
+index c10cda4..3d7859e 100644
+--- app/routers/admin.py
++++ app/routers/admin.py
+@@ -29,6 +29,7 @@ from app.domain.label_records import (
+     read_canonical_label,
+     read_canonical_label_collection,
+ )
++from app.security.management_refs import ManagementRefs, management_refs
+ from app.security.auth import AdminIdentity, require_admin
+ from app.domain.roster_records import (
+     CanonicalRosterRecord,
+@@ -45,7 +46,7 @@ def _iso(value: Any) -> Any:
+ 
+ 
+ def _user_payload(
+-    value: dict[str, Any] | CanonicalRosterRecord,
++    value: dict[str, Any] | CanonicalRosterRecord, refs: ManagementRefs,
+ ) -> dict[str, Any]:
+     record = (
+         value
+@@ -55,7 +56,7 @@ def _user_payload(
+     value = record.value
+     evaluation = record.evaluation
+     return {
+-        "rosterId": str(value.get("roster_id") or ""),
++        "managementRef": refs.encode(str(value.get("roster_id") or "")),
+         "name": str(value.get("name") or ""),
+         "email": str(value.get("email") or ""),
+         "area": str(value.get("area") or ""),
+@@ -186,7 +187,7 @@ def _translated(exc: Exception) -> HTTPException:
+     if isinstance(exc, KeyError):
+         return HTTPException(
+             status_code=404,
+-            detail={"code": "not_found", "message": str(exc.args[0] if exc.args else "not found")},
++            detail={"code": "not_found", "message": "対象のデータが見つかりません。"},
+         )
+     if isinstance(exc, ManagementError):
+         status_code = 409 if exc.code in {
+@@ -214,13 +215,13 @@ def _translated(exc: Exception) -> HTTPException:
+ def list_users(
+     include_inactive: bool = Query(default=True),
+     include_deleted: bool = Query(default=False),
+-    _admin: AdminIdentity = Depends(require_admin),
++    refs: ManagementRefs = Depends(management_refs),
+     service: UserManagementService = Depends(get_user_management_service),
+ ) -> dict[str, Any]:
+     records = read_canonical_roster_collection(
+         service.list_users(include_inactive=include_inactive, include_deleted=include_deleted)
+     )
+-    return {"users": [_user_payload(record) for record in records]}
++    return {"users": [_user_payload(record, refs) for record in records]}
+ 
+ 
+ @router.get("/metadata", response_model=ManagementMetadataResponse)
+@@ -246,28 +247,28 @@ def scope_preview(
+ 
+ 
+ @router.post("/users", status_code=status.HTTP_201_CREATED, response_model=UserView)
+-def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
++def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+     try:
+         stored = service.create_user(payload, actor=admin.email)
+-        return _user_payload(_post_write_user_record(service, stored))
++        return _user_payload(_post_write_user_record(service, stored), refs)
+     except (KeyError, ValueError) as exc:
+         raise _translated(exc) from exc
+ 
+ 
+-@router.patch("/users/{roster_id}", response_model=UserView)
+-def update_user(roster_id: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
++@router.patch("/users/{management_ref}", response_model=UserView)
++def update_user(management_ref: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+     try:
+-        stored = service.update_user(roster_id, payload, actor=admin.email)
+-        return _user_payload(_post_write_user_record(service, stored))
++        stored = service.update_user(refs.resolve(management_ref), payload, actor=admin.email)
++        return _user_payload(_post_write_user_record(service, stored), refs)
+     except (KeyError, ValueError) as exc:
+         raise _translated(exc) from exc
+ 
+ 
+-@router.delete("/users/{roster_id}", response_model=UserView)
+-def delete_user(roster_id: str, payload: UserDelete, admin: AdminIdentity = Depends(require_admin), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
++@router.delete("/users/{management_ref}", response_model=UserView)
++def delete_user(management_ref: str, payload: UserDelete, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+     try:
+-        stored = service.delete_user(roster_id, payload, actor=admin.email)
+-        return _user_payload(_post_write_user_record(service, stored))
++        stored = service.delete_user(refs.resolve(management_ref), payload, actor=admin.email)
++        return _user_payload(_post_write_user_record(service, stored), refs)
+     except (KeyError, ValueError) as exc:
+         raise _translated(exc) from exc
+ 
+diff --git app/routers/analytics.py app/routers/analytics.py
+index d7b985f..2d40261 100644
+--- app/routers/analytics.py
++++ app/routers/analytics.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query
+ 
++from app.domain.user_identity import ROSTER_SEARCH_PATTERN
+ from app.contracts.analytics import EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserDetailResponse, UsersResponse
+ from app.domain.analysis_scopes import SummaryCohort
+ from app.dependencies import get_analytics_service
+@@ -128,7 +129,7 @@ def users(
+     start: str = Query(default=""),
+     end: str = Query(default=""),
+     as_of: str = Query(default="", max_length=80),
+-    q: str = Query(default="", max_length=120),
++    q: str = Query(default="", pattern=ROSTER_SEARCH_PATTERN),
+     area_key: str = Query(default="", max_length=80),
+     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
+     sort: str = Query(default="last_desc", pattern="^(last_desc|name_asc|messages_desc|success_desc)$"),
+@@ -151,7 +152,7 @@ def overview_users(
+     start: str = Query(default=""),
+     end: str = Query(default=""),
+     as_of: str = Query(default="", max_length=80),
+-    q: str = Query(default="", max_length=120),
++    q: str = Query(default="", pattern=ROSTER_SEARCH_PATTERN),
+     area_key: str = Query(default="", max_length=80),
+     activity: str = Query(default="", pattern="^(|high|middle|low|dormant)$"),
+     sort: str = Query(default="last_desc", pattern="^(last_desc|name_asc|messages_desc|success_desc)$"),
+diff --git app/routers/news_usage.py app/routers/news_usage.py
+index eef7df4..b6b27d1 100644
+--- app/routers/news_usage.py
++++ app/routers/news_usage.py
+@@ -1,6 +1,8 @@
+ from __future__ import annotations
+ 
++from datetime import datetime, timedelta
+ from functools import lru_cache
++from zoneinfo import ZoneInfo
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query, Response
+ 
+@@ -82,6 +84,7 @@ def _report(
+     society: str,
+     q: str,
+     cohort: SummaryCohort = SummaryCohort.ALL,
++    area_key: str = "",
+ ) -> dict:
+     window = _window(
+         settings=settings,
+@@ -95,6 +98,7 @@ def _report(
+         return service.report(
+             window=window,
+             cohort=cohort,
++            **({"_area_key": area_key} if area_key else {}),
+             query=_selection(
+                 channel=channel,
+                 environment=environment,
+@@ -212,6 +216,7 @@ def news_usage_report(
+ @router.get("/report.csv")
+ def news_usage_report_csv(
+     cohort: SummaryCohort = Query(default=SummaryCohort.ALL),
++    area_key: str = Query(default="", max_length=80),
+     days: int = Query(default=7, ge=1, le=365),
+     preset: str = Query(default=""),
+     start: str = Query(default=""),
+@@ -246,6 +251,7 @@ def news_usage_report_csv(
+         society=society,
+         q=q,
+         cohort=cohort,
++        area_key=area_key,
+     )
+     if report.get("state", {}).get("availability") != "available":
+         raise HTTPException(
+@@ -267,7 +273,11 @@ def news_usage_report_csv(
+                 "message": "表示後に公開データが更新されました。再読込してからCSVを作成してください。",
+             },
+         )
+-    filename = f"news-usage-{cohort.value}-{report['windowStart'][:10]}-{report['windowEnd'][:10]}.csv"
++    tz = ZoneInfo(report["windowTimezone"])
++    first_day = datetime.fromisoformat(report["windowStart"].replace("Z", "+00:00")).astimezone(tz).date()
++    end = datetime.fromisoformat(report["windowEnd"].replace("Z", "+00:00"))
++    last_day = (end - timedelta(microseconds=1)).astimezone(tz).date()
++    filename = f"news-usage-{cohort.value}-{first_day}-{last_day}.csv"
+     return Response(
+         content=service.csv_bytes(report),
+         media_type="text/csv; charset=utf-8",
+diff --git app/routers/trace.py app/routers/trace.py
+index fbbba74..aab3c5a 100644
+--- app/routers/trace.py
++++ app/routers/trace.py
+@@ -1,7 +1,10 @@
+ from __future__ import annotations
+ 
++import unicodedata
++
+ from fastapi import APIRouter, Depends, HTTPException, Query
+ 
++from app.domain.user_identity import analytics_person_number
+ from app.contracts.analytics import ConversationsResponse
+ from app.contracts.trace import TraceMessagesResponse
+ from app.dependencies import get_conversation_history_repository, get_user_directory_repository
+@@ -21,7 +24,7 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
+     matches = [
+         record
+         for record in records
+-        if str(record.value.get("roster_id") or "").strip() == roster_id
++        if analytics_person_number(record.value) == roster_id
+     ]
+     if (
+         len(matches) != 1
+@@ -33,6 +36,10 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str) -> dict:
+     return record.value
+ 
+ 
++def _identity_text(value: object) -> str:
++    return "".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
++
++
+ @router.get("/conversations", response_model=ConversationsResponse)
+ def trace_conversations(
+     roster_id: str = Query(min_length=1, max_length=80),
+@@ -45,11 +52,15 @@ def trace_conversations(
+     chat_user_id = str(user.get("chat_user_id") or "").strip()
+     if not chat_user_id:
+         return {"conversations": [], "status": "identity_unmatched"}
++    items = conversations.list_conversations(chat_user_id=chat_user_id, limit=limit)
++    identifiers = {_identity_text(user.get(field)) for field in ("name", "email")} - {""}
++    if analytics_person_number(user) != user.get("roster_id"):
++        identifiers.add(_identity_text(user.get("roster_id")))
+     return {
+-        "conversations": conversations.list_conversations(
+-            chat_user_id=chat_user_id,
+-            limit=limit,
+-        ),
++        "conversations": [
++            {**row, "title": ""} if any(value in _identity_text(row.get("title")) for value in identifiers) else row
++            for row in items
++        ],
+         "status": "ready",
+     }
+ 
+diff --git app/services/analytics_service.py app/services/analytics_service.py
+index 6327e39..9d41e43 100644
+--- app/services/analytics_service.py
++++ app/services/analytics_service.py
+@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
+ from typing import Any
+ from zoneinfo import ZoneInfo
+ 
++from app.domain.user_identity import analytics_person_number
+ from app.domain.analytics_tasks import analytics_task, analytics_task_label
+ from app.domain.analytics_snapshot import content_fingerprint, roster_fingerprint
+ from app.domain.analysis_scopes import (
+@@ -1280,19 +1281,17 @@ class AnalyticsService:
+             )
+             if activity and activity != level:
+                 continue
+-            if keyword and keyword not in str(user.get("name") or "").lower() and keyword not in str(user.get("email") or "").lower():
++            number = analytics_person_number(user)
++            if keyword and keyword != number.lower():
+                 continue
+             selected_events = completion_by_user.get(str(user["roster_id"]), [])
+             rows.append({
+-                "rosterId": user["roster_id"],
+-                "name": user["name"],
+-                "email": user["email"],
++                "rosterId": number,
+                 "area": user["area"],
+                 "areaKey": user["area_key"],
+                 "workplace": str(user.get("workplace") or ""),
+                 "role": str(user.get("role") or ""),
+                 "department": str(user.get("department") or ""),
+-                "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
+                 "lastActiveAt": (
+                     parsed_last_active.isoformat()
+                     if (parsed_last_active := _as_datetime(metric.get("last_active_at")))
+@@ -1307,13 +1306,13 @@ class AnalyticsService:
+                 "activityLabel": _ACTIVITY_LABELS[level],
+             })
+         if sort == "name_asc":
+-            rows.sort(key=lambda item: (str(item.get("name") or ""), str(item.get("rosterId") or "")))
++            rows.sort(key=lambda item: str(item["rosterId"]))
+         elif sort == "messages_desc":
+             rows.sort(
+                 key=lambda item: (
+                     int(item.get("userMessageCountInPeriod") or 0),
+                     str(item.get("lastActiveAt") or ""),
+-                    str(item.get("name") or ""),
++                    str(item["rosterId"]),
+                 ),
+                 reverse=True,
+             )
+@@ -1324,7 +1323,7 @@ class AnalyticsService:
+                     if item["completeDelivery"].get("value") is None
+                     else float(item["completeDelivery"]["value"]),
+                     str(item.get("lastActiveAt") or ""),
+-                    str(item.get("name") or ""),
++                    str(item["rosterId"]),
+                 ),
+                 reverse=True,
+             )
+@@ -1332,7 +1331,7 @@ class AnalyticsService:
+             rows.sort(
+                 key=lambda item: (
+                     str(item.get("lastActiveAt") or ""),
+-                    str(item.get("name") or ""),
++                    str(item["rosterId"]),
+                 ),
+                 reverse=True,
+             )
+@@ -1401,12 +1400,14 @@ class AnalyticsService:
+             (
+                 item
+                 for item in peer_roster
+-                if str(item.get("roster_id") or "") == roster_id
++                if analytics_person_number(item) == roster_id
+             ),
+             None,
+         )
+         if user is None:
+             raise KeyError("user not found")
++        number = roster_id
++        roster_id = str(user["roster_id"])
+         events = self._analytics.user_detail_events(
+             roster_id=roster_id,
+             window=window,
+@@ -1513,15 +1514,12 @@ class AnalyticsService:
+                 source_pipeline=self._source_pipeline_quality(publication),
+             ),
+             "profile": {
+-                "rosterId": roster_id,
+-                "name": user["name"],
+-                "email": user["email"],
++                "rosterId": number,
+                 "area": user["area"],
+                 "workplace": user["workplace"],
+                 "role": user["role"],
+                 "department": user["department"],
+                 "mrExperience": user.get("mr_experience") or "-",
+-                "labels": _analytics_labels(list(user.get("label_ids", [])), labels),
+             },
+             "summary": {
+                 "lastActiveAt": last_active.isoformat() if last_active else "",
+diff --git app/services/news_usage_service.py app/services/news_usage_service.py
+index 0b351c9..e8cb797 100644
+--- app/services/news_usage_service.py
++++ app/services/news_usage_service.py
+@@ -12,6 +12,7 @@ from pathlib import Path
+ from typing import Any, Callable, Iterable
+ from zoneinfo import ZoneInfo
+ 
++from app.domain.user_identity import analytics_person_number, is_analytics_person_number
+ from app.csv_safety import safe_csv_cell
+ from app.domain.analytics_snapshot import roster_fingerprint
+ from app.domain.analysis_scopes import (
+@@ -668,8 +669,7 @@ class NewsUsageService:
+                 item.get("content_source_id"),
+                 item.get("content_category_key"),
+                 item.get("content_domain_key"),
+-                roster.get("roster_id"),
+-                roster.get("name"),
++                analytics_person_number(roster),
+                 roster.get("area"),
+                 roster.get("area_key"),
+                 roster.get("workplace"),
+@@ -792,15 +792,13 @@ class NewsUsageService:
+             events = events_by_user.get(roster_id, [])
+             if needle:
+                 roster_match = needle in " ".join(
+-                    _search_text(item.get(field))
+-                    for field in (
+-                        "roster_id",
+-                        "name",
+-                        "area",
+-                        "area_key",
+-                        "workplace",
+-                        "role",
+-                        "department",
++                    _search_text(value) for value in (
++                        analytics_person_number(item),
++                        item.get("area"),
++                        item.get("area_key"),
++                        item.get("workplace"),
++                        item.get("role"),
++                        item.get("department"),
+                     )
+                 )
+                 if not roster_match and not events:
+@@ -808,8 +806,7 @@ class NewsUsageService:
+             timestamps = [event["occurred_at"] for event in events]
+             output.append(
+                 {
+-                    "rosterId": roster_id,
+-                    "name": _text(item.get("name")),
++                    "rosterId": analytics_person_number(item),
+                     "area": _text(item.get("area")),
+                     "areaKey": _text(item.get("area_key")),
+                     "workplace": _text(item.get("workplace")),
+@@ -823,7 +820,6 @@ class NewsUsageService:
+         output.sort(
+             key=lambda row: (
+                 -row["actions"],
+-                row["name"],
+                 row["rosterId"],
+             )
+         )
+@@ -902,6 +898,8 @@ class NewsUsageService:
+         cohort: SummaryCohort = SummaryCohort.ALL,
+     ) -> dict[str, Any]:
+         """Serve overview and personal cards from the same published fact owner."""
++        if roster_id and not is_analytics_person_number(roster_id):
++            raise KeyError("user not found")
+         scope = AnalysisScope.USER_MAP if roster_id else AnalysisScope.GLOBAL
+         payload = self.report(
+             window=window, now=now, _scope=scope,
+@@ -1194,10 +1192,12 @@ class NewsUsageService:
+                     item for item in roster
+                     if str(item.get("area_key") or "") == _area_key
+                 ]
+-            if _roster_id and not any(
+-                _text(item.get("roster_id")) == _roster_id for item in roster
+-            ):
+-                raise KeyError("user not found")
++            storage_key = ""
++            if _roster_id:
++                user = next((row for row in roster if analytics_person_number(row) == _roster_id), None)
++                if user is None:
++                    raise KeyError("user not found")
++                storage_key = _text(user["roster_id"])
+             raw_events = self._repository.published_events(
+                 window=window,
+                 published_run_id=_text(publication.get("published_run_id")),
+@@ -1212,7 +1212,7 @@ class NewsUsageService:
+                     _scope is AnalysisScope.GLOBAL
+                     and publication["scope_policy_version"] == LEGACY_SCOPE_POLICY_VERSION
+                 ) else _scope),
+-                roster_id=_roster_id,
++                roster_id=storage_key,
+                 area_key=_area_key,
+             )
+         except NewsUsageRepositoryError as error:
+@@ -1259,7 +1259,7 @@ class NewsUsageService:
+             item
+             for item in events
+             if _text(item.get("roster_id")) in roster_by_id
+-            and (not _roster_id or _text(item.get("roster_id")) == _roster_id)
++            and (not storage_key or _text(item.get("roster_id")) == storage_key)
+             and self._matches(item, selection, roster_by_id)
+         ]
+         active = [item for item in filtered if _is_active_event(item)]
+@@ -1577,8 +1577,6 @@ class NewsUsageService:
+             rows.append(
+                 {
+                     "record_type": "user",
+-                    "key": item.get("rosterId"),
+-                    "label": item.get("name"),
+                     "channel": report.get("selection", {}).get("channel"),
+                     "department": item.get("department"),
+                     "region": item.get("area"),
+diff --git frontend/adapters/managementAdapter.js frontend/adapters/managementAdapter.js
+index dfcb931..bcabfe0 100644
+--- frontend/adapters/managementAdapter.js
++++ frontend/adapters/managementAdapter.js
+@@ -35,7 +35,7 @@ function parseUser(row) {
+     ? row.rosterIssues.map((value) => requiredText(value, "roster issue"))
+     : ["旧形式のため分析対象を再確認してください"];
+   return {
+-    rosterId: optionalText(row.rosterId, "rosterId"),
++    managementRef: optionalText(row.managementRef, "managementRef"),
+     name: optionalText(row.name, "name") || "（氏名未設定）",
+     email: optionalText(row.email, "email"),
+     area: optionalText(row.area, "area"),
+diff --git frontend/adapters/usersAdapter.js frontend/adapters/usersAdapter.js
+index 2e2de5d..0e248dd 100644
+--- frontend/adapters/usersAdapter.js
++++ frontend/adapters/usersAdapter.js
+@@ -39,7 +39,6 @@ function labels(value) {
+   if (!Array.isArray(value)) return [];
+   return value.flatMap((row) => {
+     try {
+-      return [{ labelId: requiredText(row?.labelId, "ラベルID"), name: requiredText(row?.name, "ラベル名"), color: requiredText(row?.color, "ラベル色") }];
+     } catch (_error) {
+       return [];
+     }
+@@ -86,14 +85,11 @@ export function usersModel(payload, expectedScope = "user_map") {
+       }
+       const item = {
+         rosterId: requiredText(row?.rosterId, "ユーザーID"),
+-        name: requiredText(row?.name, "社員名"),
+-        email: requiredText(row?.email, "メール"),
+         area: requiredText(row?.area, "エリア"),
+         areaKey: requiredText(row?.areaKey, "エリアキー"),
+         workplace: workplace || "未取得",
+         role: role || "未取得",
+         department: department || "未取得",
+-        labels: labels(row?.labels),
+         lastActiveAt: optionalText(row?.lastActiveAt),
+         activeDays7,
+         userMessageCount7,
+@@ -104,7 +100,7 @@ export function usersModel(payload, expectedScope = "user_map") {
+         activityLabel: activity ? requiredText(row?.activityLabel, "活性度ラベル") : "未測定",
+         issues: rowIssues,
+       };
+-      issues.push(...rowIssues.map((message) => `${item.name}: ${message}`));
++      issues.push(...rowIssues.map((message) => `${item.rosterId}: ${message}`));
+       return [item];
+     } catch (error) {
+       issues.push(`${index + 1}行目を表示できません: ${error.message}`);
+@@ -165,14 +161,11 @@ export function userProfileModel(payload) {
+   };
+   return {
+     rosterId: requiredText(profile.rosterId, "ユーザーID"),
+-    name: requiredText(profile.name, "社員名"),
+-    email: requiredText(profile.email, "メール"),
+     area: legacyText(profile.area, "エリア"),
+     workplace: legacyText(profile.workplace, "勤務地"),
+     role: legacyText(profile.role, "役割"),
+     department: canonicalDepartment(legacyText(profile.department, "部門")),
+     mrExperience: legacyText(profile.mrExperience, "MR経験"),
+-    labels: labels(profile.labels),
+     issues,
+   };
+ }
+diff --git frontend/api/client.js frontend/api/client.js
+index b857eb5..1e97aea 100644
+--- frontend/api/client.js
++++ frontend/api/client.js
+@@ -111,7 +111,7 @@ async function requestBlob(path, { params = {}, signal, timeoutMs = DEFAULT_TIME
+   Object.entries(params || {}).forEach(([key, value]) => {
+     if (value !== undefined && value !== null && String(value) !== "") url.searchParams.set(key, String(value));
+   });
+-  const allowedPath = /^\/api\/export\/jobs\/[^/]+\/download$/.test(url.pathname);
++  const allowedPath = url.pathname === "/api/news-usage/report.csv" || /^\/api\/export\/jobs\/[^/]+\/download$/.test(url.pathname);
+   if (url.origin !== window.location.origin || !allowedPath) {
+     throw new ApiError("CSVのダウンロード先が不正です。", { code: "invalid_download_url" });
+   }
+@@ -157,6 +157,7 @@ export function timeRangeQuery(preset, asOf) {
+ export const getOverview = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview", { params, ...options });
+ export const getEnvironment = (params = {}, options = {}) => requestJson("GET", "/api/analytics/environment", { params, ...options });
+ export const getUsageTrend = (params = {}, options = {}) => requestJson("GET", "/api/analytics/trend", { params, ...options });
++export const downloadNewsReport = (params, options = {}) => requestBlob("/api/news-usage/report.csv", { params, ...options });
+ export const getNewsUsageOverview = (params = {}, options = {}) => requestJson("GET", "/api/news-usage/overview", { params, ...options });
+ export const getNewsUsageUser = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/news-usage/users/${encodeURIComponent(rosterId)}`, { params, ...options });
+ export const getOverviewUsers = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview/users", { params, ...options });
+diff --git frontend/app.js frontend/app.js
+index 82e35ed..23c44c9 100644
+--- frontend/app.js
++++ frontend/app.js
+@@ -1,8 +1,8 @@
+-import { createExportJob, deleteExportJob, downloadExportJob, isCancellation } from "./api/client.js";
++import { createExportJob, deleteExportJob, isCancellation } from "./api/client.js";
+ import { exportJobModel } from "./adapters/exportAdapter.js";
+ import { destroyAllCharts } from "./components/charts.js";
+ import { OverviewPage } from "./pages/overviewPage.js";
+-import { bindDateRangeControl, normalizeDateRange, renderDateRangeControl, requestDateRange } from "./components/dateRangeControl.js";
++import { bindDateRangeControl, normalizeDateRange, renderDateRangeControl } from "./components/dateRangeControl.js";
+ import { moduleMessage, setBusy } from "./components/dom.js";
+ import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
+ import { UserManagementPage } from "./pages/userManagementPage.js";
+@@ -12,6 +12,9 @@ const dateRangeHost = document.querySelector("#mainDateRange");
+ let mainDateControl = null;
+ let mainDateControlPage = "";
+ const exportButton = document.querySelector("#exportButton");
++const exportDownload = document.querySelector("#exportDownload");
++const exportStatus = document.querySelector("#exportStatus");
++let exportExpiryTimer;
+ const toastElement = document.querySelector("#toast");
+ const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]);
+ const validCohorts = new Set(["all", "dm", "hcs", "block"]);
+@@ -43,6 +46,18 @@ if (!Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])) {
+   );
+ }
+ 
++const selectedInTab = new Map();
++const queriesInTab = new Map();
++function historyQuery(params, key) {
++  if (params.get("page") === "management") return "";
++  const shareable = params.get(key);
++  return linkableRoster(shareable) ? shareable : queriesInTab.get(window.history.state?.[HISTORY_INDEX_KEY])?.[key] || "";
++}
++
++function linkableRoster(value) {
++  return /^roster_(?:[a-f0-9]{20}|[a-f0-9]{40}|[0-9]{1,19})$/.test(String(value || ""));
++}
++
+ function stateFromUrl() {
+   const params = new URLSearchParams(window.location.search);
+   const page = ["overview", "user", "management"].includes(params.get("page")) ? params.get("page") : "overview";
+@@ -55,18 +70,18 @@ function stateFromUrl() {
+   return {
+     page,
+     cohort: validCohorts.has(params.get("cohort")) ? params.get("cohort") : "all",
+-    roster: page === "user" || page === "management" ? (params.get("roster") || "") : "",
++    roster: page === "user" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
+     area: page === "overview" ? (params.get("area") || "") : "",
+     ...mainRange,
+     environmentRange: moduleRange("env"),
+     trendRange: moduleRange("trend"),
+-    overviewQuery: params.get("overview_q") || "",
++    overviewQuery: historyQuery(params, "overview_q"),
+     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
+     overviewSort: validOverviewSorts.has(params.get("overview_sort") || "last_desc") ? (params.get("overview_sort") || "last_desc") : "last_desc",
+     overviewPage: pageNumber("overview_page"),
+-    userQuery: params.get("user_q") || "",
++    userQuery: historyQuery(params, "user_q"),
+     userPage: pageNumber("user_page"),
+-    managementQuery: params.get("management_q") || "",
++    managementQuery: "",
+     managementStatus: validManagementStatuses.has(params.get("management_status") || "all") ? (params.get("management_status") || "all") : "all",
+     managementRole: params.get("management_role") || "",
+     managementDepartment: params.get("management_department") || "",
+@@ -81,7 +96,7 @@ function dashboardUrl(state) {
+   const params = new URLSearchParams();
+   if (state.page !== "overview") params.set("page", state.page);
+   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
+-  if (state.roster && (state.page === "user" || state.page === "management")) params.set("roster", state.roster);
++  if (linkableRoster(state.roster) && state.page === "user") params.set("roster", state.roster);
+   if (state.area && state.page === "overview") params.set("area", state.area);
+   if (state.preset !== "last_7d") params.set("preset", state.preset);
+   if (state.start) params.set("start", state.start);
+@@ -93,13 +108,12 @@ function dashboardUrl(state) {
+     if (range.end) params.set(`${prefix}_end`, range.end);
+   }
+   const optional = {
+-    overview_q: state.overviewQuery,
++    overview_q: linkableRoster(state.overviewQuery) ? state.overviewQuery : "",
+     overview_activity: state.overviewActivity,
+     overview_sort: state.overviewSort !== "last_desc" ? state.overviewSort : "",
+     overview_page: state.overviewPage > 1 ? state.overviewPage : "",
+-    user_q: state.userQuery,
++    user_q: linkableRoster(state.userQuery) ? state.userQuery : "",
+     user_page: state.userPage > 1 ? state.userPage : "",
+-    management_q: state.managementQuery,
+     management_status: state.managementStatus !== "all" ? state.managementStatus : "",
+     management_role: state.managementRole,
+     management_department: state.managementDepartment,
+@@ -108,12 +122,26 @@ function dashboardUrl(state) {
+     management_page: state.managementPage > 1 ? state.managementPage : "",
+     management_tab: state.managementSubtab !== "users" ? state.managementSubtab : "",
+   };
+-  Object.entries(optional).forEach(([key, value]) => { if (value !== "" && value != null) params.set(key, String(value)); });
++  Object.entries(optional).forEach(([key, value]) => { if (key.startsWith("management_") && state.page !== "management") return;
++    if (state.page === "management" && /^(overview_|user_)/.test(key)) return;
++    if (key.endsWith("_q") && !linkableRoster(value)) return;
++    if (value !== "" && value != null) params.set(key, String(value)); });
+   const query = params.toString();
+   return `/dashboard${query ? `?${query}` : ""}`;
+ }
+ 
+ function writeState(state, { replace = false } = {}) {
++  const entry = replace ? historyIndex : historyIndex + 1;
++  const local = {};
++  if (state.page !== "management") {
++    for (const [key, value] of [["overview_q", state.overviewQuery], ["user_q", state.userQuery]]) {
++      if (/^(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19}$/.test(value || "") && !linkableRoster(value)) local[key] = value;
++    }
++  }
++  if (Object.keys(local).length) queriesInTab.set(entry, local);
++  else queriesInTab.delete(entry);
++  if (state.page === "user" && state.roster && !linkableRoster(state.roster)) selectedInTab.set(entry, state.roster);
++  else selectedInTab.delete(entry);
+   if (replace) {
+     window.history.replaceState(
+       { ...(window.history.state || {}), [HISTORY_INDEX_KEY]: historyIndex },
+@@ -325,7 +353,13 @@ function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true
+       bestEffortDeleteExportJob(transaction.jobId);
+     }
+   }
+-  if (clearSnapshot) analyticsSnapshot = null;
++  window.clearTimeout(exportExpiryTimer);
++  exportDownload.hidden = true;
++  exportDownload.removeAttribute("href");
++  if (clearSnapshot) {
++    analyticsSnapshot = null;
++    exportStatus.textContent = "";
++  }
+   if (resetIdempotency) exportRetry = null;
+   setExportIdle();
+ }
+@@ -559,14 +593,11 @@ exportButton.addEventListener("click", async () => {
+   exportButton.setAttribute("aria-busy", "true");
+   try {
+     const job = exportJobModel(await createExportJob({
+-      kind: state.page === "user" ? "user_detail" : "overview_users",
+-      rosterId: state.roster,
+-      ...requestDateRange(state),
+-      areaKey: state.area,
+-      cohort: state.page === "overview" ? state.cohort : "all",
+-      q: state.overviewQuery,
+-      activity: state.overviewActivity,
+-      sort: state.overviewSort,
++      ...(state.page === "user" ? { kind: "user_detail", rosterId: state.roster } : {
++        kind: "overview_users", areaKey: state.area, cohort: state.cohort,
++        q: state.overviewQuery, activity: state.overviewActivity, sort: state.overviewSort,
++      }),
++      preset: state.preset,
+       expectedPublishedRunId: snapshot.publishedRunId,
+       expectedRosterFingerprint: snapshot.rosterFingerprint,
+       expectedContentFingerprint: snapshot.contentFingerprint,
+@@ -582,36 +613,23 @@ exportButton.addEventListener("click", async () => {
+       bestEffortDeleteExportJob(job.jobId);
+       return;
+     }
+-    transaction.phase = "downloading";
+-    const blob = await downloadExportJob(job.downloadUrl, { signal: controller.signal });
+-    if (!isCurrentExportTransaction(transaction)) {
+-      bestEffortDeleteExportJob(job.jobId);
+-      return;
+-    }
+-    const objectUrl = URL.createObjectURL(blob);
+-    const link = document.createElement("a");
+-    link.href = objectUrl;
+-    link.download = job.filename;
+-    document.body.appendChild(link);
+-    if (!isCurrentExportTransaction(transaction)) {
+-      link.remove();
+-      URL.revokeObjectURL(objectUrl);
+-      bestEffortDeleteExportJob(job.jobId);
+-      return;
+-    }
+-    link.click();
+-    link.remove();
+-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
++    exportDownload.href = job.downloadUrl;
++    exportDownload.download = job.filename;
++    exportDownload.hidden = false;
++    exportExpiryTimer = window.setTimeout(() => {
++      exportDownload.hidden = true;
++      exportDownload.removeAttribute("href");
++      exportRetry = null;
++      exportStatus.textContent = "再ダウンロードの期限が切れました。CSVを再作成できます。";
++    }, Math.max(0, Date.parse(job.expiresAt) - Date.now()));
+     transaction.phase = "committed";
+-    if (exportTransaction === transaction) {
+-      exportTransaction = null;
+-      setExportIdle();
+-    }
+-    toast(`CSVをダウンロードしました（${job.rowCount}行）。`, "success");
+-    bestEffortDeleteExportJob(job.jobId);
++    exportDownload.click();
++    exportStatus.textContent = `CSVのダウンロードを開始しました（${job.rowCount}行）。`;
+   } catch (error) {
+-    if (transaction.jobId) bestEffortDeleteExportJob(transaction.jobId);
+-    if (!isCancellation(error) && isCurrentExportTransaction(transaction)) toast(error.message, "error");
++    if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
++      exportStatus.textContent = error.message;
++      toast(error.message, "error");
++    }
+   } finally {
+     if (exportTransaction === transaction) {
+       exportTransaction = null;
+diff --git frontend/index.html frontend/index.html
+index 1d2d458..9c212dd 100644
+--- frontend/index.html
++++ frontend/index.html
+@@ -23,7 +23,9 @@
+         <button data-page="management">ユーザー管理</button>
+       </nav>
+       <div class="headerTools">
+-        <button id="exportButton" class="ghostButton">CSV</button>
++        <button id="exportButton" class="ghostButton" aria-describedby="exportStatus" disabled>CSV</button>
++        <small id="exportStatus" role="status"></small>
++        <a id="exportDownload" hidden>CSVをもう一度ダウンロード</a>
+         <button id="managementRefreshButton" class="iconButton" aria-label="再読込" title="再読込" hidden>↻</button>
+       </div>
+     </header>
+diff --git frontend/pages/overviewPage.js frontend/pages/overviewPage.js
+index e4a527a..6fcc3ca 100644
+--- frontend/pages/overviewPage.js
++++ frontend/pages/overviewPage.js
+@@ -1,4 +1,4 @@
+-import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, isCancellation } from "../api/client.js";
++import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
+ import {
+   activityModel, environmentModel, kpisModel, overviewEnvelope,
+   productsModel, regionsModel, taskModel, usageTrendModel,
+@@ -6,7 +6,7 @@ import {
+ import { usersModel } from "../adapters/usersAdapter.js";
+ import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
+ import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
+-import { renderDateRangeControl, bindDateRangeControl, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
++import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
+ import {
+   barChart, destroyChartCanvases, destroyChartsInRoot, doughnutChart, stackedChart, usageTrendChart,
+ } from "../components/charts.js";
+@@ -281,7 +281,7 @@ export class OverviewPage {
+       if (name !== "news" && raw.scope !== "global") throw new Error("データを取得できませんでした。");
+       const model = name === "environment" ? environmentModel(raw)
+         : name === "usage" ? { usage: usageTrendModel(raw), tasks: taskModel(raw) }
+-        : newsUsageDashboardModel(raw);
++        : { ...newsUsageDashboardModel(raw), areaKey, cohort };
+       if (deferCommit) return { model, range, request };
+       this.moduleModels.set(name, model);
+       this.moduleErrors.delete(name);
+@@ -362,6 +362,42 @@ export class OverviewPage {
+     render("newsShare", model.totals.contentClicks > 0, (canvas) => newsDashboardShareChart(canvas, model.totals));
+     render("newsCategories", model.newsCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
+     render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
++    const panel = this.body("newsTrend");
++    panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span> <a data-news-download hidden>CSVをもう一度ダウンロード</a>');
++    const button = panel.querySelector("[data-news-export]");
++    const status = panel.querySelector("[data-news-export-status]");
++    button.addEventListener("click", async () => {
++      button.disabled = true;
++      status.textContent = "CSVを取得中…";
++      try {
++        const blob = await downloadNewsReport({
++          start: model.windowStart, end: model.windowEnd, cohort: model.cohort, area_key: model.areaKey,
++          expected_published_run_id: model.publishedRunId, expected_roster_fingerprint: model.rosterFingerprint,
++        }, { signal: this.signal });
++        if (!this.isCurrent() || !button.isConnected) return;
++        const url = URL.createObjectURL(blob);
++        const anchor = panel.querySelector("[data-news-download]");
++        if (anchor.hasAttribute("href")) URL.revokeObjectURL(anchor.href);
++        anchor.href = url;
++        anchor.download = `news-usage-${model.cohort}-${jstDate(model.windowStart)}-${jstDate(Date.parse(model.windowEnd) - 1)}.csv`;
++        anchor.hidden = false;
++        anchor.click();
++        const release = () => {
++          URL.revokeObjectURL(url);
++          if (anchor.href === url) {
++            anchor.removeAttribute("href");
++            anchor.hidden = true;
++          }
++          window.clearTimeout(timer);
++          this.signal.removeEventListener("abort", release);
++        };
++        const timer = window.setTimeout(release, 60 * 60 * 1000);
++        this.signal.addEventListener("abort", release, { once: true });
++        status.textContent = "表示中の期間・地域のNews・学会レポートのダウンロードを開始しました。";
++      } catch (error) {
++        if (!isCancellation(error)) status.textContent = error.message;
++      } finally { button.disabled = false; }
++    });
+   }
+ 
+   fail(name, error) {
+@@ -958,9 +994,16 @@ export class OverviewPage {
+ 
+   installUserControls() {
+     const body = this.body("users");
+-    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="氏名またはメール"></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort"><option value="last_desc" ${this.sort === "last_desc" ? "selected" : ""}>最終利用が新しい順</option><option value="name_asc" ${this.sort === "name_asc" ? "selected" : ""}>社員名順</option><option value="messages_desc" ${this.sort === "messages_desc" ? "selected" : ""}>メッセージ数順</option><option value="success_desc" ${this.sort === "success_desc" ? "selected" : ""}>回答成功率順</option></select></label></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
++    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="利用者番号"></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort"><option value="last_desc" ${this.sort === "last_desc" ? "selected" : ""}>最終利用が新しい順</option><option value="name_asc" ${this.sort === "name_asc" ? "selected" : ""}>利用者番号順</option><option value="messages_desc" ${this.sort === "messages_desc" ? "selected" : ""}>メッセージ数順</option><option value="success_desc" ${this.sort === "success_desc" ? "selected" : ""}>回答成功率順</option></select></label></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
+     body.querySelector("#overviewUserSearch").addEventListener("input", (event) => {
+-      this.updateUserCollection({ query: event.target.value, page: 1 });
++      const value = event.target.value.trim().toLowerCase();
++      if (value && !/^(?:roster_(?:[a-f0-9]{20}|[a-f0-9]{40})|(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19})$/.test(value)) {
++        this.setAnalyticsSnapshot(null);
++        body.querySelector("#overviewUserResults").textContent = "完全な利用者番号を入力してください。";
++        window.clearTimeout(this.userSearchTimer);
++        return;
++      }
++      this.updateUserCollection({ query: value, page: 1 });
+       this.setAnalyticsSnapshot(null);
+       window.clearTimeout(this.userSearchTimer);
+       this.userSearchTimer = window.setTimeout(() => this.refreshUsers(), 250);
+@@ -1056,12 +1099,12 @@ export class OverviewPage {
+       this.page = page.page;
+       if (!this.staging) this.navigate("overview", { overviewPage: this.page }, { replace: true, render: false });
+     }
+-    const rowHtml = page.items.map((row) => `<tr><td><strong>${escapeHtml(row.name)}</strong>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}<small>${escapeHtml(row.role)}</small></td><td>${escapeHtml(row.email)}</td><td>${escapeHtml(row.area)}</td><td>${displayDateTime(row.lastActiveAt)}</td><td>${displayCount(row.activeDaysInPeriod)}</td><td>${displayCount(row.userMessageCountInPeriod)}</td><td>${displayMeasuredRate(row.completeDelivery)}</td><td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td><td><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細</button></td></tr>`).join("");
+-    const cardHtml = page.items.map((row) => `<article class="userCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small><small>${escapeHtml(row.role)}・${escapeHtml(row.department)}</small>${row.labels.length ? `<div class="chips">${chips(row.labels)}</div>` : ""}</div><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></header><dl><div><dt>エリア</dt><dd>${escapeHtml(row.area)}</dd></div><div><dt>最終利用</dt><dd>${displayDateTime(row.lastActiveAt)}</dd></div><div><dt>期間内利用日数</dt><dd>${displayCount(row.activeDaysInPeriod)}日</dd></div><div><dt>期間内質問数</dt><dd>${displayCount(row.userMessageCountInPeriod)}件</dd></div><div><dt>完全交付</dt><dd>${displayMeasuredRate(row.completeDelivery)}</dd></div></dl><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細を見る</button></article>`).join("");
++    const rowHtml = page.items.map((row) => `<tr><td><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.role)}</small></td><td>${escapeHtml(row.area)}</td><td>${displayDateTime(row.lastActiveAt)}</td><td>${displayCount(row.activeDaysInPeriod)}</td><td>${displayCount(row.userMessageCountInPeriod)}</td><td>${displayMeasuredRate(row.completeDelivery)}</td><td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td><td><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細</button></td></tr>`).join("");
++    const cardHtml = page.items.map((row) => `<article class="userCard"><header><div><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.role)}・${escapeHtml(row.department)}</small></div><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></header><dl><div><dt>エリア</dt><dd>${escapeHtml(row.area)}</dd></div><div><dt>最終利用</dt><dd>${displayDateTime(row.lastActiveAt)}</dd></div><div><dt>期間内利用日数</dt><dd>${displayCount(row.activeDaysInPeriod)}日</dd></div><div><dt>期間内質問数</dt><dd>${displayCount(row.userMessageCountInPeriod)}件</dd></div><div><dt>完全交付</dt><dd>${displayMeasuredRate(row.completeDelivery)}</dd></div></dl><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細を見る</button></article>`).join("");
+     const refreshErrorNote = this.userRefreshError
+       ? `<p class="measurementNote" data-user-refresh-error role="alert">${escapeHtml(this.userRefreshError)}</p>`
+       : "";
+-    target.innerHTML = (page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="全体サマリーユーザー一覧"><table id="overviewUsers"><caption>${COHORT_LABELS[this.cohort]}の利用状況</caption><thead><tr><th>社員名・役割</th><th>メール</th><th>エリア</th><th>最終利用</th><th>期間内利用日数</th><th>期間内質問数</th><th>回答成功率</th><th>活性度</th><th></th></tr></thead><tbody>${rowHtml}</tbody></table></div></div><div class="mobileCards">${cardHtml}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty")) + refreshErrorNote;
++    target.innerHTML = (page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="全体サマリーユーザー一覧"><table id="overviewUsers"><caption>${COHORT_LABELS[this.cohort]}の利用状況</caption><thead><tr><th>利用者番号・役割</th><th>エリア</th><th>最終利用</th><th>期間内利用日数</th><th>期間内質問数</th><th>回答成功率</th><th>活性度</th><th></th></tr></thead><tbody>${rowHtml}</tbody></table></div></div><div class="mobileCards">${cardHtml}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty")) + refreshErrorNote;
+     target.querySelectorAll("[data-roster]").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
+     bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
+   }
+diff --git frontend/pages/userAnalysisPage.js frontend/pages/userAnalysisPage.js
+index 5901d1f..8ade2b8 100644
+--- frontend/pages/userAnalysisPage.js
++++ frontend/pages/userAnalysisPage.js
+@@ -378,7 +378,7 @@ export class UserAnalysisPage {
+   }
+ 
+   renderChooserShell() {
+-    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="氏名・メール・役割・ラベル"></label><span class="chooserSortLabel">氏名順</span></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
++    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="利用者番号"></label><span class="chooserSortLabel">利用者番号順</span></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
+   }
+ 
+   async fetchChooserModel(asOf = this.analysisAsOf, preset = { preset: this.preset, start: this.start, end: this.end }) {
+@@ -395,7 +395,7 @@ export class UserAnalysisPage {
+       null,
+       model.metadataIssues,
+     );
+-    this.chooserUsers = [...model.users].sort((a, b) => compareJapaneseNames(a.name, b.name) || compareJapaneseNames(a.email, b.email));
++    this.chooserUsers = [...model.users].sort((a, b) => a.rosterId.localeCompare(b.rosterId));
+     this.renderChooserRows();
+     this.root.querySelector("#userSearch").addEventListener("input", (event) => {
+       this.chooserViewRevision += 1;
+@@ -409,9 +409,7 @@ export class UserAnalysisPage {
+   renderChooserRows() {
+     const query = this.userQuery.normalize("NFKC").trim().toLocaleLowerCase("ja-JP");
+     const rows = this.chooserUsers.filter((row) => {
+-      const labelText = row.labels.map((label) => label.name).join(" ");
+-      const haystack = `${row.name} ${row.email} ${row.role} ${row.department} ${labelText}`.normalize("NFKC").toLocaleLowerCase("ja-JP");
+-      return !query || haystack.includes(query);
++      return !query || row.rosterId.toLowerCase().includes(query);
+     });
+     const page = paginate(rows, this.userPage, this.compactCollection.matches ? 8 : 15);
+     if (page.page !== this.userPage) {
+@@ -423,7 +421,7 @@ export class UserAnalysisPage {
+     }
+     const choices = this.root.querySelector("#userChoices");
+     const pagination = this.root.querySelector("#userChooserPagination");
+-    choices.innerHTML = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span class="avatar">${escapeHtml(row.name.slice(0, 1))}</span><span><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)} · ${escapeHtml(row.area)}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small>${row.labels.length ? `<span class="chips">${chips(row.labels)}</span>` : ""}</span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーはいません。", "empty");
++    choices.innerHTML = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span class="avatar">${escapeHtml(row.rosterId.slice(0, 1))}</span><span><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.area)}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small></span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーはいません。", "empty");
+     pagination.innerHTML = page.total ? paginationMarkup(page) : "";
+     choices.querySelectorAll(".userChoice").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
+     bindPagination(pagination, page, (next) => {
+@@ -544,9 +542,8 @@ export class UserAnalysisPage {
+     const labelNotice = contentDiagnostics?.notice
+       ? moduleMessage(contentDiagnostics.notice, "error")
+       : "";
+-    body.innerHTML = `${labelNotice}<div class="profileMain"><span class="avatar large">${escapeHtml(profile.name.slice(0, 1))}</span><div><h3>${escapeHtml(profile.name)}</h3><p>${escapeHtml(profile.email)}</p>${profile.labels.length ? `<div class="chips">${chips(profile.labels)}</div>` : ""}</div><button id="editInManagement" class="primaryButton">ユーザー管理で編集</button></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
++    body.innerHTML = `${labelNotice}<div class="profileMain"><span class="avatar large">${escapeHtml(profile.rosterId.slice(0, 1))}</span><div><h3>${escapeHtml(profile.rosterId)}</h3></div></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
+     body.closest(".panel").classList.add("profilePanel");
+-    body.querySelector("#editInManagement").addEventListener("click", () => this.navigate("management", { roster: this.rosterId }));
+   }
+ 
+   renderSummary(summary, comparisons) {
+diff --git frontend/pages/userManagementPage.js frontend/pages/userManagementPage.js
+index 0b44b92..2fcb863 100644
+--- frontend/pages/userManagementPage.js
++++ frontend/pages/userManagementPage.js
+@@ -34,14 +34,12 @@ function normalizeManagementEmail(value) {
+ }
+ 
+ export class UserManagementPage {
+-  constructor(root, { rosterId = "", navigate, toast, state, signal, isCurrent, clearManagementRoster, setLeaveGuard }) {
++  constructor(root, { navigate, toast, state, signal, isCurrent, setLeaveGuard }) {
+     this.root = root;
+-    this.rosterId = rosterId;
+     this.navigate = navigate;
+     this.toast = toast;
+     this.signal = signal;
+     this.isCurrent = isCurrent;
+-    this.clearManagementRoster = clearManagementRoster;
+     this.setLeaveGuard = setLeaveGuard;
+     this.users = [];
+     this.labels = [];
+@@ -49,7 +47,7 @@ export class UserManagementPage {
+     this.errors = { users: "", labels: "", metadata: "" };
+     this.issues = { users: [], labels: [] };
+     this.subtab = state.managementSubtab;
+-    this.userSearch = state.managementQuery;
++    this.userSearch = "";
+     this.userStatus = state.managementStatus;
+     this.userDepartment = state.managementDepartment;
+     this.userRole = state.managementRole;
+@@ -113,14 +111,6 @@ export class UserManagementPage {
+       this.navigate("management", { managementLabel: "" }, { replace: true, render: false });
+     }
+     this.render();
+-    if (this.rosterId && !this.errors.users) {
+-      const target = this.users.find((row) => row.rosterId === this.rosterId);
+-      if (target) this.openUser(target);
+-      else {
+-        this.toast("編集対象のユーザーが見つかりません。", "error");
+-        this.clearManagementRoster?.();
+-      }
+-    }
+     setBusy(this.root, false);
+   }
+ 
+@@ -169,22 +159,22 @@ export class UserManagementPage {
+     const actualLabels = [...(actual.labelIds || [])].sort();
+     const expectedLabels = [...(expected.labelIds || [])].sort();
+     if (JSON.stringify(actualLabels) !== JSON.stringify(expectedLabels)) {
+-      throw new Error(`${label}の分析ラベルが保存内容と一致しません。`);
++      throw new Error(`${label}の管理ラベルが保存内容と一致しません。`);
+     }
+   }
+ 
+   async verifyUserReadback(expected) {
+     const raw = await getManagedUsers({ include_inactive: true }, { signal: this.signal });
+     if (!raw || !Array.isArray(raw.users)) throw new Error("保存後のユーザー一覧の形式が不正です。");
+-    let candidates = expected.rosterId
+-      ? raw.users.filter((row) => row?.rosterId === expected.rosterId)
++    let candidates = expected.managementRef
++      ? raw.users.filter((row) => row?.managementRef === expected.managementRef)
+       : raw.users.filter((row) => normalizeManagementEmail(row?.email) === expected.email);
+     if (candidates.length !== 1) throw new Error("保存した対象ユーザーを一意に確認できません。");
+     const targetModel = managementUsersModel({ users: candidates });
+     if (targetModel.items.length !== 1 || targetModel.issues.length) throw new Error("保存した対象ユーザーの形式が不正です。");
+     const target = targetModel.items[0];
+-    if (expected.rosterId && target.rosterId !== expected.rosterId) throw new Error("保存した対象ユーザーIDが一致しません。");
+-    if (!target.rosterId || !target.updatedAt) throw new Error("保存した対象ユーザーのIDまたは版を確認できません。");
++    if (expected.managementRef && target.managementRef !== expected.managementRef) throw new Error("保存した対象ユーザーIDが一致しません。");
++    if (!target.managementRef || !target.updatedAt) throw new Error("保存した対象ユーザーのIDまたは版を確認できません。");
+     if (expected.updatedAt && target.updatedAt !== expected.updatedAt) throw new Error("保存した対象ユーザーの版が一致しません。");
+     if (!expected.updatedAt && expected.previousUpdatedAt && target.updatedAt === expected.previousUpdatedAt) {
+       throw new Error("保存した対象ユーザーの版が更新されていません。");
+@@ -193,7 +183,7 @@ export class UserManagementPage {
+       "name", "email", "area", "workplace", "role", "department", "team", "mrExperience",
+       "isActive", "globalScopeEnabled", "userMapScopeEnabled", "scopePolicyVersion",
+     ], "保存したユーザー");
+-    expected.rosterId = target.rosterId;
++    expected.managementRef = target.managementRef;
+     expected.updatedAt = target.updatedAt;
+     const allModel = managementUsersModel(raw);
+     if (allModel.issues.length) throw new Error("保存後のユーザー一覧に不正な行があり、結果を確定できません。");
+@@ -236,7 +226,7 @@ export class UserManagementPage {
+   async verifyUserDeletion(expected) {
+     const archived = await getManagedUsers({ include_inactive: true, include_deleted: true }, { signal: this.signal });
+     if (!archived || !Array.isArray(archived.users)) throw new Error("削除状態を確認する名簿の形式が不正です。");
+-    const candidates = archived.users.filter((row) => row?.rosterId === expected.rosterId);
++    const candidates = archived.users.filter((row) => row?.managementRef === expected.managementRef);
+     const model = managementUsersModel({ users: candidates }, { includeDeleted: true });
+     const target = model.items[0];
+     if (candidates.length === 1 && !model.issues.length && target && !target.isDeleted) {
+@@ -250,7 +240,7 @@ export class UserManagementPage {
+     if (expected.updatedAt && target.updatedAt !== expected.updatedAt) throw new Error("削除記録の版が応答と一致しません。");
+     const raw = await getManagedUsers({ include_inactive: true }, { signal: this.signal });
+     if (!raw || !Array.isArray(raw.users)) throw new Error("削除後のユーザー一覧の形式が不正です。");
+-    if (raw.users.some((row) => row?.rosterId === expected.rosterId)) throw new Error("対象ユーザーが削除後の一覧に残っています。");
++    if (raw.users.some((row) => row?.managementRef === expected.managementRef)) throw new Error("対象ユーザーが削除後の一覧に残っています。");
+     const remaining = managementUsersModel(raw);
+     if (remaining.issues.length) throw new Error("削除後のユーザー一覧を確認できません。");
+     return remaining;
+@@ -346,10 +336,10 @@ export class UserManagementPage {
+     panel.innerHTML = `
+       <div class="panelHead"><div><h3>登録ユーザー</h3></div><button id="newUser" class="primaryButton" ${this.metadata && this.labelCatalogUsable ? "" : "disabled"}>ユーザーを追加</button></div>
+       ${this.errors.metadata ? moduleMessage(`編集用の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}
+-      ${!this.labelCatalogUsable ? moduleMessage(`分析ラベルの台帳を確認できないため、ラベル関係の編集と新規ユーザー登録を停止しています。${this.errors.labels ? ` ${this.errors.labels}` : ""}`, "error") : ""}
++      ${!this.labelCatalogUsable ? moduleMessage(`管理ラベルの台帳を確認できないため、ラベル関係の編集と新規ユーザー登録を停止しています。${this.errors.labels ? ` ${this.errors.labels}` : ""}`, "error") : ""}
+       ${this.labelCatalogUsable && this.labelRelationIssueCount ? moduleMessage(`${this.labelRelationIssueCount}件の未解決ラベル関係があります。該当ユーザーを編集して保存すると、存在しないラベル参照だけを削除できます。`, "error") : ""}
+       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
+-      <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>分析ラベル<select id="userLabel"><option value="">すべて</option>${this.labels.map((row) => `<option value="${escapeHtml(row.labelId)}" ${this.userLabel === row.labelId ? "selected" : ""}>${escapeHtml(row.name)}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
++      <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>管理ラベル<select id="userLabel"><option value="">すべて</option>${this.labels.map((row) => `<option value="${escapeHtml(row.labelId)}" ${this.userLabel === row.labelId ? "selected" : ""}>${escapeHtml(row.name)}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
+       <div id="managementUserResults"></div>`;
+     panel.querySelector("#newUser")?.addEventListener("click", () => this.openUser(null));
+     panel.querySelector("#userSearch").addEventListener("input", (event) => this.updateUserCollection({ search: event.target.value, page: 1 }));
+@@ -369,7 +359,7 @@ export class UserManagementPage {
+     this.userLabel = label;
+     this.userSort = sort;
+     this.userPage = page;
+-    this.navigate("management", { managementQuery: search, managementStatus: status, managementRole: role, managementDepartment: department, managementLabel: label, managementSort: sort, managementPage: page }, { replace: true, render: false });
++    this.navigate("management", { managementStatus: status, managementRole: role, managementDepartment: department, managementLabel: label, managementSort: sort, managementPage: page }, { replace: true, render: false });
+     this.renderUserRows();
+   }
+ 
+@@ -392,10 +382,10 @@ export class UserManagementPage {
+     }
+     const scopeText = (row) => !row.scopePolicyVerified ? "対象判定未確認" : row.globalScopeEnabled ? "全体サマリー・ユーザー分析" : row.userMapScopeEnabled ? "ユーザー分析のみ" : "管理のみ";
+     const issueText = (row) => row.rosterIssues.length ? `<small class="rowIssue">要修正: ${escapeHtml(row.rosterIssues.join(", "))}</small>` : "";
+-    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(row.department || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td>${row.labelIds.length ? `<div class="chips">${chips(row.labelIds.map(labelFor))}</div>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
+-    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(row.department || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div><div><dt>分析ラベル</dt><dd>${row.labelIds.length ? `<span class="chips">${chips(row.labelIds.map(labelFor))}</span>` : "なし"}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.rosterId)}" ${row.rosterId && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
++    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(row.department || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td>${row.labelIds.length ? `<div class="chips">${chips(row.labelIds.map(labelFor))}</div>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
++    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(row.department || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div><div><dt>管理ラベル</dt><dd>${row.labelIds.length ? `<span class="chips">${chips(row.labelIds.map(labelFor))}</span>` : "なし"}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
+     target.innerHTML = page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="管理ユーザー一覧"><table><caption>Monitorに登録されたユーザー</caption><thead><tr><th>社員名 / メール</th><th>地域・勤務地</th><th>役割・部門</th><th>ラベル</th><th>分析範囲</th><th>状態</th><th>最終更新</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div></div><div class="mobileCards">${cards}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty");
+-    target.querySelectorAll("[data-edit-user]").forEach((button) => button.addEventListener("click", () => this.openUser(this.users.find((row) => row.rosterId === button.dataset.editUser))));
++    target.querySelectorAll("[data-edit-user]").forEach((button) => button.addEventListener("click", () => this.openUser(this.users.find((row) => row.managementRef === button.dataset.editUser))));
+     bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
+   }
+ 
+@@ -405,8 +395,6 @@ export class UserManagementPage {
+     this.releaseLeaveGuard?.();
+     this.releaseLeaveGuard = null;
+     this.root.querySelector("#drawerHost")?.replaceChildren();
+-    this.rosterId = "";
+-    this.clearManagementRoster?.();
+   }
+ 
+   installDrawer(form, initialFocus) {
+@@ -470,10 +458,10 @@ export class UserManagementPage {
+       <label>部門<select name="department" required>${departmentOptions}</select></label>
+       <label>チーム<input name="team" maxlength="120" value="${escapeHtml(user?.team || "")}" aria-describedby="teamNote"><small id="teamNote" class="fieldNote">MR(HCS)の場合に入力できます（任意）。</small></label>
+       <label>MR経験<input name="mr_experience" maxlength="80" value="${escapeHtml(user?.mrExperience || "-")}"></label>
+-      <fieldset ${labelEditingEnabled ? "" : "disabled"}><legend>分析ラベル</legend><div class="labelChoices">${labelChoices.map((row) => `<label><input type="checkbox" name="label" value="${escapeHtml(row.labelId)}" ${selectedLabels.has(row.labelId) ? "checked" : ""} ${row.isActive ? "" : "disabled"}><span style="--chip:${escapeHtml(row.color)}">${escapeHtml(row.name)}${row.isActive ? "" : "（停用・保持）"}</span></label>`).join("") || '<span class="muted">利用可能な分析ラベルはありません</span>'}</div>${!labelEditingEnabled ? '<p class="fieldNote">ラベル台帳を確認できないため、現在の関係を変更せず保存します。</p>' : danglingLabelIds.length ? `<p class="fieldNote">存在しないラベル参照（${escapeHtml(danglingLabelIds.join("、"))}）は、このユーザーを保存すると削除されます。</p>` : ""}</fieldset>
++      <fieldset ${labelEditingEnabled ? "" : "disabled"}><legend>管理ラベル</legend><div class="labelChoices">${labelChoices.map((row) => `<label><input type="checkbox" name="label" value="${escapeHtml(row.labelId)}" ${selectedLabels.has(row.labelId) ? "checked" : ""} ${row.isActive ? "" : "disabled"}><span style="--chip:${escapeHtml(row.color)}">${escapeHtml(row.name)}${row.isActive ? "" : "（停用・保持）"}</span></label>`).join("") || '<span class="muted">利用可能な管理ラベルはありません</span>'}</div>${!labelEditingEnabled ? '<p class="fieldNote">ラベル台帳を確認できないため、現在の関係を変更せず保存します。</p>' : danglingLabelIds.length ? `<p class="fieldNote">存在しないラベル参照（${escapeHtml(danglingLabelIds.join("、"))}）は、このユーザーを保存すると削除されます。</p>` : ""}</fieldset>
+       ${isNew ? '<label class="switchRow"><input name="is_active" type="checkbox" checked>登録時から有効</label>' : `<label class="switchRow"><input name="is_active" type="checkbox" ${user.isActive ? "checked" : ""}>このユーザーを有効にする</label>`}
+       <p class="scopeImpact" id="scopeImpact" role="status"></p><p class="formError" id="userFormError" role="alert" hidden></p>
+-      <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.rosterId && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
++      <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.managementRef && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
+     </form></aside></div>`;
+     const form = host.querySelector("#userForm");
+     const lifecycle = this.installDrawer(form, form.elements.name);
+@@ -594,7 +582,7 @@ export class UserManagementPage {
+         ];
+       }
+       const expected = {
+-        rosterId: isNew ? "" : user.rosterId,
++        managementRef: isNew ? "" : user.managementRef,
+         previousUpdatedAt: user?.updatedAt || "",
+         updatedAt: "",
+         name: normalizeManagementText(fields.name),
+@@ -623,7 +611,7 @@ export class UserManagementPage {
+       try {
+         const saved = isNew
+           ? await createManagedUser(fields, { signal: this.signal })
+-          : await updateManagedUser(user.rosterId, { ...fields, expected_updated_at: user.updatedAt }, { signal: this.signal });
++          : await updateManagedUser(user.managementRef, { ...fields, expected_updated_at: user.updatedAt }, { signal: this.signal });
+         writeSucceeded = true;
+         lifecycle.markClean();
+         lifecycle.setPhase("committed_unverified");
+@@ -631,12 +619,12 @@ export class UserManagementPage {
+           const responseModel = managementUsersModel({ users: [saved] });
+           const responseUser = responseModel.items[0];
+           if (!responseUser || responseModel.issues.length) throw new Error("保存応答のユーザー形式が不正です。");
+-          if (!isNew && responseUser.rosterId !== user.rosterId) throw new Error("保存応答のユーザーIDが一致しません。");
++          if (!isNew && responseUser.managementRef !== user.managementRef) throw new Error("保存応答のユーザーIDが一致しません。");
+           this.assertSameValues(responseUser, expected, [
+             "name", "email", "area", "workplace", "role", "department", "team", "mrExperience",
+             "isActive", "globalScopeEnabled", "userMapScopeEnabled", "scopePolicyVersion",
+           ], "保存応答");
+-          expected.rosterId = responseUser.rosterId;
++          expected.managementRef = responseUser.managementRef;
+           expected.updatedAt = responseUser.updatedAt;
+         } catch (_responseError) {
+           // The write may already be committed. Only the canonical GET readback
+@@ -654,7 +642,7 @@ export class UserManagementPage {
+           lifecycle.markClean();
+           await this.completeCommittedReadback({
+             form, lifecycle, errorBox,
+-            verify: () => this.verifyUserDeletion({ rosterId: user.rosterId }),
++            verify: () => this.verifyUserDeletion({ managementRef: user.managementRef }),
+             apply: (model) => this.applyUsersReadback(model),
+             successMessage: "対象ユーザーは既に削除されています。最新の一覧に更新しました。",
+             unverifiedMessage: "対象ユーザーの削除状態を確認できません。",
+@@ -680,7 +668,7 @@ export class UserManagementPage {
+   }
+ 
+   openUserDeletion(user, { notice = "" } = {}) {
+-    if (!user?.rosterId || !user.updatedAt || !this.metadata) return;
++    if (!user?.managementRef || !user.updatedAt || !this.metadata) return;
+     this.dialogCleanup?.();
+     this.releaseLeaveGuard?.();
+     const host = this.root.querySelector("#drawerHost");
+@@ -715,9 +703,9 @@ export class UserManagementPage {
+         if (model.issues.length) throw new Error("最新のユーザー一覧を確認できません。");
+         this.metadata = managementMetadataModel(metadata);
+         this.applyUsersReadback(model);
+-        const latest = this.users.find((row) => row.rosterId === user.rosterId);
++        const latest = this.users.find((row) => row.managementRef === user.managementRef);
+         if (!latest) {
+-          this.applyUsersReadback(await this.verifyUserDeletion({ rosterId: user.rosterId }));
++          this.applyUsersReadback(await this.verifyUserDeletion({ managementRef: user.managementRef }));
+           if (!form.isConnected || !this.isCurrent()) return;
+           lifecycle.setPhase("idle");
+           this.closeDrawer();
+@@ -757,7 +745,7 @@ export class UserManagementPage {
+       lifecycle.setPhase("deleting");
+       errorBox.hidden = true;
+       let committedOrUncertain = false;
+-      const expected = { rosterId: user.rosterId };
++      const expected = { managementRef: user.managementRef };
+       const offerReturnToList = (error) => {
+         if (error?.code !== "user_not_deleted") return;
+         let back = form.querySelector("#returnToUserList");
+@@ -804,14 +792,14 @@ export class UserManagementPage {
+         onUnverified: offerReturnToList,
+       });
+       try {
+-        const saved = await deleteManagedUser(user.rosterId, {
++        const saved = await deleteManagedUser(user.managementRef, {
+           expected_updated_at: user.updatedAt,
+           expected_scope_policy_version: this.metadata.scopePolicyVersion,
+         }, { signal: this.signal });
+         committedOrUncertain = true;
+         lifecycle.markClean();
+         const response = managementUsersModel({ users: [saved] }, { includeDeleted: true });
+-        if (!response.issues.length && response.items[0]?.rosterId === user.rosterId && response.items[0].isDeleted) {
++        if (!response.issues.length && response.items[0]?.managementRef === user.managementRef && response.items[0].isDeleted) {
+           expected.updatedAt = response.items[0].updatedAt;
+         }
+         await verifyCommitted();
+@@ -843,7 +831,7 @@ export class UserManagementPage {
+   renderLabels() {
+     const panel = this.root.querySelector("#managementPanel");
+     if (this.errors.labels) {
+-      panel.innerHTML = `<div class="panelHead"><h3>分析ラベル</h3></div>${moduleMessage(this.errors.labels, "error")}`;
++      panel.innerHTML = `<div class="panelHead"><h3>管理ラベル</h3></div>${moduleMessage(this.errors.labels, "error")}`;
+       return;
+     }
+     const hasRepairableConflict = this.labels.some((row) => this.isRepairableLabel(row));
+@@ -852,7 +840,7 @@ export class UserManagementPage {
+         ? moduleMessage("同名として判定されたラベルがあります。対象行は名称の修復だけ可能です。新規追加・削除・色や状態・ユーザーとの関係変更は停止しています。", "error")
+         : moduleMessage(`${this.issues.labels.length}件のラベル異常を検出したため、ラベル編集を停止しています。`, "error")
+       : "";
+-    panel.innerHTML = `<div class="panelHead"><div><h3>分析ラベル</h3></div><button id="newLabel" class="primaryButton" ${this.metadata && this.labelCatalogUsable ? "" : "disabled"}>ラベルを追加</button></div>${this.errors.metadata ? moduleMessage(`色の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}${catalogIssue}<div class="labelCards">${this.labels.map((row) => `<article class="labelCard ${row.isActive ? "" : "isInactive"}"><span class="labelSwatch" style="--chip:${escapeHtml(row.color)}"></span><div><strong>${escapeHtml(row.name)}</strong><small>${row.usageCount}名で使用 · ${row.isActive ? "有効" : "停用"}</small>${row.labelIssues.length ? `<small>${escapeHtml(row.labelIssues.join(" / "))}</small>` : ""}</div><button data-edit-label="${escapeHtml(row.labelId)}" class="linkButton" ${this.labelCatalogUsable || this.isRepairableLabel(row) ? "" : "disabled"}>${this.isRepairableLabel(row) ? "名称を修復" : "編集"}</button></article>`).join("") || moduleMessage("ラベルはありません")}</div>`;
++    panel.innerHTML = `<div class="panelHead"><div><h3>管理ラベル</h3></div><button id="newLabel" class="primaryButton" ${this.metadata && this.labelCatalogUsable ? "" : "disabled"}>ラベルを追加</button></div>${this.errors.metadata ? moduleMessage(`色の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}${catalogIssue}<div class="labelCards">${this.labels.map((row) => `<article class="labelCard ${row.isActive ? "" : "isInactive"}"><span class="labelSwatch" style="--chip:${escapeHtml(row.color)}"></span><div><strong>${escapeHtml(row.name)}</strong><small>${row.usageCount}名で使用 · ${row.isActive ? "有効" : "停用"}</small>${row.labelIssues.length ? `<small>${escapeHtml(row.labelIssues.join(" / "))}</small>` : ""}</div><button data-edit-label="${escapeHtml(row.labelId)}" class="linkButton" ${this.labelCatalogUsable || this.isRepairableLabel(row) ? "" : "disabled"}>${this.isRepairableLabel(row) ? "名称を修復" : "編集"}</button></article>`).join("") || moduleMessage("ラベルはありません")}</div>`;
+     panel.querySelector("#newLabel")?.addEventListener("click", () => this.openLabel(null));
+     panel.querySelectorAll("[data-edit-label]").forEach((button) => button.addEventListener("click", () => this.openLabel(this.labels.find((row) => row.labelId === button.dataset.editLabel))));
+   }

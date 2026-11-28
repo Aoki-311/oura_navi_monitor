@@ -109,7 +109,7 @@ test("user map chooser and user detail keep roles outside the summary contract",
 test("management keeps a non-summary role visible as user-analysis only", async ({ page }) => {
   const member = {
     ...managedUsers.users[0],
-    rosterId: "management_member",
+    managementRef: "manage_test_member",
     name: "Management Member",
     email: "management-member@example.com",
     role: "本社メンバー",

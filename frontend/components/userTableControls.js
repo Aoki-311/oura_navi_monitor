@@ -14,12 +14,12 @@ export const userColumns = {
 // Only a complete immutable personnel number may leave the input element.
 export function analyticsRosterId(value) {
   const id = String(value || "").trim().toLowerCase();
-  return /^roster_[a-f0-9]{20}$/.test(id) ? id : "";
+  return /^(?:roster_(?:[a-f0-9]{20}|[a-f0-9]{40})|(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19})$/.test(id) ? id : "";
 }
 
 export function validRosterInput(input, { localPrefix = false } = {}) {
   const value = input.value.trim().toLowerCase();
-  const valid = !value || Boolean(analyticsRosterId(value)) || (localPrefix && /^roster_[a-f0-9]{0,20}$/.test(value));
+  const valid = !value || Boolean(analyticsRosterId(value)) || (localPrefix && /^roster_[a-f0-9]{0,40}$/.test(value));
   const message = valid ? "" : "利用者番号をすべて入力してください。";
   input.setCustomValidity(message);
   input.setAttribute("aria-invalid", String(!valid));
