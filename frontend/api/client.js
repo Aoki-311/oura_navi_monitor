@@ -182,8 +182,6 @@ export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/
 export const previewManagedUserScope = (body, options = {}) => requestJson("POST", "/api/admin/scope-preview", { body, ...options });
 export const createManagedUser = (body, options = {}) => requestJson("POST", "/api/admin/users", { body, ...options });
 export const updateManagedUser = (managementRef, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
-export const getHistoryReplays = (managementRef, options = {}) => requestJson("GET", `/api/admin/users/${encodeURIComponent(managementRef)}/history-replays`, options);
-export const scheduleHistoryReplay = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/history-replays`, { body, ...options });
 export const resolveManagedIdentity = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/resolve-identity`, { body, ...options });
 export const deleteManagedUser = (managementRef, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
 export const getManagedLabels = (params = {}, options = {}) => requestJson("GET", "/api/admin/labels", { params, ...options });

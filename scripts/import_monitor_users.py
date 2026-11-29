@@ -7,14 +7,14 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from openpyxl import load_workbook
 from pydantic import ValidationError
 from google.cloud import firestore
 from google.oauth2 import service_account
 
-from app.contracts.admin import UserCreate, UserPatch, normalize_email
+from app.contracts.admin import ManagementRole, RosterEntry, UserCreate, UserPatch, normalize_email
 from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, membership_for
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
@@ -142,7 +142,7 @@ def load_roster_plan(
                     if expected_area != area:
                         corrected_branch_rows.append(row_number)
                     area, workplace = expected_area, key
-            payload = UserCreate(
+            payload = RosterEntry(
                 name=normalize_roster_text(row["社員名"]),
                 email=str(row["社員メールアドレス"] or ""),
                 area=area,
@@ -246,6 +246,16 @@ def _directory_for(credential_file: str) -> UserDirectoryRepository:
     return UserDirectoryRepository(settings, client=client)
 
 
+def _check_roles_before_writing(plan: RosterPlan, rows: Iterable[dict[str, Any]]) -> None:
+    roles = set(ManagementRole)
+    invalid = [
+        str(plan.workbook_rows[normalize_email(row["email"])])
+        for row in rows if row.get("role") not in roles
+    ]
+    if invalid:
+        raise ValueError(f"名簿の役割を選択してください（行 {', '.join(invalid)}）。")
+
+
 def _apply_plan(plan: RosterPlan, *, actor: str, credential_file: str) -> dict[str, Any]:
     directory = _directory_for(credential_file)
     existing = directory.list_users(include_inactive=True, include_deleted=True)
@@ -278,11 +288,11 @@ def _apply_plan(plan: RosterPlan, *, actor: str, credential_file: str) -> dict[s
             raise RuntimeError(
                 "roster import is bootstrap-only; existing rows differ from the plan"
             )
+    creates = [row for row in plan.users if row["roster_id"] not in existing_by_id]
+    _check_roles_before_writing(plan, creates)
     manager = UserManagementService(directory=directory)
     created = 0
-    for item in plan.users:
-        if item["roster_id"] in existing_by_id:
-            continue
+    for item in creates:
         manager.create_user(
             UserCreate(
                 name=item["name"],
@@ -428,6 +438,9 @@ def _apply_sync(
     diff = _sync_diff(plan, before)
     if not expected_sync_digest or expected_sync_digest != diff["summary"]["syncDigest"]:
         raise RuntimeError("sync plan changed; compare the current roster and use its exact syncDigest")
+    rows_to_write = list(diff["creates"])
+    rows_to_write.extend({**item["current"], **item["changes"]} for item in diff["updates"])
+    _check_roles_before_writing(plan, rows_to_write)
     referenced_labels = {
         label for item in diff["updates"]
         for label in item["current"].get("label_ids", [])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
@@ -15,7 +16,13 @@ def normalize_email(value: str) -> str:
     return normalize_roster_email(value)
 
 
-class UserCreate(BaseModel):
+class ManagementRole(StrEnum):
+    EMPLOYEE_MR = "社員MR"
+    CONTRACT_MR = "コントラクトMR"
+    HEADQUARTERS = "本部メンバー"
+
+
+class RosterEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
@@ -34,6 +41,10 @@ class UserCreate(BaseModel):
     _email = field_validator("email")(normalize_email)
 
 
+class UserCreate(RosterEntry):
+    role: ManagementRole
+
+
 class UserPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -41,7 +52,7 @@ class UserPatch(BaseModel):
     email: str | None = None
     area: str | None = Field(default=None, min_length=1, max_length=80)
     workplace: str | None = Field(default=None, min_length=1, max_length=80)
-    role: str | None = Field(default=None, min_length=1, max_length=80)
+    role: ManagementRole | None = None
     department: Department | None = None
     mr_experience: str | None = Field(default=None, max_length=80)
     hire_year: int | None = Field(default=None, strict=True, ge=1000, le=9999)
@@ -50,6 +61,13 @@ class UserPatch(BaseModel):
     is_active: bool | None = None
     expected_updated_at: str = Field(default="", max_length=80)
     expected_scope_policy_version: str = Field(min_length=1, max_length=80)
+
+    @field_validator("role")
+    @classmethod
+    def _submitted_role(cls, value: ManagementRole | None) -> ManagementRole:
+        if value is None:
+            raise ValueError("役割を選択してください。")
+        return value
 
     @field_validator("email")
     @classmethod
@@ -195,7 +213,7 @@ class ManagementMetadataResponse(BaseModel):
     areas: list[str]
     workplaces: list[str]
     branchAreas: dict[str, str] = Field(default_factory=dict)
-    roles: list[str]
+    roles: list[ManagementRole]
     summaryRoles: list[str]
     departments: list[Department]
     scopePolicyVersion: str
@@ -205,7 +223,7 @@ class ManagementMetadataResponse(BaseModel):
 class ScopePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    role: str = Field(min_length=1, max_length=80)
+    role: ManagementRole
     department: Department
     is_active: bool = True
 

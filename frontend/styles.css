@@ -623,17 +623,9 @@ td small { margin-top: 3px; }
 .formGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
 .formGrid > label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 750; }
 .formGrid fieldset { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: 11px; }
-.labelChoices, .colorChoices { display: flex; flex-wrap: wrap; gap: 8px; }
-.labelChoices label, .colorChoices label { cursor: pointer; }
-.labelChoices input, .colorChoices input { position: absolute; opacity: 0; }
-.labelChoices span {
-  display: inline-flex;
-  padding: 6px 9px;
-  border: 1px solid color-mix(in srgb, var(--chip) 55%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--chip) 18%, transparent);
-}
-.labelChoices input:checked + span { box-shadow: 0 0 0 2px var(--chip); }
+.colorChoices { display: flex; flex-wrap: wrap; gap: 8px; }
+.colorChoices label { cursor: pointer; }
+.colorChoices input { position: absolute; opacity: 0; }
 .colorChoices span { display: block; width: 30px; height: 30px; border-radius: 8px; background: var(--chip); }
 .colorChoices input:checked + span { box-shadow: 0 0 0 3px #0c1728, 0 0 0 5px var(--chip); }
 .switchRow { grid-column: 1 / -1; display: flex !important; grid-template-columns: auto 1fr !important; align-items: center; }

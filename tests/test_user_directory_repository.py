@@ -184,6 +184,33 @@ def _change(change_id: str, action: str, target_id: str) -> dict[str, Any]:
     }
 
 
+def test_role_edit_preserves_orphaned_labels_and_rechecks_new_assignments_transactionally():
+    repository, client = _repository()
+    user = _user("roster_a", "a@example.com")
+    repository.put_user_and_change(user, _change("create_a", "create", "roster_a"))
+    old = client.data["monitor_users"]["roster_a"]
+    old.update(role="本社MR", label_ids=["orphaned"])
+    revision = revision_text(old["updated_at"])
+    updated = {**old, "role": "本部メンバー", "updated_at": datetime(2026, 8, 25, tzinfo=timezone.utc)}
+    stored = repository.put_user_and_change(
+        updated, _change("correct_role", "update", "roster_a"), expected_updated_at=revision,
+    )
+    assert (stored["role"], stored["label_ids"]) == ("本部メンバー", ["orphaned"])
+    client.data["monitor_labels"] = {"inactive": {"label_id": "inactive", "is_active": False}}
+    for label in ("missing", "inactive"):
+        with pytest.raises(ManagementError, match="inactive labels"):
+            repository.put_user_and_change(
+                {**updated, "label_ids": ["orphaned", label]}, _change("bad_label", "update", "roster_a"),
+                expected_updated_at=revision_text(updated["updated_at"]),
+            )
+    with pytest.raises(ManagementError, match="conflict"):
+        repository.put_user_and_change(
+            {**user, "label_ids": []}, _change("stale", "update", "roster_a"), expected_updated_at=revision,
+        )
+    assert client.data["monitor_users"]["roster_a"]["label_ids"] == ["orphaned"]
+    assert set(client.data["monitor_admin_changes"]) == {"create_a", "correct_role"}
+
+
 def test_user_claims_and_audit_are_written_in_the_same_transaction() -> None:
     repository, client = _repository()
     payload = _user("roster_a", "a@example.com", "subject_a")

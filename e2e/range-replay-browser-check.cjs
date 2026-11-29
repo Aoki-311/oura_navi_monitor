@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 
 async function verify() {
   const dir = path.resolve(process.argv[2]);
@@ -22,13 +23,9 @@ async function verify() {
     return response.json();
   }
   async function runRange(source, available, startDate = "2026-11-15") {
-    await page.locator("#replaySource").selectOption(source);
-    await page.locator("#replayStartDate").fill(startDate);
-    await page.locator("#replayEndDate").fill("2026-11-18");
-    const [response] = await Promise.all([page.waitForResponse(res => res.url().endsWith(endpoint)
-      && res.request().method() === "POST"), page.locator("#submitReplay").click()]);
+    const intent = {source, startDate, endDate: "2026-11-18", requestId: randomUUID()};
+    const response = await context.request.post(endpoint, {data: intent});
     const accepted = await result(response);
-    const intent = response.request().postDataJSON();
     assert.equal(accepted.requestId, intent.requestId);
     const pages = [];
     for (let n = 0; n < 30; n++) {
@@ -64,14 +61,15 @@ async function verify() {
     const edit = page.locator('[data-edit-user]:visible').first();
     endpoint = "/api/admin/users/" + await edit.getAttribute("data-edit-user") + "/history-replays";
     await edit.click();
-    await page.locator("#historyReplays > summary").click();
+    await expect(page.locator("#userForm")).toBeVisible();
+    await expect(page.locator("#userForm")).not.toContainText("期間を指定して履歴を再集計");
+    await expect(page.locator("#submitReplay")).toHaveCount(0);
     for (const available of [false, true, true]) {
       await runRange("chat", available);
       await runRange("news", available);
     }
     await runRange("chat", true, "2026-11-18");
-    await page.locator("#refreshReplays").click();
-    await expect(page.locator("#replayRequests li")).toHaveCount(7);
+    assert.equal((await result(await context.request.get(endpoint))).requests.length, 7);
     await page.screenshot({ path: path.join(dir, "range-management.png") });
     const first = journal[0].snapshot;
     assert(journal[0].pages.some(p => !p.rawTurnBeforeReceipt && p.facts.some(

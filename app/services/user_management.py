@@ -8,6 +8,7 @@ from uuid import uuid4
 from app.contracts.admin import (
     LabelCreate,
     LabelPatch,
+    ManagementRole,
     UserCreate,
     UserDelete,
     UserPatch,
@@ -300,13 +301,6 @@ class UserManagementService:
 
     def metadata(self) -> dict[str, Any]:
         users = self._directory.list_users(include_inactive=True)
-        observed_roles = sorted(
-            {
-                normalize_roster_text(item.get("role", ""))
-                for item in users
-                if normalize_roster_text(item.get("role", ""))
-            }
-        )
         return {
             "areas": list(CANONICAL_AREAS),
             "branchAreas": dict(BRANCH_AREAS),
@@ -317,7 +311,7 @@ class UserManagementService:
                     if normalize_roster_text(item.get("workplace", ""))
                 }
             ),
-            "roles": list(dict.fromkeys([*SUMMARY_ROLES, *observed_roles])),
+            "roles": [role.value for role in ManagementRole],
             "summaryRoles": list(SUMMARY_ROLES),
             "departments": [member.value for member in Department],
             "scopePolicyVersion": SCOPE_POLICY_VERSION,
@@ -359,7 +353,7 @@ class UserManagementService:
             "area": area,
             "workplace": workplace,
             "area_key": area_key_for(area=area, workplace=workplace, department=department),
-            "role": normalize_roster_text(payload.role),
+            "role": ManagementRole(payload.role).value,
             "department": department.value,
             "hire_year": payload.hire_year,
             "mr_experience": (
@@ -441,6 +435,10 @@ class UserManagementService:
                 requested_ids=list(changes["label_ids"] or []),
             )
         updated = {**current, **changes}
+        try:
+            updated["role"] = ManagementRole(updated.get("role")).value
+        except ValueError as exc:
+            raise ManagementError("invalid_roster_role", "現在の役割を確認し、一覧から選択してください。") from exc
         # The route id is the actual Firestore repair address.  Persisting it
         # repairs legacy documents whose internal roster_id is absent or stale.
         updated["roster_id"] = str(current.get("_document_id") or roster_id)

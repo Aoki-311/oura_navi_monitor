@@ -23,7 +23,7 @@ def roster_workbook(tmp_path: Path) -> Path:
         "テルモMR経歴",
         "備考",
     ])
-    sheet.append(["北海道東北", "札幌", "MR利用者", "mr@example.com", "本社MR", "10年", "MR"])
+    sheet.append(["北海道東北", "札幌", "MR利用者", "mr@example.com", "社員MR", "10年", "MR"])
     sheet.append(["本社", "虎ノ門", "HC利用者", "hc@example.com", "本部メンバー", "", "本社（ヘルスケア）"])
     sheet.append(["首都圏A", "東京", "DM本社利用者", "dm@example.com", "本部メンバー", "", "本社（DM）"])
     sheet.append(["本社", "虎ノ門", "管理者", "admin@example.com", "本部メンバー", "", "システム管理者"])
@@ -329,6 +329,50 @@ class SyncDirectory:
         self.users[user["roster_id"]] = dict(user)
         self.audit.append(change)
         return dict(user)
+
+
+@pytest.fixture
+def legacy_role_workbook(roster_workbook: Path) -> Path:
+    workbook = load_workbook(roster_workbook)
+    workbook.active["E2"] = "本社MR"
+    workbook.save(roster_workbook)
+    workbook.close()
+    return roster_workbook
+
+
+@pytest.mark.parametrize("operation", ["bootstrap", "sync"])
+def test_legacy_workbook_roles_are_readable_but_writes_stop_before_any_row(
+    legacy_role_workbook: Path, monkeypatch, operation: str,
+) -> None:
+    plan = load_roster_plan(legacy_role_workbook)
+    assert plan.users[0]["role"] == "本社MR"
+    # Place the invalid role after a valid row: partial writes must be impossible.
+    plan.users.append(plan.users.pop(0))
+    directory = SyncDirectory([])
+    monkeypatch.setattr(importer, "_directory_for", lambda _credential: directory)
+    with pytest.raises(ValueError, match="行 2"):
+        if operation == "bootstrap":
+            importer._apply_plan(plan, actor="admin@example.com", credential_file="unused")
+        else:
+            digest = importer._sync_diff(plan, [])["summary"]["syncDigest"]
+            importer._apply_sync(plan, directory=directory, actor="admin@example.com", expected_sync_digest=digest)
+    assert directory.audit == [] and not directory.users
+
+
+def test_sync_can_add_other_people_but_cannot_rewrite_an_unresolved_legacy_role(legacy_role_workbook: Path):
+    plan = load_roster_plan(legacy_role_workbook)
+    legacy = plan.users[0]
+    directory = SyncDirectory([legacy])
+    digest = importer._sync_diff(plan, directory.list_users())["summary"]["syncDigest"]
+    importer._apply_sync(plan, directory=directory, actor="admin@example.com", expected_sync_digest=digest)
+    assert directory.users[legacy["roster_id"]] == legacy
+    assert len(directory.audit) == 3
+    directory.users[legacy["roster_id"]].update(name="現行の氏名", email=legacy["email"].upper())
+    digest = importer._sync_diff(plan, directory.list_users())["summary"]["syncDigest"]
+    with pytest.raises(ValueError, match="行 2"):
+        importer._apply_sync(plan, directory=directory, actor="admin@example.com", expected_sync_digest=digest)
+    assert len(directory.audit) == 3
+    assert directory.users[legacy["roster_id"]]["name"] == "現行の氏名"
 
 
 def test_sync_does_not_resurrect_or_rewrite_an_administrator_deleted_user(roster_workbook: Path) -> None:

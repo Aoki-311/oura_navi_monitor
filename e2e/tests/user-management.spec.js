@@ -1,7 +1,7 @@
 const { test, expect } = require("@playwright/test");
 const { openManagedUser, installApiMocks, makeManagedUsers, managedLabels, managedUsers } = require("./fixtures");
 
-test("user management edits roster fields, labels and active state without scope controls", async ({ page }) => {
+test("user management edits roster fields without label, employment or manual replay controls", async ({ page }) => {
   const requests = []; await installApiMocks(page, { requests }); await openManagedUser(page);
   await expect(page.locator(".drawer")).toBeVisible();
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
@@ -10,34 +10,58 @@ test("user management edits roster fields, labels and active state without scope
   await expect(page.locator('input[name="email"]')).toHaveAttribute("readonly", "");
   await expect(page.locator("#rosterNumber, #copyRosterNumber")).toHaveCount(0);
   await expect(page.locator("#managementPanel, .drawer").first()).not.toContainText("roster_1");
-  await expect(page.locator('select[name="role"]')).toHaveValue("本社MR");
-  await expect(page.locator("#employmentType")).toHaveText("社員");
+  const roles = page.locator('select[name="role"] option');
+  await expect(roles).toHaveText(["社員MR", "コントラクトMR", "本部メンバー"]);
+  await expect(page.locator('select[name="role"]')).toHaveValue("社員MR");
+  await expect(page.locator("#employmentType, #historyReplays, #userForm [name=label], #userLabel")).toHaveCount(0);
   await page.locator('select[name="department"]').selectOption("DM本社");
   await expect(page.locator('select[name="department"] option:checked')).toHaveText("本社（DM）");
-  await expect(page.locator("#employmentType")).toHaveText("-");
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーには含まれません");
   await page.locator('select[name="department"]').selectOption("MR(DM)");
   await page.locator('select[name="role"]').selectOption("社員MR");
-  await expect(page.locator("#employmentType")).toHaveText("社員");
   await expect(page.locator('select[name="department"] option:checked')).toHaveText("MR（DM）");
   await page.locator('input[name="hire_year"]').fill("2018");
   await page.locator('input[name="name"]').fill("山田 太郎 更新");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeTruthy();
   const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
+  expect(update.body).not.toHaveProperty("label_ids");
   expect(update.body).toMatchObject({
     name: "山田 太郎 更新",
     hire_year: 2018,
-    label_ids: ["label_1"],
+    role: "社員MR",
     is_active: true,
     expected_updated_at: "2026-08-23T01:00:00Z",
     expected_scope_policy_version: "summary_department_v2",
   });
 });
 
+test("legacy role values neither filter the list invisibly nor enter a roster write", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, {
+    requests,
+    managementMetadataOverride: { roles: ["社員MR", "本社MR", "コントラクトMR", "本部メンバー"] },
+  });
+  await page.goto("/dashboard?page=management&management_role=本社MR");
+  await expect(page.locator("#userRole")).toHaveValue("");
+  await expect(page).not.toHaveURL(/management_role=/);
+  await expect(page.locator("#managementUserResults")).toContainText("山田 太郎");
+  await page.locator("#newUser").click();
+  const role = page.locator('[name="role"]');
+  await expect(role.locator("option")).toHaveText(["社員MR", "コントラクトMR", "本部メンバー"]);
+  await expect(role).toHaveValue("");
+  await role.evaluate((field) => {
+    field.add(new Option("本社MR", "本社MR", true, true));
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    field.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator("#userFormError")).toBeVisible();
+  expect(requests.some((row) => row.path === "/api/admin/scope-preview" || row.method === "POST")).toBeFalsy();
+});
+
 for (const repairCase of [
-  { name: "empty area and invalid department", area: "", department: "旧部門" },
-  { name: "invalid area and empty department", area: "旧エリア", department: "" },
+  { name: "empty area and invalid department", area: "", department: "旧部門", role: "本社MR" },
+  { name: "invalid area and empty department", area: "旧エリア", department: "", role: "" },
 ]) {
   test(`existing invalid roster values require an explicit repair: ${repairCase.name}`, async ({ page }) => {
     const requests = [];
@@ -47,7 +71,7 @@ for (const repairCase of [
         users: [{
           ...managedUsers.users[0],
           area: repairCase.area,
-          role: "",
+          role: repairCase.role,
           department: repairCase.department,
           rosterIssues: ["invalid_roster_value"],
         }],
@@ -68,7 +92,7 @@ for (const repairCase of [
     expect(requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeFalsy();
 
     await page.locator('select[name="area"]').selectOption("関西");
-    await page.locator('select[name="role"]').selectOption("本社MR");
+    await page.locator('select[name="role"]').selectOption("社員MR");
     expect(requests.some((row) => row.path === "/api/admin/scope-preview")).toBeFalsy();
     await page.locator('select[name="department"]').selectOption("MR(DM)");
     await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
@@ -136,9 +160,9 @@ test("role changes recompute summary membership through the server policy", asyn
   await installApiMocks(page, { requests });
   await openManagedUser(page);
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
-  await page.locator('select[name="role"]').selectOption("本社メンバー");
+  await page.locator('select[name="role"]').selectOption("本部メンバー");
   await expect(page.locator("#scopeImpact")).toContainText("ユーザー分析に含まれ、全体サマリーには含まれません");
-  await expect.poll(() => requests.filter((row) => row.path === "/api/admin/scope-preview").at(-1)?.body?.role).toBe("本社メンバー");
+  await expect.poll(() => requests.filter((row) => row.path === "/api/admin/scope-preview").at(-1)?.body?.role).toBe("本部メンバー");
 });
 
 test("an unavailable label catalog still permits registration without labels", async ({ page }) => {
@@ -146,16 +170,15 @@ test("an unavailable label catalog still permits registration without labels", a
   await page.goto("/dashboard?page=management");
   await page.locator("#newUser").click();
   await expect(page.locator('#userForm input[name="email"]')).toBeEditable();
-  await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
+  await expect(page.locator("#userForm")).not.toContainText("管理ラベル");
 });
 
 test("a label catalog failure cannot erase existing label assignments on save", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, failManagedLabels: true });
   await openManagedUser(page);
-  await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
+  await expect(page.locator("#userForm")).not.toContainText("管理ラベル");
   await expect(page.locator('#userForm input[name="label"]')).toHaveCount(0);
-  await expect(page.locator("#userForm")).toContainText("現在の関係を変更せず保存");
   await page.locator('input[name="name"]').fill("ラベル保持更新");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
   await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeTruthy();
@@ -403,8 +426,7 @@ test("a normalized duplicate label can be repaired by renaming one exact row whi
 
   await page.getByRole("tab", { name: /ユーザー管理/ }).click();
   await page.locator('[data-edit-user="manage_test_1"]').first().click();
-  await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
-  await expect(page.locator("#userForm")).toContainText("現在の関係を変更せず保存");
+  await expect(page.locator("#userForm")).not.toContainText("管理ラベル");
   await page.getByRole("button", { name: "キャンセル" }).click();
   await page.getByRole("tab", { name: /ラベル管理/ }).click();
   await expect(page.getByRole("button", { name: "ラベルを追加" })).toBeDisabled();
@@ -522,61 +544,27 @@ test("a successful label delete stays leave-blocked through its catalog readback
   await expect.poll(() => new URL(page.url()).searchParams.get("page")).toBeNull();
 });
 
-test("an inactive label already assigned to a user remains visible and retained", async ({ page }) => {
-  await installApiMocks(page, {
-    managedUsersOverride: {
-      users: [{ ...managedUsers.users[0], labelIds: ["label_1", "label_old"] }],
-    },
-    managedLabelsOverride: {
-      labels: [...managedLabels.labels, {
-        labelId: "label_old", name: "旧分類", color: "#5f6285", usageCount: 1,
-        isActive: false, labelIssues: [], updatedAt: "2026-08-22T01:00:00Z", updatedBy: "admin@example.com",
-      }],
-    },
-  });
-  await openManagedUser(page);
-  const retained = page.locator('input[name="label"][value="label_old"]');
-  await expect(retained).toBeChecked();
-  await expect(retained).toBeDisabled();
-  await expect(page.locator("#userForm")).toContainText("旧分類（停用・保持）");
-});
-
-test("saving repairs dangling labels while preserving known inactive and selected active labels", async ({ page }) => {
+test("editing the roster leaves active, inactive and orphan label assignments untouched", async ({ page }) => {
   const requests = [];
+  const existing = { ...managedUsers.users[0], labelIds: ["label_1", "label_old", "label_missing"] };
   await installApiMocks(page, {
     requests,
-    managedUsersOverride: {
-      users: [{
-        ...managedUsers.users[0],
-        labelIds: ["label_1", "label_old", "label_missing"],
-      }],
-    },
-    managedLabelsOverride: {
-      labels: [
-        ...managedLabels.labels,
-        {
-          labelId: "label_new", name: "追加分類", color: "#386dff", usageCount: 0,
-          isActive: true, labelIssues: [], updatedAt: "2026-08-22T00:00:00Z", updatedBy: "admin@example.com",
-        },
-        {
-          labelId: "label_old", name: "旧分類", color: "#5f6285", usageCount: 1,
-          isActive: false, labelIssues: [], updatedAt: "2026-08-22T01:00:00Z", updatedBy: "admin@example.com",
-        },
-      ],
-    },
+    managedUsersOverride: { users: [existing] },
+    managedLabelsOverride: { labels: [...managedLabels.labels, {
+      labelId: "label_old", name: "旧分類", color: "#5f6285", usageCount: 1,
+      isActive: false, labelIssues: [], updatedAt: "2026-08-22T01:00:00Z", updatedBy: "admin@example.com",
+    }] },
   });
   await openManagedUser(page);
-
-  await expect(page.locator("#userForm")).toContainText("label_missing");
-  await expect(page.locator('input[name="label"][value="label_old"]')).toBeDisabled();
-  await page.locator('input[name="label"][value="label_new"]').check();
-  await page.locator('input[name="name"]').fill("ラベル関係を修復");
+  await expect(page.locator("#userForm")).not.toContainText("管理ラベル");
+  await page.locator('input[name="name"]').fill("所属先確認済み");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
-
-  await expect.poll(() => requests.find(
-    (row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1",
-  )?.body?.label_ids).toEqual(["label_1", "label_new", "label_old"]);
   await expect(page.locator(".drawer")).toHaveCount(0);
+  const writes = requests.filter((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].body).not.toHaveProperty("label_ids");
+  const after = await page.evaluate(async () => (await (await fetch("/api/admin/users")).json()).users);
+  expect(after[0].labelIds).toEqual(existing.labelIds);
 });
 
 test("frontend canonical text and email folding match the backend write owner", async ({ page }) => {

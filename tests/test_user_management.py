@@ -157,7 +157,7 @@ def test_create_user_derives_scope_from_department_and_never_from_labels() -> No
             email="Taro@example.com",
             area="首都圏A",
             workplace="東　京",
-            role="本社MR",
+            role="社員MR",
             department="DM専任",
             mr_experience="10年",
         ),
@@ -323,7 +323,7 @@ def test_duplicate_email_is_rejected_after_normalization() -> None:
         email="same@example.com",
         area="関西",
         workplace="大阪",
-        role="本社MR",
+        role="社員MR",
         department="DM専任",
         mr_experience="5年",
     )
@@ -358,6 +358,7 @@ def test_admin_update_repairs_internal_roster_id_using_firestore_document_id() -
         "firestore_doc",
         UserPatch(
             name="修復後",
+            role="社員MR",
             expected_updated_at=revision_text(revision),
             expected_scope_policy_version=SCOPE_POLICY_VERSION,
         ),
@@ -509,7 +510,7 @@ def test_create_and_update_reject_a_stale_scope_policy_before_writing() -> None:
         email="stale-policy@example.com",
         area="関西",
         workplace="大阪",
-        role="本社MR",
+        role="社員MR",
         department="DM専任",
     ).model_copy(update={"expected_scope_policy_version": "summary_role_stale"})
 
@@ -525,7 +526,7 @@ def test_create_and_update_reject_a_stale_scope_policy_before_writing() -> None:
             email="current-policy@example.com",
             area="関西",
             workplace="大阪",
-            role="本社MR",
+            role="社員MR",
             department="DM専任",
         ),
         actor="admin@example.com",
@@ -582,7 +583,7 @@ def test_label_in_use_cannot_be_deleted() -> None:
             email="user@example.com",
             area="九州",
             workplace="福岡",
-            role="本社MR",
+            role="社員MR",
             department="DM専任",
             mr_experience="8年",
         ),
@@ -608,7 +609,7 @@ def test_bound_user_email_cannot_be_changed() -> None:
             email="old@example.com",
             area="関西",
             workplace="大阪",
-            role="本社MR",
+            role="社員MR",
             department="DM専任",
             mr_experience="8年",
         ),
@@ -638,7 +639,7 @@ def test_inactive_assigned_label_is_preserved_and_cannot_be_newly_assigned() -> 
             email="inactive-label@example.com",
             area="関西",
             workplace="大阪",
-            role="MR",
+            role="社員MR",
             department="DM専任",
             label_ids=[label["label_id"]],
         ),
@@ -659,7 +660,7 @@ def test_inactive_assigned_label_is_preserved_and_cannot_be_newly_assigned() -> 
             email="other-inactive-label@example.com",
             area="九州",
             workplace="福岡",
-            role="MR",
+            role="社員MR",
             department="DM専任",
         ),
         actor="admin@example.com",
@@ -681,7 +682,7 @@ def test_user_update_requires_current_revision_and_non_mr_experience_is_dash() -
             email="hq@example.com",
             area="本社",
             workplace="虎ノ門",
-            role="本社",
+            role="本部メンバー",
             department="ヘルスケア本社",
             mr_experience="20年",
         ),
@@ -739,11 +740,11 @@ def test_label_update_and_delete_require_the_current_revision() -> None:
 def test_verified_chat_identity_is_unique_and_not_a_scope_owner() -> None:
     manager, _ = service()
     first = manager.create_user(
-        user_create(name="一人目", email="one@example.com", area="関西", workplace="大阪", role="本社MR", department="DM専任"),
+        user_create(name="一人目", email="one@example.com", area="関西", workplace="大阪", role="社員MR", department="DM専任"),
         actor="admin@example.com",
     )
     second = manager.create_user(
-        user_create(name="二人目", email="two@example.com", area="九州", workplace="福岡", role="本社MR", department="DM専任"),
+        user_create(name="二人目", email="two@example.com", area="九州", workplace="福岡", role="社員MR", department="DM専任"),
         actor="admin@example.com",
     )
     bound = manager.bind_chat_identity(first["roster_id"], chat_user_id="chat-1", user_id="subject-1")
@@ -787,7 +788,7 @@ def test_admin_cannot_assign_niigata_to_a_different_field_area() -> None:
 def test_reused_unbound_email_does_not_overwrite_the_original_archive():
     manager, directory = service()
     fields = dict(name="利用者", email="old@example.com", area="関東A", workplace="新潟支店",
-                  role="本社MR", department="MR(DM)")
+                  role="社員MR", department="MR(DM)")
     original = manager.create_user(user_create(**fields), actor="admin@example.com")
     manager.update_user(original["roster_id"], patch_for(original, email="new@example.com"), actor="admin@example.com")
     fresh = manager.create_user(user_create(**fields), actor="admin@example.com")
@@ -815,3 +816,22 @@ def test_unknown_field_branch_is_visible_for_repair_and_cannot_be_published() ->
         area_key_for(area="本社", workplace="虎ノ門", department="MR(DM)")
     invalid_hq = read_canonical_roster({**row.value, "area": "本社", "area_key": "本社・虎ノ門", "workplace": "虎ノ門"})
     assert "unknown_branch" in invalid_hq.issues and not invalid_hq.analytics_eligible
+
+
+def test_management_roles_exclude_observed_legacy_values_and_require_explicit_repair():
+    manager, directory = service()
+    fields = dict(name="検証", email="legacy@example.invalid", area="本社", workplace="虎ノ門",
+                  role="本部メンバー", department="本社（DM）")
+    user = manager.create_user(user_create(**fields), actor="admin@example.com")
+    roster_id = user["roster_id"]
+    directory.users[roster_id].update(role="本社MR", label_ids=["existing-label"])
+    assert manager.metadata()["roles"] == ["社員MR", "コントラクトMR", "本部メンバー"]
+    assert manager.list_users()[0]["role"] == "本社MR"
+    with pytest.raises(ManagementError, match="役割"):
+        manager.update_user(roster_id, patch_for(user, name="変更"), actor="admin@example.com")
+    assert directory.users[roster_id]["name"] == "検証"
+    updated = manager.update_user(
+        roster_id, patch_for(user, role="本部メンバー"), actor="admin@example.com",
+    )
+    assert updated["role"] == "本部メンバー" and updated["department"] == "DM本社"
+    assert updated["label_ids"] == ["existing-label"]

@@ -1,7 +1,7 @@
 export const SUMMARY_ROLES = Object.freeze(["社員MR", "本社MR", "コントラクトMR"]);
 
 export function canonicalDepartment(value) {
-  const normalized = String(value || "").normalize("NFKC");
+  const normalized = String(value || "").normalize("NFKC").trim();
   const hq = /^本社\((DM|HCS|MisW|ヘルスケア|セールスマーケ)\)$/.exec(normalized);
   if (hq) return `${hq[1]}本社`;
   return normalized === "DM専任" ? "MR(DM)" : normalized;

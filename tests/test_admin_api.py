@@ -69,7 +69,7 @@ class _AdminService:
         return {
             "areas": ["関西"],
             "workplaces": ["大阪"],
-            "roles": ["本社MR"],
+            "roles": ["社員MR", "コントラクトMR", "本部メンバー"],
             "summaryRoles": ["社員MR", "本社MR", "コントラクトMR"],
             "departments": ["MR(DM)", "MR(HCS)", "ヘルスケア本社", "DM本社", "管理者"],
             "scopePolicyVersion": SCOPE_POLICY_VERSION,
@@ -163,7 +163,7 @@ def test_admin_contract_rejects_scope_flags_and_translates_label_conflict() -> N
         "email": "user@example.com",
         "area": "関西",
         "workplace": "大阪",
-        "role": "本社MR",
+        "role": "社員MR",
         "department": "DM専任",
         "expected_scope_policy_version": SCOPE_POLICY_VERSION,
     }
@@ -185,7 +185,7 @@ def test_admin_contract_rejects_scope_flags_and_translates_label_conflict() -> N
 
         preview = client.post(
             "/api/admin/scope-preview",
-            json={"role": "本社MR", "department": "DM専任", "is_active": True},
+            json={"role": "社員MR", "department": "DM専任", "is_active": True},
             headers=headers,
         )
         assert preview.status_code == 200
@@ -205,6 +205,18 @@ def test_admin_contract_rejects_scope_flags_and_translates_label_conflict() -> N
             headers=headers,
         )
         assert updated.status_code == 200
+
+        for invalid_role in ("本社MR", "管理者", "", None):
+            assert client.post(
+                "/api/admin/users", json={**user_payload, "role": invalid_role}, headers=headers,
+            ).status_code == 422
+            assert client.patch(
+                f"/api/admin/users/{_REFS.encode('roster_1')}", headers=headers,
+                json={"role": invalid_role, "expected_scope_policy_version": SCOPE_POLICY_VERSION},
+            ).status_code == 422
+            assert client.post(
+                "/api/admin/scope-preview", json={"role": invalid_role, "department": "DM専任"}, headers=headers,
+            ).status_code == 422
 
         stale_policy = client.post(
             "/api/admin/users",
@@ -380,7 +392,7 @@ def test_user_mutation_response_is_resolved_from_the_full_post_write_snapshot() 
                 "email": "user@example.com",
                 "area": "関西",
                 "workplace": "大阪",
-                "role": "本社MR",
+                "role": "社員MR",
                 "department": "DM専任",
                 "expected_scope_policy_version": SCOPE_POLICY_VERSION,
             },
@@ -420,7 +432,7 @@ def test_user_mutation_never_falls_back_when_post_write_target_is_missing() -> N
                 "email": "user@example.com",
                 "area": "関西",
                 "workplace": "大阪",
-                "role": "本社MR",
+                "role": "社員MR",
                 "department": "DM専任",
                 "expected_scope_policy_version": SCOPE_POLICY_VERSION,
             },

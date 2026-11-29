@@ -1,5 +1,7 @@
 import { canonicalDepartment, isExactSummaryRoleSet } from "../contracts/analysisScopes.js";
 
+const EDITABLE_ROLES = Object.freeze(["社員MR", "コントラクトMR", "本部メンバー"]);
+
 function requiredText(value, field) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`管理データの${field}が不正です`);
   return value.trim();
@@ -48,7 +50,6 @@ function parseUser(row) {
     department: canonicalDepartment(optionalText(row.department, "department")),
     team: optionalText(row.team, "team"),
     mrExperience: optionalText(row.mrExperience, "mrExperience") || "-",
-    employmentType: optionalText(row.employmentType, "employmentType") || "-",
     hireYear: row.hireYear ?? null,
     labelIds: row.labelIds.map((value) => requiredText(value, "labelId")),
     isActive: row.isActive,
@@ -115,13 +116,17 @@ export function managementMetadataModel(payload) {
   if (!isExactSummaryRoleSet(payload.summaryRoles)) {
     throw new Error("全体サマリー対象の役割契約が一致しません");
   }
+  const roles = textList(payload.roles, "roles");
+  if (!EDITABLE_ROLES.every((role) => roles.includes(role))) {
+    throw new Error("名簿で選択できる役割を確認できません。");
+  }
   const model = {
     areas: textList(payload.areas, "areas"),
     workplaces: textList(payload.workplaces, "workplaces"),
     branchAreas: payload.branchAreas || {},
-    roles: textList(payload.roles, "roles"),
+    roles: EDITABLE_ROLES,
     summaryRoles: textList(payload.summaryRoles, "summaryRoles"),
-    departments: textList(payload.departments, "departments").map(canonicalDepartment),
+    departments: [...new Set(textList(payload.departments, "departments").map(canonicalDepartment))],
     scopePolicyVersion: requiredText(payload.scopePolicyVersion, "scopePolicyVersion"),
     labelColors: textList(payload.labelColors, "labelColors"),
   };

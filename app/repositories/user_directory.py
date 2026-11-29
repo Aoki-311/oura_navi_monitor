@@ -439,20 +439,18 @@ class UserDirectoryRepository:
                 key: ref.get(transaction=transaction)
                 for key, ref in all_claim_refs.items()
             }
-            label_snapshots = {
-                label_id: self._label_collection().document(label_id).get(
-                    transaction=transaction
-                )
-                for label_id in list(effective_payload.get("label_ids") or [])
-            }
-            existing_label_ids = set(current_payload.get("label_ids") or [])
-            for snapshot in label_snapshots.values():
-                label = dict(snapshot.to_dict() or {}) if snapshot.exists else {}
-                label_id = str(label.get("label_id") or "")
-                if not snapshot.exists or (
-                    label.get("is_active") is not True and label_id not in existing_label_ids
-                ):
-                    raise ManagementError("invalid_roster_value", "unknown or inactive labels")
+            current_labels = current_payload.get("label_ids") or []
+            requested_labels = effective_payload.get("label_ids") or []
+            # An ordinary personnel edit preserves existing associations, including
+            # inactive or orphaned legacy labels. Only new assignments need a lookup.
+            if requested_labels != current_labels:
+                for label_id in requested_labels:
+                    if label_id in current_labels:
+                        continue
+                    label_ref = self._label_collection().document(label_id)
+                    label = label_ref.get(transaction=transaction).to_dict() or {}
+                    if label.get("label_id") != label_id or label.get("is_active") is not True:
+                        raise ManagementError("invalid_roster_value", "unknown or inactive labels")
             for (kind, value), snapshot in claim_snapshots.items():
                 if (kind, value) not in new_claim_refs:
                     continue

@@ -3,8 +3,6 @@ import {
   createManagedUser,
   deleteManagedLabel,
   deleteManagedUser,
-  getHistoryReplays,
-  scheduleHistoryReplay,
   getManagedLabels,
   getManagedUsers,
   getManagementMetadata,
@@ -23,7 +21,7 @@ import {
 } from "../adapters/managementAdapter.js";
 import { chips, compareJapaneseNames, escapeHtml, installDialogLifecycle, moduleMessage, setBusy } from "../components/dom.js";
 import { bindPagination, bindResponsiveCollection, compareNullable, paginate, paginationMarkup } from "../components/collection.js";
-import { displayDepartment } from "../contracts/analysisScopes.js";
+import { canonicalDepartment, displayDepartment } from "../contracts/analysisScopes.js";
 import { displayDateTime } from "../viewModels/formatters.js";
 import {
   normalizeCanonicalEmail,
@@ -128,16 +126,13 @@ export class UserManagementPage {
     this.subtab = state.managementSubtab;
     this.userSearch = "";
     this.userStatus = state.managementStatus;
-    this.userDepartment = state.managementDepartment;
+    this.userDepartment = canonicalDepartment(state.managementDepartment);
     this.userRole = state.managementRole;
-    this.userLabel = state.managementLabel;
     this.userSort = state.managementSort;
     this.userPage = state.managementPage;
     this.dialogCleanup = null;
     this.releaseLeaveGuard = null;
-    this.labelCatalogComplete = false;
     this.labelCatalogUsable = false;
-    this.labelRelationIssueCount = 0;
     this.compactCollection = bindResponsiveCollection(this.signal, () => this.renderUserRows());
   }
 
@@ -145,9 +140,7 @@ export class UserManagementPage {
     this.errors = { users: "", labels: "", metadata: "" };
     this.issues = { users: [], labels: [] };
     this.metadata = null;
-    this.labelCatalogComplete = false;
     this.labelCatalogUsable = false;
-    this.labelRelationIssueCount = 0;
     setBusy(this.root, true);
     if (!this.root.querySelector("#managementBody")) this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー管理</h2></div></div><div id="managementBody">${moduleMessage("読み込み中…", "loading")}</div><div id="drawerHost"></div>`;
     const results = await Promise.allSettled([
@@ -184,10 +177,11 @@ export class UserManagementPage {
         user.rosterIssues.push("分析対象ポリシーを確認できません");
       }
     });
-    this.recomputeLabelCatalogCompleteness();
-    if (this.userLabel && !this.labels.some((row) => row.labelId === this.userLabel)) {
-      this.userLabel = "";
-      this.navigate("management", { managementLabel: "" }, { replace: true, render: false });
+    this.updateLabelCatalogStatus();
+    if (this.userRole && this.metadata && !this.metadata.roles.includes(this.userRole)) {
+      this.userRole = "";
+      this.navigate("management", { managementRole: "", managementPage: 1 }, { replace: true, render: false });
+      this.userPage = 1;
     }
     this.render();
     setBusy(this.root, false);
@@ -205,15 +199,8 @@ export class UserManagementPage {
     });
   }
 
-  recomputeLabelCatalogCompleteness() {
+  updateLabelCatalogStatus() {
     this.labelCatalogUsable = !this.errors.labels && this.issues.labels.length === 0;
-    this.labelCatalogComplete = false;
-    this.labelRelationIssueCount = 0;
-    if (!this.labelCatalogUsable) return;
-    const knownLabels = new Set(this.labels.map((row) => row.labelId));
-    const unresolved = this.users.flatMap((user) => user.labelIds.filter((labelId) => !knownLabels.has(labelId)));
-    this.labelRelationIssueCount = unresolved.length;
-    this.labelCatalogComplete = unresolved.length === 0;
   }
 
   applyUsersReadback(model) {
@@ -221,14 +208,13 @@ export class UserManagementPage {
     this.issues.users = model.issues;
     this.errors.users = "";
     this.verifyUserScopes(this.users);
-    this.recomputeLabelCatalogCompleteness();
   }
 
   applyLabelsReadback(model) {
     this.labels = model.items;
     this.issues.labels = model.issues;
     this.errors.labels = "";
-    this.recomputeLabelCatalogCompleteness();
+    this.updateLabelCatalogStatus();
   }
 
   assertSameValues(actual, expected, fields, label) {
@@ -400,9 +386,8 @@ export class UserManagementPage {
       const matchesStatus = this.userStatus === "all" || (this.userStatus === "active" ? row.isActive : !row.isActive);
       const matchesDepartment = !this.userDepartment || row.department === this.userDepartment;
       const matchesRole = !this.userRole || row.role === this.userRole;
-      const matchesLabel = !this.userLabel || row.labelIds.includes(this.userLabel);
       const haystack = [row.name, row.email, row.area, row.workplace, row.role, row.department, displayDepartment(row.department), row.team].join(" ").toLocaleLowerCase("ja-JP");
-      return matchesStatus && matchesDepartment && matchesRole && matchesLabel && (!query || haystack.includes(query));
+      return matchesStatus && matchesDepartment && matchesRole && (!query || haystack.includes(query));
     });
   }
 
@@ -415,10 +400,8 @@ export class UserManagementPage {
     panel.innerHTML = `
       <div class="panelHead"><div><h3>登録ユーザー</h3></div><button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div>
       ${this.errors.metadata ? moduleMessage(`編集用の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}
-      ${!this.labelCatalogUsable ? moduleMessage(`管理ラベルの台帳を確認できないため、ラベルの編集を停止しています。ラベルを付けずにユーザーを登録できます。${this.errors.labels ? ` ${this.errors.labels}` : ""}`, "error") : ""}
-      ${this.labelCatalogUsable && this.labelRelationIssueCount ? moduleMessage(`${this.labelRelationIssueCount}件の未解決ラベル関係があります。該当ユーザーを編集して保存すると、存在しないラベル参照だけを削除できます。`, "error") : ""}
       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
-      <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>管理ラベル<select id="userLabel"><option value="">すべて</option>${this.labels.map((row) => `<option value="${escapeHtml(row.labelId)}" ${this.userLabel === row.labelId ? "selected" : ""}>${escapeHtml(row.name)}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
+      <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
       <details id="personDataDiagnostics"><summary>利用ログの連携状況</summary>
         <button type="button" class="ghostButton" id="loadPersonDataStatus">本番の記録元と名簿を照合</button>
         <div id="personDataResult" role="status"></div></details>
@@ -453,20 +436,18 @@ export class UserManagementPage {
     panel.querySelector("#userStatus").addEventListener("change", (event) => this.updateUserCollection({ status: event.target.value, page: 1 }));
     panel.querySelector("#userRole").addEventListener("change", (event) => this.updateUserCollection({ role: event.target.value, page: 1 }));
     panel.querySelector("#userDepartment").addEventListener("change", (event) => this.updateUserCollection({ department: event.target.value, page: 1 }));
-    panel.querySelector("#userLabel").addEventListener("change", (event) => this.updateUserCollection({ label: event.target.value, page: 1 }));
     panel.querySelector("#userSort").addEventListener("change", (event) => this.updateUserCollection({ sort: event.target.value, page: 1 }));
     this.renderUserRows();
   }
 
-  updateUserCollection({ search = this.userSearch, status = this.userStatus, role = this.userRole, department = this.userDepartment, label = this.userLabel, sort = this.userSort, page = this.userPage }) {
+  updateUserCollection({ search = this.userSearch, status = this.userStatus, role = this.userRole, department = this.userDepartment, sort = this.userSort, page = this.userPage }) {
     this.userSearch = search;
     this.userStatus = status;
     this.userRole = role;
     this.userDepartment = department;
-    this.userLabel = label;
     this.userSort = sort;
     this.userPage = page;
-    this.navigate("management", { managementStatus: status, managementRole: role, managementDepartment: department, managementLabel: label, managementSort: sort, managementPage: page }, { replace: true, render: false });
+    this.navigate("management", { managementStatus: status, managementRole: role, managementDepartment: department, managementSort: sort, managementPage: page }, { replace: true, render: false });
     this.renderUserRows();
   }
 
@@ -542,54 +523,6 @@ export class UserManagementPage {
     };
   }
 
-  bindHistoryReplays(panel, managementRef) {
-    const field = (id) => panel.querySelector("#" + id);
-    const notice = field("replayNotice"), rows = field("replayRequests");
-    const send = field("submitReplay"), refresh = field("refreshReplays");
-    const signal = this.signal;
-    const more = field("moreReplays");
-    let attempt, cursor, busy = false;
-    async function load(append = false) {
-      const model = await getHistoryReplays(managementRef, { params: append ? {before: cursor} : {}, signal });
-      if (!panel.isConnected) return;
-      if (!Array.isArray(model?.requests)) throw new Error("依頼一覧を確認できません。");
-      const items = model.requests.map((entry) => {
-        const li = document.createElement("li");
-        const progress = entry.progress?.state ? replayText(entry.progress) : dataStateLabel(entry.state);
-        li.textContent = `${entry.source === "news" ? "News" : "問答"}　${entry.startDate} ～ ${entry.endDate}　${progress}`;
-        return li;
-      });
-      if (append) rows.append(...items);
-      else rows.replaceChildren(...items);
-      cursor = model.nextCursor;
-      more.hidden = !cursor;
-      if (!rows.children.length) rows.textContent = "依頼はありません。";
-    }
-    async function run(action) {
-      if (busy) return;
-      busy = send.disabled = refresh.disabled = more.disabled = true;
-      notice.textContent = "";
-      try { await action(); }
-      catch (error) { if (panel.isConnected && !isCancellation(error)) notice.textContent = error.message; }
-      finally { busy = send.disabled = refresh.disabled = more.disabled = false; }
-    }
-    panel.addEventListener("toggle", () => { if (panel.open) void run(load); });
-    refresh.addEventListener("click", () => void run(load));
-    more.addEventListener("click", () => void run(() => load(true)));
-    send.addEventListener("click", () => void run(async () => {
-      const source = field("replaySource").value;
-      const startDate = field("replayStartDate").value, endDate = field("replayEndDate").value;
-      if (!startDate || !endDate || startDate > endDate) throw new Error("開始日と終了日を確認してください。");
-      const key = [source, startDate, endDate].join("|");
-      if (!attempt || attempt.key !== key) attempt = { key, id: crypto.randomUUID() };
-      const result = await scheduleHistoryReplay(managementRef, { source, startDate, endDate, requestId: attempt.id }, { signal });
-      if (result?.requestId !== attempt.id || result?.managementRef !== managementRef) throw new Error("再集計依頼の受付結果を確認できません。");
-      attempt = null;
-      await load();
-      notice.textContent = "再集計を受け付けました。進捗は依頼一覧で確認できます。";
-    }));
-  }
-
   openUser(user) {
     if (user === undefined || !this.metadata) return;
     this.dialogCleanup?.();
@@ -602,18 +535,12 @@ export class UserManagementPage {
     const duplicate = review?.code === "new_email_already_registered" && user.identityBound && review.relatedManagementRefs.length === 1
       ? this.users.find((row) => row.managementRef === review.relatedManagementRefs[0] && !row.identityBound)
       : null;
-    const selectedLabels = new Set(user?.labelIds || []);
-    const knownLabelIds = new Set(this.labels.map((row) => row.labelId));
-    const danglingLabelIds = [...selectedLabels].filter((labelId) => !knownLabelIds.has(labelId));
-    const labelChoices = this.labels.filter((row) => row.isActive || selectedLabels.has(row.labelId));
-    const roleChoices = [...new Set([...(this.metadata.roles || []), ...(user?.role ? [user.role] : [])])];
-    const labelEditingEnabled = this.labelCatalogUsable;
     const areaNeedsRepair = !isNew && !this.metadata.areas.includes(user?.area);
-    const roleNeedsRepair = !isNew && !String(user?.role || "").trim();
+    const roleNeedsRepair = !isNew && !this.metadata.roles.includes(user.role);
     const departmentNeedsRepair = !isNew && !this.metadata.departments.includes(user?.department);
     const repairOption = (field, value) => `<option value="" selected disabled>要修正: ${field}${value ? `（現在値: ${escapeHtml(value)}）` : "（未設定）"}</option>`;
     const areaOptions = `${areaNeedsRepair ? repairOption("エリア", user?.area) : ""}${this.metadata.areas.map((value) => `<option value="${escapeHtml(value)}" ${user?.area === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}`;
-    const roleOptions = `${roleNeedsRepair ? repairOption("役割", user?.role) : ""}${roleChoices.map((value) => `<option value="${escapeHtml(value)}" ${user?.role === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}`;
+    const roleOptions = this.metadata.roles.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
     const departmentOptions = `${departmentNeedsRepair ? repairOption("部門", user?.department) : ""}${this.metadata.departments.map((value) => `<option value="${escapeHtml(value)}" ${user?.department === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}`;
     host.innerHTML = `<div class="drawerBackdrop"><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="userDrawerTitle"><div class="drawerHead"><div><p class="eyebrow">${isNew ? "新規登録" : "名簿編集"}</p><h3 id="userDrawerTitle">${isNew ? "ユーザーを追加" : escapeHtml(user.name)}</h3></div><button id="closeDrawer" type="button" class="iconButton" aria-label="編集画面を閉じる">×</button></div><form id="userForm" class="formGrid">
       ${review ? `<section role="status"><strong>本人確認待ち</strong><p>${escapeHtml(identityReviewReasons[review.code] || "本番のログイン情報と名簿の対応を確認してください。")} 確認開始 ${escapeHtml(displayDateTime(review.detectedAt))}</p>${review.verifiedEmail ? `<p>確認済みメール ${escapeHtml(review.verifiedEmail)}</p>` : ""}${relatedUsers.length ? `<p>関連するユーザー ${relatedUsers.map((row) => escapeHtml(row.name + "（" + row.email + "）")).join("、")}</p>` : ""}${duplicate ? '<button type="button" class="ghostButton" id="resolveIdentity">未連携の重複名簿をこのユーザーに統合</button>' : ""}</section>` : ""}
@@ -623,27 +550,19 @@ export class UserManagementPage {
       ${user?.identityBound ? '<p id="boundEmailNote" class="fieldNote">メール変更は本番の本人確認情報と照合し、同じユーザーの名簿に反映します。</p>' : ""}
       <label>エリア<select name="area" required>${areaOptions}</select></label>
       <label>勤務地<input name="workplace" list="workplaceOptions" required maxlength="80" value="${escapeHtml(user?.workplace || "")}"><datalist id="workplaceOptions">${this.metadata.workplaces.map((value) => `<option value="${escapeHtml(value)}"></option>`).join("")}</datalist></label>
-      <label>役割<select name="role" required>${roleOptions}</select></label>
+      <label>役割<select name="role" required${roleNeedsRepair ? ' aria-describedby="roleNote"' : ""}>${roleOptions}</select></label>
+      ${roleNeedsRepair ? `<p id="roleNote" class="fieldNote">登録されている役割（${escapeHtml(user.role || "未設定")}）を確認し、保存する役割を選択してください。</p>` : ""}
       <label>部門<select name="department" required>${departmentOptions}</select></label>
-      <label>チーム<input name="team" maxlength="120" value="${escapeHtml(user?.team || "")}" aria-describedby="teamNote"><small id="teamNote" class="fieldNote">MR(HCS)の場合に入力できます（任意）。</small></label>
-      <label>雇用区分<output id="employmentType">${escapeHtml(user?.employmentType || "-")}</output></label>
+      <label>チーム<input name="team" maxlength="120" value="${escapeHtml(user?.team || "")}" aria-describedby="teamNote"><small id="teamNote" class="fieldNote">MR（HCS）の場合に入力できます（任意）。</small></label>
       <label>入社年度<input name="hire_year" type="number" min="1000" max="9999" step="1" value="${escapeHtml(String(user?.hireYear ?? ""))}"></label>
       <label>MR経験<input name="mr_experience" maxlength="80" value="${escapeHtml(user?.mrExperience || "-")}"></label>
-      <fieldset ${labelEditingEnabled ? "" : "disabled"}><legend>管理ラベル</legend><div class="labelChoices">${labelChoices.map((row) => `<label><input type="checkbox" name="label" value="${escapeHtml(row.labelId)}" ${selectedLabels.has(row.labelId) ? "checked" : ""} ${row.isActive ? "" : "disabled"}><span style="--chip:${escapeHtml(row.color)}">${escapeHtml(row.name)}${row.isActive ? "" : "（停用・保持）"}</span></label>`).join("") || '<span class="muted">利用可能な管理ラベルはありません</span>'}</div>${!labelEditingEnabled ? '<p class="fieldNote">ラベル台帳を確認できないため、現在の関係を変更せず保存します。</p>' : danglingLabelIds.length ? `<p class="fieldNote">存在しないラベル参照（${escapeHtml(danglingLabelIds.join("、"))}）は、このユーザーを保存すると削除されます。</p>` : ""}</fieldset>
       ${isNew ? '<label class="switchRow"><input name="is_active" type="checkbox" checked>登録時から有効</label>' : `<label class="switchRow"><input name="is_active" type="checkbox" ${user.isActive ? "checked" : ""}>このユーザーを有効にする</label>`}
       <p class="scopeImpact" id="scopeImpact" role="status"></p><p class="formError" id="userFormError" role="alert" hidden></p>
       <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.managementRef && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
-    </form>${isNew ? "" : `<details id="historyReplays"><summary>期間を指定して履歴を再集計</summary>
-      <label>対象<select id="replaySource"><option value="chat">問答</option><option value="news">News</option></select></label>
-      <label>開始日（日本時間）<input type="date" id="replayStartDate"></label>
-      <label>終了日（日本時間）<input type="date" id="replayEndDate"></label>
-      <button type="button" class="primaryButton" id="submitReplay">指定期間を再集計</button>
-      <button type="button" class="ghostButton" id="refreshReplays">依頼一覧を更新</button>
-      <p id="replayNotice" role="status"></p><ul id="replayRequests" aria-label="再集計依頼"></ul>
-      <button type="button" class="ghostButton" hidden id="moreReplays">以前の依頼を表示</button></details>`}
+    </form>
     </aside></div>`;
     const form = host.querySelector("#userForm");
-    if (user) this.bindHistoryReplays(host.querySelector("#historyReplays"), user.managementRef);
+    form.elements.role.value = user?.role || "";
     const lifecycle = this.installDrawer(form, form.elements.name);
     host.querySelector("#resolveIdentity")?.addEventListener("click", async (event) => {
       if (lifecycle.getPhase() !== "idle" || !duplicate) return;
@@ -686,9 +605,6 @@ export class UserManagementPage {
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
       const locations = isMr ? Object.keys(this.metadata.branchAreas) : this.metadata.workplaces;
       form.querySelector("#workplaceOptions").replaceChildren(...locations.map((value) => new Option(value)));
-      const role = form.elements.role.value;
-      form.querySelector("#employmentType").textContent = !isMr ? "-"
-        : ["社員MR", "本社MR"].includes(role) ? "社員" : role === "コントラクトMR" ? "コントラクト" : role ? "要確認" : "未設定";
       form.elements.team.disabled = department !== "MR(HCS)";
       if (department !== "MR(HCS)") form.elements.team.value = "";
       form.elements.mr_experience.disabled = !isMr;
@@ -716,7 +632,7 @@ export class UserManagementPage {
     const repairFields = () => [
       this.metadata.areas.includes(form.elements.area.value) ? "" : "エリア",
       workplaceIssue(),
-      String(form.elements.role.value || "").trim() ? "" : "役割",
+      this.metadata.roles.includes(form.elements.role.value) ? "" : "役割",
       this.metadata.departments.includes(form.elements.department.value) ? "" : "部門",
     ].filter(Boolean);
     const updateScopeImpact = async () => {
@@ -728,7 +644,9 @@ export class UserManagementPage {
       submitButton.disabled = true;
       const unresolvedFields = repairFields();
       if (unresolvedFields.length) {
-        target.textContent = `要修正: ${unresolvedFields.join("・")}を選択してください。選択するまで保存できません。`;
+        target.textContent = isNew
+          ? `${unresolvedFields.join("・")}を入力または選択してください。`
+          : `要修正: ${unresolvedFields.join("・")}を選択してください。選択するまで保存できません。`;
         return;
       }
       target.textContent = "保存後の分析対象を確認中です。";
@@ -764,7 +682,7 @@ export class UserManagementPage {
     if (isNew) updateHeadquarters();
     lifecycle.markClean();
     updateScopeImpact();
-    form.elements.role.addEventListener("change", () => { updateDepartmentFields(); updateScopeImpact(); });
+    form.elements.role.addEventListener("change", updateScopeImpact);
     form.elements.department.addEventListener("change", () => { updateDepartmentFields(); updateScopeImpact(); });
     form.elements.area.addEventListener("change", () => { updateHeadquarters(); updateScopeImpact(); });
     form.elements.workplace.addEventListener("change", () => {
@@ -810,17 +728,6 @@ export class UserManagementPage {
         is_active: data.get("is_active") === "on",
         expected_scope_policy_version: verifiedScopePreview.scopePolicyVersion,
       };
-      if (labelEditingEnabled) {
-        const preservedInactiveLabelIds = labelChoices
-          .filter((row) => !row.isActive && selectedLabels.has(row.labelId))
-          .map((row) => row.labelId);
-        fields.label_ids = [
-          ...new Set([
-            ...data.getAll("label"),
-            ...preservedInactiveLabelIds,
-          ]),
-        ];
-      }
       const expected = {
         managementRef: isNew ? "" : user.managementRef,
         previousUpdatedAt: user?.updatedAt || "",
@@ -834,7 +741,7 @@ export class UserManagementPage {
         team: normalizeManagementText(fields.team),
         hireYear: fields.hire_year,
         mrExperience: normalizeManagementText(fields.mr_experience) || "-",
-        labelIds: Object.hasOwn(fields, "label_ids") ? [...fields.label_ids] : [...(user?.labelIds || [])],
+        labelIds: user?.labelIds || [],
         isActive: fields.is_active,
         globalScopeEnabled: verifiedScopePreview.globalScopeEnabled,
         userMapScopeEnabled: verifiedScopePreview.userMapScopeEnabled,
