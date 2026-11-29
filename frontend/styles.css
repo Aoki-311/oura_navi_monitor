@@ -112,6 +112,44 @@ small { display: block; color: var(--muted); }
 }
 .headerTools { display: flex; align-items: end; justify-content: flex-end; gap: 8px; }
 #exportControls:not([hidden]) { display: grid; justify-items: end; gap: 3px; }
+.exportActions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
+.userLogDialog {
+  color: var(--text);
+  background: var(--surface);
+  width: min(35rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+}
+.userLogDialog::backdrop { background: rgb(2 8 17 / 75%); }
+.userLogDialog form { display: flex; flex-direction: column; max-height: calc(100dvh - 2rem - 2px); padding: clamp(18px, 4vw, 28px); }
+.userLogBody { overflow-y: auto; min-height: 0; padding: 0 3px; margin: 0 -3px; }
+.userLogHead, .userLogFooter { flex: 0 0 auto; }
+.userLogHead, .userLogFooter, .userLogSelect { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.userLogHead { align-items: flex-start; }
+.userLogHead h2 { margin: 0; font-size: 21px; }
+.userLogHead p, .userLogNote, .userLogMessage, .userLogSelect span { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.userLogHead p { margin: 5px 0 0; }
+.userLogDialog fieldset { padding: 0; margin: 22px 0 0; border: 0; min-width: 0; }
+.userLogDialog legend { padding: 0 0 10px; font-weight: 700; font-size: 15px; }
+.userLogDateInputs, .userLogColumns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
+.userLogDateInputs label { display: grid; gap: 5px; font-size: 13px; color: var(--text-soft); }
+.userLogDateInputs input { width: 100%; min-width: 0; }
+.userLogSelect { margin-bottom: 7px; padding: 0 0 6px; border-bottom: 1px solid var(--line); }
+.userLogDialog .userLogFields label { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 14px; cursor: pointer; }
+.userLogFields input[type="checkbox"] { width: 17px; height: 17px; min-height: 0; margin: 0; padding: 0; flex: 0 0 auto; accent-color: var(--blue); }
+.userLogNote, .userLogMessage { margin: 12px 0 0; }
+.userLogMessage:empty { display: none; }
+.userLogFooter { justify-content: end; margin-top: 22px; }
+@media (max-width: 420px) {
+  .exportActions { gap: 4px; }
+  .exportActions button { padding-inline: 8px; }
+}
+@media (max-width: 360px) {
+  .userLogDateInputs { grid-template-columns: 1fr; }
+}
 #exportStatus { max-width: 27em; color: var(--muted); font-size: 11px; }
 #exportDownload { font-size: 12px; }
 .headerTools label { display: grid; gap: 3px; color: var(--muted); font-size: 10px; font-weight: 750; }

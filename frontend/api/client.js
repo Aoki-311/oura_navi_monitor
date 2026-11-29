@@ -174,6 +174,7 @@ export const getUserDetail = (rosterId, params = {}, options = {}) => requestJso
 export const getUserConversations = (params = {}, options = {}) => requestJson("GET", "/api/trace/conversations", { params, ...options });
 export const getTraceMessages = (params = {}, options = {}) => requestJson("GET", "/api/trace/messages", { params, ...options });
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, timeoutMs: 150000, ...options });
+export const getUserLogColumns = (options = {}) => requestJson("GET", "/api/export/user-log-columns", options);
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
 export const getManagedUsers = (params = {}, options = {}) => requestJson("GET", "/api/admin/users", { params, ...options });
 export const getPersonDataStatus = (options = {}) => requestJson("GET", "/api/admin/person-data-status", options);

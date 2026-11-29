@@ -202,6 +202,50 @@ class AnalyticsRepository:
             ],
         )
 
+    def user_log_events(
+        self, *, window: MetricsTimeWindow, roster_ids: list[str],
+        published_run_id: str, include_message_ids: bool,
+    ) -> list[dict[str, Any]]:
+        if not roster_ids:
+            return []
+        source, parameters = self._events_source(published_run_id)
+        message_projection = ""
+        message_join = ""
+        if include_message_ids:
+            # The reporting function deliberately does not return Firestore keys.
+            # Recover only uniquely evidenced keys within the same bounded partitions.
+            message_projection = ", keys.user_message_id, keys.event_message_id"
+            message_join = f"""
+              LEFT JOIN (
+                SELECT event_id, question_ts, question_date, user_id, roster_id, conversation_id,
+                  COALESCE(space_id, 'unattributed') AS space_id,
+                  IF(COUNT(DISTINCT NULLIF(user_message_id, '')) = 1,
+                     MAX(NULLIF(user_message_id, '')), NULL) AS user_message_id,
+                  IF(COUNT(DISTINCT NULLIF(message_id, '')) = 1,
+                     MAX(NULLIF(message_id, '')), NULL) AS event_message_id
+                FROM {self._view('monitor_question_read_facts')}
+                WHERE question_date BETWEEN @start_date AND @end_date
+                  AND roster_id IN UNNEST(@roster_ids)
+                GROUP BY event_id, question_ts, question_date, user_id, roster_id, conversation_id, space_id
+              ) keys
+                ON facts.question_event_id = keys.event_id AND facts.question_ts = keys.question_ts
+                AND facts.question_date = keys.question_date AND facts.user_id = keys.user_id
+                AND facts.roster_id = keys.roster_id AND facts.space_id = keys.space_id
+                AND facts.conversation_id IS NOT DISTINCT FROM keys.conversation_id
+            """
+        return self._run(
+            f"""SELECT facts.* {message_projection}
+                FROM {source} facts {message_join}
+                WHERE facts.question_date BETWEEN @start_date AND @end_date
+                  AND facts.question_ts >= @start_ts AND facts.question_ts < @end_ts
+                  AND facts.valid_question AND facts.roster_id IN UNNEST(@roster_ids)
+                ORDER BY facts.question_ts, facts.roster_id, facts.space_id, facts.question_event_id""",
+            [*parameters, *self._partition_parameters(window),
+             bigquery.ArrayQueryParameter("roster_ids", "STRING", roster_ids),
+             bigquery.ScalarQueryParameter("start_ts", "TIMESTAMP", window.start_utc),
+             bigquery.ScalarQueryParameter("end_ts", "TIMESTAMP", window.end_utc)],
+        )
+
     def activity_events(
         self,
         *,

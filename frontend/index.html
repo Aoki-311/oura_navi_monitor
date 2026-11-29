@@ -25,7 +25,10 @@
       </nav>
       <div class="headerTools">
         <div id="exportControls">
-          <button id="exportButton" class="ghostButton" aria-describedby="exportStatus" disabled>CSV</button>
+          <div class="exportActions">
+            <button id="userLogButton" type="button" class="primaryButton" aria-haspopup="dialog" aria-controls="userLogDialog" aria-describedby="exportStatus" disabled>ユーザーログCSV</button>
+            <button id="exportButton" class="ghostButton" aria-describedby="exportStatus" disabled>CSV</button>
+          </div>
           <small id="exportStatus" role="status">表示対象を確認しています。</small>
           <a id="exportDownload" hidden>CSVをもう一度ダウンロード</a>
         </div>
@@ -34,6 +37,35 @@
     </header>
     <div class="mainDateRange" id="mainDateRange"></div>
     <main id="pageRoot" class="pageRoot" tabindex="-1"></main>
+    <dialog id="userLogDialog" class="userLogDialog" aria-labelledby="userLogTitle">
+      <form id="userLogForm">
+        <header class="userLogHead">
+          <div><h2 id="userLogTitle">ユーザーログCSV</h2><p id="userLogScope"></p></div>
+          <button type="button" class="iconButton" data-log-close aria-label="閉じる">×</button>
+        </header>
+        <div class="userLogBody">
+          <fieldset class="userLogDates">
+            <legend>出力期間（日本時間）</legend>
+            <div class="userLogDateInputs">
+              <label>開始日<input type="date" name="startDate" required></label>
+              <label>終了日<input type="date" name="endDate" required></label>
+            </div>
+          </fieldset>
+          <fieldset class="userLogFields">
+            <legend>出力する列</legend>
+            <div class="userLogSelect"><label><input type="checkbox" id="userLogAllColumns">全選択</label><span data-log-count></span></div>
+            <div class="userLogColumns" data-log-columns></div>
+            <p class="userLogNote" data-log-retention hidden>質問・回答の本文は原文で出力します。保存期間（約90日）を過ぎた本文などは空欄になります。</p>
+          </fieldset>
+          <p role="status" class="userLogMessage" data-log-message></p>
+          <button type="button" class="ghostButton" data-log-retry hidden>項目を再読み込み</button>
+        </div>
+        <footer class="userLogFooter">
+          <button type="button" class="ghostButton" data-log-close>キャンセル</button>
+          <button type="submit" class="primaryButton" id="userLogSubmit" disabled>CSVをダウンロード</button>
+        </footer>
+      </form>
+    </dialog>
     <div id="toast" class="toast" aria-live="polite" hidden></div>
   </body>
 </html>

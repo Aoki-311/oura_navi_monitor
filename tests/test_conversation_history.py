@@ -269,3 +269,25 @@ def test_current_selection_keeps_unanswered_turns_and_descendants_of_missing_anc
     turn = {"latestUserMessageId": "u", "latestAssistantMessageId": "failed",
             "sequence": 2, "parentAnchor": {"turn_id": "expired", "accepted_version": 1}}
     assert selected_message_ids(headers, {"pending": turn}) == ["legacy", "u"]
+
+
+def test_export_matches_each_request_to_its_visible_messages_and_observes_tombstones():
+    messages = [
+        _Document("q", {"role": "user", "turnId": "t", "content": "共通の質問", "requestId": "first"}),
+        _Document("a1", {"role": "assistant", "turnId": "t", "content": "旧回答", "requestId": "first"}),
+        _Document("a2", {"role": "assistant", "turnId": "t", "content": "現在の回答", "requestId": "retry"}),
+        _Document("unsafe", {"role": "assistant", "turnId": "t", "content": "別BU", "spaceId": "misw"}),
+    ]
+    turn = _Document("t", {"acceptedAssistantMessageId": "a2", "acceptedUserMessageId": "q", "sequence": 1})
+    receipt = _Document("attempt", {"attemptId": "attempt", "turnId": "t", "requestId": "retry",
+                                   "conversationId": "conversation", "userMessageId": "q", "assistantMessageId": "a2"})
+    repository = _repository([_Document("conversation", {"attemptContractVersion": 1}, messages=messages,
+                                        turns=[turn], attempts=[receipt], tombstones=[_Document("a1", {})])])
+    repository._space = "lcs"
+    rows = repository.log_texts(
+        chat_user_id="source", conversation_id="conversation", columns=["questionText", "answerText"],
+        events=[{"request_id": req, "turn_id": "t"} for req in ("first", "retry", "unknown")])
+    assert rows == [{"questionText": "共通の質問"}, {"questionText": "共通の質問", "answerText": "現在の回答"}, {}]
+    for cid in (".", "not/a/document", "expired"):
+        assert repository.log_texts(chat_user_id="source", conversation_id=cid, columns=["questionText"],
+                                    events=[{"request_id": "first"}]) == [{}]

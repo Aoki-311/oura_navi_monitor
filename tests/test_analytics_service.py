@@ -1501,3 +1501,70 @@ def test_missing_role_remains_a_selectable_value_in_the_real_user_response():
     assert "未設定" in response.filterOptions.role
     assert [user.rosterId for user in response.users] == ["field_1"]
     assert response.users[0].employmentType == "未設定"
+
+
+def test_user_log_exports_attempts_at_inclusive_start_and_exclusive_end_and_never_reads_bodies_for_metadata():
+    now = datetime(2026, 10, 31, 15, tzinfo=timezone.utc)
+    window = _window(now)
+    base = {"roster_id": "field_1", "question_ts": window.start_utc, "space_id": "lcs",
+            "turn_id": "turn", "conversation_id": "conversation", "user_id": "sub", "valid_question": True,
+            "turn_linked": True, "is_turn_start": True, "mode": "internal",
+            "task_measurement_state": "measured", "analytics_tasks": ["fact_lookup", "explanation"]}
+    rows = [
+        dict(base, request_id="1", question_event_id="q1"), dict(base, request_id="1", question_event_id="q1"),
+        dict(base, request_id="2", question_event_id="q2", is_turn_start=False),
+        dict(base, request_id="3", question_event_id="q3", question_ts=now),
+        dict(base, roster_id="hq_1", request_id="other", question_event_id="q4"),
+    ]
+    analytics, directory = _Analytics(rows), _Directory()
+    directory.users[0].update(user_id="sub", chat_user_id="chat")
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+    def get_rows(**kwargs):
+        assert kwargs["roster_ids"] == ["field_1"] and not kwargs["include_message_ids"]
+        return analytics.rows
+    analytics.user_log_events = get_rows
+    directory.list_users = lambda **kw: pytest.fail("metadata-only export read live Firestore")
+    result = service.user_log_rows(window=window, scope=AnalysisScope.GLOBAL,
+                                   columns=["questionAt", "attemptType", "taskTypes", "category"])
+    assert result["rows"] == [
+        {"questionAt": "2026-10-25 00:00:00", "attemptType": "初回質問", "taskTypes": "情報確認、説明依頼", "category": ""},
+        {"questionAt": "2026-10-25 00:00:00", "attemptType": "同一質問の追加試行", "taskTypes": "情報確認、説明依頼", "category": ""},
+    ]
+    assert service.user_log_rows(window=window, scope=AnalysisScope.GLOBAL,
+                                 area_key="other", columns=["questionAt"])["rows"] == []
+    with pytest.raises(AnalyticsSnapshotConflictError):
+        service.user_log_rows(window=window, scope=AnalysisScope.GLOBAL, columns=["questionAt"], expected_run="old")
+
+
+def test_user_log_groups_text_by_verified_person_space_and_conversation_and_keeps_expired_rows():
+    now = datetime.now(timezone.utc)
+    directory = _Directory()
+    directory.users[0].update(user_id="sub", chat_user_id="chat")
+    rows = [
+        {"roster_id": "field_1", "user_id": "sub", "valid_question": True,
+         "question_ts": now - timedelta(days=1), "request_id": req, "space_id": space,
+         "question_event_id": req, "conversation_id": "conversation", "turn_id": req}
+        for req, space in (("one", "lcs"), ("two", "lcs"), ("three", "unattributed"))]
+    analytics = _Analytics(rows)
+    analytics.user_log_events = lambda **kw: analytics.rows
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+
+    class History:
+        calls = []
+        def for_space(self, space):
+            assert space == "lcs"
+            return self
+        def resolve_owner(self, person):
+            assert person["user_id"] == "sub"
+            return "ready", "chat"
+        def log_texts(self, *, chat_user_id, conversation_id, events, columns):
+            self.calls.append((chat_user_id, conversation_id, len(events)))
+            return [{"answerText": "保管中"}, {}]
+    history = History()
+    options = dict(window=_window(now), scope=AnalysisScope.USER_MAP, roster_id="field_1",
+                   columns=["answerText"], history=history)
+    assert service.user_log_rows(**options)["rows"] == [{"answerText": "保管中"}, {"answerText": ""}, {"answerText": ""}]
+    assert history.calls == [("chat", "conversation", 2)]
+    directory.users[0]["is_active"] = False
+    assert service.user_log_rows(**options)["rows"] == [{"answerText": ""}] * 3
+    assert len(history.calls) == 1

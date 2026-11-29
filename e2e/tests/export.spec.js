@@ -21,6 +21,66 @@ async function downloadText(download) {
   return readFile(path, "utf8");
 }
 
+test("user log options require dates and a column and never reuse another selection's file", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests });
+  await page.route("**/api/export/user-log-columns", (route) => route.fulfill({ json: { columns: [
+    { key: "questionAt", label: "質問日時" }, { key: "questionText", label: "質問本文" },
+  ] } }));
+  await page.goto("/dashboard?preset=custom&start=2026-08-14&end=2026-08-15");
+  const dialog = page.locator("#userLogDialog");
+  const open = async () => {
+    await page.locator("#userLogButton").click();
+    await expect(dialog.locator("input[name=columns]:checked")).toHaveCount(2);
+  };
+  const save = async () => {
+    const download = page.waitForEvent("download");
+    await dialog.getByRole("button", { name: "CSVをダウンロード" }).click();
+    await downloadText(await download);
+    return exportCreates(requests).at(-1).body;
+  };
+  await open();
+  await expect(dialog.locator("[name=startDate]")).toHaveValue("2026-08-14");
+  await expect(dialog.locator("[name=endDate]")).toHaveValue("2026-08-15");
+  await expect(dialog.locator("[data-log-retention]")).toBeVisible();
+  const initial = await save();
+  await open();
+  await dialog.getByLabel("全選択").uncheck();
+  await expect(dialog.locator("#userLogSubmit")).toBeDisabled();
+  await dialog.getByLabel("質問日時").check();
+  await expect(dialog.locator("[data-log-retention]")).toBeHidden();
+  await dialog.getByLabel("開始日").fill("2026-08-16");
+  await expect(dialog.locator("#userLogSubmit")).toBeDisabled();
+  await dialog.getByLabel("終了日").fill("2026-08-16");
+  const changed = await save();
+  expect(changed).toMatchObject({ kind: "user_logs", columns: ["questionAt"],
+    startDate: "2026-08-16", endDate: "2026-08-16" });
+  expect(changed).not.toHaveProperty("expectedWindowStart");
+  expect(changed.idempotencyKey).not.toBe(initial.idempotencyKey);
+});
+
+test("user log column lookup can recover inside the dialog without creating a file", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests });
+  let attempts = 0;
+  await page.route("**/api/export/user-log-columns", (route) => {
+    attempts += 1;
+    return attempts === 1 ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
+      : route.fulfill({ json: { columns: [{ key: "mode", label: "モード" }] } });
+  });
+  await page.goto("/dashboard");
+  await page.locator("#userLogButton").click();
+  const dialog = page.locator("#userLogDialog");
+  await expect(dialog.locator("#userLogSubmit")).toBeDisabled();
+  await dialog.getByRole("button", { name: "項目を再読み込み" }).click();
+  await expect(dialog.getByRole("checkbox", { name: "モード" })).toBeChecked();
+  await expect(dialog.locator("#userLogSubmit")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#userLogButton")).toBeFocused();
+  expect(exportCreates(requests)).toHaveLength(0);
+});
+
 test("summary CSV is anchored to the visible run and the browser can save and retry the same job", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });

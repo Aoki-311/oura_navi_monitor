@@ -5,6 +5,7 @@ import math
 import json
 import logging
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -25,12 +26,14 @@ from app.domain.analysis_scopes import (
     SummaryCohort,
     summary_cohort_matches,
     display_area,
+    display_department,
     employment_type,
 )
 from app.domain.question_categories import (
     analytics_question_category,
     question_category_label,
 )
+from app.domain.roster_records import read_canonical_roster_collection
 from app.domain.label_records import read_canonical_label_collection
 from app.domain.published_roster import (
     current_scope_rows, published_scope_rows, validated_published_roster,
@@ -175,6 +178,14 @@ def _measurement_coverage(
             unmeasured_rows=unmeasured_rows,
             unmeasured_reasons=unmeasured_reasons,
         ),
+    }
+
+
+def _filter_facets(user: dict) -> dict[str, str]:
+    return {
+        "area": str(user["area"]), "role": str(user.get("role") or "未設定"),
+        "employmentType": employment_type(user.get("role"), user.get("department")),
+        "hireYear": str(user.get("hire_year") or "未設定"),
     }
 
 
@@ -1322,10 +1333,7 @@ class AnalyticsService:
         for user in roster:
             employment = employment_type(user.get("role"), user.get("department"))
             year = user.get("hire_year")
-            facets = {
-                "area": str(user["area"]), "role": str(user.get("role") or "未設定"),
-                "employmentType": employment, "hireYear": str(year or "未設定"),
-            }
+            facets = _filter_facets(user)
             for key, value in facets.items():
                 options[key].add(value)
             if any(facets[key] not in values for key, values in selected_filters.items() if values):
@@ -1450,6 +1458,133 @@ class AnalyticsService:
             filters=filters,
             window=window,
         )
+
+    def user_log_rows(
+        self, *, window: MetricsTimeWindow, scope: AnalysisScope, columns, history=None,
+        roster_id: str = "", cohort: SummaryCohort = SummaryCohort.ALL, q: str = "",
+        area_key: str = "", activity: str = "", filters: UserFilters | None = None, expected_run: str = "",
+    ) -> dict[str, Any]:
+        publication = self._publication_snapshot()
+        run = self._run_versioned_snapshot_id(publication)
+        if expected_run and expected_run != run:
+            raise AnalyticsSnapshotConflictError("The displayed publication has changed")
+        snapshot = self._roster_snapshot(scope, publication=publication)
+        scoped = snapshot.rows
+        user = None
+        if scope == AnalysisScope.USER_MAP:
+            matches = [row for row in scoped if analytics_person_number(row) == roster_id]
+            if len(matches) != 1:
+                raise KeyError("user not found")
+            user, = matches
+            scoped = matches
+        elif scope == AnalysisScope.GLOBAL and not roster_id:
+            scoped = [row for row in scoped if summary_cohort_matches(row, cohort)]
+        else:
+            raise ValueError("invalid log export scope")
+
+        selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
+        selected = {}
+        for row in scoped:
+            if area_key and row["area_key"] != area_key or q and analytics_person_number(row).lower() != q.lower():
+                continue
+            facets = _filter_facets(row)
+            if any(values and facets[key] not in values for key, values in selected_filters.items()):
+                continue
+            selected[row["roster_id"]] = row
+        if activity and selected:
+            times = defaultdict(list)
+            for item in self._analytics.activity_events(end=window.end_utc, area_key=area_key, published_run_id=run):
+                at = _as_datetime(item.get("question_ts"))
+                if item.get("roster_id") in selected and at is not None:
+                    times[item["roster_id"]].append(at)
+            selected = {key: row for key, row in selected.items()
+                        if _activity_level(times[key], end=window.end_utc, timezone_name=window.timezone) == activity}
+        if snapshot.isolated_count and not export_scope_confirmed(
+            snapshot.export_scopes, roster_ids=selected, user=user, cohort=cohort, area_key=area_key, filters=selected_filters,
+        ):
+            raise AnalyticsSnapshotConflictError("公開名簿の出力対象を確認できません。")
+        with_text = bool({"questionText", "answerText"}.intersection(columns))
+        events = self._analytics.user_log_events(window=window, roster_ids=list(selected), published_run_id=run,
+                                                 include_message_ids=with_text) if selected else []
+        attempts = _attempt_rows([event for event in events if event.get("roster_id") in selected and event.get("valid_question")])
+        result = []
+        text_groups = defaultdict(list)
+        for event in attempts:
+            at = _as_datetime(event.get("question_ts"))
+            if at is None or not window.start_utc <= at < window.end_utc:
+                continue
+            owner = selected[event["roster_id"]]
+            if owner.get("user_id") and event.get("user_id") != owner["user_id"]:
+                raise AnalyticsSnapshotConflictError("公開名簿と質問ログの所有者が一致しません。")
+            outcome = _complete_delivery_measurement([event])["value"]
+            space = event.get("space_id")
+            values = {
+                "questionAt": at.astimezone(ZoneInfo(window.timezone)).strftime("%Y-%m-%d %H:%M:%S"),
+                "department": display_department(owner["department"]), "area": owner["area"],
+                "space": {"lcs": "LCS", "misw": "MisW"}.get(space, "帰属未確認"),
+                "attemptType": ("初回質問" if event["is_turn_start"] else "同一質問の追加試行")
+                               if event["turn_linked"] else "質問との対応未確認",
+                "mode": MODE_LABELS.get(_measured_dimension(event, "mode"), "モード判定不可"),
+                "product": "、".join(dict.fromkeys(event.get("product_names") or [event.get("primary_product_name") or ""]))
+                           if _product_is_measured(event) else "",
+                "taskTypes": "、".join(analytics_task_label(task) for task in _tasks_for_measured_item(event)),
+                "category": question_category_label(event["primary_question_category"])
+                            if _classification_is_measured(event) and event.get("primary_question_category") else "",
+                "device": {"desktop": "PC", "mobile": "モバイル"}.get(_measured_dimension(event, "device_class"), ""),
+                "outcome": "未計測" if outcome is None else "成功" if outcome else "不成功",
+                "latencyMs": _complete_latency_measurement([event])["valueMs"],
+                "questionText": "", "answerText": "",
+            }
+            output = {col: values[col] for col in columns}
+            result.append(output)
+            if with_text and space in ("lcs", "misw") and event.get("conversation_id"):
+                text_groups[(owner["roster_id"], space, event["conversation_id"])].append((event, output))
+        if text_groups:
+            if history is None:
+                raise RuntimeError("conversation reader required for question/answer text")
+            self._fill_log_text(text_groups, scope=scope, history=history, columns=columns)
+        if self._run_versioned_snapshot_id(self._publication_snapshot()) != run:
+            raise AnalyticsSnapshotConflictError("The publication changed while exporting user logs")
+        return {**self._scope_metadata(scope=scope, snapshot=snapshot, publication=publication, window=window),
+                "freshness": self._freshness(publication), "rows": result}
+
+    def _fill_log_text(self, groups, *, scope, history, columns):
+        # The published roster provides the report population. Verify today's binding and
+        # membership before loading any live message, including re-used or revoked identities.
+        records = read_canonical_roster_collection(self._directory.list_users(include_inactive=True))
+        people = {item.value["roster_id"]: item.value for item in records
+                  if item.identity_eligible and item.evaluation.membership.includes(scope)}
+        eligible_groups = {}
+        for group, pairs in groups.items():
+            person = people.get(group[0])
+            if person and person.get("user_id"):
+                eligible = [(event, row) for event, row in pairs if event.get("user_id") == person["user_id"]]
+                if eligible:
+                    eligible_groups[group] = eligible
+        sources = {space: history.for_space(space) for space in {key[1] for key in eligible_groups}}
+        owner_keys = {(person, space) for person, space, _ in eligible_groups if sources[space] is not None}
+
+        def resolve(key):
+            person, space = key
+            status, root = sources[space].resolve_owner(people[person])
+            return root if status == "ready" else ""
+
+        def read(group):
+            person, space, conversation_id = group
+            pairs = eligible_groups[group]
+            texts = sources[space].log_texts(chat_user_id=owners[person, space], conversation_id=conversation_id,
+                                            events=[event for event, _ in pairs], columns=columns)
+            return pairs, texts
+
+        # Each conversation has its own read transaction. Limit both types of RPC
+        # concurrently; fill the already ordered output rows on the calling thread.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            keys = sorted(owner_keys)
+            owners = dict(zip(keys, pool.map(resolve, keys)))
+            work = (group for group in eligible_groups if owners.get(group[:2]))
+            for pairs, texts in pool.map(read, work):
+                for (_, output), bodies in zip(pairs, texts, strict=True):
+                    output.update(bodies)
 
     def user_detail(self, roster_id: str, *, window: MetricsTimeWindow) -> dict[str, Any]:
         publication = self._publication_snapshot()

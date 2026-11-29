@@ -122,3 +122,22 @@ def test_missing_published_run_id_never_falls_back_to_another_reader() -> None:
             operation()
 
     assert client.calls == []
+
+
+def test_user_log_query_scopes_facts_before_optional_message_reference_join():
+    client = _Client()
+    repository = AnalyticsRepository(Settings(monitor_analytics_start_at="2026-03-16T00:00:00Z"), client=client)
+    for with_text in (False, True):
+        repository.user_log_events(window=_window(), roster_ids=["person"], published_run_id="published",
+                                   include_message_ids=with_text)
+        sql, config, _ = client.calls[-1]
+        assert ("monitor_question_read_facts" in sql) is with_text
+        assert "facts.roster_id IN UNNEST(@roster_ids)" in sql and "facts.question_ts < @end_ts" in sql
+        assert next(p for p in config.query_parameters if p.name == "roster_ids").values == ["person"]
+        if with_text:
+            assert "COUNT(DISTINCT NULLIF(user_message_id" in sql
+            assert "facts.user_id = keys.user_id" in sql and "facts.space_id = keys.space_id" in sql
+            assert "facts.conversation_id IS NOT DISTINCT FROM keys.conversation_id" in sql
+    assert repository.user_log_events(window=_window(), roster_ids=[], published_run_id="published",
+                                      include_message_ids=True) == []
+    assert len(client.calls) == 2

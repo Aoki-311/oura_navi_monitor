@@ -7,12 +7,15 @@ import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeContr
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
+import { bindUserLogDialog } from "./components/userLogExport.js";
 
 const root = document.querySelector("#pageRoot");
 const dateRangeHost = document.querySelector("#mainDateRange");
 let mainDateControl = null;
 let mainDateControlPage = "";
 const exportButton = document.querySelector("#exportButton");
+const userLogButton = document.querySelector("#userLogButton");
+const userLogDialog = bindUserLogDialog(document.querySelector("#userLogDialog"), (selection) => void startExport(selection));
 const exportStatus = document.querySelector("#exportStatus");
 const exportDownload = document.querySelector("#exportDownload");
 let exportExpiryTimer = 0;
@@ -373,7 +376,9 @@ function bestEffortDeleteExportJob(jobId) {
 
 function setExportIdle() {
   exportButton.disabled = !analyticsSnapshot?.publishedRunId;
+  userLogButton.disabled = exportButton.disabled;
   exportButton.removeAttribute("aria-busy");
+  userLogButton.removeAttribute("aria-busy");
 }
 
 function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true } = {}) {
@@ -389,6 +394,7 @@ function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true
   exportDownload.hidden = true;
   exportDownload.removeAttribute("href");
   if (clearSnapshot) {
+    userLogDialog.close();
     analyticsSnapshot = null;
     exportStatus.textContent = "対象期間の名簿・分析ラベル・公開版を確認できるとCSVを作成できます。";
   }
@@ -558,6 +564,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       }
       analyticsSnapshot = { ...metadata };
       exportButton.disabled = Boolean(exportTransaction);
+      userLogButton.disabled = exportButton.disabled;
       if (exportDownload.hidden) exportStatus.textContent = metadata.exportNotice || "";
     },
   };
@@ -640,14 +647,21 @@ window.addEventListener("pageshow", checkCalendarDay);
 window.addEventListener("focus", checkCalendarDay);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkCalendarDay(); });
 document.addEventListener("click", (event) => {
-  if (event.target.closest?.("#exportButton, #exportDownload, [data-news-export], [data-news-download]") && checkCalendarDay()) {
+  if (event.target.closest?.("#exportButton, #userLogButton, #userLogSubmit, #exportDownload, [data-news-export], [data-news-download]") && checkCalendarDay()) {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
 }, true);
 checkCalendarDay();
 
-exportButton.addEventListener("click", async () => {
+exportButton.addEventListener("click", () => void startExport());
+userLogButton.addEventListener("click", () => {
+  const state = stateFromUrl();
+  if (!analyticsSnapshot?.publishedRunId || state.page === "management" || (state.page === "user" && !state.roster)) return;
+  userLogDialog.open(state, analyticsSnapshot);
+});
+
+async function startExport(logSelection = null) {
   const invalidSearch = root.querySelector("input[aria-invalid=true][type=search]");
   if (invalidSearch) { invalidSearch.reportValidity(); return; }
   const state = stateFromUrl();
@@ -656,33 +670,37 @@ exportButton.addEventListener("click", async () => {
   if (!analyticsSnapshot?.publishedRunId) { toast("画面の分析データを読み込んでからCSVを作成してください。", "error"); return; }
   const snapshot = { ...analyticsSnapshot };
   const contextKey = exportContextKey(state, snapshot);
+  const scope = state.page === "user" ? { rosterId: state.roster } : {
+    areaKey: state.area, cohort: state.cohort, q: state.overviewQuery,
+    activity: state.overviewActivity, sort: state.overviewSort, filters: state.overviewFilters,
+  };
+  const report = logSelection ? { kind: "user_logs", ...logSelection } : {
+    kind: state.page === "user" ? "user_detail" : "overview_users",
+    preset: state.preset, expectedWindowStart: snapshot.windowStart,
+    expectedWindowEnd: snapshot.windowEnd, expectedWindowTimezone: snapshot.windowTimezone,
+  };
   invalidateExportContext({ clearSnapshot: false, resetIdempotency: false });
   const controller = new AbortController();
   const transaction = {
     controller,
     contextKey,
-    idempotencyKey: idempotencyKeyFor(contextKey),
+    idempotencyKey: idempotencyKeyFor(JSON.stringify([contextKey, report])),
     jobId: "",
     phase: "creating",
   };
   exportTransaction = transaction;
   exportButton.disabled = true;
-  exportButton.setAttribute("aria-busy", "true");
+  userLogButton.disabled = true;
+  (logSelection ? userLogButton : exportButton).setAttribute("aria-busy", "true");
+  if (logSelection) exportStatus.textContent = "ユーザーログCSVを作成中…";
   try {
     const job = exportJobModel(await createExportJob({
-      ...(state.page === "user" ? { kind: "user_detail", rosterId: state.roster } : {
-        kind: "overview_users", areaKey: state.area, cohort: state.cohort,
-        q: state.overviewQuery, activity: state.overviewActivity,
-        sort: state.overviewSort, filters: state.overviewFilters,
-      }),
-      preset: state.preset,
+      ...scope,
+      ...report,
       expectedPublishedRunId: snapshot.publishedRunId,
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,
       expectedScopePolicyVersion: snapshot.scopePolicyVersion,
-      expectedWindowStart: snapshot.windowStart,
-      expectedWindowEnd: snapshot.windowEnd,
-      expectedWindowTimezone: snapshot.windowTimezone,
       idempotencyKey: transaction.idempotencyKey,
     }, { signal: controller.signal }));
     transaction.jobId = job.jobId;
@@ -715,7 +733,7 @@ exportButton.addEventListener("click", async () => {
       setExportIdle();
     }
   }
-});
+}
 
 writeState(stateFromUrl(), { replace: true });
 render();

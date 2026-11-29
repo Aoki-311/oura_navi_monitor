@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 
 from app.repositories.analytics_repository import AnalyticsRepository
@@ -30,6 +31,11 @@ def get_user_directory_repository() -> UserDirectoryRepository:
 @lru_cache(maxsize=1)
 def get_conversation_history_repository() -> ConversationHistoryRepository:
     return ConversationHistoryRepository(get_settings())
+
+
+def get_export_history_factory() -> Callable[[], ConversationHistoryRepository]:
+    """Only a log export with message columns needs a chat reader."""
+    return get_conversation_history_repository
 
 
 @lru_cache(maxsize=1)

@@ -46,15 +46,18 @@ _DETAIL_SECTIONS = {
 
 def download_filename(job: dict) -> str:
     kind = job.get("kind")
-    if kind not in {"overview_users", "user_detail"}:
+    prefixes = {"overview_users": "monitor_summary", "user_detail": "monitor_user", "user_logs": "monitor_user_logs"}
+    if kind not in prefixes:
         raise HTTPException(409, "このCSVの形式を確認できません。画面から再作成してください。")
-    prefix = "monitor_summary" if kind == "overview_users" else "monitor_user"
+    prefix = prefixes[kind]
     if job.get("csv_privacy_version") == CSV_PRIVACY_VERSION:
         # A stored filename is not a public field by default. Only expose the new date format.
         cohort = r"_(?:all|hcs|dm|block)" if kind == "overview_users" else ""
         dates = r"_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}-[0-9]{2}-[0-9]{2}"
         if re.fullmatch(prefix + cohort + dates + r"(?:_0rows_asof-(?:unknown|[0-9]{8}T[0-9]{6}))?_JST\.csv", str(job.get("filename") or "")):
             return job["filename"]
+    if kind == "user_logs":
+        raise HTTPException(409, "保存済みログCSVを確認できません。画面から再作成してください。")
     # Old personal filenames contain the employee number. Rebuild their reporting
     # dates from the frozen window, even if the original analytics data has moved.
     meta = job.get("snapshot_metadata")

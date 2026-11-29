@@ -3,8 +3,9 @@ import io
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
+import pytest
 
-from app.dependencies import get_analytics_service, get_export_job_repository
+from app.dependencies import get_analytics_service, get_export_history_factory, get_export_job_repository
 from app.main import app
 from app.settings import get_settings
 
@@ -256,6 +257,81 @@ def _settings():
             "monitor_allow_unverified_local": True,
         }
     )
+
+
+@pytest.fixture
+def user_log_client(monkeypatch):
+    from app.domain.user_log_columns import USER_LOG_COLUMNS
+
+    calls = []
+    history = object()
+    monkeypatch.setitem(app.dependency_overrides, get_export_history_factory, lambda: lambda: history)
+
+    class LogService:
+        def user_log_rows(self, **kwargs):
+            calls.append(kwargs)
+            row = {key: "" for key in USER_LOG_COLUMNS}
+            row.update(questionAt="2026-08-24 23:59:59", questionText="=数式,質問", answerText="回答\n続き")
+            return {"rows": [row], "publishedRunId": "pub", "rosterFingerprint": "roster",
+                    "contentFingerprint": "content", "scopePolicyVersion": "policy",
+                    "freshness": {"dataThrough": "2026-08-25T00:00:00Z"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_settings, _settings)
+    monkeypatch.setitem(app.dependency_overrides, get_analytics_service, LogService)
+    exports = _Exports()
+    monkeypatch.setitem(app.dependency_overrides, get_export_job_repository, lambda: exports)
+    request = {"kind": "user_logs", "startDate": "2026-08-24", "endDate": "2026-08-24",
+               "idempotencyKey": "log-csv-1", "expectedPublishedRunId": "pub",
+               "expectedRosterFingerprint": "roster", "expectedContentFingerprint": "content",
+               "expectedScopePolicyVersion": "policy"}
+    with TestClient(app, headers={"x-monitor-admin-email": "admin@example.com"}) as client:
+        yield client, request, calls, history
+
+
+def test_user_log_catalog_default_and_selected_columns(user_log_client, monkeypatch):
+    from app.domain.user_log_columns import USER_LOG_COLUMNS
+
+    client, request, calls, history = user_log_client
+    catalog = client.get("/api/export/user-log-columns").json()["columns"]
+    assert [c["key"] for c in catalog] == list(USER_LOG_COLUMNS)
+    assert client.get("/api/export/user-log-columns", headers={"x-monitor-admin-email": ""}).status_code in (401, 403)
+    response = client.post("/api/export/jobs", json=request)
+    assert response.status_code == 201, response.text
+    data = response.json()
+    assert data["filename"] == "monitor_user_logs_2026-08-24_2026-08-24_JST.csv" and data["rowCount"] == 1
+    assert calls[-1]["history"] is history and calls[-1]["scope"] == "global"
+    assert calls[-1]["window"].start_utc.isoformat() == "2026-08-23T15:00:00+00:00"
+    assert calls[-1]["window"].end_utc.isoformat() == "2026-08-24T15:00:00+00:00"
+    download = client.get(data["downloadUrl"])
+    assert download.status_code == 200 and download.content.startswith(b"\xef\xbb\xbf")
+    reader = csv.DictReader(io.StringIO(download.content.decode("utf-8-sig"), newline=""))
+    assert reader.fieldnames == [c["label"] for c in catalog]
+    row, = reader
+    assert row["質問本文"] == "'=数式,質問" and row["回答本文"] == "回答\n続き"
+
+    monkeypatch.setitem(app.dependency_overrides, get_export_history_factory,
+                        lambda: lambda: pytest.fail("metadata-only export opened Firestore chat"))
+    selected = dict(request, idempotencyKey="log-csv-2", columns=["mode", "questionAt"], rosterId="roster_1")
+    result = client.post("/api/export/jobs", json=selected)
+    assert result.status_code == 201, result.text
+    assert calls[-1]["scope"] == "user_map" and calls[-1]["roster_id"] == "roster_1"
+    assert calls[-1]["history"] is None
+    rows = list(csv.reader(io.StringIO(client.get(result.json()["downloadUrl"]).content.decode("utf-8-sig"))))
+    assert rows == [["利用モード", "質問日時（日本時間）"], ["", "2026-08-24 23:59:59"]]
+    assert client.post("/api/export/jobs", json=dict(selected, columns=["area"])).status_code == 409
+    assert client.post("/api/export/jobs", json=dict(selected, idempotencyKey="log-csv-3",
+                                                    expectedContentFingerprint="changed")).status_code == 409
+
+
+@pytest.mark.parametrize("overrides", [
+    {"columns": []}, {"columns": ["area", "area"]}, {"columns": ["personNumber"]},
+    {"columns": ["email"]}, {"startDate": "2026-02-30"}, {"endDate": "2026-08-23"},
+    {"startDate": "2026-08-24T00:00:00Z"}, {"endDate": "9999-12-31"},
+])
+def test_user_log_rejects_invalid_selection_before_reading(user_log_client, overrides):
+    client, request, calls, _ = user_log_client
+    assert client.post("/api/export/jobs", json=dict(request, **overrides)).status_code == 422
+    assert not calls
 
 
 def test_summary_export_with_unknown_watermark_does_not_claim_a_partial_day() -> None:

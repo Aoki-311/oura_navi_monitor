@@ -6,22 +6,26 @@ import io
 import json
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from collections.abc import Callable, Iterable
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 import requests
+from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.domain.analysis_scopes import display_department
+from app.domain.analysis_scopes import AnalysisScope, display_department
+from app.domain.user_log_columns import USER_LOG_COLUMNS
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
 from app.export_download import CSV_PRIVACY_VERSION, download_filename, download_response, download_row_count
-from app.dependencies import get_analytics_service, get_export_job_repository
+from app.dependencies import get_analytics_service, get_export_history_factory, get_export_job_repository
+from app.repositories.conversation_history import ConversationHistoryRepository
 from app.repositories.export_files import ExportStorageUnavailable
 from app.repositories.export_jobs import ExportJobRepository
 from app.domain.user_identity import ROSTER_SEARCH_PATTERN
@@ -36,10 +40,9 @@ from app.time_window import TimeWindowValidationError, partial_local_days, resol
 router = APIRouter(prefix="/api/export", tags=["export"])
 
 
-class ExportJobRequest(BaseModel):
+class _ExportSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["overview_users", "user_detail"]
     rosterId: str = Field(default="", max_length=80)
     preset: str = Field(default="")
     q: str = Field(default="", pattern=ROSTER_SEARCH_PATTERN)
@@ -52,15 +55,36 @@ class ExportJobRequest(BaseModel):
     expectedRosterFingerprint: str = Field(min_length=1, max_length=160)
     expectedContentFingerprint: str = Field(min_length=1, max_length=160)
     expectedScopePolicyVersion: str = Field(min_length=1, max_length=80)
+    idempotencyKey: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+class ExportJobRequest(_ExportSelection):
+    kind: Literal["overview_users", "user_detail"]
     expectedWindowStart: str = Field(min_length=1, max_length=80)
     expectedWindowEnd: str = Field(min_length=1, max_length=80)
     expectedWindowTimezone: str = Field(min_length=1, max_length=80)
-    idempotencyKey: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
 
     @model_validator(mode="after")
     def _detail_requires_roster(self) -> "ExportJobRequest":
         if self.kind == "user_detail" and not self.rosterId:
             raise ValueError("rosterId is required for user_detail")
+        return self
+
+
+class UserLogExportRequest(_ExportSelection):
+    kind: Literal["user_logs"]
+    startDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    endDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    columns: list[str] = Field(default_factory=lambda: list(USER_LOG_COLUMNS),
+                               min_length=1, max_length=len(USER_LOG_COLUMNS))
+
+    @model_validator(mode="after")
+    def _validate_selection(self) -> "UserLogExportRequest":
+        if len(set(self.columns)) != len(self.columns) or any(key not in USER_LOG_COLUMNS for key in self.columns):
+            raise ValueError("出力項目には一覧から異なる項目を選んでください。")
+        start, end = date.fromisoformat(self.startDate), date.fromisoformat(self.endDate)
+        if start > end or end > datetime.now(ZoneInfo("Asia/Tokyo")).date():
+            raise ValueError("開始日から今日までの範囲で終了日を指定してください。")
         return self
 
 
@@ -99,7 +123,7 @@ def _csv_cell(value: object) -> str:
     return safe_csv_cell(value)
 
 
-def _csv_text(headers: list[str], rows: list[list[object]]) -> str:
+def _csv_text(headers: list[str], rows: Iterable[list[object]]) -> str:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow([_csv_cell(value) for value in headers])
@@ -490,6 +514,57 @@ def _mode_counts(rows: list[DistributionRow], total: int | None) -> list[int | N
     return [*known, unknown]
 
 
+@router.get("/user-log-columns")
+def user_log_columns(admin: AdminIdentity = Depends(require_admin)) -> dict:
+    return {"columns": [{"key": key, "label": label} for key, label in USER_LOG_COLUMNS.items()]}
+
+
+def _create_user_log_content(request: UserLogExportRequest, service: AnalyticsService, settings: Settings,
+                             history_factory: Callable[[], ConversationHistoryRepository]):
+    jst = ZoneInfo("Asia/Tokyo")
+    start = datetime.fromisoformat(request.startDate).replace(tzinfo=jst)
+    end = datetime.fromisoformat(request.endDate).replace(tzinfo=jst) + timedelta(days=1)
+    try:
+        window = resolve_time_window(settings=settings, days=settings.monitor_default_days, preset="",
+                                     start=start.isoformat(), end=end.isoformat())
+    except TimeWindowValidationError as exc:
+        raise HTTPException(422, "指定期間が分析対象期間に含まれていません。") from exc
+
+    needs_text = bool({"questionText", "answerText"}.intersection(request.columns))
+    try:
+        data = service.user_log_rows(
+            window=window, columns=request.columns, expected_run=request.expectedPublishedRunId,
+            scope=AnalysisScope.USER_MAP if request.rosterId else AnalysisScope.GLOBAL,
+            roster_id=request.rosterId, cohort=request.cohort, q=request.q,
+            area_key=request.areaKey, activity=request.activity, filters=request.filters,
+            history=history_factory() if needs_text else None,
+        )
+    except KeyError as exc:
+        if exc.args != ("user not found",):
+            raise
+        raise HTTPException(404, "指定された利用者が見つかりません。") from exc
+    except (GoogleAPICallError, GoogleAuthError) as exc:
+        raise HTTPException(503, "ログの取得に失敗しました。時間をおいて再実行してください。") from exc
+    if (data["publishedRunId"] != request.expectedPublishedRunId
+            or data["rosterFingerprint"] != request.expectedRosterFingerprint
+            or data["contentFingerprint"] != request.expectedContentFingerprint
+            or data["scopePolicyVersion"] != request.expectedScopePolicyVersion):
+        raise HTTPException(409, detail={"code": "snapshot_changed",
+                                       "message": "公開データが更新されました。画面を再読込してください。"})
+    rows = data["rows"]
+    through = data["freshness"]["dataThrough"]
+    return (
+        _report_filename("monitor_user_logs", window, row_count=len(rows), data_through=through),
+        _csv_text([USER_LOG_COLUMNS[key] for key in request.columns],
+                  ([row[key] for key in request.columns] for row in rows)),
+        len(rows),
+        {"published_run_id": data["publishedRunId"], "data_through": through,
+         "scope_policy_version": data["scopePolicyVersion"], "roster_fingerprint": data["rosterFingerprint"],
+         "content_fingerprint": data["contentFingerprint"], "window_start": window.start_utc.isoformat(),
+         "window_end": window.end_utc.isoformat(), "window_timezone": window.timezone},
+    )
+
+
 def _job_response(job: dict[str, object], repository: ExportJobRepository, job_id: str) -> dict[str, object]:
     if job.get("job_id") != job_id or not re.fullmatch(r"export_[0-9a-f]{40}", job_id):
         raise HTTPException(409, "保存済みCSVの参照を確認できません。画面から再作成してください。")
@@ -508,7 +583,8 @@ def _job_response(job: dict[str, object], repository: ExportJobRepository, job_i
             if end:
                 at -= timedelta(microseconds=1)
             return at.astimezone(jst).strftime("%Y-%m-%d %H:%M:%S")
-        notice = (f"対象者は0件です。期間 {local_text('window_start')} ～ {local_text('window_end', end=True)}、"
+        subject = "対象ログ" if job.get("kind") == "user_logs" else "対象者"
+        notice = (f"{subject}は0件です。期間 {local_text('window_start')} ～ {local_text('window_end', end=True)}、"
                   f"データ反映時点 {local_text('data_through')}（日本時間）。CSVには見出し行のみを出力しました。")
     return {
         "jobId": job_id,
@@ -523,11 +599,12 @@ def _job_response(job: dict[str, object], repository: ExportJobRepository, job_i
 
 @router.post("/jobs", status_code=201, response_model=ExportJobResponse)
 def create_export_job(
-    request: ExportJobRequest,
+    request: Annotated[ExportJobRequest | UserLogExportRequest, Body(discriminator="kind")],
     admin: AdminIdentity = Depends(require_admin),
     service: AnalyticsService = Depends(get_analytics_service),
     repository: ExportJobRepository = Depends(get_export_job_repository),
     settings: Settings = Depends(get_settings),
+    history_factory: Callable[[], ConversationHistoryRepository] = Depends(get_export_history_factory),
 ) -> dict:
     repository.cleanup_expired(limit=10)
     owner = admin.email.strip().lower()
@@ -558,9 +635,10 @@ def create_export_job(
         return _job_response(existing, repository, job_id)
 
     try:
-        filename, content, row_count, snapshot_metadata = _create_content(
-            request, service, settings
-        )
+        if isinstance(request, UserLogExportRequest):
+            filename, content, row_count, snapshot_metadata = _create_user_log_content(request, service, settings, history_factory)
+        else:
+            filename, content, row_count, snapshot_metadata = _create_content(request, service, settings)
     except AnalyticsSnapshotConflictError as exc:
         raise HTTPException(
             status_code=503,

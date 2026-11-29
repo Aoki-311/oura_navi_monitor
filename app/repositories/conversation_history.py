@@ -15,6 +15,7 @@ from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 
 from app.settings import Settings
 from app.domain.production_chat import accepts_child, confirmed_source_settings, conversation_space, matches_chat_source, production_roots, resolve_root
+from app.domain.log_message_keys import request_message_keys
 from app.domain.message_modes import resolve_message_mode
 from app.domain.selected_turns import selected_message_ids
 
@@ -273,22 +274,73 @@ class ConversationHistoryRepository:
             query = query.start_after(batch[-1])
         return selected[:size], len(selected) > size
 
-    def _current_branch_page(self, conversation_ref, transaction, space, last, revision, size):
-        messages = conversation_ref.collection("messages")
-        fields = ["role", "timestamp", "turnId", "status", "parentTurnId", "spaceId", "space_id"]
+    def _message_headers(self, conversation_ref, transaction, space, *, branched, extra_fields=()):
+        fields = ["role", "timestamp", "turnId", "status", "parentTurnId", "spaceId", "space_id", *extra_fields]
         tombstones = {doc.id for doc in conversation_ref.collection("message_tombstones")
                       .select([]).stream(transaction=transaction)}
         headers = []
-        for doc in messages.select(fields).stream(transaction=transaction):
+        for doc in conversation_ref.collection("messages").select(fields).stream(transaction=transaction):
             row = doc.to_dict() or {}
             if doc.id not in tombstones and row.get("role") in ("user", "assistant") and accepts_child(row, space):
                 headers.append({**row, "id": doc.id})
         turns = {}
-        for doc in conversation_ref.collection("turns").stream(transaction=transaction):
-            turn = doc.to_dict() or {}
-            # A mismatched turn must suppress its physical rows rather than
-            # accidentally exposing them as unmanaged legacy history.
-            turns[doc.id] = turn if accepts_child(turn, space) else {}
+        if branched:
+            for doc in conversation_ref.collection("turns").stream(transaction=transaction):
+                turn = doc.to_dict() or {}
+                # A mismatched turn must suppress even untagged physical messages.
+                turns[doc.id] = turn if accepts_child(turn, space) else {}
+        return headers, turns
+
+    def log_texts(self, *, chat_user_id, conversation_id, events, columns):
+        """Read selected message bodies for an entire conversation in one read snapshot."""
+        if not conversation_id or "/" in conversation_id or conversation_id in (".", ".."):
+            return [{} for _ in events]
+        ref = self._root().document(chat_user_id).collection("conversations").document(conversation_id)
+
+        @firestore.transactional
+        def read(tx):
+            doc = ref.get(transaction=tx)
+            parent = doc.to_dict() or {}
+            if (not doc.exists or not matches_chat_source(parent, self._space)
+                    or str(parent.get("visibility") or "").strip().lower() == "hidden"):
+                return [{} for _ in events]
+            branched = parent.get("attemptContractVersion") == 1
+            headers, turns = self._message_headers(ref, tx, self._space, branched=branched,
+                                                   extra_fields=("requestId", "grounded.requestId"))
+            try:
+                visible = set(selected_message_ids(headers, turns) if branched else (row["id"] for row in headers))
+            except (AttributeError, TypeError, ValueError):
+                # An invalid stored turn cannot establish the visible branch. Database
+                # read errors propagate rather than pretending the text was missing.
+                visible = set()
+            if not visible:
+                return [{} for _ in events]
+            receipts = [r for item in ref.collection("message_attempts").select([
+                "requestId", "attemptId", "conversationId", "turnId", "userMessageId",
+                "assistantMessageId", "preAdmission", "spaceId", "space_id",
+            ]).stream(transaction=tx) if accepts_child((r := item.to_dict() or {}), self._space)]
+            keys = request_message_keys(events, headers, receipts, space=self._space,
+                                        conversation_id=conversation_id, visible=visible, turns=turns)
+            roles = {role: column for role, column in (("user", "questionText"), ("assistant", "answerText"))
+                     if column in columns}
+            ids = sorted({mid for match in keys for role, mid in match.items() if role in roles})
+            messages = ref.collection("messages")
+            content = {}
+            for offset in range(0, len(ids), 200):
+                refs = [messages.document(mid) for mid in ids[offset:offset + 200]]
+                for item in self._client.get_all(refs, field_paths=["content"], transaction=tx):
+                    if item.exists:
+                        value = (item.to_dict() or {}).get("content")
+                        if isinstance(value, str):
+                            content[item.id] = value
+            return [{roles[role]: content[mid] for role, mid in match.items()
+                     if role in roles and mid in content} for match in keys]
+
+        return read(self._client.transaction(read_only=True))
+
+    def _current_branch_page(self, conversation_ref, transaction, space, last, revision, size):
+        messages = conversation_ref.collection("messages")
+        headers, turns = self._message_headers(conversation_ref, transaction, space, branched=True)
         visible = selected_message_ids(headers, turns)
         current_revision = hashlib.sha256(json.dumps(visible).encode()).hexdigest()[:24]
         if revision and revision != current_revision:
