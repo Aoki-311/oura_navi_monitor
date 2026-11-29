@@ -226,10 +226,32 @@ def test_refresh_env_replaces_the_single_analytics_start_owner(tmp_path: Path) -
     assert text.count("MONITOR_ANALYTICS_START_AT:") == 1
     assert 'MONITOR_ANALYTICS_START_AT: "2026-08-24T00:00:00Z"' in text
     assert 'MONITOR_PROJECT_ID: "runtime-project"' in text
+    assert text.splitlines().count('MONITOR_QUERY_MAXIMUM_BYTES: "1610612736"') == 1
     assert news_usage_environment(output) == {
         "MONITOR_NEWS_USAGE_SOURCE_SERVICE": "news-source",
         "MONITOR_NEWS_USAGE_START_AT": "2026-09-06T14:37:25.339Z",
     }
+
+
+def test_production_web_and_rebuilt_job_render_separate_query_caps(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    source = root / "deploy/cloudrun.env.yaml"
+    web = tmp_path / "web.yaml"
+    job = tmp_path / "job.yaml"
+    subprocess.run(
+        [sys.executable, str(root / "scripts/release_workloads.py"),
+         "--project-number", "12345", "--audience", "/projects/12345/global/backendServices/67890",
+         "--bucket", "test-monitor-exports", "--source", str(source), "--output", str(web)],
+        check=True,
+    )
+    render_refresh_env(
+        source=source, output=job, analytics_start_at="2026-03-16T00:00:00Z",
+        project_id="lcs-developer-483404", dataset_id="oura_navi_monitor",
+        location="US", source_service="lcs-rag-app",
+    )
+    pattern = r'^MONITOR_QUERY_MAXIMUM_BYTES: "(\d+)"$'
+    assert re.findall(pattern, web.read_text(), re.MULTILINE) == ["1073741824"]
+    assert re.findall(pattern, job.read_text(), re.MULTILINE) == ["1610612736"]
 
 
 @pytest.mark.parametrize("contents, message", [

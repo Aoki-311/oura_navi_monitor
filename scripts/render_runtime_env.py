@@ -8,6 +8,8 @@ from pathlib import Path
 
 
 _UTC_SECOND_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# BigQuery bills every statement in the hourly publication against one script cap.
+REFRESH_QUERY_MAXIMUM_BYTES = 1536 * 1024**2
 NEWS_USAGE_ENV_KEYS = (
     "MONITOR_NEWS_USAGE_SOURCE_SERVICE",
     "MONITOR_NEWS_USAGE_START_AT",
@@ -74,12 +76,17 @@ def render_refresh_env(
     if not _UTC_SECOND_RE.fullmatch(start):
         raise ValueError("exact UTC analytics start is required")
     text = source.read_text(encoding="utf-8").rstrip() + "\n"
+    # Older templates can omit the query cap and rely on the application default.
+    budget_key = "MONITOR_QUERY_MAXIMUM_BYTES"
+    if not re.search(rf"^{budget_key}:", text, re.MULTILINE):
+        text += f"{budget_key}:\n"
     replacements = {
         "MONITOR_PROJECT_ID": str(project_id or "").strip(),
         "MONITOR_BQ_DATASET": str(dataset_id or "").strip(),
         "MONITOR_BQ_LOCATION": str(location or "").strip(),
         "MONITOR_SOURCE_SERVICE": str(source_service or "").strip(),
         "MONITOR_ANALYTICS_START_AT": start,
+        budget_key: str(REFRESH_QUERY_MAXIMUM_BYTES),
     }
     if any(not value for value in replacements.values()):
         raise ValueError("refresh runtime identity values cannot be empty")

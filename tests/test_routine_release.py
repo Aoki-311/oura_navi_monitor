@@ -157,6 +157,16 @@ def test_controller_change_stops_even_recovery(setup):
     assert not cloud.commands
 
 
+def test_routine_job_image_update_preserves_the_deployed_query_cap(setup):
+    m, live, cloud, path, receipt = setup
+    live["job"]["env"] = [{"name": "MONITOR_QUERY_MAXIMUM_BYTES", "value": "1610612736"}]
+    state = state_for(m, live, "update-job")
+    r.run_stage(cloud, state, path, args_for(state, "update-job", acceptance_receipt=receipt))
+    assert cloud.commands == [
+        ("run", "jobs", "update", r.JOB, f"--region={r.REGION}", f"--image={m['image']}")
+    ]
+
+
 def test_permissions_checked_before_pause(setup):
     m, live, cloud, path, receipt = setup
     state = state_for(m, live, "freeze")
