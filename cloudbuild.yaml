@@ -81,11 +81,12 @@ steps:
           -e MONITOR_ADMIN_ALLOWLIST=2401145@tc.terumo.co.jp \
           -e MONITOR_ANALYTICS_START_AT=2026-03-16T00:00:00Z \
           "$${image}" >/dev/null
-        docker run --rm --network "$${network}" \
+        # Chromium needs a secure context for Web Crypto. Share the app container's loopback.
+        docker run --rm --network "container:$${container}" \
           mcr.microsoft.com/playwright:v1.58.2-noble \
-          bash -lc "for attempt in \$(seq 1 60); do curl -fsS http://$${container}:8080/api/health >/dev/null && exit 0; sleep 1; done; exit 1"
-        docker run --rm --network "$${network}" \
-          -e MONITOR_E2E_BASE_URL="http://$${container}:8080" \
+          bash -lc "for attempt in \$(seq 1 60); do curl -fsS http://127.0.0.1:8080/api/health >/dev/null && exit 0; sleep 1; done; exit 1"
+        docker run --rm --network "container:$${container}" \
+          -e MONITOR_E2E_BASE_URL="http://127.0.0.1:8080" \
           -v /workspace/e2e:/candidate/e2e -v /workspace/frontend:/candidate/frontend:ro -w /candidate/e2e \
           mcr.microsoft.com/playwright:v1.58.2-noble \
           bash -lc 'test -r ../frontend/index.html && npm ci --no-audit --no-fund && npm test'
