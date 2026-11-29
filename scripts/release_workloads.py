@@ -6,19 +6,72 @@ import re
 import subprocess
 
 if __package__:
+    from .verify_candidate_service import _require_revision_identity
     from .validate_refresh_job import _container, _first, _timeout_seconds
     from .verify_service_access_contract import require_reconciled_ready
 else:
+    from verify_candidate_service import _require_revision_identity
     from validate_refresh_job import _container, _first, _timeout_seconds
     from verify_service_access_contract import require_reconciled_ready
 
 PROJECT = "lcs-developer-483404"
 REGION = "us-central1"
 SERVICE = "oura-navi-monitor"
+REPOSITORY = f"{REGION}-docker.pkg.dev/{PROJECT}/cloud-run-source-deploy/{SERVICE}"
+BASE_SHA = "6aa78642a4ae453d4b263779d79bd35641373c46"
+BASE_IMAGE = REPOSITORY + "@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae"
 RAG_JOB = "oura-navi-monitor-rag-versions"
 RAG_ACCOUNT = f"oura-navi-monitor@{PROJECT}.iam.gserviceaccount.com"
 RAG_ENV = {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_FIRESTORE_DATABASE": "lcs-user-data",
            "MONITOR_SOURCE_SERVICE": "lcs-rag-app"}
+
+
+def matches_revision_image(declared, resolved, expected_image):
+    """Check the declared image and Cloud Run's optional full or bare resolved digest."""
+    repository, digest = expected_image.rsplit("@", 1)
+    if resolved is not None and resolved not in (expected_image, digest):
+        return False
+    if declared == digest:
+        return resolved == expected_image
+    if not isinstance(declared, str):
+        return False
+    reference, separator, pinned = declared.partition("@")
+    if reference != repository and not re.fullmatch(re.escape(repository) + r":[\w.][\w.-]{0,127}", reference):
+        return False
+    if separator:
+        return pinned == digest
+    return resolved in (expected_image, digest)
+
+
+def verify_previous_reader(gcloud, manifest):
+    """Identify the serving web revision whose v2 statistics anchor this first upgrade."""
+    name = manifest["previousRevision"]
+    revision = gcloud("run", "revisions", "describe", name, f"--region={REGION}")
+    _require_revision_identity(revision, project_id=PROJECT, project_number=manifest["projectNumber"],
+                               region=REGION, service=SERVICE, revision=name)
+    require_reconciled_ready(revision, label="previous production reader")
+    labels = revision["metadata"]["labels"]
+    if labels.get("serving.knative.dev/service") != SERVICE:
+        raise ValueError("previous production reader belongs to another service")
+    spec = revision["spec"]
+    if spec.get("serviceAccountName") != manifest["webServiceAccount"]:
+        raise ValueError("previous production reader runtime identity mismatch")
+    containers = spec.get("containers") or []
+    if (len(containers) != 1 or spec.get("volumes")
+            or any(containers[0].get(k) for k in ("command", "args", "volumeMounts"))):
+        raise ValueError("previous production reader uses an unexpected container or entrypoint")
+    if labels.get("git-sha") == BASE_SHA and matches_revision_image(
+            containers[0].get("image"), revision["status"].get("imageDigest"), BASE_IMAGE):
+        return
+    if name.startswith(SERVICE + "-fb-"):
+        # Only an old reader actually serving traffic needs this provenance check.
+        if __package__:
+            from .csv_rollback import verify_readonly_ingress
+        else:
+            from csv_rollback import verify_readonly_ingress
+        verify_readonly_ingress(gcloud, manifest, revision)
+        return
+    raise ValueError("previous production reader does not match the reviewed v2 image")
 
 
 def validate_web_values(audience, bucket, project_number):

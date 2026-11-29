@@ -6,15 +6,21 @@ Web の `MONITOR_EXPORT_BUCKET` に、運用で用意した専用バケット名
 
 再ダウンロードの有効期限は作成後 1 時間。空結果のファイルは既存の列見出しを保ち、抽出件数、集計期間とデータ反映時点をファイル名・画面で確認できる。個々の CSV の削除及び期限切れジョブの掃除では対応世代のオブジェクトを削除する。通信切断などでメタデータに登録されなかったファイルには、バケットのライフサイクルによる削除を設定する（対象接頭辞 `exports/v1/`、作成後 1 日）。実際の回収時刻は GCS のライフサイクル処理とバケットの保持・復元設定に従う。一般公開権限、他目的との共用、長期保持ポリシーを付けない専用バケットでリリース前に確認する。
 
-## 初回アップグレードの切戻し
+## 初回リリースの CSV 確認
+
+通常の候補ビルドで 0% の候補タグを用意し、管理者が同じ集計期間の総覧・個人分析・News の CSV をブラウザで保存する。正式 URL でも対象期間と公開済みデータを確認する。公開手順・受付時点・必要な記録は [ソフトウェアリリース手順](MR_ROSTER_RELEASE.md) を参照する。
+
+## 互換 Web による個別の復旧手順
+
+以下は、互換 Web を使った復旧を別途実施する場合の手順。
 
 互換版でも表示中の期間で総覧・個人 CSV を新規作成できる。作成後のリンクは元の期限まで同じ管理者が再利用できる。News は表示中の期間、対象部門、地域と公開時点を引き継いでダウンロードする。
 
 初回に使う互換 Web は稼働中の `6aa7864` のイメージを digest で固定して作成する。従来の画面と分析コードに、現行の IAP 署名検証、所有者・期限の確認を通した二形式のダウンロード、オブジェクトの世代指定読取を組み合わせる。元の `6aa7864` revision はファイル参照を読めない。旧版に戻す際の Web の宛先は `oura-navi-monitor-fb-<Git SHA 先頭7桁>-<Build ID 先頭8桁>` とする。候補と同じコミットから初回専用 Build で作成し、サービスの URL と元のダウンロードリンクを継続使用する。追加のユーザー権限は不要。
 
-通常の候補ビルドで 0% の候補タグと候補 Build ID を取得する。初回のみ同じリポジトリの同じ Git SHA で `deploy/cloudbuild-csv-rollback.yaml` を実行し、置換変数 `_CANDIDATE_BUILD_ID` に候補 Build ID を指定する。初回用の Build は成果物を保管する。通常の v3 リリースはこの手順を呼び出さない。
+対象の候補 Build ID を確認する。候補と同じリポジトリの同じ Git SHA で `deploy/cloudbuild-csv-rollback.yaml` を実行し、置換変数 `_CANDIDATE_BUILD_ID` に候補 Build ID を指定する。この復旧用 Build は成果物を保管する。
 
-初回用 Build が成功してから `python scripts/csv_rollback.py stage --manifest <release.json> --recovery-build-id <初回用 Build ID> --credential-file <指定資格情報> --evidence-dir <検証記録の保存先>` で互換 revision を準備する。初回の候補 SHA、リポジトリ、候補 Build ID、初回用 Build の成果物 digest を読み返し、従来の安定版からタグなし・0% の互換 revision を準備する。同じ入力で再実行できる。首回リリースの plan / freeze / promote-reader は実行アカウント、IAP のオーディエンス、許可管理者、Firestore とバケットまで読み返す。初回用 Build ID は互換 revision のラベルにも保存する。初回の plan の前にこの準備を終える。
+初回用 Build が成功してから `python scripts/csv_rollback.py stage --manifest <release.json> --recovery-build-id <初回用 Build ID> --credential-file <指定資格情報> --evidence-dir <検証記録の保存先>` で互換 revision を準備する。初回の候補 SHA、リポジトリ、候補 Build ID、初回用 Build の成果物 digest を読み返し、従来の安定版からタグなし・0% の互換 revision を準備する。同じ入力で再実行できる。この復旧コマンドは実行アカウント、IAP のオーディエンス、許可管理者、Firestore とバケットの設定を照合する。復旧用 Build ID は互換 revision のラベルにも保存する。
 
 実際の切戻しでは、まず変更受付を止め、実行中の資料処理を完了させ、既存のリリースロックとスケジューラをリリース手順で保全する。互換 Web とその時点の公開済み統計・表関数の適合を確認する。Web と刷新 Job の復旧範囲を別々に決定し、Web が戻る場合も候補・正式のリンクを有効期限まで復旧可能にする。以下は本番変更を別途承認した際の Web 向け実行順である。
 
@@ -29,4 +35,4 @@ localhost の使い捨て Firestore emulator、プロジェクトの Python 開�
 
 1 MiB を超える総覧CSVの保存途中のキャンセルも確認する。同じローカル環境で `python -m e2e.interrupted_export_fixture --summary-file <保存した総覧CSV> --job-info <一時ジョブ情報> --port <未使用ポート>` を起動する。別の端末から `node e2e/interrupted-export-browser.cjs http://127.0.0.1:<ポート> <一時ジョブ情報> <証拠ディレクトリ> <一時ダウンロードディレクトリ>` を実行する。Chromium が途中まで受信したバイト数を観測してキャンセルし、同じURLを開き直して保存したファイルの件数・長さ・SHA-256とファイル名を照合する。
 
-リリース承認用では、事前取得した候補・互換の digest 固定イメージをローカル Docker に用意する。同じコマンドに `--manifest <release.json> --recovery-image <互換イメージ@sha256:…>` を追加する。ツールはローカルの RepoDigest を照合し、各イメージの `/app` を展開してその内容を同じ手順で起動し、両イメージと Git SHA を証拠に記録する。Firestore、GCS、IAP と分析入力は隔離したローカルのデータを使う。実環境の IAM・イメージ起動・入口確認は本番の別工程で行う。
+復旧用イメージで両 Web のダウンロードを照合する場合は、事前取得した候補・互換の digest 固定イメージをローカル Docker に用意する。同じコマンドに `--manifest <release.json> --recovery-image <互換イメージ@sha256:…>` を追加する。ツールはローカルの RepoDigest を照合し、各イメージの `/app` を展開してその内容を同じ手順で起動し、両イメージと Git SHA を証拠に記録する。Firestore、GCS、IAP と分析入力は隔離したローカルのデータを使う。実環境の IAM・イメージ起動・入口確認は本番の別工程で行う。

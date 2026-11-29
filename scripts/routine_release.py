@@ -21,7 +21,7 @@ import subprocess
 import sys
 from datetime import date, datetime, timezone, timedelta
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -47,7 +47,7 @@ from scripts.verify_service_access_contract import (
 )
 from scripts.validate_refresh_job import validate_refresh_job, validate_refresh_execution
 from scripts.render_runtime_env import news_usage_environment
-from scripts.release_workloads import (RAG_JOB, RAG_ACCOUNT, rag_deploy_arguments,
+from scripts.release_workloads import (RAG_JOB, RAG_ACCOUNT, rag_deploy_arguments, verify_previous_reader,
                                       verify_rag_job, verify_web_environment, validate_web_values, verify_ingress, read_iap_backend, has_rag_command_fence)
 
 PROTOCOL = "monitor.routine-update.v1"
@@ -61,6 +61,7 @@ REGION = "us-central1"
 SERVICE = "oura-navi-monitor"
 JOB = "oura-navi-monitor-refresh"
 DATASET = "oura_navi_monitor"
+FIRST_RELEASE_EXPORT_BUCKET = "oura-navi-monitor-user_data"
 SCHEDULER = "oura-navi-monitor-refresh-three-hour"
 LEGACY_SCHEDULER = "oura-navi-monitor-refresh-quarter-hour"
 JOB_URI = f"https://{REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/{PROJECT}/jobs/{JOB}:run"
@@ -199,6 +200,8 @@ def manifest_contract(value: dict) -> dict:
         if value["ragJob"] != RAG_JOB or value["ragServiceAccount"] != RAG_ACCOUNT:
             raise ValueError("dedicated document Job identity mismatch")
         validate_web_values(value["iapAudience"], value["exportBucket"], value["projectNumber"])
+        if value.get("firstV2Upgrade") and value["exportBucket"] != FIRST_RELEASE_EXPORT_BUCKET:
+            raise ValueError(f"first release requires the approved CSV export bucket {FIRST_RELEASE_EXPORT_BUCKET}")
     else:
         workbook = Path(value["workbook"])
         if not workbook.is_absolute() or not workbook.is_file() or file_digest(workbook) != value["workbookSha256"]:
@@ -407,70 +410,58 @@ def require_reader_pair(receipt: dict, snapshot: dict) -> None:
         raise ValueError("reader queries moved away from the verified publication")
 
 
-def validate_csv_rehearsal(path: Path, manifest: dict, rollback: dict) -> None:
-    """Compare independently saved Chromium downloads from the isolated, same-origin rehearsal."""
+def validate_candidate_downloads(path: Path, manifest: dict, receipt: dict) -> None:
     evidence = load(path)
-    required = {"verificationKind": "image-app-files-with-local-fixtures",
-                "gitSha": manifest["gitSha"], "candidateImage": manifest["image"],
-                "recoveryImage": rollback["image"], "baseImage": rollback["baseImage"], "expired": 410}
-    if any(evidence.get(key) != value for key, value in required.items()) or not evidence.get("chromium"):
-        raise ValueError("CSV rehearsal does not identify the reviewed browser, images or expiration result")
-    origin = str(evidence.get("origin", ""))
-    address = urlsplit(origin)
-    if (address.scheme not in {"http", "https"} or not address.hostname or address.username
-            or address.password or address.query or address.fragment or address.path):
-        raise ValueError("CSV rehearsal must identify one isolated origin")
-    expected_labels = {"summary", "person", "legacy-inline", "legacy-object"}
-    records = evidence.get("records", [])
-    if (len(records) != len(expected_labels) or {r.get("label") for r in records} != expected_labels
-            or len({r.get("jobId") for r in records}) != len(records)):
-        raise ValueError("CSV rehearsal needs current downloads and projected inline/object legacy snapshots")
-    for row in records:
-        job_id = row.get("jobId", "")
-        if (not re.fullmatch(r"export_[0-9a-f]{40}", job_id) or
-                row.get("url") != f"{origin}/api/export/jobs/{job_id}/download"):
-            raise ValueError("CSV download must use the same issued origin and opaque job link")
-        if (row.get("foreignAdmin") != 404 or row.get("unauthenticated") not in (401, 403)
-                or type(row.get("rows")) is not int or row["rows"] < 1):
-            raise ValueError("CSV rehearsal lacks row or owner-access evidence")
-        recovered = row.get("recovery", {})
-        if not isinstance(row.get("filename"), str) or not row["filename"].endswith(".csv"):
-            raise ValueError("CSV browser attachment filename is missing")
-        if recovered.get("url", row["url"]) != row["url"]:
-            raise ValueError("CSV recovery used a different download link")
-        for name in ("bytes", "sha256", "filename"):
-            if recovered.get(name) != row.get(name):
-                raise ValueError("recovered CSV differs from the issued attachment")
-        if type(row.get("bytes")) is not int or row["bytes"] < 1:
-            raise ValueError("CSV browser download was empty")
-        if row["label"].startswith("legacy-"):
-            if not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sourceSha256", ""))) or row["sourceSha256"] == row["sha256"]:
-                raise ValueError("legacy attachment must project the original identifying snapshot")
-        for prefix in ("candidate", "recovery"):
-            downloaded = path.parent / f"{prefix}-{row['label']}.csv"
-            if not downloaded.is_file() or downloaded.stat().st_size != row["bytes"] or file_digest(downloaded) != row.get("sha256"):
-                raise ValueError(f"missing or changed {prefix} {row['label']} CSV download")
-            if row["label"].startswith("legacy-"):
-                personal = row["label"] == "legacy-inline"
-                expected_prefix = "monitor_user" if personal else "monitor_summary_all"
-                if row["filename"] != expected_prefix + "_2026-08-01_2026-08-01_JST.csv":
-                    raise ValueError("unexpected legacy filename")
-                with downloaded.open(encoding="utf-8-sig", newline="") as stream:
-                    reader = csv.DictReader(stream, strict=True)
-                    metrics = list(reader)
-                if len(metrics) != 1 or not reader.fieldnames:
-                    raise ValueError("legacy rehearsal did not preserve its fixed employee metric")
-                expected = (metrics[0].get("セクション") == "個人サマリー" and
-                            metrics[0].get("項目") == "質問数" and metrics[0].get("値") == "37") if personal else (
-                                metrics[0].get("期間内質問数") == "37")
-                if (not expected or {"roster_id", "社員名", "メール", "利用者番号", "分析ラベル"}.intersection(reader.fieldnames)
-                        or any(marker in value for value in metrics[0].values()
-                               for marker in ("roster_", "旧版テスト社員", "@example.invalid"))):
-                    raise ValueError("legacy rehearsal contains identity data or lost its frozen metric")
+    origin = receipt["origin"]
+    expected = {"gitSha": manifest["gitSha"], "image": manifest["image"], "origin": origin}
+    if any(evidence.get(key) != value for key, value in expected.items()):
+        raise ValueError("CSV downloads belong to a different candidate image or origin")
+    reports = {
+        "summary": ("monitor_summary_", {"期間内質問数", "期間内利用日数"}),
+        "person": ("monitor_user_", {"セクション", "項目", "値"}),
+        "news": ("news-usage-", {"record_type", "active_users"}),
+    }
+    downloads = evidence.get("downloads", {})
+    if not isinstance(downloads, dict) or set(downloads) != set(reports):
+        raise ValueError("require one candidate browser download each for summary, person and News")
+    job_urls = set()
+    for kind, (prefix, headers) in reports.items():
+        row = downloads[kind]
+        if not isinstance(row, dict):
+            raise ValueError(f"{kind} CSV download record is invalid")
+        filename = row.get("filename", "")
+        if not isinstance(filename, str) or not re.fullmatch(re.escape(prefix) + r"[a-zA-Z0-9_-]+\.csv", filename):
+            raise ValueError(f"{kind} CSV attachment filename does not match the report")
+        url = row.get("url", "")
+        if not isinstance(url, str) or not url.startswith(origin + "/"):
+            raise ValueError(f"{kind} CSV did not come from the candidate origin")
+        if kind == "news":
+            address = urlsplit(url)
+            query = parse_qs(address.query, keep_blank_values=True)
+            fingerprints = query.get("expected_roster_fingerprint", [])
+            if (address.path != "/api/news-usage/report.csv" or address.fragment
+                    or query.get("expected_published_run_id") != [receipt["newsPublishedRunId"]]
+                    or len(fingerprints) != 1 or not fingerprints[0].strip()):
+                raise ValueError("News CSV URL does not identify the accepted publication and roster")
+        else:
+            if not re.fullmatch(re.escape(origin) + r"/api/export/jobs/export_[0-9a-f]{40}/download", url) or url in job_urls:
+                raise ValueError(f"{kind} CSV requires a distinct candidate download job")
+            job_urls.add(url)
+        downloaded = path.parent / f"candidate-{kind}.csv"
+        if (type(row.get("bytes")) is not int or row["bytes"] < 1 or not downloaded.is_file()
+                or downloaded.stat().st_size != row["bytes"] or file_digest(downloaded) != row.get("sha256")):
+            raise ValueError(f"missing, empty or changed candidate {kind} CSV download")
+        try:
+            with downloaded.open(encoding="utf-8-sig", newline="") as stream:
+                records = csv.reader(stream, strict=True)
+                if not headers.issubset(next(records, [])) or not any(next(records, [])):
+                    raise ValueError(f"candidate {kind} attachment lacks the expected CSV report or data")
+        except (UnicodeError, csv.Error) as exc:
+            raise ValueError(f"candidate {kind} attachment is not a readable CSV") from exc
 
 
 def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: str, *,
-                        csv_rollback: dict | None = None, frozen_publication: dict | None = None) -> dict | None:
+                        frozen_publication: dict | None = None) -> dict | None:
     expected = {"receiptType": "monitor.routine-acceptance.v1", "stage": stage,
                 **{key: manifest[key] for key in ("project", "region", "service", "revision", "image", "gitSha", "buildId")}}
     if any(receipt.get(key) != value for key, value in expected.items()):
@@ -500,7 +491,7 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
     if manifest.get("firstV2Upgrade"):
         artifacts.append("historicalTurnsEvidence")
         if stage == "candidate-software":
-            artifacts.append("csvRollbackEvidence")
+            artifacts.append("csvDownloadEvidence")
     for kind in artifacts:
         artifact = receipt.get(kind, {})
         source = Path(artifact.get("path", ""))
@@ -523,9 +514,7 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
         raise ValueError("candidate-first proof must read the existing supported publication")
     if manifest.get("firstV2Upgrade"):
         if stage == "candidate-software":
-            if not csv_rollback:
-                raise ValueError("reviewed CSV rollback image is missing")
-            validate_csv_rehearsal(Path(receipt["csvRollbackEvidence"]["path"]), manifest, csv_rollback)
+            validate_candidate_downloads(Path(receipt["csvDownloadEvidence"]["path"]), manifest, receipt)
         policy = SCOPE_POLICY_VERSION if stage == "production-software-v3" else PREVIOUS_SCOPE_POLICY_VERSION
         snapshot = publication_pair(inventory["pipeline"], policy)
         sample = load(receipt["historicalTurnsEvidence"]["path"])
@@ -622,8 +611,7 @@ class Cloud:
         return self.gcloud("run", "jobs", "describe", RAG_JOB, f"--region={REGION}")
 
     def legacy_rag_revisions(self, service: dict, candidate: dict, *, unfenced: list[str]) -> list[str]:
-        from scripts.csv_rollback import BASE_IMAGE, BASE_SHA, verify_readonly_ingress
-        from scripts.release_workloads import RAG_FENCE_ENV
+        from scripts.release_workloads import BASE_SHA, BASE_IMAGE, RAG_FENCE_ENV, matches_revision_image
 
         planes = traffic_planes(service, label=SERVICE)
         routable = [item for plane in planes.values() for item in plane if item["tag"] or item["percent"]]
@@ -637,13 +625,17 @@ class Cloud:
             container = containers[0] if len(containers) == 1 else {}
             standard_entry = (bool(container) and not any(container.get(k) for k in ("command", "args", "volumeMounts"))
                               and not spec.get("volumes"))
-            digest = revision.get("status", {}).get("imageDigest") or container.get("image")
-            if standard_entry and digest == BASE_IMAGE and revision.get("metadata", {}).get("labels", {}).get("git-sha") == BASE_SHA:
+            declared = container.get("image")
+            resolved = revision.get("status", {}).get("imageDigest")
+            if (standard_entry and revision.get("metadata", {}).get("labels", {}).get("git-sha") == BASE_SHA
+                    and matches_revision_image(declared, resolved, BASE_IMAGE)):
                 continue  # This exact production reader has no materials routes.
-            if standard_entry and digest == self.m["image"] and has_rag_command_fence(revision):
+            if standard_entry and matches_revision_image(declared, resolved, self.m["image"]) and has_rag_command_fence(revision):
                 continue
             if name.startswith(SERVICE + "-fb-"):
-                if verify_readonly_ingress(self.gcloud, self.m, revision)["image"] == digest:
+                from scripts.csv_rollback import verify_readonly_ingress
+                historical = verify_readonly_ingress(self.gcloud, self.m, revision)
+                if matches_revision_image(declared, resolved, historical["image"]):
                     continue  # The original recovery Build also identifies readers from an earlier release.
             legacy.append(name)
             markers = [row.get("value") for row in container.get("env", []) if row.get("name") == RAG_FENCE_ENV]
@@ -879,14 +871,18 @@ def prepare(manifest: dict, cloud: Cloud, directory: Path) -> dict:
     manifest_contract(manifest)
     verify_operator_source(manifest["gitSha"])
     build = cloud.gcloud("builds", "describe", manifest["buildId"], f"--region={REGION}")
-    if build.get("status") != "SUCCESS" or build.get("substitutions", {}).get("COMMIT_SHA") != manifest["gitSha"]:
+    if (build.get("id") != manifest["buildId"] or build.get("status") != "SUCCESS"
+            or build.get("substitutions", {}).get("COMMIT_SHA") != manifest["gitSha"]):
         raise ValueError("exact candidate Build has not succeeded")
     image_digest = manifest["image"].rsplit("@", 1)[1]
     source = build.get("sourceProvenance", {}).get("resolvedGitSource", {})
     if source.get("url") != "https://github.com/Aoki-311/oura_navi_monitor.git" or source.get("revision") != manifest["gitSha"]:
         raise ValueError("Build resolved source does not prove the exact repository and Git SHA")
-    if not any(row.get("digest") == image_digest and str(row.get("name", "")).split(":", 1)[0] == manifest["image"].split("@", 1)[0] for row in build.get("results", {}).get("images", [])):
-        raise ValueError("Build result does not prove the candidate image digest")
+    repository = manifest["image"].split("@", 1)[0]
+    images = [row for row in build.get("results", {}).get("images", [])
+              if row.get("name") in {repository, f"{repository}:{manifest['gitSha']}"}]
+    if len(images) != 1 or images[0].get("digest") != image_digest:
+        raise ValueError("Build result does not prove the unique candidate image digest")
     live = cloud.inventory()
     verify_candidate(service=live["service"], revision=live["revision"], expected_project_id=PROJECT,
                      expected_project_number=manifest["projectNumber"], expected_region=REGION,
@@ -907,8 +903,7 @@ def prepare(manifest: dict, cloud: Cloud, directory: Path) -> dict:
         if live["ragJob"] is None:
             require_idle_rag(live["ragWork"])
         if manifest.get("firstV2Upgrade"):
-            from scripts.csv_rollback import verify_csv_rollback
-            state["csvRollbackReceipt"] = verify_csv_rollback(cloud.gcloud, manifest, build)
+            verify_previous_reader(cloud.gcloud, manifest)
         state["writerContract"] = cloud.verify_writer_contract()
     else:
         state["initialRoster"] = cloud.roster_summary()
@@ -961,10 +956,8 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
                             "update-job": "production-software", "verify-readers": "production-software"}.get(stage)
     if m.get("firstV2Upgrade") and stage == "complete":
         acceptance_stage = "production-software-v3"
-    if m.get("firstV2Upgrade") and stage in {"freeze", "promote-reader"}:
-        from scripts.csv_rollback import verify_csv_rollback
-        if verify_csv_rollback(cloud.gcloud, m, state["build"]) != state["csvRollbackReceipt"]:
-            raise ValueError("the reviewed CSV-compatible rollback revision changed")
+    if m.get("firstV2Upgrade") and not promoted and stage in {"freeze", "promote-reader"}:
+        verify_previous_reader(cloud.gcloud, m)
     if m.get("firstV2Upgrade") and "freeze" in done and not state.get("restoredAt"):
         if publication_pair(live["pipeline"], PREVIOUS_SCOPE_POLICY_VERSION) != state["frozenPublication"]:
             raise ValueError("frozen publication changed before resuming the writer")
@@ -972,7 +965,7 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         if not args.acceptance_receipt:
             raise ValueError("this stage requires a fresh real API/browser acceptance receipt")
         receipt = load(args.acceptance_receipt)
-        sample = validate_acceptance(receipt, m, live, acceptance_stage, csv_rollback=state.get("csvRollbackReceipt"),
+        sample = validate_acceptance(receipt, m, live, acceptance_stage,
                                      frozen_publication=state.get("frozenPublication"))
         if sample is not None and "freeze" in done and sample != state["historicalTurnComparison"]:
             raise ValueError("historical employee comparison changed after freezing")
@@ -1024,7 +1017,7 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         if software:
             require_idle_rag(live["ragWork"])
             if m.get("firstV2Upgrade"):
-                state["historicalTurnComparison"] = validate_acceptance(receipt, m, live, acceptance_stage, csv_rollback=state.get("csvRollbackReceipt"))
+                state["historicalTurnComparison"] = validate_acceptance(receipt, m, live, acceptance_stage)
                 state["frozenPublication"] = publication_pair(live["pipeline"], PREVIOUS_SCOPE_POLICY_VERSION)
     elif stage == "update-rag-job":
         prior = live.get("ragJob")

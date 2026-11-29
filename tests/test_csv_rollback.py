@@ -28,8 +28,12 @@ def first_upgrade():
     build["results"] = {"images":[]}
     account, name = m["webServiceAccount"], recovery.fallback_name(m)
     image = recovery.ROLLBACK_REPOSITORY + "@" + digest
-    old = {"metadata":{"labels":{"git-sha":recovery.BASE_SHA}}, "spec":{"serviceAccountName":account,
-           "containers":[{"image":recovery.BASE_IMAGE}]}, "status":{"imageDigest":recovery.BASE_IMAGE}}
+    old = {"metadata": {"name": m["previousRevision"], "namespace": m["projectNumber"], "generation": 1,
+                        "labels": {"git-sha": recovery.BASE_SHA, "cloud.googleapis.com/location": recovery.REGION,
+                                   "serving.knative.dev/service": recovery.SERVICE}},
+           "spec": {"serviceAccountName": account, "containers": [{"image": recovery.BASE_IMAGE}]},
+           "status": {"observedGeneration": 1, "conditions": [{"type": "Ready", "status": "True"}],
+                      "imageDigest": recovery.BASE_IMAGE}}
     env = [{"name":"MONITOR_EXPORT_BUCKET","value":m["exportBucket"]},
            {"name":"MONITOR_IAP_AUDIENCE","value":m["iapAudience"]},{"name":"MONITOR_ALLOW_UNVERIFIED_LOCAL","value":"false"},
            {"name":"MONITOR_ADMIN_ALLOWLIST","value":"admin@example.invalid"}]

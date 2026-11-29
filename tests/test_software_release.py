@@ -94,62 +94,101 @@ def test_rag_readback_rejects_mismatches(field):
         workloads.verify_rag_job(job, "target")
 
 
-CSV_BUILD = "71566b51-4aad-41e5-ad6e-c8691829fdeb"
+@pytest.mark.parametrize("declared,resolved,accepted", [
+    (workloads.BASE_IMAGE, None, True),
+    (workloads.BASE_IMAGE, workloads.BASE_IMAGE.split("@")[1], True),
+    (workloads.REPOSITORY + ":" + workloads.BASE_SHA, workloads.BASE_IMAGE, True),
+    (workloads.REPOSITORY + ":" + workloads.BASE_SHA, workloads.BASE_IMAGE.split("@")[1], True),
+    (workloads.REPOSITORY + ":" + workloads.BASE_SHA, None, False),
+    (workloads.REPOSITORY + "@sha256:" + "0" * 64, workloads.BASE_IMAGE, False),
+    (workloads.BASE_IMAGE, "sha256:" + "f" * 64, False),
+    ("wrong-repository:" + workloads.BASE_SHA, workloads.BASE_IMAGE, False),
+])
+def test_initial_reader_image_matches_declared_and_resolved_digests(declared, resolved, accepted):
+    assert workloads.matches_revision_image(declared, resolved, workloads.BASE_IMAGE) is accepted
 
 
-def rehearsed_csv(tmp_path, manifest, rollback):
-    origin = "http://127.0.0.1:18080"
-    data = {"verificationKind": "image-app-files-with-local-fixtures", "chromium": "CLI-rehearsal-fixture", "origin": origin, "expired": 410,
-            "gitSha": manifest["gitSha"], "candidateImage": manifest["image"],
-            "baseImage": rollback["baseImage"], "recoveryImage": rollback["image"], "records": []}
-    for index, label in enumerate(("summary", "person", "legacy-inline", "legacy-object")):
-        job_id = f"export_{index:040x}"
-        for phase in ("candidate", "recovery"):
-            path = tmp_path / f"{phase}-{label}.csv"
-            data_by_label = {
-                "legacy-inline": "セクション,項目,値\n個人サマリー,質問数,37\n",
-                "legacy-object": "期間内質問数\n37\n",
-            }
-            path.write_text(data_by_label.get(label, f"kind,turns\n{label},2\n"))
+@pytest.mark.parametrize("field", ["revision", "project", "region", "service", "entrypoint", "account", "ready"])
+def test_first_upgrade_rejects_wrong_serving_reader(tmp_path, monkeypatch, field):
+    m, live, cloud, *_ = setup_software_rehearsal(tmp_path, monkeypatch, existing=False, first=True)
+    reader = live["reviewedRevisions"][m["previousRevision"]]
+    workloads.verify_previous_reader(cloud.gcloud, m)
+    if field == "revision":
+        reader["metadata"]["name"] = "other-revision"
+    elif field == "project":
+        reader["metadata"]["namespace"] = "11111111"
+    elif field == "region":
+        reader["metadata"]["labels"]["cloud.googleapis.com/location"] = "other"
+    elif field == "service":
+        reader["metadata"]["labels"]["serving.knative.dev/service"] = "other"
+    elif field == "entrypoint":
+        reader["spec"]["containers"][0]["command"] = ["other"]
+    elif field == "account":
+        reader["spec"]["serviceAccountName"] = "other"
+    else:
+        reader["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+    with pytest.raises(ValueError):
+        workloads.verify_previous_reader(cloud.gcloud, m)
 
-        filename = {"legacy-inline": "monitor_user_2026-08-01_2026-08-01_JST.csv",
-                    "legacy-object": "monitor_summary_all_2026-08-01_2026-08-01_JST.csv"}.get(label, label + ".csv")
-        saved = {"filename": filename, "bytes": path.stat().st_size, "sha256": release.file_digest(path)}
-        data["records"].append({"label": label, "sourceSha256": "a" * 64, "url": origin + f"/api/export/jobs/{job_id}/download",
-                                "jobId": job_id, "rows": 1, **saved, "recovery": saved,
-                                "foreignAdmin": 404, "unauthenticated": 401})
-    path = tmp_path / "csv-rehearsal.json"
-    path.write_text(json.dumps(data))
+
+def candidate_csv(tmp_path, manifest, receipt):
+    origin = receipt["origin"]
+    date = "2026-11-20"
+    samples = {
+        "summary": (f"monitor_summary_all_{date}_{date}_JST.csv", "期間内質問数,期間内利用日数\n2,1\n"),
+        "person": (f"monitor_user_{date}_{date}_JST.csv", "セクション,項目,値\n個人サマリー,質問数,2\n"),
+        "news": (f"news-usage-all-{date}-{date}.csv", "record_type,active_users\nsummary,1\n"),
+    }
+    downloads = {}
+    for index, (kind, (filename, content)) in enumerate(samples.items()):
+        path = tmp_path / f"candidate-{kind}.csv"
+        path.write_text(content, encoding="utf-8-sig")
+        if kind == "news":
+            url = (f"{origin}/api/news-usage/report.csv?expected_published_run_id={receipt['newsPublishedRunId']}"
+                   "&expected_roster_fingerprint=fixture-fingerprint")
+        else:
+            url = f"{origin}/api/export/jobs/export_{index:040x}/download"
+        downloads[kind] = {"filename": filename, "bytes": path.stat().st_size, "sha256": release.file_digest(path), "url": url}
+    evidence = {"gitSha": manifest["gitSha"], "image": manifest["image"], "origin": origin, "downloads": downloads}
+    path = tmp_path / "candidate-csv.json"
+    path.write_text(json.dumps(evidence))
     return {"path": str(path), "sha256": release.file_digest(path)}
 
 
-@pytest.mark.parametrize("corrupt", ["owner", "origin", "empty", "image", "source-only", "bytes", "artifact", "missing-person"])
-def test_first_csv_gate_rechecks_same_origin_and_real_attachments(tmp_path, corrupt):
-    manifest = {"gitSha": "a" * 40, "image": "candidate@sha256:" + "b"*64}
-    rollback = {"image": "recovery@sha256:" + "c"*64, "baseImage": "legacy@sha256:" + "d"*64}
-    path = Path(rehearsed_csv(tmp_path, manifest, rollback)["path"])
-    release.validate_csv_rehearsal(path, manifest, rollback)
-    evidence = json.loads(path.read_text())
-    person = evidence["records"][1]
-    if corrupt == "owner":
-        person["foreignAdmin"] = 200
-    elif corrupt == "origin":
-        person["url"] = person["url"].replace("18080", "18081")
-    elif corrupt == "source-only":
-        evidence["verificationKind"] = "source-with-local-fixtures"
-    elif corrupt == "empty":
-        person["rows"] = 0
+@pytest.mark.parametrize("corrupt", ["origin", "image", "wrong-route", "duplicate-job", "news-publication",
+                                    "news-roster", "empty", "artifact", "missing-person", "wrong-kind"])
+def test_first_csv_gate_rechecks_candidate_downloads(tmp_path, corrupt):
+    manifest = {"gitSha": "a" * 40, "image": "candidate@sha256:" + "b" * 64}
+    receipt = {"origin": "https://candidate.example", "newsPublishedRunId": "news-v2"}
+    path = Path(candidate_csv(tmp_path, manifest, receipt)["path"])
+    release.validate_candidate_downloads(path, manifest, receipt)
+    data = json.loads(path.read_text())
+    rows = data["downloads"]
+    if corrupt == "origin":
+        data["origin"] = "https://different.example"
     elif corrupt == "image":
-        evidence["recoveryImage"] = manifest["image"]
-    elif corrupt == "bytes":
-        person["recovery"]["bytes"] += 1
+        data["image"] = "different"
+    elif corrupt == "wrong-route":
+        rows["person"]["url"] += "/other"
+    elif corrupt == "duplicate-job":
+        rows["person"]["url"] = rows["summary"]["url"]
+    elif corrupt == "news-publication":
+        rows["news"]["url"] = rows["news"]["url"].replace("news-v2", "old")
+    elif corrupt == "news-roster":
+        rows["news"]["url"] = rows["news"]["url"].split("&expected_roster")[0]
+    elif corrupt == "empty":
+        rows["summary"]["bytes"] = 0
     elif corrupt == "artifact":
-        (tmp_path / "recovery-summary.csv").write_bytes(b"another attachment")
+        (tmp_path / "candidate-person.csv").write_bytes(b"changed")
+    elif corrupt == "wrong-kind":
+        path_to_file = tmp_path / "candidate-person.csv"
+        path_to_file.write_bytes((tmp_path / "candidate-summary.csv").read_bytes())
+        rows["person"].update(bytes=path_to_file.stat().st_size, sha256=release.file_digest(path_to_file))
     else:
-        evidence["records"].pop()
-    path.write_text(json.dumps(evidence))
+        del rows["person"]
+    path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
-        release.validate_csv_rehearsal(path, manifest, rollback)
+        release.validate_candidate_downloads(path, manifest, receipt)
 
 
 class Provider:
@@ -158,6 +197,7 @@ class Provider:
         self.m, self.live = manifest, live
         self.commands = []
         self.interrupt_create = True
+        self.interrupt_resume = True
         self.fs = object()
 
     def inventory(self):
@@ -191,13 +231,8 @@ class Provider:
         if args[:2] == ("builds", "describe"):
             repo = self.m["image"].split("@")[0]
             images = [{"name": repo, "digest": self.m["image"].split("@")[1]}]
-            steps = []
-            if args[2] == CSV_BUILD and self.m.get("firstV2Upgrade"):
-                images = [{"name": repo + "-csv-rollback:" + self.m["gitSha"], "digest": "sha256:" + "d" * 64}]
-                steps = [{"id": "build-csv-recovery", "name": "gcr.io/cloud-builders/docker",
-                          "args": ["build", "-f", "deploy/Dockerfile.csv-rollback", "-t", images[0]["name"], "."]}]
-            return {"id": args[2], "steps": steps, "status": "SUCCESS",
-                    "substitutions": {"COMMIT_SHA": self.m["gitSha"], "_CANDIDATE_BUILD_ID": self.m["buildId"]},
+            assert args[2] == self.m["buildId"], "unexpected non-candidate Build lookup"
+            return {"id": args[2], "status": "SUCCESS", "substitutions": {"COMMIT_SHA": self.m["gitSha"]},
                     "sourceProvenance": {"resolvedGitSource": {"url": "https://github.com/Aoki-311/oura_navi_monitor.git", "revision": self.m["gitSha"]}},
                     "results": {"images": images}}
         if verb == ("run", "services", "describe"):
@@ -213,7 +248,8 @@ class Provider:
                     row.update(scope_policy_version=release.SCOPE_POLICY_VERSION, published_run_id=source + "-run",
                                data_through="2026-11-28T03:04:12Z")
                 self.live["pipeline"]["news_usage"]["roster_snapshot_run_id"] = "published-run"
-                raise release.Pending("simulated lost resume response followed by a real schedule tick")
+                if self.interrupt_resume:
+                    raise release.Pending("simulated lost resume response followed by a real schedule tick")
         elif verb in {("run", "jobs", "create"), ("run", "jobs", "update")} and args[3] == workloads.RAG_JOB:
             assert args == workloads.rag_deploy_arguments(self.live["ragJob"] is None, self.m["image"])
             self.live["ragJob"] = document_job(self.m["image"])
@@ -237,8 +273,7 @@ class Provider:
         return {}
 
 
-@pytest.mark.parametrize(("existing", "first"), [(False, False), (True, False), (False, True)])
-def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch, existing, first):
+def setup_software_rehearsal(tmp_path, monkeypatch, *, existing, first):
     m, live, _ = real_invariant_fixture(tmp_path, monkeypatch)
     for key in ("expectedRoster", "workbook", "workbookSha256"):
         m.pop(key)
@@ -251,7 +286,7 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
     if first:
         # Production shape from the 2026-11-28 read-only inventory, with offline Build/run IDs.
         writer = f"lcs-agent@{release.PROJECT}.iam.gserviceaccount.com"
-        m.update(firstV2Upgrade=True, projectNumber="643644246736", webServiceAccount=writer,
+        m.update(firstV2Upgrade=True, exportBucket="oura-navi-monitor-user_data", projectNumber="643644246736", webServiceAccount=writer,
                  jobServiceAccount=writer, iapAudience="/projects/643644246736/locations/us-central1/services/oura-navi-monitor",
                  previousRevision="oura-navi-monitor-6aa7864-c5e10435")
         m["schedulerAccounts"] = {release.SCHEDULER: f"oura-monitor-scheduler@{release.PROJECT}.iam.gserviceaccount.com",
@@ -282,20 +317,13 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
     previous_refresh = m["image"].split("@")[0] + "@sha256:c42a1766d2525c62753dd146028e2f204ba830518f9adfd7d99de96b9b7d87e9"
     live["job"]["spec"]["containers"][0]["image"] = previous_refresh if first else "previous"
     if first:
-        fallback, previous = copy.deepcopy(revision), copy.deepcopy(revision)
-        fallback_name = f"{release.SERVICE}-fb-{m['gitSha'][:7]}-{m['buildId'][:8]}"
-        for rev, name, img in ((fallback, fallback_name, m["image"].split("@")[0] + "-csv-rollback@sha256:" + "d"*64),
-                               (previous, m["previousRevision"], observed_base)):
-            rev["metadata"]["name"] = name
-            rev["metadata"]["labels"]["serving.knative.dev/service"] = release.SERVICE
-            rev["spec"]["containers"][0]["image"] = img
-            rev["status"]["imageDigest"] = img
-        env = fallback["spec"]["containers"][0]["env"]
-        env[:] = [row for row in env if row["name"] != workloads.RAG_FENCE_ENV]
-        fallback["metadata"]["labels"]["csv-rollback"] = "6aa7864"
-        fallback["metadata"]["labels"]["csv-build-id"] = CSV_BUILD
-        previous["metadata"]["labels"]["git-sha"] = "6aa78642a4ae453d4b263779d79bd35641373c46"
-        live["reviewedRevisions"] = {fallback_name: fallback, m["previousRevision"]: previous, m["revision"]: revision}
+        previous = copy.deepcopy(revision)
+        previous["metadata"]["name"] = m["previousRevision"]
+        previous["metadata"]["labels"].update({"git-sha": "6aa78642a4ae453d4b263779d79bd35641373c46",
+                                               "serving.knative.dev/service": release.SERVICE})
+        previous["spec"]["containers"][0]["image"] = observed_base
+        previous["status"]["imageDigest"] = observed_base
+        live["reviewedRevisions"] = {m["previousRevision"]: previous, m["revision"]: revision}
     for source, row in live["pipeline"].items():
         row["data_through"] = "2026-11-28T02:01:34.828795Z" if source == "published" else "2026-11-28T02:03:13.936359Z"
         if first:
@@ -329,7 +357,20 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
     monkeypatch.setattr(release, "now", lambda: "2026-11-28T03:00:00+00:00")
     manifest_path, state_path = tmp_path / "manifest.json", tmp_path / "routine-state.json"
     manifest_path.write_text(json.dumps(m))
+    return m, live, cloud, locks, manifest_path, state_path
+
+
+@pytest.mark.parametrize(("existing", "first", "interruptions"), [
+    (False, False, True), (True, False, True), (False, True, True), (False, True, False),
+], ids=["False-False", "True-False", "False-True", "first-v2-clean"])
+def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch, existing, first, interruptions):
+    m, live, cloud, locks, manifest_path, state_path = setup_software_rehearsal(
+        tmp_path, monkeypatch, existing=existing, first=first)
+    cloud.interrupt_create = cloud.interrupt_resume = interruptions
+    calls = []
+
     def cli(args):
+        calls.append(args[args.index("--stage") + 1] if args[0] == "step" else args[0])
         monkeypatch.setattr(sys, "argv", ["routine_release", *map(str,args), "--credential-file", "/fixture/no-credentials"])
         return release.main()
     assert cli(["plan", "--manifest", manifest_path, "--evidence-dir", tmp_path]) == 0
@@ -339,7 +380,6 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
         receipt["legacyRagIntakePaused"] = True
     if first:
         receipt.update(chatPublishedRunId="published-v2", newsPublishedRunId="news_usage-v2")
-        receipt["csvRollbackEvidence"] = rehearsed_csv(tmp_path, m, release.load(state_path)["csvRollbackReceipt"])
         baseline = tmp_path / "previous-stable-turn-count.json"
         baseline.write_text(json.dumps({"origin": live["service"]["status"]["url"], "revision": m["previousRevision"],
                                          "sampleIdHash": "b" * 64, "dateJst": "2026-11-20", "oldPublishedCount": 2,
@@ -359,6 +399,8 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
             if stage == "complete":
                 receipt.update(stage="production-software-v3", chatPublishedRunId="published-run", newsPublishedRunId="news_usage-run")
             receipt["origin"] = "https://candidate.example" if receipt["stage"] == "candidate-software" else "https://production.example"
+            if first and receipt["stage"] == "candidate-software":
+                receipt["csvDownloadEvidence"] = candidate_csv(tmp_path, m, receipt)
             if first:
                 sample = {"sampleIdHash": "b"*64, "dateJst": "2026-11-20", "verifiedTurns": 2, "readerTurns": 2,
                           "oldPublishedCount": 2, "restoredTurns": 0, "removedRepeatAttempts": 0,
@@ -374,7 +416,7 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
             natural = tmp_path / "natural.json"
             natural.write_text(json.dumps({"executionName": release.JOB + "-abcde"}))
             args.extend(["--natural-evidence", natural])
-        if stage == "freeze" and first:
+        if stage == "freeze" and first and interruptions:
             # Retiring the old account constraint does not authorize enabling its schedule.
             legacy = live["schedulers"][release.LEGACY_SCHEDULER]
             legacy["state"] = "ENABLED"
@@ -393,7 +435,7 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
             assert not locks and release.load(state_path)["pendingStage"] is None
             assert live["schedulers"][release.SCHEDULER]["state"] == "ENABLED"
             live["ragWork"]["pendingCommands"] = False
-        if stage == "restore-schedulers" and first:
+        if stage == "restore-schedulers" and first and interruptions:
             row = live["pipeline"]["news_usage"]
             actual = row["data_through"]
             row["data_through"] = "2026-11-28T02:05:00Z"
@@ -426,12 +468,14 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
                 cli(args)
             live["legacyRagRevisions"] = []
             args.append("--recover")
-        if stage == "update-rag-job" and not existing:
+        if stage == "update-rag-job" and not existing and interruptions:
             with pytest.raises(release.Pending):
                 cli(args)
             assert release.load(state_path)["pendingStage"] == stage
             args.append("--recover")
         assert cli(args) == 0
+    if not interruptions:
+        assert calls == ["plan", *release.SOFTWARE_STAGES]
     assert sum(command[:3] == ["run", "jobs", "create"] for command in cloud.commands) == int(not existing)
     result = release.load(state_path)
     if first:
@@ -439,16 +483,9 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
         assert result["dataReceipt"]["scopePolicyVersion"] == release.SCOPE_POLICY_VERSION
         assert result["historicalTurnComparison"]["readerTurns"] == 2
         assert [cmd[3] for cmd in cloud.commands if cmd[:3] == ["scheduler", "jobs", "resume"]] == [release.SCHEDULER]
-        from scripts import csv_rollback
-        def rollback_cli(action):
-            monkeypatch.setattr(sys, "argv", ["csv_rollback", action, "--manifest", str(manifest_path),
-                                               "--credential-file", "/fixture/no-credentials", "--evidence-dir", str(tmp_path)])
-            csv_rollback.main()
-        rollback_cli("target")
-        target = result["csvRollbackReceipt"]["revision"]
-        cloud.gcloud("run", "services", "update-traffic", release.SERVICE, f"--region={release.REGION}", f"--to-revisions={target}=100", f"--update-tags=candidate={target}")
-        rollback_cli("verify-serving")
-        assert release.allocation(live["service"]) == [{"revisionName": target, "percent": 100}]
+        assert "csvRollbackReceipt" not in result
+        assert all("-fb-" not in str(cmd) for cmd in cloud.commands)
+        assert release.allocation(live["service"]) == [{"revisionName": m["revision"], "percent": 100}]
         assert live["job"]["spec"]["containers"][0]["image"] == m["image"]
         assert live["schedulers"][release.LEGACY_SCHEDULER]["state"] == "PAUSED"
     assert result["completedStages"] == list(release.SOFTWARE_STAGES)
@@ -456,12 +493,15 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
     assert locks and not any(cmd[:3] == ["run","jobs","execute"] for cmd in cloud.commands)
     if os.getenv("MONITOR_SOFTWARE_RELEASE_TRACE"):
         prefix = Path(os.environ["MONITOR_SOFTWARE_RELEASE_TRACE"])
-        prefix.with_name(prefix.name + ("-first-v2.json" if first else "-update.json" if existing else "-create.json")).write_text(
+        suffix = "-update" if existing else "-create"
+        if first:
+            suffix = "-first-v2" if interruptions else "-first-v2-clean"
+        prefix.with_name(prefix.name + suffix + ".json").write_text(
             json.dumps({"provider": "offline fixtures", "baselinePolicy": result["baseline"]["pipeline"]["published"]["scope_policy_version"],
                         "frozen": result.get("frozenPublication"), "final": result["dataReceipt"],
                         "turnComparison": result.get("historicalTurnComparison"),
                         "baselineSchedulers": result["baseline"]["schedulers"], "manifest": m,
-                        "csvRollback": result.get("csvRollbackReceipt"), "resumeAckLost": first,
+                        "resumeAckLost": first and interruptions, "cliCalls": calls,
                         "stableTrafficAfterRehearsal": release.allocation(live["service"]),
                         "trafficByPlaneAfterRehearsal": release.traffic_planes(live["service"], label=release.SERVICE),
                         "signedStages": sorted(result.get("acceptance", {})), "historicalCountsInThisControllerTraceAreFixtures": True,
@@ -611,6 +651,7 @@ def test_document_release_fence_checks_traffic_and_old_tagged_ingress(monkeypatc
         "v1": revision(previous, "service-lock-v1"), "previous-v2": revision(previous, "service-lock-v2"),
         "same-software": revision(target, "service-lock-v2"), "shifted-entry": revision(target, "service-lock-v2"),
     }
+    revisions["same-software"]["status"]["imageDigest"] = target.rsplit("@", 1)[1]
     revisions["shifted-entry"]["spec"]["containers"][0]["command"] = ["different"]
     def provider(*args):
         assert args[:3] == ("run", "revisions", "describe")

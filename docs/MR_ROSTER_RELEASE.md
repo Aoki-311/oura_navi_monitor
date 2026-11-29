@@ -30,7 +30,7 @@ python scripts/routine_release.py preflight-schedulers \
 
 ### 首次从 v2 统计迁入的软件发布
 
-仅当现网问答、News 均已成功发布 v2，且 News 引用当前问答名单快照时，在软件 manifest 增加 `"firstV2Upgrade": true`。日常 v3 发布省略此字段。旧的 15 分钟调度登记其真实账号，并一直保持暂停。小时调度及个人回放调度的账号须独立于写端。首次计划、冻结和切换网页前会读回同一 Git 版本的独立 CSV 兼容回退构建和其 revision。候选开放前先保持资料命令入口关闭。首次 Job 缺失且已有命令或租约时，先保持原小时刷新运行，按原命令与兼容 worker 的处理进度清理积压，空闲后重新核对发布计划。
+仅当现网问答、News 均已成功发布 v2，且 News 引用当前问答名单快照时，在软件 manifest 增加 `"firstV2Upgrade": true`。日常 v3 发布省略此字段。旧的 15 分钟调度登记其真实账号，并一直保持暂停。小时调度及个人回放调度的账号须独立于写端。首发使用候选构建的 Build ID、完整 Git SHA、镜像摘要和 revision。`previousRevision` 填写冻结前正式网页实际提供服务的版本，用于核对路由和旧统计。候选开放前先保持资料命令入口关闭。首次 Job 缺失且已有命令或租约时，先保持原小时刷新运行，按原命令与兼容 worker 的处理进度清理积压，空闲后重新核对发布计划。
 
 首发的每份 `candidate-software`、`production-software` 和 `complete` 阶段的 `production-software-v3` 只读验收增加 `historicalTurnsEvidence`。其中的 `path` 是核对文件的绝对路径，`sha256` 为该文件摘要。文件记录：
 
@@ -39,19 +39,21 @@ python scripts/routine_release.py preflight-schedulers \
 - 连续性样本须选旧 v2 已能查到提问的员工和日期。在冻结水位由现有 v2 读端实际取得至少 1 轮，记录该值为 `oldPublishedCount`，在 `oldReaderEvidence.{path,sha256}` 引用独立保存的旧端读数回执。其字段为旧正式 `origin`、`revision`、两路发布编号、`chatDataThrough`、`sampleIdHash`、`dateJst`、`oldPublishedCount`。切换后继续使用冻结时同一份回执，发布器会比对摘要。冻结期间读写端均核对这一已存在的历史。归档漏记样本从 0 轮回放到 2 轮是另一项核对；尚待回放的业务量不能当作冻结时的旧端读数。如果历史已在先前的数据准备中补齐，应按冻结时重新读到的数值登记。
 - `verifiedTurns` 为依照实际来源可证实的提问轮数，至少 1 轮。`readerTurns` 是本次网页实际显示的轮数，两者须一致。`oldPublishedCount`、`restoredTurns`、`removedRepeatAttempts` 记录旧计数、据证据补回的轮数和剔除的重复尝试。三数按“旧计数 + 补回 − 去重 = 本次轮数”核对。正式和候选必须核对同一员工、同一天，并给出相同的业务计数。
 
-首发验收把 `csvRollbackEvidence.path/sha256` 指向本次候选和兼容回退的同源浏览器回执。在隔离环境下载总览和个人 CSV，再用两个仍在有效期内的旧链接下载测试快照。一个旧快照存在 Firestore，另一个存在私有桶。切到本次构建的兼容回退后，从相同网址再下载这四份文件。回执使用 `summary`、`person`、`legacy-inline`、`legacy-object` 四种标签，每个标签对应 `candidate-<标签>.csv` 和 `recovery-<标签>.csv`。另用同一统计范围从浏览器下载 News CSV，核对 News 人员行以及问答的指标。保存回执时使用合成资料。
+管理员在候选入口使用同一统计范围下载总览、个人、News 三种 CSV，核对日期、已发布数据和人数或轮数。选择三份文件都有数据行的期间。分析页显示分析编号，用户管理页显示姓名、邮箱，三种 CSV 均排除人员识别列。
 
-发布器检查来源、两个镜像、下载归属、到期状态，以及八份文件的行数、字节数和摘要。旧链接必须保留原统计，文件和下载名称均不能带人员识别字段。候选与回退的实名管理页均使用绑定本次管理员的管理引用，分析页只使用分析编号。首位获准进入管理页的管理员会触发网页在 Monitor 的 Firestore 内原子创建应用配置 `monitor_web_configuration/management_refs_v1`。后续进程和兼容回退共用此配置。它独立于人员名单，不能随发布或回退重建。
+在首发的 `candidate-software` 回执中填写 `csvDownloadEvidence.path`（下载记录 JSON 的绝对路径）和 `csvDownloadEvidence.sha256`。该 JSON 的 `gitSha`、`image`、`origin` 取自本次候选，`downloads` 下的 `summary`、`person`、`news` 分别填写浏览器实际取得的 `url`、原始 `filename`、文件 `bytes` 和 `sha256`。三份原始文件在 JSON 同目录分别保存为 `candidate-summary.csv`、`candidate-person.csv`、`candidate-news.csv`。总览和个人分别记录各自的下载任务地址。News 从浏览器 Network 面板取得 `/api/news-usage/report.csv` 的完整请求 URL，保留本次的发布编号和名单指纹。
 
-生产导出桶为 `oura-navi-monitor-user_data`。在获准上线时，把桶名和实际 IAP 受众分别写入触发器的 `_MONITOR_EXPORT_BUCKET` 和 `_MONITOR_IAP_AUDIENCE`。总览和个人文件置于私有桶 `exports/v1/`，员工分析与名单仍由原数据库提供。News 的下载由已登录的网页按发布水位生成。首发时还要用真实管理员分别核对正式域名、候选标签和回退入口。
+首位获准进入管理页的管理员会触发网页在 Monitor 的 Firestore 内原子创建应用配置 `monitor_web_configuration/management_refs_v1`，后续进程沿用该配置。
 
-冻结后保存两路发布编号和水位，恢复调度前重验这组 v2 及其 News 关联。若恢复调度时应答丢失，使用原阶段 `--recover` 读回调度的实际状态。首个小时自然发布必须取得新问答和 News 的 v3 编号、两路均向前的水位、同次名单快照与对应 Cloud Run 执行凭据。最后的 `step --stage complete` 同时使用 `--natural-evidence` 与新 `--acceptance-receipt`，用新的两路发布编号复核同一员工、同一天的可证实旧轮次。此时只取得 v2 均不能完成软件发布。首发网页故障回退应将正式流量和 `candidate` 标签一起指向已核验的 CSV 兼容回退 revision。既有两个网址及其已签发的下载链接由同一回退网页提供。小时刷新 Job 保留已验证的 v3 镜像和原小时调度，继续发布 v3。回退开始前和完成后，分别以 `csv_rollback.py target` 和 `verify-serving` 读回资源。人员名单变更仍走独立入口。
+生产导出桶为 `oura-navi-monitor-user_data`。在获准上线时，把桶名和实际 IAP 受众分别写入触发器的 `_MONITOR_EXPORT_BUCKET` 和 `_MONITOR_IAP_AUDIENCE`。总览和个人文件置于私有桶 `exports/v1/`，员工分析与名单仍由原数据库提供。News 的下载由已登录的网页按发布水位生成。首发时使用真实管理员分别核对候选标签和正式域名。
+
+冻结后保存两路发布编号和水位，恢复调度前重验这组 v2 及其 News 关联。若恢复调度时应答丢失，使用原阶段 `--recover` 读回调度的实际状态。首个小时自然发布必须取得新问答和 News 的 v3 编号、两路均向前的水位、同次名单快照与对应 Cloud Run 执行凭据。最后的 `step --stage complete` 同时使用 `--natural-evidence` 与新 `--acceptance-receipt`，用新的两路发布编号复核同一员工、同一天的可证实旧轮次。人员名单变更走独立入口。
 
 ### 入口与中断时的检查
 
 软件发布再次检查 IAP 的实际开启状态。对于 Cloud Run 原生 IAP，核对服务和候选标签共用的 IAP 配置；对于外部 IAP，逐项读取对应 Backend Service、Serverless NEG 及其所指的 Monitor 服务，同时检查受限的 ingress 和 Invoker。候选及正式地址各提供成功的管理员浏览器／API 凭据、普通员工被拒绝、未登录被拒或跳转至 Google 登录的凭据。验收 JSON 的 `deniedRequests` 记录 `ordinaryEmployee: 403`、`unauthenticated: 401|403|"google-sign-in"`。另提供 `denialEvidence.path` 和 `denialEvidence.sha256` 供复核。记录必须对应本次 origin、镜像及发布快照。继承 IAM 的有效访问和真实员工入口均在获准上线后的该次验收核对。
 
-故障时从本次目录的 `routine-state.json` 读取 `pendingStage` 和 `baseline`。先核对当前 Web 指向、两个 Job 版本和调度器原状态，再以同一阶段的确认串加 `--recover`。发布器能认出目标 Web 已切换、刷新 Job 已更新、资料 Job 已创建／更新的准确状态；如果现场既不符合原状态也不符合目标，保留当前回执并停止。资料 Job 已存在但尚未 Ready 时等待读回就绪，避免重复创建。发布本身不领取换版任务。普通 v3 迭代的业务回退应先确认目标网页和刷新镜像能读取当前 schema 与已发布快照，再按批准的不可变 revision、Job 配置和原调度状态逐项恢复。首次迁入 v3 的网页回退必须使用上一节的 CSV 兼容目标，保留 v3 刷新镜像；首次创建的资料 Job 先保持空闲。若生产已有资料任务运行，先查该任务的状态。该流程没有自动删除 Job、恢复旧名单或回滚索引的操作。
+故障时从本次目录的 `routine-state.json` 读取 `pendingStage` 和 `baseline`。先核对当前 Web 指向、两个 Job 版本和调度器原状态，再以同一阶段的确认串加 `--recover`。发布器能认出目标 Web 已切换、刷新 Job 已更新、资料 Job 已创建／更新的准确状态；如果现场既不符合原状态也不符合目标，保留当前回执并停止。资料 Job 已存在但尚未 Ready 时等待读回就绪，避免重复创建。发布本身不领取换版任务。首发时新建的资料 Job 保持空闲。若已有资料任务运行，先查明其状态。单独执行兼容网页恢复时使用 [CSV 文件保管与恢复说明](export-storage.md)。
 
 ### 资料写入窗口与旧版本回退
 

@@ -9,15 +9,12 @@ import subprocess
 from pathlib import Path
 
 if __package__:
-    from .release_workloads import PROJECT, REGION, SERVICE, validate_web_values
+    from .release_workloads import PROJECT, REGION, SERVICE, BASE_IMAGE, BASE_SHA, REPOSITORY, validate_web_values, verify_previous_reader
     from .verify_service_access_contract import require_reconciled_ready, traffic_planes
 else:
-    from release_workloads import PROJECT, REGION, SERVICE, validate_web_values
+    from release_workloads import PROJECT, REGION, SERVICE, BASE_IMAGE, BASE_SHA, REPOSITORY, validate_web_values, verify_previous_reader
     from verify_service_access_contract import require_reconciled_ready, traffic_planes
 
-REPOSITORY = f"{REGION}-docker.pkg.dev/{PROJECT}/cloud-run-source-deploy/{SERVICE}"
-BASE_SHA = "6aa78642a4ae453d4b263779d79bd35641373c46"
-BASE_IMAGE = REPOSITORY + "@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae"
 ROLLBACK_REPOSITORY = REPOSITORY + "-csv-rollback"
 
 
@@ -100,16 +97,7 @@ def verify_base(gcloud, manifest, build):
     if (build.get("status") != "SUCCESS" or build.get("id") != manifest["buildId"]
             or build.get("substitutions", {}).get("COMMIT_SHA") != manifest["gitSha"]):
         raise ValueError("expected the successful candidate Build")
-    old = version(gcloud, manifest["previousRevision"])
-    if (old["metadata"]["labels"].get("git-sha") == BASE_SHA
-            and BASE_IMAGE in (old["spec"]["containers"][0].get("image"), old["status"].get("imageDigest"))
-            and old["spec"].get("serviceAccountName") == manifest["webServiceAccount"]):
-        return
-    # A previous first cutover may have been rolled back before v3 was published.
-    if old["metadata"].get("name", "").startswith(SERVICE + "-fb-"):
-        verify_readonly_ingress(gcloud, manifest, old)
-        return
-    raise ValueError("CSV recovery base or identity differs from the previous production image")
+    verify_previous_reader(gcloud, manifest)
 
 
 def verify_recovery_identity(target, manifest, image):
