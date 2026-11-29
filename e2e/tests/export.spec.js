@@ -289,18 +289,57 @@ test("an invalid export response cannot start a download or show false success",
   await expect(page.locator("#toast")).not.toContainText("ダウンロードしました");
 });
 
-test("the retry link disappears at expiry and a fresh export can be requested", async ({ page }) => {
-  const requests = [];
-  await installApiMocks(page, { requests });
-  await page.clock.install();
-  await page.goto("/dashboard");
-  const downloaded = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
-  await downloaded;
-  await page.clock.fastForward(61 * 60 * 1000);
+async function downloadNewCsv(page, jobId) {
+  const [download] = await Promise.all([page.waitForEvent("download"), page.locator("#exportButton").click()]);
+  expect(await download.failure()).toBeNull();
+  expect(download.suggestedFilename()).toBe(`monitor-${jobId}.csv`);
+  expect(await downloadText(download)).toContain(`idempotency_key\n"${jobId}",`);
+  const retry = page.locator("#exportDownload");
+  await expect(retry).toBeVisible();
+  await expect(retry).toHaveAttribute("href", `/api/export/jobs/${jobId}/download`);
+}
+
+async function openTimedExport(page, time) {
+  let now = Date.parse(time);
+  await page.clock.install({ time: new Date(now) });
+  await installApiMocks(page, { exportNow: () => now });
+  await page.goto("/dashboard?preset=today");
+  await downloadNewCsv(page, "job_1");
+  return {
+    oldUrl: await page.locator("#exportDownload").getAttribute("href"),
+    advanceMinutes: async (minutes) => {
+      const elapsed = minutes * 60 * 1000;
+      now += elapsed;
+      await page.clock.fastForward(elapsed);
+    },
+  };
+}
+
+test("same-day expiry removes the old CSV link and a new file downloads", async ({ page }) => {
+  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T12:18:00+09:00");
+  await advanceMinutes(59);
+  await expect(page.locator("#exportDownload")).toBeVisible();
+  await advanceMinutes(2);
   await expect(page.locator("#exportDownload")).toBeHidden();
+  await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
   await expect(page.locator("#exportStatus")).toContainText("期限が切れました");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  expect((await page.request.get(oldUrl)).status()).toBe(410);
+  await downloadNewCsv(page, "job_2");
+});
+
+test("Tokyo midnight removes yesterday's CSV link and a new file downloads", async ({ page }) => {
+  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T23:55:00+09:00");
+  const period = page.locator("#mainPeriod [data-applied-range]");
+  await expect(period).toHaveText("2026/08/23");
+  // Cross midnight while the one-hour receipt is still within its lifetime.
+  await advanceMinutes(10);
+  await expect(period).toHaveText("2026/08/24");
+  await expect(page.locator("#exportDownload")).toBeHidden();
+  await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
+  await downloadNewCsv(page, "job_2");
+  await advanceMinutes(51);
+  expect((await page.request.get(oldUrl)).status()).toBe(410);
+  await expect(page.locator("#exportDownload")).toBeVisible();
 });
 
 test("a failed native transfer leaves a same-job retry", async ({ page }) => {
