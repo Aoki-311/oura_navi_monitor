@@ -50,6 +50,7 @@ def test_publication_snapshot_reads_watermark_and_quality_from_one_published_run
                 "deduplicated_delivery_count": 3,
                 "repaired_duplicate_fact_count": 1,
                 "axis_unmeasured_finding_count": 4,
+                "unattributed_question_count": 1,
                 "batch_blocking_failure_count": 0,
             }
         ]
@@ -61,12 +62,14 @@ def test_publication_snapshot_reads_watermark_and_quality_from_one_published_run
     assert snapshot["data_through"] == watermark.replace(tzinfo=timezone.utc)
     assert snapshot["published_run_id"] == "run-1"
     assert snapshot["quarantined_event_count"] == 2
+    assert snapshot["unattributed_question_count"] == 1
     assert snapshot["publication_state_available"] is True
     assert snapshot["quality_diagnostics_available"] is True
     assert len(client.calls) == 2
     publication_sql = " ".join(client.calls[0][0].lower().split())
     diagnostics_sql = " ".join(client.calls[1][0].lower().split())
     assert "pipeline_state" in publication_sql
+    assert "quality.check_name = 'accepted_question_without_business_space'" in diagnostics_sql
     assert "to_json_string(publication)" in publication_sql
     assert "'$.scope_policy_version'" in publication_sql
     assert "pipeline_runs" not in publication_sql

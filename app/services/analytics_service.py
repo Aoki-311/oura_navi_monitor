@@ -616,6 +616,9 @@ class AnalyticsService:
         )
         quarantined = count("quarantined_event_count")
         axis_findings = count("axis_unmeasured_finding_count")
+        # Older publishers have no receipt for this check.
+        unattributed = (count("unattributed_question_count")
+                        if snapshot.get("unattributed_question_count") is not None else None)
         blocking = count("batch_blocking_failure_count")
         diagnostics_marker = snapshot.get("quality_diagnostics_available")
         if isinstance(diagnostics_marker, bool):
@@ -630,6 +633,7 @@ class AnalyticsService:
                     "deduplicated_delivery_count",
                     "repaired_duplicate_fact_count",
                     "axis_unmeasured_finding_count",
+                    "unattributed_question_count",
                     "batch_blocking_failure_count",
                 )
             )
@@ -642,7 +646,7 @@ class AnalyticsService:
             state = "blocked"
         elif not published_run_id:
             state = "unknown"
-        elif quarantined or axis_findings:
+        elif quarantined or axis_findings or unattributed:
             state = "degraded"
         else:
             state = "clean"
@@ -667,6 +671,7 @@ class AnalyticsService:
             "deduplicatedDeliveryCount": count("deduplicated_delivery_count"),
             "repairedDuplicateFactCount": count("repaired_duplicate_fact_count"),
             "axisUnmeasuredFindingCount": axis_findings,
+            "unattributedQuestionCount": unattributed,
             "batchBlockingFailureCount": blocking,
         }
 
@@ -967,6 +972,7 @@ class AnalyticsService:
             "rosterStatus": (
                 "partial" if roster.isolated_count else "available"
             ),
+            **({"labelIssues": list(label_diagnostics["issues"])} if label_diagnostics.get("issues") else {}),
             "rosterIsolatedCount": roster.isolated_count,
             "rosterIssueCounts": dict(roster.issue_counts),
             "issues": issues,

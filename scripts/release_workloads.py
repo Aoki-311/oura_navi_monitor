@@ -20,6 +20,11 @@ SERVICE = "oura-navi-monitor"
 REPOSITORY = f"{REGION}-docker.pkg.dev/{PROJECT}/cloud-run-source-deploy/{SERVICE}"
 BASE_SHA = "6aa78642a4ae453d4b263779d79bd35641373c46"
 BASE_IMAGE = REPOSITORY + "@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae"
+# Build 324f71f7 serves the v2 snapshot with the forward-compatible reader
+# while the previous hourly writer is still in service.
+TRANSITION_READER_REVISION = SERVICE + "-359e30a-324f71f7"
+TRANSITION_READER_SHA = "359e30a6fed031ddef2cc1cdec61d0311d419cfc"
+TRANSITION_READER_IMAGE = REPOSITORY + "@sha256:3a440566b1b8e081ce1b0bbdbd4c65ecc948810bf73b3a08b50d30e3605ae806"
 RAG_JOB = "oura-navi-monitor-rag-versions"
 RAG_ACCOUNT = f"oura-navi-monitor@{PROJECT}.iam.gserviceaccount.com"
 RAG_ENV = {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_FIRESTORE_DATABASE": "lcs-user-data",
@@ -60,6 +65,17 @@ def verify_previous_reader(gcloud, manifest):
     if (len(containers) != 1 or spec.get("volumes")
             or any(containers[0].get(k) for k in ("command", "args", "volumeMounts"))):
         raise ValueError("previous production reader uses an unexpected container or entrypoint")
+    if name == TRANSITION_READER_REVISION:
+        if labels.get("git-sha") != TRANSITION_READER_SHA or not matches_revision_image(
+                containers[0].get("image"), revision["status"].get("imageDigest"), TRANSITION_READER_IMAGE):
+            raise ValueError("previous production reader does not match its reviewed Build and image")
+        verify_web_environment(revision, manifest)
+        env = containers[0].get("env", [])
+        for key, expected in {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_BQ_DATASET": "oura_navi_monitor",
+                              "MONITOR_FIRESTORE_DATABASE": "lcs-user-data", "MONITOR_SOURCE_SERVICE": "lcs-rag-app"}.items():
+            if [item.get("value") for item in env if item.get("name") == key] != [expected]:
+                raise ValueError(f"previous production reader {key} differs from the production data source")
+        return
     if labels.get("git-sha") == BASE_SHA and matches_revision_image(
             containers[0].get("image"), revision["status"].get("imageDigest"), BASE_IMAGE):
         return

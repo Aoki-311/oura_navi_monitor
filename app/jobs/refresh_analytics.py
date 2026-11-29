@@ -65,8 +65,7 @@ def render_sql(name: str, settings: Settings) -> str:
     }
     if name == "create_source_tables.sql":
         values["REVIEWED_LCS_WRITERS"] = reviewed_writer_sql()
-        values["REVIEWED_LCS_FIRST"] = min(writer[2] for writer in REVIEWED_WRITERS)
-        values["REVIEWED_LCS_LAST"] = max(writer[3] for writer in REVIEWED_WRITERS)
+        values["REVIEWED_LCS_FIRST"] = min(writer.created_at for writer in REVIEWED_WRITERS)
     for key, value in values.items():
         text = text.replace("${" + key + "}", str(value))
     if "${" in text:

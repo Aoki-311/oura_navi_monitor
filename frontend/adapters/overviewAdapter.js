@@ -123,6 +123,7 @@ export function analyticsQualityModel(value) {
     quarantinedEventCount: requiredCount(source.quarantinedEventCount, "取込隔離イベント"),
     deduplicatedDeliveryCount: requiredCount(source.deduplicatedDeliveryCount, "重複配信"),
     repairedDuplicateFactCount: requiredCount(source.repairedDuplicateFactCount, "重複ファクト修復"),
+    unattributedQuestionCount: source.unattributedQuestionCount == null ? null : requiredCount(source.unattributedQuestionCount, "BU未確認の質問"),
     axisUnmeasuredFindingCount: requiredCount(source.axisUnmeasuredFindingCount, "分析軸未計測"),
     batchBlockingFailureCount: requiredCount(source.batchBlockingFailureCount, "公開停止エラー"),
   };
@@ -132,7 +133,7 @@ export function analyticsQualityModel(value) {
     ? "blocked"
     : !sourcePipeline.publishedRunId
       ? "unknown"
-      : sourcePipeline.quarantinedEventCount > 0 || sourcePipeline.axisUnmeasuredFindingCount > 0
+      : sourcePipeline.quarantinedEventCount > 0 || sourcePipeline.axisUnmeasuredFindingCount > 0 || sourcePipeline.unattributedQuestionCount > 0
         ? "degraded"
         : "clean";
   if (sourcePipeline.state !== expectedSourceState) throw new Error("取込品質の状態と件数が一致しません。");

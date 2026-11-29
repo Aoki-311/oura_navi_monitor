@@ -1304,10 +1304,10 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
     sql = _sql("merge_incremental.sql")
     conflict_query = sql.split("), compared AS (", 1)[1].split(";", 1)[0]
     db = sqlite3.connect(":memory:")
-    columns = "event_id TEXT, family TEXT, misw_root BOOL, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, mode TEXT, turn_id TEXT, space_id, message_id"
+    columns = "event_id TEXT, family TEXT, misw_root BOOL, user_id TEXT, roster_id TEXT, conversation_id TEXT, request_id TEXT, mode TEXT, turn_id TEXT, space_id, message_id, trace_id"
     db.execute(f"CREATE TABLE existing({columns}, source_event_ts, canonical)")
     db.execute(f"CREATE TABLE candidates({columns}, source_ts, publishes_scope, source_event_hash TEXT)")
-    original = ("question:x", "question_received", False, "sub", "roster", "chat", "x", "internal", "turn", "lcs", "m", 100, True)
+    original = ("question:x", "question_received", False, "sub", "roster", "chat", "x", "internal", "turn", "lcs", "m", "trace", 100, True)
     db.execute("INSERT INTO existing VALUES (" + ",".join("?" for _ in original) + ")", original)
     for label, idx, replacement in [
         ("valid", 7, "internal"), ("other-user", 3, "another-sub"), ("other-roster", 4, "another-roster"),
@@ -1319,7 +1319,7 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
         db.execute("INSERT INTO candidates VALUES (" + ",".join("?" for _ in (*row, label)) + ")", (*row, label))
     for label, stamp, msg, publishing in [("exact-untagged", 100, "m", True), ("different-delivery", 200, "m", True),
                                         ("different-message", 100, "other", True), ("persistence", 200, "m", False)]:
-        row = (*original[:9], None, msg, stamp, publishing, label)
+        row = (*original[:9], None, msg, "trace", stamp, publishing, label)
         db.execute("INSERT INTO candidates VALUES (" + ",".join("?" for _ in row) + ")", row)
     rows = dict(db.execute("WITH compared AS (" + conflict_query))
     assert rows == {
@@ -1328,6 +1328,9 @@ def test_persisted_fact_conflicts_are_quarantined_before_any_replay_mutation():
         "other-mode": "persisted_fact_mode_conflict", "different-turn": "persisted_fact_owner_conflict",
         "different-delivery": "persisted_fact_space_evidence_conflict", "different-message": "persisted_fact_space_evidence_conflict",
     }
+    db.execute("UPDATE existing SET canonical = FALSE")
+    db.execute("UPDATE candidates SET trace_id = 'conflicting' WHERE source_event_hash = 'valid'")
+    assert dict(db.execute("WITH compared AS (" + conflict_query))["valid"] == "persisted_fact_owner_conflict"
     db.close()
     admission = sql.split("CREATE TEMP TABLE _run_admissible_monitor_events", 1)[1].split(";", 1)[0]
     assert "issue.source_event_hash = source.source_event_hash" in admission and "row_quarantined" in admission

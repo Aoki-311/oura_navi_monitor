@@ -67,6 +67,7 @@ class SourcePipelineQuality(AnalyticsModel):
     deduplicatedDeliveryCount: int
     repairedDuplicateFactCount: int
     axisUnmeasuredFindingCount: int
+    unattributedQuestionCount: int | None = None
     batchBlockingFailureCount: int
 
 
@@ -87,6 +88,7 @@ class ContentDiagnostics(AnalyticsModel):
     ]
     rosterStatus: Literal["available", "partial"]
     rosterIsolatedCount: int = Field(ge=0)
+    labelIssues: list[str] = Field(default_factory=list)
     exportScopeConfirmed: bool = False
     rosterIssueCounts: dict[str, int]
     issues: list[str]

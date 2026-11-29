@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from google.api_core.exceptions import GoogleAPICallError, RetryError
 
 from app.domain.identity_reconciliation import email_attribution_since
+from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
 from app.domain.production_chat import production_roots, source_profile
 from app.domain.roster_records import normalize_roster_email, read_canonical_roster_collection
 from app.refresh_policy import REFRESH_POLICY
@@ -266,6 +267,8 @@ class ReplayBatch:
             if row.get("outside_scope") is True:
                 receipt = {"state": "outside_scope", "generation": target.generation, "through": None,
                            "reason": "outside_published_news_scope", "rawCount": 0, "fallbackCount": 0, "runId": run_id}
+            if self.source == "chat":
+                receipt["turnAttributionPolicy"] = TURN_ATTRIBUTION_POLICY_VERSION
             try:
                 if target.request_id:
                     stored = directory.acknowledge_requested_replay(target, self.source, receipt)
@@ -285,10 +288,11 @@ class ReplayBatch:
 
 
 class PersonReplay:
-    def __init__(self, settings, directory, firestore_client):
+    def __init__(self, settings, directory, firestore_client, *, track_dispatch=False):
         self.settings = settings
         self.directory = directory
         self.firestore = firestore_client
+        self.track_dispatch = track_dispatch
 
     def prepare(self, source, start, window_end, identity_rows=None, *, limit=4, skip_roster_ids=(), paged=False):
         from app.jobs.backfill_roster_history import ConversationPage, compile_selected
@@ -323,6 +327,7 @@ class PersonReplay:
                 self.directory.acknowledge_requested_replay(stale, source, {"state": "superseded", "reason": "identity_changed"})
                 continue
             work.append((record, manual))
+        dispatches = self.directory.replay_dispatches(source) if self.track_dispatch else {}
         candidates = []
         for record, manual in work:
             user = record.value
@@ -336,12 +341,25 @@ class PersonReplay:
                                      (trusted is not None and (rid, subject) not in trusted)):
                 continue
             previous = manual.get("progress") if manual else replay_results(user).get(source)
-            first = instant(manual["startAt"]) if manual else start
             if not isinstance(previous, dict) or previous.get("generation") != generation:
                 previous = {}
             expected_through = previous.get("through")
             expected_run_id = previous.get("runId")
-            if not valid_checkpoint(previous, first) or (source == "chat" and previous and previous.get("sourceProfile") != profile):
+            stale_chat_policy = bool(source == "chat" and previous and (
+                previous.get("sourceProfile") != profile or
+                previous.get("turnAttributionPolicy") != TURN_ATTRIBUTION_POLICY_VERSION))
+            if stale_chat_policy:
+                previous = {}
+            # New automatic catch-up starts inside the production raw partitions'
+            # 180-day lifetime. Freeze the selected lower edge across pages and
+            # retries, including ongoing checkpoints created by an earlier image.
+            if manual:
+                first = instant(manual["startAt"])
+            else:
+                retained_start = window_end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=179)
+                saved_start = instant(previous.get("from"))
+                first = max(start, saved_start if saved_start and start <= saved_start <= window_end else retained_start)
+            if not valid_checkpoint(previous, first):
                 previous = {}
             if previous.get("state") in ("completed", "partial", "outside_scope"):
                 continue
@@ -351,7 +369,7 @@ class PersonReplay:
             deadline = instant(previous.get("targetEnd")) or instant(user.get("identity_replay_pending")) or window_end
             if manual:
                 deadline = instant(manual["endAt"])
-            elif expected_through and not previous:  # The configured production sources changed.
+            elif stale_chat_policy or (expected_through and not previous):
                 deadline = max(deadline, window_end)
             until = min(max(first, deadline), window_end)
             # A date selection is about occurrence time. Exported events can be logged
@@ -406,7 +424,14 @@ class PersonReplay:
                     target.aliases.append(dict(roster_id=rid, user_id=subject, valid_from=begin, valid_until=finish,
                                                email_hash=hashlib.sha256(old_email.encode()).hexdigest()))
             last_checked = instant(previous.get("lastChecked"))
-            candidates.append((last_checked.isoformat() if last_checked else "", 0 if manual else 1,
+            dispatch = dispatches.get(rid, {})
+            attempted = instant(dispatch.get("attemptedAt"))
+            if dispatch.get("generation") == generation and attempted and (not last_checked or attempted > last_checked):
+                last_checked = attempted
+            # Never-attempted work gets a turn before a retry. Within this queue,
+            # process explicit changes before the one-time legacy population sweep.
+            priority = 0 if manual else 1 if user.get("identity_replay_pending") else 2
+            candidates.append((last_checked.isoformat() if last_checked else "", priority,
                                instant(manual["createdAt"]).isoformat() if manual else "", rid, target, user))
         selected = set()
         for *_, target, user in sorted(candidates, key=lambda entry: entry[:4]):
@@ -416,6 +441,8 @@ class PersonReplay:
                 continue
             selected.add(user["roster_id"])
             result.targets.append(target)
+            if self.track_dispatch:
+                self.directory.mark_replay_dispatch(source, target)
             if source != "chat":
                 continue
             if target.key["start_at"] == target.key["end_at"]:

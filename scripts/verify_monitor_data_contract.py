@@ -129,8 +129,8 @@ READ_FACT_VIEWS = {"monitor_question_read_facts": "question_events", "monitor_an
 REQUIRED_SOURCE_VIEWS = {"monitor_event_source", "http_request_source", "monitor_legacy_event_identity", *READ_FACT_VIEWS}
 SOURCE_COLUMNS = {
     "monitor_legacy_event_identity": {
-        **dict.fromkeys(("event_family", "event_id", "user_id", "request_id", "conversation_id", "turn_id", "space_id"), "STRING"),
-        "source_ts": "TIMESTAMP", "event_ts": "TIMESTAMP",
+        **dict.fromkeys(("event_family", "event_id", "user_id", "request_id", "conversation_id", "turn_id", "space_id", "trace_id", "mode"), "STRING"),
+        "source_ts": "TIMESTAMP", "event_ts": "TIMESTAMP", "valid_business_question": "BOOL",
     },
     "monitor_event_source": {
         **dict.fromkeys(("insert_id", "event_id", "event_family", "monitor_contract_version", "cloud_trace",

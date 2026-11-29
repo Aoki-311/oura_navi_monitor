@@ -141,6 +141,14 @@ test("role changes recompute summary membership through the server policy", asyn
   await expect.poll(() => requests.filter((row) => row.path === "/api/admin/scope-preview").at(-1)?.body?.role).toBe("本社メンバー");
 });
 
+test("an unavailable label catalog still permits registration without labels", async ({ page }) => {
+  await installApiMocks(page, { failManagedLabels: true });
+  await page.goto("/dashboard?page=management");
+  await page.locator("#newUser").click();
+  await expect(page.locator('#userForm input[name="email"]')).toBeEditable();
+  await expect(page.locator("#userForm fieldset")).toHaveAttribute("disabled", "");
+});
+
 test("a label catalog failure cannot erase existing label assignments on save", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, failManagedLabels: true });

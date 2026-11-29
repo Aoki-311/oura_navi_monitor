@@ -837,6 +837,9 @@ export class OverviewPage {
       }
       if (source?.state === "blocked") notes.push("最新の更新が失敗したため、前回の集計を表示しています。");
       if (source?.quarantinedEventCount > 0) notes.push(`取込時に除外されたイベントは ${source.quarantinedEventCount}件です。`);
+      if (source?.unattributedQuestionCount > 0) {
+        notes.push(`今回の集計でBUを確認できず、初回質問数に含めていない質問が${source.unattributedQuestionCount}件あります。`);
+      }
       if (source?.diagnosticsStatus === "unavailable") notes.push("取込状態を確認できません。");
       notes.push(...(publication?.metadataIssues || []));
       const missing = ["全体指標", "地域", "ユーザー一覧"].filter((_, index) => !acceptedIndices.has(index));
@@ -1132,7 +1135,6 @@ export class OverviewPage {
     if (
       allowExport
       && model.scopeMetadata.available
-      && model.contentDiagnostics?.labelCatalogStatus === "available"
       && model.contentDiagnostics.exportAvailable === true
     ) this.setAnalyticsSnapshot({ ...model.scopeMetadata, exportNotice: model.contentDiagnostics.notice });
     else this.setAnalyticsSnapshot({ exportBlockedReason: model.contentDiagnostics?.notice

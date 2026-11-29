@@ -250,6 +250,24 @@ class UserDirectoryRepository:
         query = self._replay_requests().where(filter=FieldFilter("pendingSource", "==", source))
         return [row.to_dict() for row in query.stream()]
 
+    def replay_dispatches(self, source):
+        query = self._replay_requests().where(filter=FieldFilter("dispatchSource", "==", source))
+        rows = {}
+        for item in query.stream():
+            data = item.to_dict() or {}
+            if isinstance(data.get("rosterId"), str):
+                rows[data["rosterId"]] = data
+        return rows
+
+    def mark_replay_dispatch(self, source, target):
+        rid = target.key["roster_id"]
+        # A bounded, independent marker per person/source. A full or unwritable
+        # roster document can lose its checkpoint without monopolizing the queue.
+        key = hashlib.sha256(f"{source}:{rid}".encode()).hexdigest()
+        self._replay_requests().document("dispatch_" + key).set({
+            "dispatchSource": source, "rosterId": rid, "generation": target.generation,
+            "attemptedAt": datetime.now(timezone.utc)})
+
     def replay_request_current(self, request_id, revision):
         row = self._replay_requests().document(request_id).get().to_dict() or {}
         return row.get("state") == "pending" and row.get("revision") == revision

@@ -8,6 +8,7 @@ from app.jobs import backfill_roster_history as history
 from app.jobs.history_replay import run_replay_slice
 from app.jobs.person_replay import valid_checkpoint
 from app.jobs.rebuild_history import HistoryRows
+from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
 from app.jobs.refresh_analytics import LeaseUnavailableError, render_publish_sql
 from app.settings import Settings
 from scripts import configure_history_scheduler as trigger
@@ -88,6 +89,7 @@ def test_oversized_wire_payload_restarts_same_date_interval_before_advancing(que
     directory, replay, put = queue
     start = END - timedelta(days=2)
     previous = {"generation": END.isoformat(), "sourceProfile": "lcs:chat_users", "through": start.isoformat(),
+                "turnAttributionPolicy": TURN_ATTRIBUTION_POLICY_VERSION,
                 "targetEnd": END.isoformat(), "from": start.isoformat(), "pageAfter": {"lcs": "page1"},
                 "pageEnd": END.isoformat(), "pageFallback": 5, "rawCount": 7, "runId": "last"}
     put(user(identity_replay_pending=END, identity_replay_result={"chat": previous}))
@@ -173,13 +175,62 @@ def test_scheduler_cannot_activate_against_an_old_image_or_an_unproven_module():
     execution = _refresh_execution_json(name="oura-navi-monitor-refresh-abcde", image=image,
                                        create_time="2026-11-27T00:00:00Z")
     container = _container(execution)
-    container.update(command=["python"], args=["-m", "app.jobs.history_replay"])
+    container.update(command=["python"], args=["-m", "app.jobs.history_replay", "--probe"], env=env)
     trigger.validate_released_worker(job, execution, image, TEST_JOB_SERVICE_ACCOUNT)
     with pytest.raises(ValueError):
         trigger.validate_released_worker(job, execution, "older@sha256:" + "a" * 64, TEST_JOB_SERVICE_ACCOUNT)
     container["args"].append("--apply")
-    with pytest.raises(ValueError, match="plan-only"):
+    with pytest.raises(ValueError, match="read-only"):
         trigger.validate_released_worker(job, execution, image, TEST_JOB_SERVICE_ACCOUNT)
+
+
+def test_activation_distinguishes_missing_enabled_and_paused_history():
+    sa = f"scheduler@{trigger.PROJECT}.iam.gserviceaccount.com"
+    oauth = {"oauthToken": {"serviceAccountEmail": sa}}
+    hourly = {"name": trigger.REFRESH_POLICY.scheduler_name, "state": "ENABLED",
+              "schedule": trigger.REFRESH_POLICY.scheduler_cron, "httpTarget": oauth}
+    history = {"name": trigger.NAME, "schedule": trigger.CRON, "state": "ENABLED",
+               "timeZone": trigger.REFRESH_POLICY.timezone, "attemptDeadline": "60s",
+               "httpTarget": {**oauth, "httpMethod": "POST", "uri": trigger.URI,
+                              "body": base64.b64encode(json.dumps(trigger.BODY).encode()).decode()}}
+    assert trigger.activation_status([hourly], sa) == "missing"
+    assert trigger.activation_status([hourly, history], sa) == "enabled"
+    with pytest.raises(ValueError, match="PAUSED"):
+        trigger.activation_status([hourly, {**history, "state": "PAUSED"}], sa)
+    with pytest.raises(ValueError, match="running hourly"):
+        trigger.activation_status([{**hourly, "state": "PAUSED"}, history], sa)
+
+
+def test_changed_turn_policy_replays_completed_chat_once_preserves_news_and_prioritizes_registration(queue, monkeypatch):
+    directory, replay, put = queue
+    old_start = END - timedelta(days=230)
+    retained = END.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=179)
+    old = {"generation": END.isoformat(), "from": old_start.isoformat(), "through": END.isoformat(),
+           "targetEnd": END.isoformat(), "state": "completed", "runId": "previous"}
+    put(user(created_at=END, identity_replay_result={"chat": {**old, "sourceProfile": "lcs:chat_users"}, "news": old}))
+    put(user("z", created_at=END, identity_replay_pending=END))
+    monkeypatch.setattr(history, "compile_selected", lambda *a, **k: HistoryRows())
+    assert replay.prepare("chat", old_start, END, paged=True, limit=1).targets[0].key["roster_id"] == "z"
+    # Only Chat gets a new attribution contract. A retained, completed News
+    # cursor does not re-enqueue the same operation.
+    args = {"paged": True, "skip_roster_ids": {"z"}}
+    assert not replay.prepare("news", old_start, END, **args).targets
+    first = replay.prepare("chat", old_start, END, **args)
+    assert first.targets[0].first == retained and first.targets[0].expected_run_id == "previous"
+    assert first.finish(directory, evidence(first), "new-0") == 1
+    assert first.finish(directory, evidence(first), "stale") == 0
+    for index in range(1, 30):
+        batch = replay.prepare("chat", old_start, END + timedelta(days=1), **args)
+        if not batch.targets:
+            break
+        assert batch.targets[0].first == retained
+        assert batch.finish(directory, evidence(batch), "new-" + str(index)) == 1
+    else:
+        pytest.fail("history did not finish within the retained weekly partitions")
+    row = directory.get_user("r1")["identity_replay_result"]
+    assert row["chat"]["turnAttributionPolicy"] == TURN_ATTRIBUTION_POLICY_VERSION
+    assert row["news"] == old
+    assert not replay.prepare("chat", old_start, END + timedelta(days=2), **args).targets
 
 
 def test_one_malformed_conversation_does_not_drop_the_rest_of_that_persons_collection(queue, monkeypatch):
@@ -199,3 +250,26 @@ def test_one_malformed_conversation_does_not_drop_the_rest_of_that_persons_colle
     assert run_replay_slice(*args, receipt)["personReplayAcknowledged"] == 1
     assert observed == ["", "broken-first"]
     assert directory.get_user("r1")["identity_replay_result"]["chat"]["state"] == "partial"
+
+
+def test_worker_restarts_past_an_employee_whose_checkpoint_could_never_be_written(queue, monkeypatch):
+    from app.jobs.person_replay import PersonReplay
+    directory, template, put = queue
+    put(user("r2", created_at=END))
+    def fresh_worker():
+        return PersonReplay(template.settings, directory, template.firestore, track_dispatch=True)
+    start = END - timedelta(days=2)
+    # The process dies while reading this person's history, before any fact or
+    # checkpoint exists. The next invocation must still visit someone else.
+    def crash(*args, **kwargs):
+        raise RuntimeError("worker was interrupted during selected read")
+    monkeypatch.setattr(history, "compile_selected", crash)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        fresh_worker().prepare("chat", start, END, paged=True)
+    assert not directory.get_user("r1").get("identity_replay_result")
+    monkeypatch.setattr(history, "compile_selected", lambda *args, **kwargs: HistoryRows())
+    second = fresh_worker().prepare("chat", start, END, paged=True, limit=1)
+    assert second.targets[0].key["roster_id"] == "r2"
+    assert second.finish(directory, evidence(second), "r2-published") == 1
+    third = fresh_worker().prepare("chat", start, END, paged=True)
+    assert third.targets[0].key["roster_id"] == "r1" and third.targets[0].previous == {}

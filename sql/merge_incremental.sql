@@ -123,40 +123,40 @@ SELECT * FROM ranked;
 CREATE TEMP TABLE _run_fact_owner_conflicts AS
 WITH candidates AS (
   SELECT source_event_hash, event_id, event_family AS family, user_id, roster_id, conversation_id, request_id, mode, turn_id,
-    COALESCE(space_id, '') = 'misw' AS misw_root, space_id, source_ts, TRUE AS publishes_scope, message_id
+    COALESCE(space_id, '') = 'misw' AS misw_root, space_id, source_ts, TRUE AS publishes_scope, message_id, trace_id
   FROM _run_monitor_source
   WHERE event_family IN ('question_received', 'answer_completed', 'answer_action')
   UNION ALL
   SELECT source_event_hash, CONCAT('answer:', request_id), 'answer_completed',
     user_id, roster_id, conversation_id, request_id, CAST(NULL AS STRING), turn_id, COALESCE(space_id, '') = 'misw',
-    space_id, source_ts, FALSE, message_id
+    space_id, source_ts, FALSE, message_id, trace_id
   FROM _run_monitor_source WHERE event_family = 'message_persisted'
   UNION ALL
   SELECT source_event_hash, CONCAT(event_id, ':demand:', CAST(demand_order AS STRING)), 'demand',
     user_id, roster_id, CAST(NULL AS STRING), CONCAT('question:', request_id), CAST(NULL AS STRING), CAST(NULL AS STRING),
-    COALESCE(space_id, '') = 'misw', space_id, source_ts, TRUE, CAST(NULL AS STRING)
+    COALESCE(space_id, '') = 'misw', space_id, source_ts, TRUE, CAST(NULL AS STRING), CAST(NULL AS STRING)
   FROM _run_monitor_source
   CROSS JOIN UNNEST(IFNULL(JSON_QUERY_ARRAY(payload_json, '$.demands'), [])) WITH OFFSET demand_order
   WHERE event_family = 'answer_completed'
 ), existing AS (
   SELECT event_id, 'question_received' AS family, user_id, roster_id, conversation_id, request_id, mode, turn_id,
     COALESCE(space_id, '') = 'misw' AS misw_root, space_id, source_event_ts,
-    record_origin = 'canonical_event' AS canonical, message_id
+    record_origin = 'canonical_event' AS canonical, message_id, trace_id
   FROM `${PROJECT_ID}.${DATASET_ID}.question_events`
   WHERE question_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
   UNION ALL
   SELECT event_id, 'answer_completed', user_id, roster_id, conversation_id, request_id, mode, turn_id, COALESCE(space_id, '') = 'misw',
-    space_id, source_event_ts, record_origin = 'canonical_event', message_id
+    space_id, source_event_ts, record_origin = 'canonical_event', message_id, trace_id
   FROM `${PROJECT_ID}.${DATASET_ID}.answer_events`
   WHERE answer_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
   UNION ALL
   SELECT event_id, 'answer_action', user_id, roster_id, conversation_id, request_id, mode, CAST(NULL AS STRING), COALESCE(space_id, '') = 'misw',
-    space_id, source_event_ts, TRUE, message_id
+    space_id, source_event_ts, TRUE, message_id, CAST(NULL AS STRING)
   FROM `${PROJECT_ID}.${DATASET_ID}.answer_action_events`
   WHERE action_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
   UNION ALL
   SELECT event_id, 'demand', user_id, roster_id, CAST(NULL AS STRING), question_event_id, CAST(NULL AS STRING), CAST(NULL AS STRING), COALESCE(space_id, '') = 'misw',
-    space_id, source_event_ts, TRUE, CAST(NULL AS STRING)
+    space_id, source_event_ts, TRUE, CAST(NULL AS STRING), CAST(NULL AS STRING)
   FROM `${PROJECT_ID}.${DATASET_ID}.demand_events`
   WHERE question_date BETWEEN DATE(@analytics_start, '${MONITOR_TIMEZONE}') AND DATE_ADD(CURRENT_DATE('${MONITOR_TIMEZONE}'), INTERVAL 1 DAY)
 ), compared AS (
@@ -168,6 +168,8 @@ WITH candidates AS (
         OR (NULLIF(prior.request_id, '') IS NOT NULL AND prior.request_id != IFNULL(incoming.request_id, ''))
         OR (NULLIF(prior.turn_id, '') IS NOT NULL AND NULLIF(incoming.turn_id, '') IS NOT NULL
           AND prior.turn_id != incoming.turn_id)
+        OR (NOT IFNULL(prior.canonical, FALSE) AND NULLIF(prior.trace_id, '') IS NOT NULL
+          AND NULLIF(incoming.trace_id, '') IS NOT NULL AND prior.trace_id != incoming.trace_id)
         THEN 'persisted_fact_owner_conflict'
       -- Only a re-read of the same authoritative raw delivery can withdraw an
       -- old LCS attribution. A different untagged delivery cannot erase it.

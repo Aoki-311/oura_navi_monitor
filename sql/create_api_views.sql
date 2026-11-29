@@ -1,31 +1,53 @@
 -- Read compatibility for facts written before BU identity was persisted.
 CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_question_read_facts` AS
 SELECT fact.* REPLACE (
-  COALESCE(fact.space_id, proof.space_id) AS space_id,
+  COALESCE(NULLIF(fact.space_id, 'unattributed'), proof.space_id, fact.space_id) AS space_id,
   COALESCE(NULLIF(fact.turn_id, ''), proof.turn_id) AS turn_id
 )
 FROM `${PROJECT_ID}.${DATASET_ID}.question_events` fact
 LEFT JOIN `${PROJECT_ID}.${DATASET_ID}.monitor_legacy_event_identity` proof
-  ON fact.space_id IS NULL AND fact.record_origin = 'canonical_event'
+  ON (fact.space_id IS NULL OR fact.space_id = 'unattributed'
+      OR (fact.space_id = 'lcs' AND NULLIF(fact.turn_id, '') IS NULL))
   AND proof.event_family = 'question_received' AND fact.event_id = proof.event_id
-  AND fact.source_event_ts = proof.source_ts AND fact.question_ts = proof.event_ts
   AND fact.user_id = proof.user_id AND fact.request_id = proof.request_id
   AND fact.conversation_id = proof.conversation_id
-  AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id);
+  AND (
+    (fact.record_origin = 'canonical_event'
+      AND fact.source_event_ts = proof.source_ts AND fact.question_ts = proof.event_ts
+      AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id))
+    -- Stored message and logged receipt clocks can differ, and the question
+    -- envelope's message_id may identify the assistant. Require the request,
+    -- turn and nonempty trace of the same employee and conversation instead.
+    OR (fact.record_origin = 'firestore_history' AND proof.valid_business_question
+      AND NULLIF(fact.turn_id, '') = proof.turn_id AND NULLIF(fact.trace_id, '') = proof.trace_id
+      AND (fact.mode IS NULL OR fact.mode IN ('', 'unknown') OR fact.mode = proof.mode)
+      AND DATE(fact.question_ts, '${MONITOR_TIMEZONE}') = DATE(proof.event_ts, '${MONITOR_TIMEZONE}'))
+  );
 
 CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_answer_read_facts` AS
 SELECT fact.* REPLACE (
-  COALESCE(fact.space_id, proof.space_id) AS space_id,
+  COALESCE(NULLIF(fact.space_id, 'unattributed'), proof.space_id, fact.space_id) AS space_id,
   COALESCE(NULLIF(fact.turn_id, ''), proof.turn_id) AS turn_id
 )
 FROM `${PROJECT_ID}.${DATASET_ID}.answer_events` fact
 LEFT JOIN `${PROJECT_ID}.${DATASET_ID}.monitor_legacy_event_identity` proof
-  ON fact.space_id IS NULL AND fact.record_origin = 'canonical_event'
+  ON (fact.space_id IS NULL OR fact.space_id = 'unattributed'
+      OR (fact.space_id = 'lcs' AND NULLIF(fact.turn_id, '') IS NULL))
   AND proof.event_family = 'answer_completed' AND fact.event_id = proof.event_id
-  AND fact.source_event_ts = proof.source_ts AND fact.answer_ts = proof.event_ts
   AND fact.user_id = proof.user_id AND fact.request_id = proof.request_id
   AND fact.conversation_id = proof.conversation_id
-  AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id);
+  AND (
+    (fact.record_origin = 'canonical_event'
+      AND fact.source_event_ts = proof.source_ts AND fact.answer_ts = proof.event_ts
+      AND (NULLIF(fact.turn_id, '') IS NULL OR fact.turn_id = proof.turn_id))
+    -- Stored message and logged receipt clocks can differ, and the question
+    -- envelope's message_id may identify the assistant. Require the request,
+    -- turn and nonempty trace of the same employee and conversation instead.
+    OR (fact.record_origin = 'firestore_history'
+      AND NULLIF(fact.turn_id, '') = proof.turn_id AND NULLIF(fact.trace_id, '') = proof.trace_id
+      AND (fact.mode IS NULL OR fact.mode IN ('', 'unknown') OR fact.mode = proof.mode)
+      AND DATE(fact.answer_ts, '${MONITOR_TIMEZONE}') = DATE(proof.event_ts, '${MONITOR_TIMEZONE}'))
+  );
 
 -- A turn belongs to its first valid accepted request, even when a retry falls
 -- into a later reporting period. This bounded index reads only identity columns.

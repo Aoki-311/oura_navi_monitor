@@ -144,6 +144,49 @@ def test_plan_reads_only_the_candidate_build_and_routable_revisions(first_plan):
     assert checked == {run.manifest["revision"], run.manifest["previousRevision"]}
 
 
+@pytest.mark.parametrize("drift", ["", "digest", "sha", "source", "bucket", "entrypoint"])
+def test_first_upgrade_with_forward_reader_already_serving_v2(first_plan, drift):
+    from copy import deepcopy
+    from scripts import release_workloads as workloads
+
+    run = first_plan
+    previous = run.manifest["previousRevision"]
+    run.manifest["previousRevision"] = workloads.TRANSITION_READER_REVISION
+    for plane in ("spec", "status"):
+        for route in run.live["service"][plane]["traffic"]:
+            if route.get("revisionName") == previous:
+                route["revisionName"] = workloads.TRANSITION_READER_REVISION
+    reader = run.old_reader
+    reader["metadata"]["name"] = workloads.TRANSITION_READER_REVISION
+    reader["metadata"]["labels"]["git-sha"] = workloads.TRANSITION_READER_SHA
+    container = reader["spec"]["containers"][0]
+    container["image"] = workloads.TRANSITION_READER_IMAGE
+    reader["status"]["imageDigest"] = workloads.TRANSITION_READER_IMAGE
+    env = {entry["name"]: deepcopy(entry) for entry in run.live["revision"]["spec"]["containers"][0]["env"]}
+    for key, value in {"MONITOR_PROJECT_ID": release.PROJECT, "MONITOR_BQ_DATASET": release.DATASET,
+                       "MONITOR_SOURCE_SERVICE": "lcs-rag-app", "MONITOR_FIRESTORE_DATABASE": "lcs-user-data"}.items():
+        env[key] = {"name": key, "value": value}
+    container["env"] = list(env.values())
+    if drift == "digest":
+        reader["status"]["imageDigest"] = workloads.REPOSITORY + "@sha256:" + "f" * 64
+    elif drift == "sha":
+        reader["metadata"]["labels"]["git-sha"] = "0" * 40
+    elif drift == "source":
+        env["MONITOR_SOURCE_SERVICE"]["value"] = "oura-navi-test"
+    elif drift == "bucket":
+        env["MONITOR_EXPORT_BUCKET"]["value"] = "another-bucket"
+    elif drift == "entrypoint":
+        container["command"] = ["changed"]
+    if drift:
+        with pytest.raises(ValueError):
+            run.plan()
+    else:
+        assert run.plan() == 0
+        state = release.load(run.state_path)
+        assert state["baseline"]["pipeline"]["published"]["scope_policy_version"] == release.PREVIOUS_SCOPE_POLICY_VERSION
+        assert not run.locks
+
+
 @pytest.mark.parametrize("source,path,bad_value,reason", [
     ("manifest", ("project",), "wrong-project", "unsupported manifest project"),
     ("manifest", ("image",), "repo/image:latest", "exact Monitor image digest"),

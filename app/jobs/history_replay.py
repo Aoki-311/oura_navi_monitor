@@ -69,7 +69,7 @@ def run_replay_slice(replay, source, start, through, publish, *, identity_rows=N
 def run_configured_replay(settings):
     client = firestore.Client(project=settings.monitor_project_id, database=settings.monitor_firestore_database)
     directory = UserDirectoryRepository(settings, client=client)
-    replay = PersonReplay(settings, directory, client)
+    replay = PersonReplay(settings, directory, client, track_dispatch=True)
     result = {}
     execution = (os.getenv("CLOUD_RUN_EXECUTION") or "history") + "-" + uuid4().hex
     news_enabled = settings.news_usage_configuration_status != "disabled"
@@ -102,10 +102,39 @@ def run_configured_replay(settings):
     return result
 
 
+def probe_history_sources(settings):
+    """Read the same identity and publication inputs as the worker without selecting or acknowledging work."""
+    from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+
+    client = firestore.Client(project=settings.monitor_project_id, database=settings.monitor_firestore_database)
+    directory = UserDirectoryRepository(settings, client=client)
+    projector = FirestoreProjector(settings, firestore_client=client, directory=directory)
+    if not projector.user_scope_rows().identity_rows:
+        raise ValueError("no verified production roster identities available to replay")
+    if settings.news_usage_configuration_status != "enabled":
+        raise ValueError("production News replay is not configured")
+    chat = AnalyticsRefreshJob(settings, projector=projector, trigger_source="person_replay")
+    news = NewsUsageRefreshJob(settings, trigger_source="person_replay")
+    watermarks = {"chat": chat._read_watermark(), "news": news._read_watermark()}
+    if any(value is None for value in watermarks.values()):
+        raise ValueError("Chat and News must each have a successful hourly publication")
+    if news._read_roster_pointer()["scope_policy_version"] != SCOPE_POLICY_VERSION:
+        raise ValueError("roster snapshot must be published by the released hourly scope policy")
+    for source in watermarks:
+        directory.pending_replay_requests(source)
+        directory.replay_dispatches(source)
+    return {"mode": "probe", "publishedThrough": {key: value.isoformat() for key, value in watermarks.items()}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="publish one bounded slice per source")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="publish one bounded slice per source")
+    mode.add_argument("--probe", action="store_true", help="read worker sources and published boundaries without writes")
     args = parser.parse_args()
+    if args.probe:
+        print(json.dumps(probe_history_sources(get_settings())))
+        return 0
     if not args.apply:
         print(json.dumps({"mode": "plan", "sources": ["chat", "news"], "maxPeoplePerSource": 1}))
         return 0

@@ -54,6 +54,13 @@ export function contentDiagnosticsModel(payload) {
   const rosterDegraded = !rosterDiagnosticsAvailable || rosterStatus !== "available";
   const shouldBeDegraded = labelDegraded || rosterDegraded || issues.length > 0;
   const stateConsistent = stateValid && value.state === (shouldBeDegraded ? "degraded" : "complete");
+  const labelIssues = value.labelIssues ?? [];
+  const labelsExplained = value.labelCatalogStatus === status && Array.isArray(labelIssues)
+    && labelIssues.every((issue) => typeof issue === "string" && issue && !issue.startsWith("roster_") && issues.includes(issue))
+    && (labelDegraded ? labelIssues.length > 0 : labelIssues.length === 0);
+  const rosterIssues = Object.keys(rosterIssueCounts).map((key) => `roster_${key}`);
+  const scopeIssuesExplained = labelsExplained && inputIssuesValid
+    && issues.every((issue) => labelIssues.includes(issue) || rosterIssues.includes(issue));
   const notices = [];
   if (status === "unavailable") notices.push("ラベル情報を取得できません。利用状況は表示しています。");
   else if (status === "partial") notices.push("一部のラベル情報を除外しました。利用状況は表示しています。");
@@ -75,11 +82,8 @@ export function contentDiagnosticsModel(payload) {
       ...(!stateConsistent ? ["inconsistent_content_diagnostics"] : []),
     ])],
     notice: [...new Set(notices)].join(" "),
-    exportAvailable: !degraded || (
-      value.exportScopeConfirmed === true && status === "available" && rosterStatus === "partial"
-      && stateConsistent && rosterDiagnosticsAvailable
-      && Object.values(rosterIssueCounts).every((count) => count <= rosterIsolatedCount)
-      && issues.every((issue) => Object.keys(rosterIssueCounts).some((key) => issue === `roster_${key}`))
-    ),
+    exportAvailable: stateConsistent && rosterDiagnosticsAvailable && scopeIssuesExplained
+      && (rosterStatus === "available" || value.exportScopeConfirmed === true)
+      && Object.values(rosterIssueCounts).every((count) => count <= rosterIsolatedCount),
   };
 }

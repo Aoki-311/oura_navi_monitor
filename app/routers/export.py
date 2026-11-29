@@ -194,30 +194,39 @@ def _validated_export_payload(
         isinstance(key, str) and key and type(value) is int and value > 0
         for key, value in counts.items()
     )
-    ordinary = (
-        isinstance(diagnostics, dict)
-        and diagnostics.get("state") == "complete"
-        and diagnostics.get("rosterStatus") == "available"
-        and type(roster_isolated_count) is int and roster_isolated_count == 0
-        and counts == {} and issues == []
+    # These files contain usage and roster metrics. Only independently identified
+    # catalog issues can be omitted when checking the scope of those metrics.
+    labels = diagnostics.get("labelIssues", []) if isinstance(diagnostics, dict) else []
+    label_status = diagnostics.get("labelCatalogStatus") if isinstance(diagnostics, dict) else None
+    label_only = (
+        isinstance(labels, list)
+        and all(isinstance(issue, str) and issue and not issue.startswith("roster_") for issue in labels)
+        and ((label_status == "available" and not labels)
+             or (label_status in ("partial", "unavailable") and bool(labels)))
     )
-    qualified = (
-        isinstance(diagnostics, dict)
-        and diagnostics.get("state") == "degraded"
-        and diagnostics.get("rosterStatus") == "partial"
-        and diagnostics.get("exportScopeConfirmed") is True
-        and type(roster_isolated_count) is int and roster_isolated_count > 0
-        and counts_valid and counts and all(value <= roster_isolated_count for value in counts.values())
-        and isinstance(issues, list) and all(isinstance(issue, str) for issue in issues)
-        and set(issues) == {f"roster_{key}" for key in counts}
+    scope_valid = (
+        isinstance(diagnostics, dict) and counts_valid
+        and type(roster_isolated_count) is int
+        and (
+            (diagnostics.get("rosterStatus") == "available" and roster_isolated_count == 0 and not counts)
+            or (diagnostics.get("rosterStatus") == "partial" and roster_isolated_count > 0 and counts
+                and diagnostics.get("exportScopeConfirmed") is True
+                and all(value <= roster_isolated_count for value in counts.values()))
+        )
     )
-    if not (ordinary or qualified) or diagnostics.get("labelCatalogStatus") != "available":
+    explained = (
+        label_only and scope_valid and isinstance(issues, list)
+        and all(isinstance(issue, str) for issue in issues)
+        and set(issues) == set(labels) | {f"roster_{key}" for key in counts}
+        and diagnostics.get("state") == ("degraded" if labels or counts else "complete")
+    )
+    if not explained:
         safe_issues = (
             [str(issue) for issue in issues if str(issue)]
             if isinstance(issues, list)
             else ["invalid_content_diagnostics"]
         )
-        message = "分析ラベルを確認できないため、完全なCSVは作成できません。復旧後に再実行してください。"
+        message = "公開データの対象範囲を確認できないため、CSVを作成できません。"
         if safe_issues and all(issue.startswith("roster_") for issue in safe_issues):
             message = "隔離された名簿行が対象者または比較範囲に影響するため、CSVを作成できません。"
         raise HTTPException(

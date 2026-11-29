@@ -475,7 +475,7 @@ for (const diagnosticsCase of [
     message: "一部のラベル情報を除外しました。利用状況は表示しています。",
   },
 ]) {
-  test(`label catalog ${diagnosticsCase.status} keeps usage bodies and disables export`, async ({ page }) => {
+  test(`label catalog ${diagnosticsCase.status} keeps usage bodies and allows usage CSV when roster scope is complete`, async ({ page }) => {
     await installApiMocks(page, {
       usersOverride: {
         contentDiagnostics: {
@@ -485,6 +485,7 @@ for (const diagnosticsCase of [
           rosterIsolatedCount: 0,
           rosterIssueCounts: {},
           issues: diagnosticsCase.issues,
+          labelIssues: diagnosticsCase.issues,
         },
       },
     });
@@ -494,7 +495,7 @@ for (const diagnosticsCase of [
     await expect(page.locator('[data-module="users"] [data-content-diagnostics]')).toHaveCount(0);
     await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
     await expect(page.locator("#regionRanking")).toContainText("関西");
-    await expect(page.locator("#exportButton")).toBeDisabled();
+    await expect(page.locator("#exportButton")).toBeEnabled();
   });
 }
 
@@ -1364,6 +1365,17 @@ test("unavailable pipeline diagnostics are explicit while published facts remain
 
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
+  await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+});
+
+test("published BU attribution gaps show their count and keep the dashboard available", async ({ page }) => {
+  const sourcePipeline = { ...overview.analyticsQuality.sourcePipeline, state: "degraded",
+    quarantinedEventCount: 0, axisUnmeasuredFindingCount: 0, unattributedQuestionCount: 2 };
+  await installApiMocks(page, {
+    overviewOverride: { analyticsQuality: { ...overview.analyticsQuality, sourcePipeline } },
+  });
+  await page.goto("/dashboard");
+  await expect(page.locator("[data-publication-status]")).toContainText("初回質問数に含めていない質問が2件");
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
 });
 

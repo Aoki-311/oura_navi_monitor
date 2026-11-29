@@ -484,7 +484,9 @@ def test_person_data_status_uses_verified_sources_receipts_and_published_facts_p
         return VerifiedRoot(space, rid, "sub-" + rid, f"{rid}@example.com")
     def linked(rid, **extra):
         return user(rid, user_id="sub-" + rid, chat_user_id=rid, **extra)
-    replay = {"chat": {"state": "completed", "verifiedSpaces": ["lcs"], "sourceProfile": "lcs:chat_users"}, "news": {"state": "completed"}}
+    from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
+    replay = {"chat": {"state": "completed", "verifiedSpaces": ["lcs"], "sourceProfile": "lcs:chat_users",
+                       "turnAttributionPolicy": TURN_ATTRIBUTION_POLICY_VERSION}, "news": {"state": "completed"}}
     users = [user("unbound"), linked("zero", identity_replay_result=replay), linked("used", identity_replay_pending="pending"),
              linked("pending"), user("clash"), user("broken", user_id=["corrupt legacy value"])]
     roots = [root("zero"), root("used"), root("pending"), root("unrostered"), root("clash"),

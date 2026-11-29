@@ -506,7 +506,7 @@ export class UserAnalysisPage {
 
   commitDetailPayload(payload, { strictRender = false } = {}) {
     const { envelope } = payload;
-    if (envelope.scopeMetadata.available && envelope.contentDiagnostics.labelCatalogStatus === "available" && envelope.contentDiagnostics.exportAvailable) {
+    if (envelope.scopeMetadata.available && envelope.contentDiagnostics.exportAvailable) {
       this.setAnalyticsSnapshot({ ...envelope.scopeMetadata, exportNotice: envelope.contentDiagnostics.notice });
     } else {
       this.setAnalyticsSnapshot({ exportBlockedReason: envelope.contentDiagnostics.notice

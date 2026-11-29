@@ -245,6 +245,15 @@ class PipelineRepository:
                         DATE_SUB(DATE(@published_updated_at), INTERVAL 1 DAY)
                         AND DATE_ADD(DATE(@published_updated_at), INTERVAL 1 DAY)
                   ), 0) AS axis_unmeasured_finding_count,
+                  (
+                    SELECT SUM(quality.failure_count)
+                    FROM {self._quality_table} quality
+                    WHERE quality.run_id = @published_run_id
+                      AND quality.check_name = 'accepted_question_without_business_space'
+                      AND DATE(quality.observed_at) BETWEEN
+                        DATE_SUB(DATE(@published_updated_at), INTERVAL 1 DAY)
+                        AND DATE_ADD(DATE(@published_updated_at), INTERVAL 1 DAY)
+                  ) AS unattributed_question_count,
                   COALESCE((
                     SELECT SUM(quality.failure_count)
                     FROM {self._quality_table} quality

@@ -24,7 +24,7 @@ from app.domain.question_categories import (
     migrate_legacy_question_category,
 )
 from app.domain.message_modes import VALID_MODES, resolve_message_mode
-from app.domain.legacy_lcs import reviewed_log_time
+from app.domain.legacy_lcs import REVIEWED_WRITERS, reviewed_log_time
 from app.domain.production_chat import accepts_child, confirmed_source_settings, conversation_space, matches_chat_source, production_roots, scoped_id
 from app.domain.roster_records import read_canonical_roster_collection
 from app.jobs.project_firestore import (
@@ -660,12 +660,12 @@ class HistoryRebuildJob:
             for name in tables
         )
         sql = f"""SELECT source_ts, text_payload,
-          IF(JSON_VALUE(row_json, '$.resource.type') = 'cloud_run_revision'
-             AND JSON_VALUE(row_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
-             AND JSON_VALUE(row_json, '$.resource.labels.location') = 'us-central1',
-             JSON_VALUE(row_json, '$.resource.labels.revision_name'), NULL) AS log_revision
+          JSON_VALUE(row_json, '$.resource.labels.revision_name') AS log_revision
         FROM ({sources})
         WHERE JSON_VALUE(row_json, '$.resource.labels.service_name') = @source_service
+          AND JSON_VALUE(row_json, '$.resource.type') = 'cloud_run_revision'
+          AND JSON_VALUE(row_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
+          AND JSON_VALUE(row_json, '$.resource.labels.location') = 'us-central1'
           AND REGEXP_CONTAINS(text_payload, r'(request_user_metric_json|stream_terminal_json|tmcs_stage_latency_json)')
         ORDER BY source_ts"""
         config = bigquery.QueryJobConfig(
@@ -678,13 +678,14 @@ class HistoryRebuildJob:
             use_query_cache=True,
         )
         records = []
+        lcs_only_revisions = {writer.revision for writer in REVIEWED_WRITERS}
         for row in self.bigquery.query(sql, job_config=config, location=self.settings.monitor_bq_location).result():
             parsed = parse_telemetry_line(row.get("text_payload"), source_ts=row.get("source_ts"))
             if parsed is None:
                 continue
             payload = parsed["payload"]
             if "space_id" in payload or "spaceId" in payload:
-                if conversation_space(payload) == space:
+                if conversation_space(payload) == space and (space == "lcs" or row.get("log_revision") not in lcs_only_revisions):
                     records.append(parsed)
             elif space == "lcs" and reviewed_log_time(row.get("log_revision"), row["source_ts"], payload):
                 records.append(parsed)

@@ -551,8 +551,19 @@ def test_published_run_quality_is_exposed_separately_from_visible_axis_coverage(
         "deduplicatedDeliveryCount": 3,
         "repairedDuplicateFactCount": 1,
         "axisUnmeasuredFindingCount": 4,
+        "unattributedQuestionCount": None,
         "batchBlockingFailureCount": 0,
     }
+
+
+@pytest.mark.parametrize(("coverage", "state"), [(None, "clean"), (0, "clean"), (1, "degraded")])
+def test_unattributed_question_diagnostic_keeps_published_run(coverage, state) -> None:
+    quality = _ProductionAnalyticsService._source_pipeline_quality({
+        "published_run_id": "published", "latest_run_status": "succeeded", "unattributed_question_count": coverage,
+    })
+    assert quality["unattributedQuestionCount"] == coverage
+    assert quality["state"] == state
+    assert quality["batchBlockingFailureCount"] == 0
 
 
 def test_latest_failed_run_is_visible_without_replacing_last_published_data() -> None:
@@ -944,6 +955,7 @@ def test_label_catalog_failure_preserves_user_bodies_with_explicit_diagnostics()
         "rosterStatus": "available",
         "rosterIsolatedCount": 0,
         "rosterIssueCounts": {},
+        "labelIssues": ["label_catalog_unavailable"],
         "issues": ["label_catalog_unavailable"],
     }
     assert not {"name", "email", "labels"}.intersection(detail["profile"])
@@ -983,6 +995,7 @@ def test_unknown_and_duplicate_label_references_keep_diagnostics_without_reveali
         "rosterStatus": "available",
         "rosterIsolatedCount": 0,
         "rosterIssueCounts": {},
+        "labelIssues": ["unknown_label_reference", "duplicate_label_reference"],
         "issues": ["unknown_label_reference", "duplicate_label_reference"],
     }
     directory.users[0]["label_ids"] = ["label_inactive", "label_unknown"]
@@ -1032,6 +1045,7 @@ def test_invalid_label_row_is_isolated_without_coercing_string_false_to_active()
         "rosterStatus": "available",
         "rosterIsolatedCount": 0,
         "rosterIssueCounts": {},
+        "labelIssues": ["invalid_label_is_active", "unknown_label_reference"],
         "issues": ["invalid_label_is_active", "unknown_label_reference"],
     }
 

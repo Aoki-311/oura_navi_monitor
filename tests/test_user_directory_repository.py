@@ -44,6 +44,9 @@ class _DocumentReference:
     def delete(self) -> None:
         self.store.pop(self.document_id, None)
 
+    def set(self, value: dict[str, Any]) -> None:
+        self.store[self.document_id] = dict(value)
+
 
 class _Query:
     def __init__(

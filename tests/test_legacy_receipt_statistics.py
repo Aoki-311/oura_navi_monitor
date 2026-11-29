@@ -16,7 +16,8 @@ from app.settings import Settings
 
 SETTINGS = Settings(_env_file=None)
 DAY = "2026-11-18T01:00:00Z"
-REV, SHA, FIRST, LAST = REVIEWED_WRITERS[1]
+REV, SHA, FIRST = next(writer for writer in REVIEWED_WRITERS if writer.revision == "lcs-rag-app-00280-tey")
+AFTER_OLD_CUTOFF = "2026-11-28T02:26:31Z"
 SQL = Path(__file__).parents[1] / "sql"
 
 
@@ -79,14 +80,14 @@ def classified(raw):
 
 
 @pytest.mark.parametrize(("key", "value", "expected"), [
-    ("time", FIRST, "lcs"), ("time", LAST, None), ("time", "2026-03-01T00:00:00Z", None),
-    ("event_ts", LAST, None), ("event_ts", None, None), ("timestamp", LAST, None),
-    ("space_id", "misw", "misw"), ("spaceId", "misw", "misw"), ("space_id", {}, "invalid"),
+    ("time", FIRST, "lcs"), ("time", AFTER_OLD_CUTOFF, "lcs"), ("time", "2026-03-01T00:00:00Z", None),
+    ("event_ts", "2026-01-01T00:00:00Z", None), ("event_ts", None, None), ("timestamp", AFTER_OLD_CUTOFF, "lcs"),
+    ("space_id", "misw", "invalid"), ("spaceId", "misw", "invalid"), ("space_id", {}, "invalid"),
     ("space_id", None, "invalid"), ("git_sha", "wrong", None), ("revision_name", "another", None),
     ("resource_revision", "unknown", None), ("location", "another", None), ("project_id", "wrong", None),
     ("service_name", "another", None), ("type", "global", None),
 ])
-def test_untagged_attribution_requires_bounded_independent_producer_evidence(key, value, expected):
+def test_untagged_attribution_requires_immutable_producer_evidence(key, value, expected):
     raw = raw_event()
     if key == "time":
         raw["timestamp"] = raw["jsonPayload"]["event_ts"] = value
@@ -101,9 +102,18 @@ def test_untagged_attribution_requires_bounded_independent_producer_evidence(key
     assert classified(raw) == expected
 
 
+def test_new_writer_uses_its_explicit_bu_only_on_the_production_resource():
+    raw = raw_event()
+    raw["resource"]["labels"]["revision_name"] = raw["jsonPayload"]["revision_name"] = "future-revision"
+    raw["jsonPayload"]["space_id"] = "misw"
+    assert classified(raw) == "misw"
+    raw["resource"]["labels"]["project_id"] = "other-project"
+    assert classified(raw) is None
+
+
 def test_other_recorded_revision_and_conflicting_explicit_tags():
     raw = raw_event()
-    name, sha, start, _ = REVIEWED_WRITERS[0]
+    name, sha, start = REVIEWED_WRITERS[0]
     raw["resource"]["labels"]["revision_name"] = raw["jsonPayload"]["revision_name"] = name
     raw["timestamp"] = raw["jsonPayload"]["event_ts"] = start
     raw["jsonPayload"]["git_sha"] = sha
@@ -193,8 +203,9 @@ def test_reobserving_original_authoritative_raw_corrects_stale_space(table):
 def test_legacy_text_logger_needs_reviewed_resource_and_consistent_payload():
     stamp = datetime.fromisoformat(DAY.replace("Z", "+00:00"))
     assert reviewed_log_time(REV, stamp, {"git_sha": SHA[:7]})
+    assert reviewed_log_time(REV, datetime.fromisoformat(AFTER_OLD_CUTOFF.replace("Z", "+00:00")), {})
     assert not reviewed_log_time("unknown", stamp, {})
-    for inconsistent in ({"event_ts": LAST}, {"event_ts": "invalid"}, {"revision_name": "another"}, {"git_sha": "wrong"}):
+    for inconsistent in ({"event_ts": "2026-01-01T00:00:00Z"}, {"event_ts": "invalid"}, {"revision_name": "another"}, {"git_sha": "wrong"}):
         assert not reviewed_log_time(REV, stamp, inconsistent)
 
 

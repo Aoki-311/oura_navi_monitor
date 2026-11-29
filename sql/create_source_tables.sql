@@ -20,6 +20,9 @@ WITH reviewed_lcs_writers AS (
     ) AS event_payload
   FROM serialized
   WHERE JSON_VALUE(raw_json, '$.resource.labels.service_name') = '${SOURCE_SERVICE}'
+    AND JSON_VALUE(raw_json, '$.resource.type') = 'cloud_run_revision'
+    AND JSON_VALUE(raw_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
+    AND JSON_VALUE(raw_json, '$.resource.labels.location') = 'us-central1'
 )
 SELECT
   source_ts,
@@ -44,6 +47,9 @@ SELECT
   JSON_VALUE(event_payload, '$.user_id') AS user_id,
   JSON_VALUE(event_payload, '$.mode') AS mode,
   CASE
+    WHEN writer.revision IS NOT NULL AND
+      (JSON_VALUE(event_payload, '$.space_id') = 'misw' OR JSON_VALUE(event_payload, '$.spaceId') = 'misw')
+      THEN 'invalid'
     WHEN JSON_QUERY(event_payload, '$.space_id') IS NOT NULL
       AND JSON_QUERY(event_payload, '$.spaceId') IS NOT NULL
       AND JSON_VALUE(event_payload, '$.space_id') IS DISTINCT FROM JSON_VALUE(event_payload, '$.spaceId')
@@ -53,14 +59,10 @@ SELECT
     WHEN JSON_QUERY(event_payload, '$.spaceId') IS NOT NULL
       THEN COALESCE(JSON_VALUE(event_payload, '$.spaceId'), 'invalid')
   END AS space_id,
-  -- The archive proves only this writer and interval, not every service request on that date.
+  -- Cloud Run resource labels identify the immutable writer independently of the payload.
   COALESCE(
-    JSON_VALUE(raw_json, '$.resource.type') = 'cloud_run_revision'
-    AND JSON_VALUE(raw_json, '$.resource.labels.project_id') = 'lcs-developer-483404'
-    AND JSON_VALUE(raw_json, '$.resource.labels.location') = 'us-central1'
-    AND source_ts >= writer.valid_from AND source_ts < writer.valid_until
+    source_ts >= writer.valid_from
     AND SAFE_CAST(JSON_VALUE(event_payload, '$.event_ts') AS TIMESTAMP) >= writer.valid_from
-    AND SAFE_CAST(JSON_VALUE(event_payload, '$.event_ts') AS TIMESTAMP) < writer.valid_until
     AND (NULLIF(JSON_VALUE(event_payload, '$.revision_name'), '') IS NULL
          OR JSON_VALUE(event_payload, '$.revision_name') = writer.revision)
     AND (NULLIF(JSON_VALUE(event_payload, '$.git_sha'), '') IS NULL
@@ -141,15 +143,16 @@ FROM classified
 WHERE JSON_VALUE(raw_json, '$.resource.labels.service_name') = '${SOURCE_SERVICE}';
 
 -- The legacy refresh wrote the accepted event identity but did not persist BU.
--- These fixed partition bounds cover only the signed historical writer intervals.
+-- Prune partitions predating the first reviewed writer; later deliveries remain eligible.
 -- Keep rejected variants in the window count: a valid copy cannot hide a conflict.
 CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET_ID}.monitor_legacy_event_identity` AS
 WITH variants AS (
   SELECT DISTINCT event_family, event_id, source_ts, event_ts, user_id, request_id,
-    conversation_id, turn_id, space_id, legacy_lcs_proven
+    conversation_id, turn_id, space_id, legacy_lcs_proven, trace_id, mode,
+    endpoint_class IN ('ask', 'ask_stream') AND
+      COALESCE(SAFE_CAST(JSON_VALUE(payload_json, '$.valid_question') AS BOOL), FALSE) AS valid_business_question
   FROM `${PROJECT_ID}.${DATASET_ID}.monitor_event_source`
   WHERE source_ts >= TIMESTAMP('${REVIEWED_LCS_FIRST}')
-    AND source_ts < TIMESTAMP('${REVIEWED_LCS_LAST}')
     AND event_family IN ('question_received', 'answer_completed')
     AND NULLIF(event_id, '') IS NOT NULL
 ), unique_records AS (
@@ -158,7 +161,7 @@ WITH variants AS (
   QUALIFY COUNT(*) OVER (PARTITION BY event_family, event_id) = 1
 )
 SELECT event_family, event_id, source_ts, event_ts, user_id, request_id, conversation_id, turn_id,
-  'lcs' AS space_id
+  'lcs' AS space_id, trace_id, mode, valid_business_question
 FROM unique_records
 WHERE legacy_lcs_proven AND (space_id IS NULL OR space_id = 'lcs')
   AND NULLIF(user_id, '') IS NOT NULL AND NULLIF(request_id, '') IS NOT NULL

@@ -295,6 +295,13 @@ WITH valid_trace_contract_registrations AS (
     issue_code = 'unsupported_event_family'
   ) FROM _run_event_issues
   UNION ALL
+  -- An otherwise admitted business request still counts as usage, but cannot
+  -- be credited to a turn until its producer supplies verifiable BU identity.
+  SELECT 'accepted_question_without_business_space', COUNT(*)
+  FROM _run_admissible_monitor_events
+  WHERE event_family = 'question_received' AND endpoint_class IN ('ask', 'ask_stream')
+    AND SAFE_CAST(JSON_VALUE(payload_json, '$.valid_question') AS BOOL) IS TRUE AND space_id IS NULL
+  UNION ALL
   SELECT 'registered_attempt_missing_turn', COUNTIF(registered_producer) FROM attempts_without_turn
   UNION ALL
   SELECT 'legacy_attempt_missing_turn', COUNTIF(NOT registered_producer) FROM attempts_without_turn
@@ -762,6 +769,7 @@ WITH valid_trace_contract_registrations AS (
       -- visible for release verification, but a single missing or late event
       -- cannot freeze unrelated users or the recurring watermark.
       WHEN check_name IN (
+        'accepted_question_without_business_space',
         'accepted_http_without_question_event',
         'http_event_route_class_mismatch',
         'monitor_v2_question_completed_http_cardinality_mismatch',

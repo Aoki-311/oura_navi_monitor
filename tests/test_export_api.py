@@ -181,6 +181,14 @@ class _DegradedAnalytics(_Analytics):
         return self._degraded(super().user_detail(roster_id, **kwargs))
 
 
+class _ScopedLabelFailure(_DegradedAnalytics):
+    @staticmethod
+    def _degraded(payload: dict) -> dict:
+        result = _DegradedAnalytics._degraded(payload)
+        result["contentDiagnostics"]["labelIssues"] = ["label_catalog_unavailable"]
+        return result
+
+
 class _MissingDiagnosticsAnalytics(_Analytics):
     def overview_users(self, **kwargs):
         payload = super().overview_users(**kwargs)
@@ -499,6 +507,15 @@ def test_export_refuses_to_claim_a_degraded_label_snapshot_is_complete() -> None
                 "label_catalog_unavailable"
             ]
         assert exports.jobs == {}
+        app.dependency_overrides[get_analytics_service] = _ScopedLabelFailure
+        for kind, roster in (("overview_users", ""), ("user_detail", "roster_1")):
+            created = client.post("/api/export/jobs", json={
+                "kind": kind, "rosterId": roster, "preset": "last_7d",
+                "expectedPublishedRunId": "run-1", "expectedRosterFingerprint": "roster-fingerprint-1",
+                "expectedScopePolicyVersion": "summary_department_v2", **_EXPORT_SNAPSHOT,
+                "idempotencyKey": f"metrics-only-{kind}",
+            }, headers=headers)
+            assert created.status_code == 201, created.text
     finally:
         app.dependency_overrides.clear()
 
@@ -534,7 +551,7 @@ def test_export_fails_closed_when_content_diagnostics_are_missing_or_invalid() -
             assert response.status_code == 503
             assert response.json()["detail"] == {
                 "code": "content_snapshot_incomplete",
-                "message": "分析ラベルを確認できないため、完全なCSVは作成できません。復旧後に再実行してください。",
+                "message": "公開データの対象範囲を確認できないため、CSVを作成できません。",
                 "issues": ["invalid_content_diagnostics"],
             }
         assert exports.jobs == {}

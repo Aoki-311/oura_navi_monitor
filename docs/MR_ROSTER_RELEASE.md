@@ -298,6 +298,24 @@ routine 冻结回执不能未经适配就当作旧补齐工具的冻结 JSON。�
 其他初次切换与 News 合同见 [实施与切换清单](IMPLEMENTATION_AND_CUTOVER_CHECKLIST.md)
 及 [News 发布步骤](NEWS_USAGE_RELEASE.md)。
 
+### 自动回补的首次启用
+
+当线上网页已经是 `359e30a`、生产 Chat 和 News 快照仍为 v2 时，仍走首次 v2 迁移。
+首发检查会验证已在服务的 Build `324f71f7` 对应的镜像摘要、生产数据源和运行配置。
+
+更新小时 Job 镜像并取得新版成功发布的 Chat 与 News 水位后，用同一镜像、同一运行身份执行
+`python -m app.jobs.history_replay --probe`。这个只读模式检查人员范围、待办和两个来源的水位。
+运行 `scripts/configure_history_scheduler.py` 的计划模式可取得带参数的 Cloud Run 命令。
+将该 execution 名称、不可变镜像、运行账号、小时调度账号及本地凭据传给 `--check`。
+检查会以实际调度身份在刷新 Job 上核对 `run.jobs.run` 和 `run.jobs.runWithOverrides`。
+返回 `missing` 表示可创建，已有回补调度须为 `enabled`。在获准开通时用相同参数执行
+`--apply`。如果调度处于暂停状态，先确认暂停原因。实际开通后按同一人、日期核对
+问答及 News，记录两次回放的事实数量。仅有网页版本或点击管理页的排队按钮不能证明已执行。
+
+旧 Chat 回执会按当前提问归属规则在仍保留的范围内自动重跑。News 使用独立回执。
+补登或重新绑定产生的新一轮任务优先于尚未开始的旧名单全量补登；失败人员保留游标，
+由后续轮次重试。过期原文或缺少身份依据的事件仍按来源覆盖情况记录。
+
 ## 中断与交接
 
 失败后保留阶段 intent、锁及状态文件，读取实际结果后续做，不把部分成功说成整批

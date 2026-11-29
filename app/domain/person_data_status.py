@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from app.domain.identity_reconciliation import history_emails, reconcile_identities
+from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
 from app.domain.roster_records import read_canonical_roster_collection
 
 
@@ -41,6 +42,12 @@ def person_data_status(raw_users, roots, source_states, publications, source_pro
             identity = "unverified"
         stored = user.get("identity_replay_result")
         receipts = stored if isinstance(stored, dict) else {}
+        chat = receipts.get("chat")
+        replay_pending = bool(user.get("identity_replay_pending"))
+        if bound and isinstance(chat, dict) and (
+                chat.get("turnAttributionPolicy") != TURN_ATTRIBUTION_POLICY_VERSION or chat.get("sourceProfile") != source_profile):
+            receipts = {**receipts, "chat": {"state": "pending", "reason": "turn_attribution_changed"}}
+            replay_pending = True
         activity = {}
         for space in ("lcs", "misw", "unattributed", "news"):
             family = "news" if space == "news" else "chat"
@@ -67,7 +74,8 @@ def person_data_status(raw_users, roots, source_states, publications, source_pro
                 state = "unused_in_period"
             activity[space] = {"state": state, "publishedEvents": count if state in ("used", "unused_in_period") else None}
         output.append({"rosterId": rid, "email": user["email"], "identity": identity,
-                       "replayPending": bool(user.get("identity_replay_pending")), "replay": receipts, "activity": activity})
+                       "replayPending": replay_pending,
+                       "replay": receipts, "activity": activity})
 
     # A person without a roster has no archive ID. Keep the verified email only
     # in this administrator view; separate distinct production subjects.
