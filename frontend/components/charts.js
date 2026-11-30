@@ -1,5 +1,5 @@
 import { escapeHtml, moduleMessage } from "./dom.js";
-import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA, NO_ACTIVITY_RECORD, currentModeRows } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, currentModeRows } from "../viewModels/labels.js";
 
 const instances = new Map();
 
@@ -231,18 +231,13 @@ export function stackedChart(canvas, rows, { summary = "活性度構成の100パ
   const labels = { ...ACTIVITY_LABELS };
   if (rows.some(row => row.segments?.some(segment => segment.key === "pending"))) labels.pending = pendingLabel;
   const keys = Object.keys(labels);
-  function segmentLabel(key, segment) {
-    if (key !== "pending" || !segment) return labels[key];
-    if ([NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA].includes(segment.label)) return segment.label;
-    return pendingLabel === MIXED_ACTIVITY_DATA ? "内訳不明" : pendingLabel;
-  }
   const tableRows = [];
   const datasets = keys.map((key, index) => ({
     label: labels[key],
     data: rows.map((row) => {
       const segment = Array.isArray(row.segments) ? row.segments.find((item) => item.key === key) : null;
       const value = key === "pending" && !segment ? 0 : segment?.rate == null ? null : Number(segment.rate) * 100;
-      tableRows.push([row.label, segmentLabel(key, segment), segment?.count ?? (key === "pending" ? 0 : "—"), value == null ? "未計測" : `${value.toFixed(1)}%`]);
+      tableRows.push([row.label, labels[key], segment?.count ?? (key === "pending" ? 0 : "—"), value == null ? "未計測" : `${value.toFixed(1)}%`]);
       return value;
     }),
     backgroundColor: activityColors[index],
@@ -253,7 +248,7 @@ export function stackedChart(canvas, rows, { summary = "活性度構成の100パ
     options: { ...baseOptions, indexAxis: "y", plugins: { ...baseOptions.plugins, tooltip: { callbacks: {
       label: ({ dataIndex, datasetIndex, raw }) => {
         const segment = rows[dataIndex].segments.find(row => row.key === keys[datasetIndex]);
-        return `${segmentLabel(keys[datasetIndex], segment)}　${(segment?.count ?? 0).toLocaleString("ja-JP")}人（${Number(raw).toFixed(1)}%）`;
+        return `${labels[keys[datasetIndex]]}　${(segment?.count ?? 0).toLocaleString("ja-JP")}人（${Number(raw).toFixed(1)}%）`;
       },
     } } }, scales: { x: { stacked: true, max: 100, ticks: { color: palette.text, callback: (value) => `${value}%` }, grid: { color: palette.grid } }, y: { stacked: true, ticks: { color: palette.text }, grid: { display: false } } } },
   }, { summary, headers: ["比較対象", "活性度", "人数", "構成比"], rows: tableRows });

@@ -51,7 +51,7 @@ LOGGER = logging.getLogger(__name__)
 _ACTIVITY_ORDER = ("high", "middle", "low", "dormant", "unused")
 _ACTIVITY_LABELS = {
     "high": "ヘビーユーザー", "middle": "コアユーザー", "low": "ライトユーザー",
-    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "記録なし",
+    "dormant": "休眠ユーザー", "unused": "未利用ユーザー",
 }
 _ACTIVITY_DATA_GAP = "集計データ不足"
 _REPRESENTATIVE_DELIVERY_PROFILES = {
@@ -231,7 +231,7 @@ def _usage_facets(row: dict[str, Any], timezone_name: str) -> dict[str, str]:
         "activeDays": str(row["activeDaysInPeriod"]) if row["activeDaysInPeriod"] is not None else "-",
         "questions": str(row["userMessageCountInPeriod"]),
         "successRate": str(int(rate * 1000 + 0.5)) if rate is not None else "-",
-        "activityLevel": row["activity"] or ("data_gap" if row["businessQuestionDays"] is None else "no_record"),
+        "activityLevel": row["activity"] or "data_gap",
     }
 
 
@@ -453,16 +453,15 @@ def _business_days(window: MetricsTimeWindow) -> int:
     return weeks * 5 + sum((first.weekday() + offset) % 7 < 5 for offset in range(remainder))
 
 
-def _activity_level(question_days: int, business_days: int, has_history: bool | None) -> str | None:
+def _activity_level(question_days: int, business_days: int, has_history: bool | None) -> str:
     if question_days:
         if question_days >= (business_days + 1) // 2:
             return "high"
         if question_days >= (business_days + 3) // 4:
             return "middle"
         return "low"
-    if has_history is None:
-        return None
-    return "dormant" if has_history else "unused"
+    # Only a completed history check can establish that an employee has never used the service.
+    return "unused" if has_history is False else "dormant"
 
 
 def _classification_is_measured(item: dict[str, Any]) -> bool:
@@ -1191,7 +1190,7 @@ class AnalyticsService:
             payload.pop(field)
         return payload
 
-    def _activity_rows(self, roster, window, publication, *, pending_reasons=None):
+    def _activity_rows(self, roster, window, publication):
         through = _as_datetime(publication.get("data_through"))
         history = {item["roster_id"]: item for item in self._analytics.activity_history(
             window=window, roster_ids=[person["roster_id"] for person in roster],
@@ -1227,17 +1226,9 @@ class AnalyticsService:
                 used = None
             days = int(facts.get("business_question_days") or 0)
             level = _activity_level(days, business_days, used) if chat_covered else None
-            if level is None and pending_reasons is not None:
-                if not chat_covered:
-                    reason = "question_coverage"
-                elif not person.get("user_id"):
-                    reason = "unbound"
-                else:
-                    reason = "history_coverage"
-                pending_reasons[reason] += 1
             rows[rid] = {
                 "activity": level,
-                "activityLabel": _ACTIVITY_LABELS[level] if chat_covered else _ACTIVITY_DATA_GAP,
+                "activityLabel": _ACTIVITY_LABELS[level] if level is not None else _ACTIVITY_DATA_GAP,
                 "businessQuestionDays": days if chat_covered else None,
                 "businessQuestionCount": int(facts.get("business_question_count") or 0) if chat_covered else None,
                 "businessUsageDays": (len(usage_dates) if usage_covered and chat.complete
@@ -1294,9 +1285,8 @@ class AnalyticsService:
 
     def _activity_distribution(self, roster, window, publication):
         business_days = _business_days(window)
-        pending_reasons = Counter()
-        activity_rows = self._activity_rows(roster, window, publication, pending_reasons=pending_reasons)
-        levels = {rid: row["activity"] or row["activityLabel"] for rid, row in activity_rows.items()}
+        activity_rows = self._activity_rows(roster, window, publication)
+        levels = {rid: row["activity"] or "pending" for rid, row in activity_rows.items()}
         activity_counter = Counter(levels.values())
         by_area: dict[str, Counter[str]] = defaultdict(Counter)
         by_role: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1309,8 +1299,8 @@ class AnalyticsService:
             by_role[str(roster_by_id[roster_id].get("role") or "-")][level] += 1
         return {
             "activityBusinessDays": business_days, "activityHeavyMinDays": (business_days + 1) // 2,
-            "activityCoreMinDays": (business_days + 3) // 4, "activityUnclassified": sum(pending_reasons.values()),
-            "activityPendingReasons": dict(pending_reasons),
+            "activityCoreMinDays": (business_days + 3) // 4, "activityUnclassified": activity_counter["pending"],
+            "activityPendingReasons": {"question_coverage": activity_counter["pending"]} if activity_counter["pending"] else {},
             "activityDistribution": self._stacked_activity("", activity_counter)["segments"],
             "activityByArea": [self._stacked_activity(label, values) for label, values in sorted(by_area.items())],
             "activityByRole": [self._stacked_activity(label, values) for label, values in sorted(by_role.items())],
@@ -1323,11 +1313,8 @@ class AnalyticsService:
             {"key": key, "label": _ACTIVITY_LABELS[key], "count": values[key], "rate": _rate(values[key], total)}
             for key in _ACTIVITY_ORDER
         ]
-        pending_labels = [name for name in (_ACTIVITY_LABELS[None], _ACTIVITY_DATA_GAP) if values[name]]
-        if pending_labels:
-            pending_count = sum(values[name] for name in pending_labels)
-            segments.append({"key": "pending", "label": "・".join(pending_labels),
-                             "count": pending_count, "rate": _rate(pending_count, total)})
+        if pending := values["pending"]:
+            segments.append({"key": "pending", "label": _ACTIVITY_DATA_GAP, "count": pending, "rate": _rate(pending, total)})
         return {
             "label": label,
             "total": total,
@@ -1457,9 +1444,12 @@ class AnalyticsService:
         rows = []
         selected_storage_keys = set()
         selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
-        # Previously a single "-" filter selected both kinds of unclassified activity.
-        if "-" in selected_filters.get("activityLevel", []):
-            selected_filters["activityLevel"] = [*selected_filters["activityLevel"], "no_record", "data_gap"]
+        activity_filters = selected_filters.get("activityLevel", [])
+        if "no_record" in activity_filters or "-" in activity_filters:
+            # Map saved filters to the current public activity bands.
+            selected_filters["activityLevel"] = [*activity_filters, "dormant"]
+            if "-" in activity_filters:
+                selected_filters["activityLevel"].append("data_gap")
         options: dict[str, set[str]] = {key: set() for key in UserFilters.model_fields}
         for user in roster:
             facets = _filter_facets(user)

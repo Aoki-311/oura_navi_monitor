@@ -1411,7 +1411,7 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
 @pytest.mark.parametrize(("question_days", "business_days", "history", "expected"), [
     (11, 22, True, "high"), (10, 22, True, "middle"), (6, 22, True, "middle"),
     (5, 22, True, "low"), (1, 22, True, "low"), (0, 22, True, "dormant"),
-    (0, 22, False, "unused"), (0, 22, None, None),
+    (0, 22, False, "unused"), (0, 22, None, "dormant"),
     (1, 2, True, "high"), (1, 1, True, "high"), (0, 0, True, "dormant"),
     (0, 0, False, "unused"),
 ])
@@ -1432,8 +1432,8 @@ def test_activity_business_days_use_jst_weekdays_including_holidays():
     "days, history, news_covered, firestore, stale, expected, usage_days",
     [
         (3, True, False, None, False, "high", None),
-        (0, False, False, False, False, None, None),
-        (0, False, True, None, False, None, None),
+        (0, False, False, False, False, "dormant", None),
+        (0, False, True, None, False, "dormant", None),
         (0, False, True, True, False, "dormant", 0),
         (0, False, True, False, False, "unused", 0),
         (0, False, True, False, True, None, None),
@@ -1469,7 +1469,7 @@ def test_activity_classification_requires_published_coverage_and_verified_histor
     assert read_people == ["field_1"]
     assert record["activity"] == expected
     if expected is None:
-        assert record["activityLabel"] == ("集計データ不足" if stale else "記録なし")
+        assert record["activityLabel"] == "集計データ不足"
     assert record["businessUsageDays"] == usage_days
     assert record["activityLastUsedAt"] is None
 
@@ -1485,8 +1485,9 @@ def test_unbound_person_with_no_trace_does_not_get_zero_days_from_publication_al
     }]
     record = service._activity_rows(directory.users[:1], _window(now - timedelta(days=30)),
                                     service._publication_snapshot())["field_1"]
-    assert record["activity"] is None
+    assert record["activity"] == "dormant"
     assert record["businessUsageDays"] is None
+    assert record["activityLastUsedAt"] is None
 
 
 @pytest.mark.parametrize("measured", [True, False])
@@ -1503,7 +1504,7 @@ def test_activity_percentages_include_every_selected_person(measured):
     ]
     response = service.overview(window=_window(datetime.now(timezone.utc)))
     assert response["scopeUserCount"] == 2
-    assert response["activityUnclassified"] == (1 if measured else 2)
+    assert response["activityUnclassified"] == 0
     grouped = response["activityByArea"] + response["activityByRole"]
     assert all(row["total"] == 2 for row in grouped)
     assert sum(response["activityPendingReasons"].values()) == response["activityUnclassified"]
@@ -1511,7 +1512,8 @@ def test_activity_percentages_include_every_selected_person(measured):
         assert sum(item["count"] for item in segments) == 2
         assert sum(item["rate"] for item in segments) == 1
         assert all(item["rate"] == item["count"] / 2 for item in segments)
-        assert next(item["count"] for item in segments if item["key"] == "pending") == (1 if measured else 2)
+        assert next(item["count"] for item in segments if item["key"] == "dormant") == 2
+        assert all(item["key"] != "pending" for item in segments)
 
 
 def test_current_mode_denominator_excludes_standard_missing_and_invalid_modes():

@@ -15,28 +15,34 @@ function population(counts) {
   };
 }
 
-test("the selected MR population includes employees with unconfirmed history in every chart", async ({ page }) => {
-  const figures = population([9, 12, 23, 38, 0]);
+test("all MR are counted in five activity bands when the period changes or an older payload is returned", async ({ page }) => {
+  const figures = population([9, 12, 23, 95, 0]);
+  figures.activityUnclassified = 0;
+  figures.activityPendingReasons = {};
+  figures.activityDistribution.pop(); // Current API has already merged all 57 into dormant.
   await installApiMocks(page, { overviewOverride: figures });
   await page.goto("/dashboard");
   const module = page.locator('[data-module="activity"]');
-  const pending = module.locator(".activityCounts tr").filter({ hasText: "記録なし" });
   await expect(module.getByRole("heading", { name: "対象MRの内訳（139人）" })).toBeVisible();
-  await expect(pending).toContainText("57人");
-  await expect(pending).toContainText("41.0%");
-  await expect(module).toContainText("利用アカウントと名簿が未連携");
-  for (const id of ["areaActivityChart", "roleActivityChart"]) {
-    const counts = await page.locator("#" + id).evaluate(canvas => {
-      const data = window.Chart.getChart(canvas).data;
-      return data.datasets.find(series => series.label === "記録なし").data;
-    });
-    expect(counts[0]).toBeCloseTo(100 * 57 / 139);
+  async function checkDormant(count) {
+    await expect(module.locator(".activityCounts tr")).toHaveCount(6); // header and five bands
+    const row = module.locator(".activityCounts tr").filter({ hasText: "休眠ユーザー" });
+    await expect(row).toContainText(count + "人");
+    await expect(row).toContainText((100 * count / 139).toFixed(1) + "%");
+    await expect(module).not.toContainText("記録なし");
+    await expect(module).not.toContainText("利用アカウントと名簿が未連携");
+    await expect(module.locator('.moduleMessage[data-state="warning"]')).toHaveCount(0);
+    for (const id of ["areaActivityChart", "roleActivityChart"]) {
+      const series = await module.locator("#" + id).evaluate(canvas =>
+        window.Chart.getChart(canvas).data.datasets.find(item => item.label === "休眠ユーザー").data);
+      expect(series[0]).toBeCloseTo(100 * count / 139);
+    }
   }
+  await checkDormant(95);
   Object.assign(figures, population([7, 20, 26, 29, 0]));
-  figures.activityDistribution.find(row => row.key === "pending").label = "記録なし";
   await applyPreset(module.locator("form"), "last_14d");
   await expect(module.locator(".activityCounts tr").filter({ hasText: "ヘビーユーザー" })).toContainText("7人");
-  await expect(pending).toContainText("57人");
+  await checkDormant(86);
 });
 
 test("an older response can recover the overall count but cannot invent group membership", async ({ page }) => {
@@ -58,25 +64,26 @@ test("an older response can recover the overall count but cannot invent group me
   await expect(module).toContainText("役割別構成を確認できません。");
 });
 
-test("both user tables distinguish no attributable record from incomplete statistics", async ({ page }) => {
+test("user tables, legacy filters and bookmarks use one dormant category", async ({ page }) => {
   const first = { ...users.users[0], activity: null, activityLabel: "判定保留", businessQuestionDays: 0 };
-  const second = { ...users.users[1], activity: null, activityLabel: "集計データ不足", businessQuestionDays: null };
-  const usersOverride = { users: [first, second], filterOptions: { activityLevel: ["no_record", "data_gap"] } };
+  const gap = { ...users.users[1], activity: null, activityLabel: "集計データ不足", businessQuestionDays: null };
+  const dormant = { ...first, rosterId: "fab03", activity: "dormant", activityLabel: "休眠ユーザー" };
+  const usersOverride = { users: [first, dormant, gap], filterOptions: { activityLevel: ["no_record", "dormant", "data_gap"] } };
   await installApiMocks(page, { usersOverride });
   for (const [url, id] of [["/dashboard", "overviewUsers"], ["/dashboard?page=user", "chooserUsers"]]) {
     await page.goto(url);
     const table = page.locator("#" + id);
-    await expect(table.locator(".activityBadge")).toHaveText(["記録なし", "集計データ不足"]);
+    await expect(table.locator(".activityBadge.dormant")).toHaveCount(2);
+    await expect(table.locator(".activityBadge.unknown")).toHaveText("集計データ不足");
     await table.getByRole("button", { name: "活性度を絞り込み" }).click();
     const choices = page.locator(".gridFilterChoices");
-    await expect(choices.getByLabel("記録なし", { exact: true })).toHaveValue("no_record");
+    await expect(choices.getByLabel("休眠ユーザー", { exact: true })).toHaveValue("dormant");
     await expect(choices.getByLabel("集計データ不足", { exact: true })).toHaveValue("data_gap");
-    if (id === "chooserUsers") {
-      await choices.getByLabel("記録なし", { exact: true }).check();
-      await page.getByRole("button", { name: "適用", exact: true }).click();
-      await expect(table.locator(".activityBadge")).toHaveText(["記録なし"]);
-    }
+    await expect(choices.getByLabel("記録なし", { exact: true })).toHaveCount(0);
   }
+  const legacy = encodeURIComponent(JSON.stringify({activityLevel:["no_record"]}));
+  await page.goto("/dashboard?page=user&user_filters=" + legacy);
+  await expect(page.locator("#chooserUsers .activityBadge")).toHaveText(["休眠ユーザー", "休眠ユーザー"]);
 });
 
 test("mixed activity totals keep each area's and role's own label in the tooltip and accessible table", async ({ page }) => {
@@ -101,23 +108,27 @@ test("mixed activity totals keep each area's and role's own label in the tooltip
   await installApiMocks(page, { overviewOverride: figures });
   await page.goto("/dashboard");
   const module = page.locator('[data-module="activity"]');
-  await expect(module.locator(".activityCounts tr").filter({hasText:"記録なし・集計データ不足"})).toContainText("57人");
+  await expect(module.locator(".activityCounts tr").filter({hasText:"休眠ユーザー"})).toContainText("70人");
+  await expect(module.locator(".activityCounts tr").filter({hasText:"集計データ不足"})).toContainText("25人");
+  await expect(module).not.toContainText("利用アカウントと名簿が未連携");
   for (const [id, expected] of [
-    ["areaActivityChart", [["記録なし", 32], ["集計データ不足", 25]]],
-    ["roleActivityChart", [["集計データ不足", 25], ["内訳不明", 32]]],
+    ["areaActivityChart", [["関東A", "休眠ユーザー", 70], ["関西", "集計データ不足", 25]]],
+    ["roleActivityChart", [["社員MR", "集計データ不足", 25], ["コントラクトMR", "休眠ユーザー", 32]]],
   ]) {
     const canvas = page.locator("#" + id);
     await canvas.scrollIntoViewIfNeeded();
-    for (const [index, [label, count]] of expected.entries()) {
-      const table = page.locator("#" + id + " + table");
-      await expect(table.getByRole("cell", {name:label, exact:true})).toHaveCount(1);
-      const point = await canvas.evaluate((element, index) => {
+    for (const [index, [group, label, count]] of expected.entries()) {
+      const row = page.locator("#" + id + " + table tr")
+        .filter({ has: page.getByRole("cell", {name:group, exact:true}) })
+        .filter({ has: page.getByRole("cell", {name:label, exact:true}) });
+      await expect(row.getByRole("cell", {name:String(count), exact:true})).toHaveCount(1);
+      const point = await canvas.evaluate((element, { index, label }) => {
         const chart = window.Chart.getChart(element);
         chart.stop();
         chart.update("none");
-        const series = chart.data.datasets.findIndex(d => d.label === "記録なし・集計データ不足");
+        const series = chart.data.datasets.findIndex(d => d.label === label);
         return chart.getDatasetMeta(series).data[index].getCenterPoint();
-      }, index);
+      }, {index, label});
       await canvas.hover({position: point});
       await expect.poll(() => canvas.evaluate(element =>
         window.Chart.getChart(element).tooltip.body?.flatMap(entry => entry.lines).join(" ") || ""

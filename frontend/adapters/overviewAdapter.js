@@ -1,4 +1,4 @@
-import { NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA } from "../viewModels/labels.js";
+import { NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP } from "../viewModels/labels.js";
 import { contentDiagnosticsModel } from "./contentDiagnosticsAdapter.js";
 
 function requiredArray(payload, key, label) {
@@ -372,9 +372,27 @@ export function taskModel(payload) {
   };
 }
 
+// Older responses put people without attributable records and coverage gaps in one bucket.
+function splitActivityRows(rows, total, pending, noRecord) {
+  const result = rows.filter(row => row.key !== "pending");
+  if (noRecord) {
+    const dormant = result.find(row => row.key === "dormant");
+    if (!dormant) throw new Error("休眠ユーザーの人数を確認できません。");
+    dormant.count += noRecord;
+  }
+  const remainder = pending - (noRecord ?? 0);
+  if (remainder) result.push({ key: "pending", label: noRecord == null ? "内訳不明" : ACTIVITY_DATA_GAP, count: remainder });
+  return result.map(row => ({ ...row, rate: total ? row.count / total : null }));
+}
+
+function knownNoRecord(segment) {
+  if (!segment || segment.label === ACTIVITY_DATA_GAP) return 0;
+  return segment.label === NO_ACTIVITY_RECORD ? segment.count : null;
+}
+
 export function activityModel(payload) {
   const issues = [];
-  const distribution = safePart(issues, "活性度分布", () => {
+  const totals = safePart(issues, "活性度分布", () => {
     const rows = distributionRows(requiredArray(payload, "activityDistribution", "活性度分布"), "活性度分布");
     const total = requiredCount(payload.scopeUserCount, "対象MRの人数");
     const classified = rows.reduce((sum, row) => sum + (row.key === "pending" ? 0 : row.count), 0);
@@ -384,33 +402,46 @@ export function activityModel(payload) {
         || (payload.activityUnclassified != null && payload.activityUnclassified !== pending)) {
       throw new Error("対象人数と活性度の内訳が一致しません。");
     }
-    if (pending && ![NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA].includes(reported?.label)) {
+    let noRecord = reported ? knownNoRecord(reported) : (pending ? null : 0);
+    if (noRecord == null) {
       const { unbound = 0, history_coverage = 0, question_coverage = 0 } = payload.activityPendingReasons || {};
-      let label = "内訳不明";
-      if (unbound + history_coverage + question_coverage === pending) {
-        if (!question_coverage) label = NO_ACTIVITY_RECORD;
-        else label = question_coverage === pending ? ACTIVITY_DATA_GAP : MIXED_ACTIVITY_DATA;
+      const counts = [unbound, history_coverage, question_coverage];
+      if (counts.every(n => Number.isInteger(n) && n >= 0) && unbound + history_coverage + question_coverage === pending) {
+        noRecord = unbound + history_coverage;
       }
-      if (reported) reported.label = label;
-      else rows.push({ key: "pending", label, count: pending });
     }
-    return rows.map((row) => ({ ...row, rate: total ? row.count / total : null }));
+    return { distribution: splitActivityRows(rows, total, pending, noRecord), pending, noRecord };
   });
-  const pending = distribution?.find(row => row.key === "pending")?.count;
   const groups = (field, label) => safePart(issues, label, () => {
-    const rows = requiredArray(payload, field, label);
-    if (pending && rows.reduce((n, group) => n + (group.segments?.find(row => row.key === "pending")?.count || 0), 0) !== pending) {
+    const groups = requiredArray(payload, field, label);
+    if (!totals || !totals.pending) return groups;
+    const buckets = groups.map(group => {
+      const rows = distributionRows(requiredArray(group, "segments", label), label);
+      const pending = rows.find(row => row.key === "pending");
+      return { group, rows, pending: pending?.count ?? 0, noRecord: knownNoRecord(pending) };
+    });
+    if (buckets.reduce((sum, b) => sum + b.pending, 0) !== totals.pending) {
       throw new Error("対象者全員の内訳を確認できません。");
     }
-    return rows;
+    const unresolved = buckets.filter(b => b.noRecord == null);
+    const unresolvedPeople = unresolved.reduce((sum, b) => sum + b.pending, 0);
+    const known = buckets.reduce((sum, b) => sum + (b.noRecord ?? 0), 0);
+    const left = totals.noRecord == null ? null : totals.noRecord - known;
+    if (left != null && (left < 0 || left > unresolvedPeople)) throw new Error("対象人数と活性度の内訳が一致しません。");
+    for (const bucket of unresolved) {
+      if (left === 0 || left === unresolvedPeople) bucket.noRecord = left ? bucket.pending : 0;
+      else if (left != null && unresolved.length === 1) bucket.noRecord = left;
+      else throw new Error("対象者全員の内訳を確認できません。");
+    }
+    return buckets.map(({ group, rows, pending, noRecord }) => ({
+      ...group, segments: splitActivityRows(rows, requiredCount(group.total, label), pending, noRecord),
+    }));
   });
   return {
     businessDays: Number.isInteger(payload.activityBusinessDays) ? payload.activityBusinessDays : null,
     heavyMin: payload.activityHeavyMinDays,
     coreMin: payload.activityCoreMinDays,
-    unclassified: pending,
-    pendingReasons: payload.activityPendingReasons || {},
-    distribution,
+    distribution: totals?.distribution ?? null,
     byArea: groups("activityByArea", "地域別活性度"),
     byRole: groups("activityByRole", "役割別活性度"),
     issues,

@@ -63,7 +63,7 @@ test("overview integrates four news charts with measured totals and useful hover
   await page.getByLabel("活性度の定義").click();
   const definition = page.locator(".activityHelpContent");
   for (const criterion of ["営業日の50%以上", "営業日の25%以上、50%未満", "1日以上、25%未満",
-    "期間内の営業日に質問がなく、利用履歴がある", "確認できる全履歴に利用記録がない"]) {
+    "期間内の営業日に質問がない人（未利用ユーザーを除く）", "確認できる全履歴に利用記録がない"]) {
     await expect(definition).toContainText(criterion);
   }
   const helpBounds = await page.locator('.activityHelpContent').boundingBox();

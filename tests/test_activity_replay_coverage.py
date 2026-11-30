@@ -98,7 +98,7 @@ def test_new_source_can_cover_a_shorter_configured_history():
                                            news_through={"verified": PUBLISHED}) == {"verified"}
 
 
-def test_activity_overview_both_lists_and_export_separate_pending_unused_and_positive():
+def test_activity_overview_lists_filters_and_csv_share_the_public_dormant_band():
     now = datetime.now(timezone.utc)
     window = _window(now)
     directory = _Directory()
@@ -119,15 +119,17 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
     settings = Settings(monitor_analytics_start_at="2026-03-16T00:00:00+09:00")
     service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=settings)
     overview = service.overview(window=window)
-    assert overview["activityUnclassified"] == 2
+    assert overview["activityUnclassified"] == 1
+    assert overview["activityPendingReasons"] == {"question_coverage": 1}
     for segments in [overview["activityDistribution"], *(g["segments"] for g in overview["activityByArea"] + overview["activityByRole"])]:
         pending_segment = next(item for item in segments if item["key"] == "pending")
-        assert pending_segment["label"] == "記録なし・集計データ不足"
-        assert pending_segment["count"] == 2
+        assert pending_segment["label"] == "集計データ不足"
+        assert pending_segment["count"] == 1
+        assert next(s["count"] for s in segments if s["key"] == "dormant") == 2
     totals = {row["key"]: row["count"] for row in overview["activityDistribution"]}
-    assert totals["unused"] == totals["dormant"] == 1
+    assert totals["unused"] == 1
     summary = service.overview_users(window=window)
-    expected = sorted(["休眠ユーザー", "記録なし", "未利用ユーザー", "集計データ不足"])
+    expected = sorted(["休眠ユーザー", "休眠ユーザー", "未利用ユーザー", "集計データ不足"])
     assert sorted(row["activityLabel"] for row in summary["users"]) == expected
     assert sorted(row["activityLabel"] for row in service.users(window=window)["users"]) == expected
     request = ExportJobRequest(kind="overview_users", idempotencyKey="activity-replay-coverage",
@@ -137,14 +139,15 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
         expectedWindowTimezone=summary["windowTimezone"])
     _, contents, _, _ = _create_content(request, service, settings)
     assert sorted(row["活性度"] for row in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))) == expected
-    pending = UserFilters(activityLevel=["-"])
-    filtered = service.overview_users(window=window, filters=pending)
-    assert sorted(row["activityLabel"] for row in filtered["users"]) == sorted(["記録なし", "集計データ不足"])
-    _, selected_csv, _, _ = _create_content(request.model_copy(update={"filters": pending}), service, settings)
-    assert sorted(row["活性度"] for row in csv.DictReader(io.StringIO(selected_csv.lstrip("\ufeff")))) == sorted(["記録なし", "集計データ不足"])
-    assert {"no_record", "data_gap"}.issubset(summary["filterOptions"]["activityLevel"])
-    for value, label in (("no_record", "記録なし"), ("data_gap", "集計データ不足")):
+    assert set(summary["filterOptions"]["activityLevel"]) == {"dormant", "data_gap", "unused"}
+    dormant = ["休眠ユーザー", "休眠ユーザー"]
+    assert [row["activityLabel"] for row in service.overview_users(window=window, activity="dormant")["users"]] == dormant
+    for value, labels in (
+        ("dormant", dormant), ("no_record", dormant), ("data_gap", ["集計データ不足"]),
+        ("-", sorted([*dormant, "集計データ不足"])),
+    ):
         filters = UserFilters(activityLevel=[value])
-        assert [r["activityLabel"] for r in service.users(window=window, filters=filters)["users"]] == [label]
+        for read in (service.overview_users, service.users):
+            assert sorted(row["activityLabel"] for row in read(window=window, filters=filters)["users"]) == labels
         _, contents, _, _ = _create_content(request.model_copy(update={"filters": filters}), service, settings)
-        assert [r["活性度"] for r in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))] == [label]
+        assert sorted(r["活性度"] for r in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))) == labels

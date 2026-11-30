@@ -1,5 +1,5 @@
 import { escapeHtml } from "./dom.js";
-import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, NO_ACTIVITY_RECORD, currentModeRows, MIXED_ACTIVITY_DATA, MODE_LABELS } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
 import { compareNullable } from "./collection.js";
 import { displayCount, displayMeasuredRate, displayDateTime } from "../viewModels/formatters.js";
 import { canonicalDepartment } from "../contracts/analysisScopes.js";
@@ -15,7 +15,7 @@ const userColumns = {
   success: ["回答成功率", "successRate"],
   activity: ["活性度", "activityLevel"],
 };
-const activityLabels = { ...ACTIVITY_LABELS, no_record: NO_ACTIVITY_RECORD, data_gap: ACTIVITY_DATA_GAP, "-": MIXED_ACTIVITY_DATA };
+const activityLabels = { ...ACTIVITY_LABELS, data_gap: ACTIVITY_DATA_GAP };
 const MAX_FILTER_VALUES = 100;
 const filterFields = Object.values(userColumns).map(([, field]) => field).filter((field) => field !== "rosterId");
 const filterIcon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 3h12l-4.7 5.4v4.1l-2.6 1V8.4Z" stroke-linejoin="round"/></svg>';
@@ -43,13 +43,18 @@ export function userSort(value, fallback = "id_asc") {
   return !extra && Object.hasOwn(userColumns, key) && ["asc", "desc"].includes(direction) ? value : fallback;
 }
 
+function activityFilterValues(values) {
+  return values.flatMap(value => value === "-" ? ["dormant", "data_gap"] : value === "no_record" ? ["dormant"] : [value]);
+}
+
 export function parseFilters(value) {
   try {
     const parsed = typeof value === "string" ? JSON.parse(value) : value;
     return Object.fromEntries(filterFields.flatMap((key) => {
       const items = parsed?.[key];
       if (!Array.isArray(items)) return [];
-      const values = [...new Set(items.filter((s) => typeof s === "string" && s && s.length <= 120))].sort();
+      const valid = items.filter(s => typeof s === "string" && s && s.length <= 120);
+      const values = [...new Set(key === "activityLevel" ? activityFilterValues(valid) : valid)].sort();
       return values.length ? [[key, values]] : [];
     }));
   } catch { return {}; }
@@ -78,7 +83,6 @@ function fieldValue(row, field) {
     case "successRate": return row.completeDelivery?.value == null ? "-" : String(Math.round(row.completeDelivery.value * 1000));
     case "activityLevel":
       if (row.activity) return row.activity;
-      if (row.activityLabel === NO_ACTIVITY_RECORD) return "no_record";
       return row.activityLabel === ACTIVITY_DATA_GAP ? "data_gap" : "-";
     default: return String(row[field] || "-");
   }
@@ -112,8 +116,7 @@ export function chooserRows(users, filters, query, sort) {
     return fieldValue(row, userColumns[key][1]);
   };
   return users.filter((row) => row.rosterId.toLowerCase().includes(query.trim().toLowerCase())
-    && Object.entries(filters).every(([field, selected]) => selected.includes(fieldValue(row, field))
-      || (field === "activityLevel" && selected.includes("-") && !row.activity)))
+    && Object.entries(filters).every(([field, selected]) => selected.includes(fieldValue(row, field))))
     .sort((a, b) => compareUserColumn(sortValue(a), sortValue(b), direction) || compareUserColumn(a.rosterId, b.rosterId, "asc"));
 }
 
@@ -218,7 +221,8 @@ export function renderUserTable(host, {
     const isNumber = field === "rosterId";
     const selected = filters[field] || [];
     const selectedOptions = options?.[field]?.length ? options[field] : all.map((row) => fieldValue(row, field));
-    const values = [...new Set([...selectedOptions, ...selected])].sort((a, b) => String(a).localeCompare(String(b), "ja", { numeric: true }));
+    const optionsForField = field === "activityLevel" ? activityFilterValues(selectedOptions) : selectedOptions;
+    const values = [...new Set([...optionsForField, ...selected])].sort((a, b) => String(a).localeCompare(String(b), "ja", { numeric: true }));
     popup.setAttribute("aria-label",label + "の絞り込み");
     const choices = isNumber
       ? `<label class="gridFilterNumber">利用者番号<input type="text" autocomplete="off" value="${escapeHtml(query)}" placeholder="5桁の番号"><small data-roster-hint aria-live="polite"></small></label>`

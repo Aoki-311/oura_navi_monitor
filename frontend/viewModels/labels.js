@@ -18,13 +18,12 @@ export const ACTIVITY_LABELS = Object.freeze({
 
 export const NO_ACTIVITY_RECORD = "記録なし";
 export const ACTIVITY_DATA_GAP = "集計データ不足";
-export const MIXED_ACTIVITY_DATA = NO_ACTIVITY_RECORD + "・" + ACTIVITY_DATA_GAP;
 
 export const ACTIVITY_DEFINITIONS = Object.freeze({
   high: "営業日の50%以上で質問",
   middle: "営業日の25%以上、50%未満で質問",
   low: "営業日のうち1日以上、25%未満で質問",
-  dormant: "期間内の営業日に質問がなく、利用履歴がある",
+  dormant: "期間内の営業日に質問がない人（未利用ユーザーを除く）",
   unused: "確認できる全履歴に利用記録がない",
 });
 

@@ -60,13 +60,17 @@ export function usersModel(payload, expectedScope = "user_map") {
     }
     try {
       const rowIssues = [];
-      const activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
+      let activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
       let activityLabel = ACTIVITY_LABELS[activity];
       if (!activity) {
         activityLabel = row.activityLabel;
-        if (["判定保留", "履歴未確認", "履歴確認中"].includes(activityLabel)) {
-          activityLabel = Number.isInteger(row.businessQuestionDays) ? NO_ACTIVITY_RECORD : ACTIVITY_DATA_GAP;
-        } else if (![NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP].includes(activityLabel)) {
+        const legacyPending = ["判定保留", "履歴未確認", "履歴確認中"].includes(activityLabel);
+        if (activityLabel === NO_ACTIVITY_RECORD || (legacyPending && Number.isInteger(row.businessQuestionDays))) {
+          activity = "dormant";
+          activityLabel = ACTIVITY_LABELS.dormant;
+        } else if (legacyPending) {
+          activityLabel = ACTIVITY_DATA_GAP;
+        } else if (activityLabel !== ACTIVITY_DATA_GAP) {
           activityLabel = "未測定";
           rowIssues.push("活性度は未計測です。");
         }
