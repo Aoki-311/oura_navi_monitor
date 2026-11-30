@@ -1,4 +1,4 @@
-import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, questionAttempts } from "../components/userTableControls.js";
+import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable } from "../components/userTableControls.js";
 import { getOverview, getOverviewUsers, getActivity, getProducts, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
@@ -9,7 +9,7 @@ import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.j
 import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
 import { renderDateRangeControl, bindDateRangeControl, normalizeDateRange, requestDateRange, overviewDateFields } from "../components/dateRangeControl.js";
 import {
-  barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, stackedChart, usageTrendChart,
+  activityColors, barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, stackedChart, usageTrendChart,
 } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
@@ -275,15 +275,14 @@ export class OverviewPage {
 
   shell() {
     return `
-      <div class="pageHeading overviewHeading">
-        <h2>全体サマリー</h2>
-        <div class="scopeSummary"><div class="cohortTabs" role="tablist" aria-label="全体サマリーの対象">${Object.entries(COHORT_LABELS).map(([key, label]) => `<button type="button" role="tab" data-cohort="${key}" aria-selected="${key === this.cohort}" tabindex="${key === this.cohort ? 0 : -1}" aria-controls="overviewSummaryPanels">${label}${key === this.cohort ? ' <span data-summary-total aria-live="polite">読込中</span>' : ""}</button>`).join("")}</div><span data-summary-selection hidden></span><div id="areaChip"></div></div>
-      </div>
-      <div id="overviewSummaryPanels" role="tabpanel" aria-label="${COHORT_LABELS[this.cohort]}の全体サマリー">
       <div class="moduleRefreshError" data-freshness-banner hidden></div>
       <div class="freshnessBanner" data-publication-freshness role="status" hidden></div>
-      <p data-publication-status role="status" hidden></p>
-      <section class="panel priorityPanel" data-module="kpis"><div class="panelHead"><div><p class="sectionIndex">01</p><h3>主要KPI</h3></div><small>${COHORT_LABELS[this.cohort]}</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <div class="pageHeading overviewHeading">
+        <h2>全体サマリー</h2>
+        <div class="scopeSummary"><div class="cohortTabs" role="tablist" aria-label="全体サマリーの対象">${Object.entries(COHORT_LABELS).map(([key, label]) => `<button type="button" role="tab" data-cohort="${key}" aria-selected="${key === this.cohort}" tabindex="${key === this.cohort ? 0 : -1}" aria-controls="overviewSummaryPanels">${label}${key === this.cohort ? ' <span data-summary-total aria-live="polite">読込中</span>' : ""}</button>`).join("")}</div><div id="areaChip"></div></div>
+      </div>
+      <div id="overviewSummaryPanels" role="tabpanel" aria-label="${COHORT_LABELS[this.cohort]}の全体サマリー">
+      <section class="panel priorityPanel" data-module="kpis"><div class="panelHead"><div><p class="sectionIndex">01</p><h3>主要KPI</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="panel" data-module="environment"><div class="panelHead"><div><p class="sectionIndex">02</p><h3>利用環境・モード</h3></div></div><div class="moduleDateControls" data-module-date="environment"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="twoGrid insightGrid"><article class="panel" data-module="usage"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>利用推移</h3></div></div><div class="moduleDateControls" data-module-date="usage"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="tasks"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>質問種類</h3></div><small>利用推移と同じ期間</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
       <section class="panel" data-module="activity"><div class="panelHead"><div><p class="sectionIndex">04</p><h3>活性度分布 <details class="activityHelp"><summary aria-label="活性度の定義">?</summary><div class="activityHelpContent"><strong>営業日の質問日数で判定</strong><p>日本時間の月〜金を数え、祝日も含めます。同じ日に何度質問しても1日です。基準日数は切り上げ、重なる場合は上位を優先します。</p><dl>${Object.entries(ACTIVITY_LABELS).map(([key, label]) => `<div><dt>${label}</dt><dd>${ACTIVITY_DEFINITIONS[key]}</dd></div>`).join("")}</dl></div></details></h3></div></div><div class="moduleDateControls" data-module-date="activity"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
@@ -295,7 +294,8 @@ export class OverviewPage {
         <article class="panel" data-module="newsShare"><div class="panelHead"><div><p class="sectionIndex">09</p><h3>ニュース・学会 クリック割合</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="newsCategories"><div class="panelHead"><div><p class="sectionIndex">10</p><h3>ニュース分類ランキング</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="societyCategories"><div class="panelHead"><div><p class="sectionIndex">11</p><h3>学会カテゴリランキング</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
-      </section></div>`;
+      </section></div>
+      <details class="summaryDiagnostics" data-summary-diagnostics hidden><summary>集計の詳細</summary><p data-publication-status></p></details>`;
   }
 
   installCohortControls() {
@@ -473,17 +473,23 @@ export class OverviewPage {
       for (const part of this.moduleNames("news")) this.body(part).innerHTML = moduleMessage(message, unavailable ? "error" : "empty");
       return;
     }
-    const render = (name, hasRows, create, { tall = false } = {}) => {
+    const render = (name, hasRows, emptyMessage, create, { tall = false } = {}) => {
       const body = this.body(name);
       const issue = model.issues[name];
-      body.innerHTML = hasRows ? `<div class="chartBox ${tall ? "tall" : "primaryChart"}"><canvas></canvas></div>` : issue ? "" : moduleMessage("この期間の利用記録はありません。", "empty");
+      body.innerHTML = hasRows ? `<div class="chartBox ${tall ? "tall" : "primaryChart"}"><canvas></canvas></div>` : issue ? "" : moduleMessage(emptyMessage, "empty");
       if (hasRows) create(body.querySelector("canvas"));
       if (issue) body.insertAdjacentHTML("beforeend", moduleMessage(issue, "error"));
     };
-    render("newsTrend", model.trend.length > 0, (canvas) => newsDashboardTrendChart(canvas, model.trend));
-    render("newsShare", model.totals?.contentClicks > 0, (canvas) => newsDashboardShareChart(canvas, model.totals));
-    render("newsCategories", model.newsCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
-    render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
+    const visits = model.totals?.tabViews;
+    const visitContext = visits > 0 ? `タブは${visits.toLocaleString("ja-JP")}回開かれました。` : "";
+    render("newsTrend", model.trend.some((row) => row.tabViews || row.contentClicks),
+      "この期間のタブ訪問と記事のクリックはいずれも0回です。", (canvas) => newsDashboardTrendChart(canvas, model.trend));
+    render("newsShare", model.totals?.contentClicks > 0,
+      `${visitContext}記事の詳細表示と原文リンクのクリックは0回です。`, (canvas) => newsDashboardShareChart(canvas, model.totals));
+    render("newsCategories", model.newsCategories.some((row) => row.clicks > 0),
+      "ニュース記事の詳細表示と原文リンクのクリックは0回です。", (canvas) => newsCategoryRankingChart(canvas, model.newsCategories), { tall: true });
+    render("societyCategories", model.societyCategories.some((row) => row.clicks > 0),
+      "学会情報の詳細表示と原文リンクのクリックは0回です。", (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
     const panel = this.body("newsTrend");
     this.warnings.showNews(panel, model.state);
     this.setNewsExportSnapshot(model);
@@ -898,7 +904,7 @@ export class OverviewPage {
       const missing = ["全体指標", "地域", "ユーザー一覧"].filter((_, index) => !acceptedIndices.has(index));
       if (missing.length) notes.push(`未取得の項目：${missing.join("、")}。`);
       publicationStatus.textContent = [...new Set(notes)].join(" ");
-      publicationStatus.hidden = !notes.length;
+      publicationStatus.closest("details").hidden = !notes.length;
       const resultError = (result, index) => (
         result.status === "fulfilled" && !acceptedIndices.has(index)
           ? mismatchError
@@ -1012,16 +1018,7 @@ export class OverviewPage {
     }
   }
 
-  renderOverviewPayload({ envelope, models }, fromSnapshot) {
-    const selection = this.root.querySelector("[data-summary-selection]");
-    if (this.areaKey) {
-      selection.hidden = false;
-      selection.textContent = envelope.scopeUserCount == null
-        ? "選択地域の対象人数を確認できません"
-        : `選択地域 ${envelope.scopeUserCount}名`;
-    } else {
-      selection.hidden = true;
-    }
+  renderOverviewPayload({ models }, fromSnapshot) {
     const renderModel = (name, result, commit) => {
       if (result.status === "rejected") {
         if (this.hasCommittedBody) throw result.reason;
@@ -1040,14 +1037,14 @@ export class OverviewPage {
   renderKpis(model) {
     const activeLabel = this.preset === "today" ? "DAU" : "期間利用者";
     const cards = [
-      { label: activeLabel, value: displayCount(model.activeUsers), unit: "人" },
+      { label: activeLabel, value: displayCount(model.activeUsers), unit: model.activeUsers == null ? "" : "人" },
       { label: "利用率", value: displayRate(model.adoptionRate) },
-      { label: "再訪率", value: displayRate(model.returnRate), note: model.returnRate == null && this.preset === "today" ? "単日では定義しません" : "2日以上利用した割合" },
-      { label: "1人あたり質問", value: model.questionsPerActiveUser == null ? "-" : Number(model.questionsPerActiveUser).toFixed(1), unit: "件" },
+      { label: "再訪率", value: displayRate(model.returnRate) },
+      { label: "1人あたり質問", value: model.questionsPerActiveUser == null ? "-" : Number(model.questionsPerActiveUser).toFixed(1), unit: model.questionsPerActiveUser == null ? "" : "件" },
       { label: "回答成功率（完全交付）", value: model.completeDelivery ? displayMeasuredRate(model.completeDelivery) : "計測情報なし", measurement: model.completeDelivery },
       { label: "P95応答時間", value: model.p95Latency ? displayMeasuredDuration(model.p95Latency) : "計測情報なし", measurement: model.p95Latency },
     ];
-    this.body("kpis").innerHTML = `${questionAttempts(model)}<div id="kpis" class="kpiGrid">${cards.map((card) => `<article class="kpiCard ${card.measurement ? `measurementCard ${escapeHtml(card.measurement.measurementState)}` : ""}"><span>${escapeHtml(card.label)}</span><div><strong class="${String(card.value).length > 9 ? "textValue" : ""}">${escapeHtml(card.value)}</strong>${card.unit ? `<small>${escapeHtml(card.unit)}</small>` : ""}</div>${card.note ? `<small class="kpiNote">${escapeHtml(card.note)}</small>` : ""}</article>`).join("")}</div>`;
+    this.body("kpis").innerHTML = `<div id="kpis" class="kpiGrid">${cards.map((card) => `<article class="kpiCard ${card.measurement ? `measurementCard ${escapeHtml(card.measurement.measurementState)}` : ""}"><span>${escapeHtml(card.label)}</span><div><strong class="${String(card.value).length > 9 ? "textValue" : ""}">${escapeHtml(card.value)}</strong>${card.unit ? `<small>${escapeHtml(card.unit)}</small>` : ""}</div></article>`).join("")}</div>`;
   }
 
   renderEnvironment(model) {
@@ -1089,13 +1086,21 @@ export class OverviewPage {
     const body = this.body("activity");
     const chartBox = (rows, id, label, className = "") => Array.isArray(rows) ? `<div class="chartBox ${className}"><canvas id="${id}"></canvas></div>` : moduleMessage(`${label}を確認できません。`, "error");
     const thresholds = activityThresholdText(model);
-    const coverage = model.unclassified > 0
-      ? moduleMessage(`履歴確認中の${displayCount(model.unclassified)}人は、5区分の集計に含まれていません。`, "warning") : "";
+    const totalPeople = model.distribution?.reduce((sum, row) => sum + row.count, 0);
+    const { unbound, question_coverage: questionCoverage, history_coverage: historyCoverage } = model.pendingReasons;
+    const reasons = [
+      unbound > 0 && `利用アカウントと名簿が未連携のため、利用歴を判定できない方が${displayCount(unbound)}人います。`,
+      questionCoverage > 0 && `質問の集計が指定期間をカバーしていない方が${displayCount(questionCoverage)}人います。`,
+      historyCoverage > 0 && `過去の利用歴を確認できない方が${displayCount(historyCoverage)}人います。`,
+    ].filter(Boolean);
+    const coverage = model.unclassified > 0 ? moduleMessage(
+      reasons.join(" ") || "判定に必要な利用記録を確認できない方は「判定保留」に含まれます。", "warning",
+    ) : "";
     const totals = (model.distribution || []).map((row) =>
       `<tr><th scope="row"><i class="activitySwatch ${escapeHtml(row.key)}" aria-hidden="true"></i>${escapeHtml(row.label)}</th><td>${displayCount(row.count)}人</td><td>${displayRate(row.rate)}</td></tr>`
     ).join("");
-    body.innerHTML = `${coverage}<p class="activityThresholds">${thresholds}</p><div class="activityGrid"><article><h4>全体構成</h4>${chartBox(model.distribution, "activityChart", "全体構成", "donut")}${totals ? `<table class="activityCounts" aria-label="活性度別の人数と構成比"><thead><tr><th scope="col">活性度</th><th scope="col">人数</th><th scope="col">構成比</th></tr></thead><tbody>${totals}</tbody></table>` : ""}</article><article><h4>地域別構成</h4>${chartBox(model.byArea, "areaActivityChart", "地域別構成")}</article><article><h4>役割別構成</h4>${chartBox(model.byRole, "roleActivityChart", "役割別構成")}</article></div>`;
-    if (body.querySelector("#activityChart")) doughnutChart(body.querySelector("#activityChart"), model.distribution, { summary: "全体の活性度構成", shareUnit: "人", showLegend: false });
+    body.innerHTML = `${coverage}<p class="activityThresholds">${thresholds}</p><div class="activityGrid"><article><h4>対象MRの内訳${totalPeople == null ? "" : `（${displayCount(totalPeople)}人）`}</h4>${chartBox(model.distribution, "activityChart", "対象MRの内訳", "donut")}${totals ? `<table class="activityCounts" aria-label="活性度別の人数と構成比"><thead><tr><th scope="col">活性度</th><th scope="col">人数</th><th scope="col">構成比</th></tr></thead><tbody>${totals}</tbody></table>` : ""}</article><article><h4>地域別構成</h4>${chartBox(model.byArea, "areaActivityChart", "地域別構成")}</article><article><h4>役割別構成</h4>${chartBox(model.byRole, "roleActivityChart", "役割別構成")}</article></div>`;
+    if (body.querySelector("#activityChart")) doughnutChart(body.querySelector("#activityChart"), model.distribution, { summary: "対象MR全員に占める活性度別の割合", colors: activityColors, shareUnit: "人", showLegend: false });
     if (body.querySelector("#areaActivityChart")) stackedChart(body.querySelector("#areaActivityChart"), model.byArea, { summary: "地域別の活性度構成" });
     if (body.querySelector("#roleActivityChart")) stackedChart(body.querySelector("#roleActivityChart"), model.byRole, { summary: "役割別の活性度構成" });
   }
@@ -1153,22 +1158,26 @@ export class OverviewPage {
   }
 
   renderRegionCharts(model, mapStage) {
-    this.renderRanking(model.regions, model.issues, model.contentDiagnostics?.notice || "");
+    this.renderRanking(model.regions, model.issues);
     if (mapStage.error) this.fail("map", mapStage.error);
     else if (mapStage.container && mapStage.legend) {
       this.body("map").replaceChildren(mapStage.container, mapStage.legend);
     }
   }
 
-  renderRanking(rows, issues = [], diagnosticsNotice = "") {
+  renderRanking(rows, issues = []) {
     const body = this.body("ranking");
-    body.innerHTML = `<div id="regionRanking" class="rankingList">${rows.map((row, index) => `<button class="rankingRow ${row.areaKey === this.areaKey ? "isSelected" : ""}" data-area="${escapeHtml(row.areaKey)}" aria-pressed="${row.areaKey === this.areaKey}"><b>${index + 1}</b><span class="rankingLabel"><strong>${escapeHtml(row.area)}</strong><small>${displayCount(row.activeUsers)} / ${displayCount(row.rosterUsers)}人 · ${displayCount(row.questions)}件</small></span><span class="rankingValue">${displayRate(row.adoptionRate)}</span><i class="rankingBar" style="--bar:${Math.max(0, Math.min(100, Number(row.adoptionRate || 0) * 100))}%"></i></button>`).join("") || moduleMessage("この期間に地域利用はありません。", "empty")}</div>`;
+    const warning = issues.length ? moduleMessage(`${issues.length}件の地域データを確認できません。`, "error") : "";
+    const empty = rows.length || issues.length ? "" : moduleMessage("この期間の地域データはありません。", "empty");
+    body.innerHTML = `<div id="regionRanking" class="rankingList">${rows.map((row, index) => `<button class="rankingRow ${row.areaKey === this.areaKey ? "isSelected" : ""}" data-area="${escapeHtml(row.areaKey)}" aria-pressed="${row.areaKey === this.areaKey}"><b>${index + 1}</b><span class="rankingLabel"><strong>${escapeHtml(row.area)}</strong><small>${displayCount(row.activeUsers)} / ${displayCount(row.rosterUsers)}人 · ${displayCount(row.questions)}件</small></span><span class="rankingValue">${displayRate(row.adoptionRate)}</span><i class="rankingBar" style="--bar:${Math.max(0, Math.min(100, Number(row.adoptionRate || 0) * 100))}%"></i></button>`).join("")}${warning}${empty}</div>`;
     body.querySelectorAll(".rankingRow").forEach((button) => button.addEventListener("click", () => this.setArea(button.dataset.area === this.areaKey ? "" : button.dataset.area)));
   }
 
   renderAreaChip(rows) {
-    const selected = rows.find((row) => row.areaKey === this.areaKey)?.area || this.areaKey;
-    this.root.querySelector("#areaChip").innerHTML = selected ? `<button class="filterChip" id="clearArea" aria-label="${escapeHtml(selected)}の絞り込みを解除">${escapeHtml(selected)} <span aria-hidden="true">×</span></button>` : "";
+    const region = rows.find((row) => row.areaKey === this.areaKey);
+    const selected = region?.area || this.areaKey;
+    const count = Number.isInteger(region?.rosterUsers) ? `（${displayCount(region.rosterUsers)}名）` : "";
+    this.root.querySelector("#areaChip").innerHTML = selected ? `<button class="filterChip" id="clearArea" aria-label="${escapeHtml(selected)}の絞り込みを解除">${escapeHtml(selected)}${count} <span aria-hidden="true">×</span></button>` : "";
     this.root.querySelector("#clearArea")?.addEventListener("click", () => this.setArea(""));
   }
 

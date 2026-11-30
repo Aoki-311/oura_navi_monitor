@@ -57,5 +57,20 @@ export function newsUsageDashboardModel(raw, { scope = "global", rosterId = "" }
   model.trend = validRows(raw.trend, "newsTrend", (row) => ({ date: text(row.date), isPartial: row.isPartial === true, ...totals(row, { daily: true }) }));
   model.newsCategories = validRows(raw.newsCategories, "newsCategories", (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), domesticClicks: count(row.domesticClicks), overseasClicks: count(row.overseasClicks), unknownGeographyClicks: count(row.unknownGeographyClicks ?? 0) }));
   model.societyCategories = validRows(raw.societyCategories, "societyCategories", (row) => ({ key: text(row.key), label: text(row.label), clicks: count(row.clicks), sources: rows(row.sources, (source) => ({ key: text(source.key), label: text(source.label), clicks: count(source.clicks) })) }));
+  const checkBreakdown = (panel, entries, fields) => {
+    if (model.issues[panel]) return;
+    if (!model.totals) {
+      if (!entries.some((row) => fields.some(([field]) => row[field] > 0))) {
+        model.issues[panel] = "この期間の件数を確認できません。";
+      }
+      return;
+    }
+    if (fields.some(([field, total]) => entries.reduce((sum, row) => sum + row[field], 0) !== model.totals[total])) {
+      model.issues[panel] = "合計と内訳の件数が一致しません。";
+    }
+  };
+  checkBreakdown("newsTrend", model.trend, TOTAL_FIELDS.slice(0, 6).map((field) => [field, field]));
+  checkBreakdown("newsCategories", model.newsCategories, [["clicks", "newsContentClicks"]]);
+  checkBreakdown("societyCategories", model.societyCategories, [["clicks", "societyContentClicks"]]);
   return model;
 }

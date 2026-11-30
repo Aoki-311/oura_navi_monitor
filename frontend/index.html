@@ -26,9 +26,7 @@
       </nav>
       <div class="headerTools">
         <div id="exportControls">
-          <button id="exportMenuButton" type="button" class="primaryButton" aria-haspopup="dialog" aria-controls="exportMenuDialog" aria-describedby="exportStatus" disabled>CSV出力</button>
-          <small id="exportStatus" role="status">表示対象を確認しています。</small>
-          <a id="exportDownload" hidden>CSVをもう一度ダウンロード</a>
+          <button id="exportMenuButton" type="button" class="primaryButton" aria-haspopup="dialog" aria-controls="exportMenuDialog" disabled>CSV出力</button>
         </div>
         <button id="managementRefreshButton" class="iconButton" aria-label="再読込" title="再読込" hidden>↻</button>
       </div>
@@ -47,8 +45,8 @@
             <small id="logExportScope"></small>
           </div>
           <div class="exportKind">
-            <button type="button" class="exportKindButton" data-export-kind="overview_users" aria-describedby="summaryExportScope">総覧のユーザー一覧CSV</button>
-            <button type="button" class="ghostButton exportColumnButton" data-export-columns="overview_users" aria-label="総覧のユーザー一覧CSVの列を選択">列を選択</button>
+            <button type="button" class="exportKindButton" data-export-kind="overview_users" aria-describedby="summaryExportScope">ユーザー一覧CSV</button>
+            <button type="button" class="ghostButton exportColumnButton" data-export-columns="overview_users" aria-label="ユーザー一覧CSVの列を選択">列を選択</button>
             <small id="summaryExportScope"></small>
           </div>
           <div class="exportKind">
@@ -63,6 +61,7 @@
           </div>
         </div>
         <footer class="exportMenuNav">
+          <button type="button" class="ghostButton" id="exportLastResult" hidden>前回のダウンロードを確認</button>
           <button type="button" class="ghostButton" data-export-page="user">ユーザーを選択</button>
           <button type="button" class="ghostButton" data-export-page="overview">全体サマリーへ</button>
         </footer>
@@ -97,6 +96,12 @@
         </footer>
       </form>
     </dialog>
+    <section id="exportFeedback" class="toast exportFeedback" aria-label="CSVのダウンロード" hidden>
+      <button id="exportDismiss" type="button" class="iconButton" aria-label="ダウンロードの通知を閉じる">×</button>
+      <p id="exportStatus" role="status" aria-atomic="true"></p>
+      <a id="exportDownload" hidden>もう一度ダウンロード</a>
+      <button id="exportRetryButton" type="button" class="ghostButton" hidden>もう一度試す</button>
+    </section>
     <div id="toast" class="toast" aria-live="polite" hidden></div>
   </body>
 </html>

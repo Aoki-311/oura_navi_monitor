@@ -48,6 +48,33 @@ test("overview renders seven analytics modules and preserves charts after refres
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
 });
 
+test("summary and KPI headings have no footnotes and count charts use whole numbers", async ({ page }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard");
+  const kpi = page.locator('[data-module="kpis"]');
+  await expect(kpi.locator(".kpiCard")).toHaveCount(6);
+  await expect(page.locator(".overviewHeading h2")).toHaveText("全体サマリー");
+  await expect(page.locator(".overviewHeading p, .overviewHeading small")).toHaveCount(0);
+  await expect(kpi.locator(".panelHead small, .kpiNote, [data-question-attempts]")).toHaveCount(0);
+  await expect(kpi).not.toContainText("2日以上利用した割合");
+  await expect(page.locator("#usageChart")).toBeVisible();
+  const smallCountTicks = await page.evaluate(() => {
+    const charts = [
+      ["hourChart", ["y"]], ["taskChart", ["x"]], ["usageChart", ["y", "y1"]],
+    ];
+    return charts.flatMap(([id, axes]) => {
+      const chart = window.Chart.getChart(document.getElementById(id));
+      chart.data.datasets.forEach((dataset) => { dataset.data = dataset.data.map(() => 1); });
+      chart.update("none");
+      return axes.map((axis) => chart.scales[axis].ticks.map((tick) => tick.value));
+    });
+  });
+  for (const ticks of smallCountTicks) {
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks.every(Number.isInteger)).toBe(true);
+  }
+});
+
 test("manual refresh keeps the committed DOM mounted until a failed transaction settles", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
@@ -561,6 +588,18 @@ test("Overview roster isolation remains internal without hiding valid KPI bodies
   await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
+test("invalid regional rates show a missing ranking and cannot appear as zero usage", async ({ page }) => {
+  await installApiMocks(page, {
+    overviewOverride: { kpis: { ...overview.kpis, adoptionRate: 1.2 } },
+    regionsOverride: { regions: [{ ...regions.regions[0], returnRate: -0.1 }] },
+  });
+  await page.goto("/dashboard");
+  await expect(page.locator("#regionRanking")).toContainText("1件の地域データを確認できません");
+  await expect(page.locator("#regionRanking")).not.toContainText("地域データはありません");
+  await expect(page.locator("#kpis .kpiCard").filter({ hasText: "利用率" }).locator("strong")).toHaveText("-");
+  await expect(page.locator("#kpis .kpiCard").first()).toContainText("24");
+});
+
 test("Regions roster isolation remains internal beside the ranking and keeps the map data visible", async ({ page }) => {
   await installApiMocks(page, {
     regionsOverride: {
@@ -916,7 +955,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
   const downloadPromise = page.waitForEvent("download");
   await chooseReport(page, "overview_users");
   await downloadPromise;
-  await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました");
+  await expect(page.locator("#exportFeedback")).toContainText("ユーザー一覧のダウンロードを開始しました");
   expect(requests.filter((row) => (
     row.method === "POST" && row.path === "/api/export/jobs"
   )).at(-1)?.body).toMatchObject({

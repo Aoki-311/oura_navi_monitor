@@ -1487,7 +1487,7 @@ def test_unbound_person_with_no_trace_does_not_get_zero_days_from_publication_al
 
 
 @pytest.mark.parametrize("measured", [True, False])
-def test_all_activity_percentages_use_only_classified_people(measured):
+def test_activity_percentages_include_every_selected_person(measured):
     directory = _Directory()
     directory.users.append({
         **directory.users[0], "roster_id": "field_2", "name": "別利用者", "email": "field2@example.com",
@@ -1502,12 +1502,13 @@ def test_all_activity_percentages_use_only_classified_people(measured):
     assert response["scopeUserCount"] == 2
     assert response["activityUnclassified"] == (1 if measured else 2)
     grouped = response["activityByArea"] + response["activityByRole"]
-    assert all(row["total"] == int(measured) for row in grouped)
+    assert all(row["total"] == 2 for row in grouped)
+    assert sum(response["activityPendingReasons"].values()) == response["activityUnclassified"]
     for segments in [response["activityDistribution"], *(row["segments"] for row in grouped)]:
-        assert sum(item["count"] for item in segments) == int(measured)
-        for item in segments:
-            expected = (1 if item["key"] == "dormant" else 0) if measured else None
-            assert item["rate"] == expected
+        assert sum(item["count"] for item in segments) == 2
+        assert sum(item["rate"] for item in segments) == 1
+        assert all(item["rate"] == item["count"] / 2 for item in segments)
+        assert next(item["count"] for item in segments if item["key"] == "pending") == (1 if measured else 2)
 
 
 def test_current_mode_denominator_excludes_standard_missing_and_invalid_modes():

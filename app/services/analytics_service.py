@@ -50,7 +50,7 @@ LOGGER = logging.getLogger(__name__)
 _ACTIVITY_ORDER = ("high", "middle", "low", "dormant", "unused")
 _ACTIVITY_LABELS = {
     "high": "ヘビーユーザー", "middle": "コアユーザー", "low": "ライトユーザー",
-    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "履歴確認中",
+    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "判定保留",
 }
 _REPRESENTATIVE_DELIVERY_PROFILES = {
     "complete_delivery_full",
@@ -1152,7 +1152,7 @@ class AnalyticsService:
             payload.pop(field)
         return payload
 
-    def _activity_rows(self, roster, window, publication):
+    def _activity_rows(self, roster, window, publication, *, pending_reasons=None):
         through = _as_datetime(publication.get("data_through"))
         history = {item["roster_id"]: item for item in self._analytics.activity_history(
             window=window, roster_ids=[person["roster_id"] for person in roster],
@@ -1186,8 +1186,17 @@ class AnalyticsService:
             if not used and rid not in confirmed:
                 used = None
             days = int(facts.get("business_question_days") or 0)
+            level = _activity_level(days, business_days, used) if chat_covered else None
+            if level is None and pending_reasons is not None:
+                if not chat_covered:
+                    reason = "question_coverage"
+                elif not person.get("user_id"):
+                    reason = "unbound"
+                else:
+                    reason = "history_coverage"
+                pending_reasons[reason] += 1
             rows[rid] = {
-                "activity": _activity_level(days, business_days, used) if chat_covered else None,
+                "activity": level,
                 "businessQuestionDays": days if chat_covered else None,
                 "businessQuestionCount": int(facts.get("business_question_count") or 0) if chat_covered else None,
                 "businessUsageDays": (len(usage_dates) if usage_covered and chat.complete
@@ -1241,7 +1250,8 @@ class AnalyticsService:
 
     def _activity_distribution(self, roster, window, publication):
         business_days = _business_days(window)
-        activity_rows = self._activity_rows(roster, window, publication)
+        pending_reasons = Counter()
+        activity_rows = self._activity_rows(roster, window, publication, pending_reasons=pending_reasons)
         levels = {rid: row["activity"] for rid, row in activity_rows.items()}
         activity_counter = Counter(levels.values())
         by_area: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1256,6 +1266,7 @@ class AnalyticsService:
         return {
             "activityBusinessDays": business_days, "activityHeavyMinDays": (business_days + 1) // 2,
             "activityCoreMinDays": (business_days + 3) // 4, "activityUnclassified": activity_counter[None],
+            "activityPendingReasons": dict(pending_reasons),
             "activityDistribution": self._stacked_activity("", activity_counter)["segments"],
             "activityByArea": [self._stacked_activity(label, values) for label, values in sorted(by_area.items())],
             "activityByRole": [self._stacked_activity(label, values) for label, values in sorted(by_role.items())],
@@ -1263,14 +1274,17 @@ class AnalyticsService:
 
     @staticmethod
     def _stacked_activity(label: str, values: Counter[str]) -> dict[str, Any]:
-        total = sum(values[key] for key in _ACTIVITY_ORDER)
+        total = sum(values.values())
+        segments = [
+            {"key": key, "label": _ACTIVITY_LABELS[key], "count": values[key], "rate": _rate(values[key], total)}
+            for key in _ACTIVITY_ORDER
+        ]
+        if values[None]:
+            segments.append({"key": "pending", "label": "判定保留", "count": values[None], "rate": _rate(values[None], total)})
         return {
             "label": label,
             "total": total,
-            "segments": [
-                {"key": key, "label": _ACTIVITY_LABELS[key], "count": values.get(key, 0), "rate": _rate(values.get(key, 0), total)}
-                for key in _ACTIVITY_ORDER
-            ],
+            "segments": segments,
         }
 
     def regions(self, *, window: MetricsTimeWindow, cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:

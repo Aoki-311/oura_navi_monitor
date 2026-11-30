@@ -111,7 +111,6 @@ small { display: block; color: var(--muted); }
   box-shadow: inset 0 -2px 0 rgba(79, 124, 255, .7);
 }
 .headerTools { display: flex; align-items: end; justify-content: flex-end; gap: 8px; }
-#exportControls:not([hidden]) { display: grid; justify-items: end; gap: 3px; }
 .userLogDialog {
   color: var(--text);
   background: var(--surface);
@@ -152,8 +151,11 @@ small { display: block; color: var(--muted); }
 @media (max-width: 360px) {
   .userLogDateInputs { grid-template-columns: 1fr; }
 }
-#exportStatus { max-width: 27em; color: var(--muted); font-size: 11px; }
-#exportDownload { font-size: 12px; }
+#exportFeedback { width: min(24rem, calc(100% - 32px)); padding: 14px 46px 14px 18px; font-size: 15px; line-height: 1.6; }
+#exportDismiss { position: absolute; top: 6px; right: 6px; }
+#exportStatus { margin: 0; }
+#exportDownload, #exportRetryButton { display: inline-block; margin-top: 8px; }
+#exportDownload { color: var(--text); text-underline-offset: 3px; }
 .headerTools label { display: grid; gap: 3px; color: var(--muted); font-size: 10px; font-weight: 750; }
 
 .primaryButton, .ghostButton, .dangerButton, .linkButton, .iconButton {
@@ -301,7 +303,8 @@ small { display: block; color: var(--muted); }
 .kpiCard strong { font-size: clamp(22px, 2vw, 29px); letter-spacing: -.025em; }
 .kpiCard strong.textValue { font-size: 16px; line-height: 1.4; }
 .kpiCard small { color: var(--muted); font-size: 10px; }
-.kpiNote { display: block !important; margin-top: 8px !important; line-height: 1.4; }
+.summaryDiagnostics { margin: 18px 0; color: var(--text-soft); }
+.summaryDiagnostics summary { width: fit-content; cursor: pointer; }
 .measurementCard.partial { border-color: rgba(217, 155, 61, .34); }
 .measurementCard.not_measured { border-color: rgba(100, 116, 139, .32); }
 .measurementBadge {
@@ -984,6 +987,7 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .activitySwatch.low { background: #d99b3d; }
 .activitySwatch.dormant { background: #64748b; }
 .activitySwatch.unused { background: #8b7be8; }
+.activitySwatch.pending { background: #a8b2bf; }
 
 .iapManagementActions, .iapDialogActions { display: flex; gap: 8px; flex-wrap: wrap; }
 .accessImpact { grid-column: 1 / -1; }

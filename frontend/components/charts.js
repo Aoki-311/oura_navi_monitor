@@ -9,6 +9,8 @@ const palette = Object.freeze({
   grid: "rgba(148, 163, 184, .14)", text: "#cbd5e1", muted: "#7f8da8",
 });
 
+export const activityColors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet, "#a8b2bf"];
+
 const centerTotalPlugin = {
   id: "ouraCenterTotal",
   afterDatasetsDraw(chartInstance) {
@@ -83,6 +85,10 @@ const baseOptions = {
   },
 };
 
+const countTicks = { color: palette.text, precision: 0 };
+const countAxis = { ...baseOptions.scales.y, ticks: countTicks };
+const countRightAxis = { ...countAxis, position: "right", grid: { drawOnChartArea: false } };
+
 export { chart as managedChart, baseOptions as chartOptions, palette as chartPalette };
 
 function noRows(canvas, rows) {
@@ -96,7 +102,10 @@ export function barChart(canvas, rows, { label = "件数", horizontal = false, c
   return chart(canvas, {
     type: "bar",
     data: { labels: rows.map((row) => row.label), datasets: [{ label, data: rows.map((row) => row.count), backgroundColor: color, borderRadius: 7 }] },
-    options: { ...baseOptions, indexAxis: horizontal ? "y" : "x" },
+    options: {
+      ...baseOptions, indexAxis: horizontal ? "y" : "x",
+      scales: { ...baseOptions.scales, [horizontal ? "x" : "y"]: countAxis },
+    },
   }, { summary, headers: ["項目", label], rows: rows.map((row) => [row.label, row.count]) });
 }
 
@@ -178,7 +187,7 @@ export function trendChart(canvas, rows) {
       ...baseOptions,
       interaction: { intersect: false, mode: "index" },
       scales: {
-        y: { beginAtZero: true, ticks: { color: palette.text }, grid: { color: palette.grid } },
+        y: countAxis,
         y1: { beginAtZero: true, max: 100, position: "right", ticks: { color: palette.text, callback: (value) => `${value}%` }, grid: { drawOnChartArea: false } },
         x: { ticks: { color: palette.text }, grid: { display: false } },
       },
@@ -195,7 +204,7 @@ export function usageTrendChart(canvas, rows) {
         { type: "line", label: "利用人数", data: rows.map((row) => row.activeUsers), borderColor: palette.cyan, tension: .3, pointRadius: 3, yAxisID: "y1" },
       ],
     },
-    options: { ...baseOptions, interaction: { intersect: false, mode: "index" }, scales: { ...baseOptions.scales, y1: { beginAtZero: true, position: "right", ticks: { color: palette.text }, grid: { drawOnChartArea: false } } } },
+    options: { ...baseOptions, interaction: { intersect: false, mode: "index" }, scales: { ...baseOptions.scales, y: countAxis, y1: countRightAxis } },
   }, { summary: "日別の質問数と利用人数", headers: ["日付", "質問数", "利用人数"], rows: rows.map((row) => [row.date, row.questions, row.activeUsers]) });
 }
 
@@ -209,7 +218,7 @@ export function newsUsageTrendChart(canvas, rows) {
         { type: "line", label: "外部リンク", data: rows.map((row) => row.outboundClicks), borderColor: palette.amber, tension: .3, pointRadius: 2, yAxisID: "y" },
       ],
     },
-    options: { ...baseOptions, interaction: { intersect: false, mode: "index" }, scales: { ...baseOptions.scales, y1: { beginAtZero: true, position: "right", ticks: { color: palette.text }, grid: { drawOnChartArea: false } } } },
+    options: { ...baseOptions, interaction: { intersect: false, mode: "index" }, scales: { ...baseOptions.scales, y: countAxis, y1: countRightAxis } },
   }, {
     summary: "日別の記事詳細、外部リンク、利用人数",
     headers: ["日付", "記事詳細", "外部リンク", "利用人数", "公開範囲"],
@@ -219,25 +228,30 @@ export function newsUsageTrendChart(canvas, rows) {
 
 export function stackedChart(canvas, rows, { summary = "活性度構成の100パーセント積み上げ棒グラフ" } = {}) {
   if (noRows(canvas, rows)) return null;
-  const keys = Object.keys(ACTIVITY_LABELS);
-  const labels = ACTIVITY_LABELS;
-  const colors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet];
+  const labels = { ...ACTIVITY_LABELS };
+  if (rows.some(row => row.segments?.some(segment => segment.key === "pending"))) labels.pending = "判定保留";
+  const keys = Object.keys(labels);
   const tableRows = [];
   const datasets = keys.map((key, index) => ({
     label: labels[key],
     data: rows.map((row) => {
       const segment = Array.isArray(row.segments) ? row.segments.find((item) => item.key === key) : null;
-      const value = segment?.rate == null ? null : Number(segment.rate) * 100;
-      tableRows.push([row.label, labels[key], value == null ? "未計測" : `${value.toFixed(1)}%`]);
+      const value = key === "pending" && !segment ? 0 : segment?.rate == null ? null : Number(segment.rate) * 100;
+      tableRows.push([row.label, labels[key], segment?.count ?? (key === "pending" ? 0 : "—"), value == null ? "未計測" : `${value.toFixed(1)}%`]);
       return value;
     }),
-    backgroundColor: colors[index],
+    backgroundColor: activityColors[index],
   }));
   return chart(canvas, {
     type: "bar",
     data: { labels: rows.map((row) => row.label), datasets },
-    options: { ...baseOptions, indexAxis: "y", scales: { x: { stacked: true, max: 100, ticks: { color: palette.text, callback: (value) => `${value}%` }, grid: { color: palette.grid } }, y: { stacked: true, ticks: { color: palette.text }, grid: { display: false } } } },
-  }, { summary, headers: ["比較対象", "活性度", "構成比"], rows: tableRows });
+    options: { ...baseOptions, indexAxis: "y", plugins: { ...baseOptions.plugins, tooltip: { callbacks: {
+      label: ({ dataIndex, datasetIndex, raw }) => {
+        const segment = rows[dataIndex].segments.find(row => row.key === keys[datasetIndex]);
+        return `${labels[keys[datasetIndex]]}　${(segment?.count ?? 0).toLocaleString("ja-JP")}人（${Number(raw).toFixed(1)}%）`;
+      },
+    } } }, scales: { x: { stacked: true, max: 100, ticks: { color: palette.text, callback: (value) => `${value}%` }, grid: { color: palette.grid } }, y: { stacked: true, ticks: { color: palette.text }, grid: { display: false } } } },
+  }, { summary, headers: ["比較対象", "活性度", "人数", "構成比"], rows: tableRows });
 }
 
 export function destroyAllCharts() {

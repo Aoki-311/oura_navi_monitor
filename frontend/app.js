@@ -18,6 +18,9 @@ const exportButton = document.querySelector("#exportMenuButton");
 const exportMenu = document.querySelector("#exportMenuDialog");
 const optionsDialog = document.querySelector("#userLogDialog");
 const exportOptions = bindUserLogDialog(optionsDialog, (kind, selection) => void startReport(kind, selection));
+const exportFeedback = document.querySelector("#exportFeedback");
+const exportLastResult = document.querySelector("#exportLastResult");
+const exportRetryButton = document.querySelector("#exportRetryButton");
 const exportStatus = document.querySelector("#exportStatus");
 const exportDownload = document.querySelector("#exportDownload");
 let exportExpiryTimer = 0;
@@ -295,11 +298,10 @@ function navigate(page, values = {}, options = {}) {
   return true;
 }
 
-function toast(message, type = "info", reportKind = "") {
+function toast(message, type = "info") {
   window.clearTimeout(toastTimer);
   toastElement.textContent = String(message || "");
   toastElement.dataset.type = type;
-  toastElement.dataset.reportKind = reportKind;
   toastElement.setAttribute("role", type === "error" ? "alert" : "status");
   toastElement.hidden = false;
   toastTimer = window.setTimeout(() => { toastElement.hidden = true; }, 4200);
@@ -483,9 +485,38 @@ function clearDownload() {
   delete exportDownload.dataset.kind;
 }
 
-function setExportStatus(message, kind = "") {
+function setExportStatus(message = "", kind = "", type = "info", retry = null, show = true) {
+  exportFeedback.hidden = !message || !show;
+  exportFeedback.dataset.type = type;
   exportStatus.textContent = message;
   exportStatus.dataset.kind = kind;
+  exportLastResult.hidden = !message;
+  exportRetryButton.hidden = !retry;
+  exportRetryButton.onclick = retry;
+}
+
+function showExportError(error, kind, selection) {
+  let message = "CSVを用意できませんでした。少し時間をおいて、もう一度お試しください。";
+  let retry = () => void startReport(kind, selection);
+  if (error.code === "export_receipt_configuration") {
+    message = "CSVを保存できませんでした。管理者にお問い合わせください。";
+    retry = null;
+  } else if (error.status === 401 || error.status === 403) {
+    message = "ダウンロードする権限を確認できませんでした。ログインし直してお試しください。";
+    retry = null;
+  } else if (error.status === 409 || ["snapshot_unavailable", "content_snapshot_incomplete", "publication_snapshot_conflict"].includes(error.code)) {
+    message = "集計データが更新されたか、一部を読み込めませんでした。画面を再読み込みしてからお試しください。";
+    retry = null;
+  } else if (error.status === 422) {
+    message = "指定した条件では出力できませんでした。期間と項目を選び直してください。";
+    retry = null;
+  }
+  setExportStatus(message, kind, "error", retry);
+}
+
+function downloadStartedMessage(kind, empty = false) {
+  const name = exportMenu.querySelector(`[data-export-kind="${kind}"]`).textContent.replace(/CSV$/, "");
+  return `${name}のダウンロードを開始しました。` + (empty ? "対象のデータがないため、ファイルには見出しだけが入っています。" : "");
 }
 
 function setNewsSnapshot(snapshot) {
@@ -496,11 +527,7 @@ function setNewsSnapshot(snapshot) {
     exportTransaction = null;
   }
   if (exportDownload.dataset.kind === "news") clearDownload();
-  if (exportStatus.dataset.kind === "news") setExportStatus(analyticsExportIssue || analyticsSnapshot?.exportNotice || "");
-  if (toastElement.dataset.reportKind === "news") {
-    window.clearTimeout(toastTimer);
-    toastElement.hidden = true;
-  }
+  if (exportStatus.dataset.kind === "news") setExportStatus();
   if (optionsDialog.open && optionsDialog.dataset.kind === "news") exportOptions.close();
   updateExportControls();
 }
@@ -520,9 +547,7 @@ function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true
     if (!keepNews || optionsDialog.dataset.kind !== "news") exportOptions.close();
     analyticsSnapshot = null;
     analyticsExportIssue = "";
-    if (!exportTransaction && exportDownload.hidden && !(keepNews && exportStatus.dataset.kind === "news")) {
-      setExportStatus("対象期間の集計データを読み込むとCSVを作成できます。");
-    }
+    if (!(keepNews && exportStatus.dataset.kind === "news")) setExportStatus();
   }
   if (resetIdempotency) exportRetry = null;
   updateExportControls();
@@ -676,7 +701,6 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       if (metadata.exportBlockedReason) {
         invalidateExportContext({ keepNews: true });
         analyticsExportIssue = metadata.exportBlockedReason;
-        if (!exportTransaction && exportDownload.hidden && exportStatus.dataset.kind !== "news") setExportStatus(analyticsExportIssue);
         updateExportControls();
         return;
       }
@@ -692,7 +716,6 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       analyticsSnapshot = { ...metadata };
       analyticsExportIssue = "";
       updateExportControls();
-      if (!exportTransaction && exportDownload.hidden && exportStatus.dataset.kind !== "news") setExportStatus(metadata.exportNotice || "");
     },
   };
   const instance = state.page === "overview"
@@ -788,7 +811,17 @@ document.addEventListener("click", (event) => {
 }, true);
 checkCalendarDay();
 
+document.querySelector("#exportDismiss").addEventListener("click", () => {
+  exportFeedback.hidden = true;
+  exportButton.focus();
+});
+exportLastResult.addEventListener("click", () => {
+  exportMenu.close();
+  exportFeedback.hidden = false;
+  document.querySelector("#exportDismiss").focus();
+});
 exportButton.addEventListener("click", () => {
+  exportFeedback.hidden = true;
   updateExportControls();
   exportMenu.showModal();
   (exportMenu.querySelector("[data-export-kind]:enabled") || exportMenu.querySelector("[data-export-page]:not([hidden])"))?.focus();
@@ -826,7 +859,7 @@ function offerDownload(kind, url, filename, expiresAt) {
   exportExpiryTimer = window.setTimeout(() => {
     clearDownload();
     exportRetry = null;
-    setExportStatus("再ダウンロードの期限が切れました。CSVを再作成できます。", kind);
+    setExportStatus("リンクの期限が切れました。もう一度「CSV出力」からダウンロードしてください。", kind, "info", null, !exportFeedback.hidden);
   }, Math.max(0, expiresAt - Date.now()));
   exportDownload.click();
 }
@@ -864,7 +897,7 @@ async function startReport(kind, selection = {}) {
   };
   exportTransaction = transaction;
   updateExportControls();
-  setExportStatus(kind === "user_logs" ? "ユーザーログCSVを作成中…" : "CSVを作成中…", kind);
+  setExportStatus();
   try {
     const job = exportJobModel(await createExportJob({
       ...scope,
@@ -886,12 +919,10 @@ async function startReport(kind, selection = {}) {
     }
     transaction.phase = "committed";
     offerDownload(kind, job.downloadUrl, job.filename, Date.parse(job.expiresAt));
-    setExportStatus(`CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${job.emptyNotice}${snapshot.exportNotice || ""}`, kind);
-    toast(`CSVのダウンロードを開始しました（${job.rowCount}行）。`, "success");
+    setExportStatus(downloadStartedMessage(kind, job.rowCount === 0), kind, "success");
   } catch (error) {
     if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
-      setExportStatus(error.message, kind);
-      toast(error.message, "error");
+      showExportError(error, kind, selection);
     }
   } finally {
     if (exportTransaction === transaction) {
@@ -907,7 +938,7 @@ async function startNewsReport(columns) {
   clearDownload();
   exportTransaction = transaction;
   updateExportControls();
-  setExportStatus("News・学会のCSVを取得中…", "news");
+  setExportStatus();
   try {
     const blob = await downloadNewsReport({
       start: snapshot.windowStart, end: snapshot.windowEnd, cohort: snapshot.cohort, area_key: snapshot.areaKey,
@@ -917,11 +948,10 @@ async function startNewsReport(columns) {
     if (!isCurrentExportTransaction(transaction)) return;
     const filename = `news-usage-${snapshot.cohort}-${jstDate(snapshot.windowStart)}-${jstDate(Date.parse(snapshot.windowEnd) - 1)}.csv`;
     offerDownload("news", URL.createObjectURL(blob), filename, Date.now() + 60 * 60 * 1000);
-    setExportStatus("News・学会の利用レポートのダウンロードを開始しました。", "news");
+    setExportStatus(downloadStartedMessage("news"), "news", "success");
   } catch (error) {
     if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
-      setExportStatus(error.message, "news");
-      toast(error.message, "error", "news");
+      showExportError(error, "news", { columns });
     }
   } finally {
     if (exportTransaction === transaction) {

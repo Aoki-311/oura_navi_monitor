@@ -61,7 +61,7 @@ export function usersModel(payload, expectedScope = "user_map") {
     try {
       const rowIssues = [];
       const activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
-      const checkingHistory = !activity && ["履歴未確認", "履歴確認中"].includes(row?.activityLabel);
+      const checkingHistory = !activity && ["判定保留", "履歴未確認", "履歴確認中"].includes(row?.activityLabel);
       if (!activity && !checkingHistory) rowIssues.push("活性度は未計測です。");
       const activeDays7 = Number.isInteger(row?.activeDays7) && row.activeDays7 >= 0 ? row.activeDays7 : null;
       const userMessageCount7 = Number.isInteger(row?.userMessageCount7) && row.userMessageCount7 >= 0 ? row.userMessageCount7 : null;
@@ -99,7 +99,7 @@ export function usersModel(payload, expectedScope = "user_map") {
         userMessageCountInPeriod: requiredNumber(row?.userMessageCountInPeriod, "期間内質問数", { integer: true }),
         completeDelivery,
         activity,
-        activityLabel: activity ? ACTIVITY_LABELS[activity] : (checkingHistory ? "履歴確認中" : "未測定"),
+        activityLabel: activity ? ACTIVITY_LABELS[activity] : (checkingHistory ? "判定保留" : "未測定"),
         businessQuestionDays: row.businessQuestionDays,
         businessQuestionCount: row.businessQuestionCount,
         businessUsageDays: row.businessUsageDays,

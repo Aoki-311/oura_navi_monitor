@@ -27,6 +27,12 @@ function nullableNumber(value, label) {
   return value;
 }
 
+function nullableRate(value, label) {
+  const rate = nullableNumber(value, label);
+  if (rate != null && (rate < 0 || rate > 1)) throw new Error(`${label}の割合を確認できません。`);
+  return rate;
+}
+
 function requiredText(value, label) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${label}を確認できません。`);
   return value;
@@ -271,8 +277,8 @@ export function kpisModel(payload) {
     answerAttempts: kpis.answerAttempts,
     unlinkedAttempts: kpis.unlinkedAttempts,
     activeUsers: safe("利用者", () => requiredCount(kpis.activeUsers, "利用者")),
-    adoptionRate: safe("利用率", () => nullableNumber(kpis.adoptionRate, "利用率")),
-    returnRate: safe("再訪率", () => nullableNumber(kpis.returnRate, "再訪率")),
+    adoptionRate: safe("利用率", () => nullableRate(kpis.adoptionRate, "利用率")),
+    returnRate: safe("再訪率", () => nullableRate(kpis.returnRate, "再訪率")),
     questionsPerActiveUser: safe("1人あたり質問", () => nullableNumber(kpis.questionsPerActiveUser, "1人あたり質問")),
     completeDelivery: safe("回答成功率", () => measurementModel(kpis.completeDelivery)),
     p95Latency: safe("P95応答時間", () => measurementModel(kpis.p95Latency, { latency: true })),
@@ -361,14 +367,36 @@ export function taskModel(payload) {
 
 export function activityModel(payload) {
   const issues = [];
+  const distribution = safePart(issues, "活性度分布", () => {
+    const rows = distributionRows(requiredArray(payload, "activityDistribution", "活性度分布"), "活性度分布");
+    const total = requiredCount(payload.scopeUserCount, "対象MRの人数");
+    const classified = rows.reduce((sum, row) => sum + (row.key === "pending" ? 0 : row.count), 0);
+    const pending = total - classified;
+    const reported = rows.find(row => row.key === "pending");
+    if (pending < 0 || (reported && reported.count !== pending)
+        || (payload.activityUnclassified != null && payload.activityUnclassified !== pending)) {
+      throw new Error("対象人数と活性度の内訳が一致しません。");
+    }
+    if (pending && !reported) rows.push({ key: "pending", label: "判定保留", count: pending });
+    return rows.map((row) => ({ ...row, rate: total ? row.count / total : null }));
+  });
+  const pending = distribution?.find(row => row.key === "pending")?.count;
+  const groups = (field, label) => safePart(issues, label, () => {
+    const rows = requiredArray(payload, field, label);
+    if (pending && rows.reduce((n, group) => n + (group.segments?.find(row => row.key === "pending")?.count || 0), 0) !== pending) {
+      throw new Error("判定保留を含む内訳を確認できません。");
+    }
+    return rows;
+  });
   return {
     businessDays: Number.isInteger(payload.activityBusinessDays) ? payload.activityBusinessDays : null,
     heavyMin: payload.activityHeavyMinDays,
     coreMin: payload.activityCoreMinDays,
-    unclassified: payload.activityUnclassified ?? 0,
-    distribution: safePart(issues, "活性度分布", () => distributionRows(requiredArray(payload, "activityDistribution", "活性度分布"), "活性度分布")),
-    byArea: safePart(issues, "地域別活性度", () => requiredArray(payload, "activityByArea", "地域別活性度")),
-    byRole: safePart(issues, "役割別活性度", () => requiredArray(payload, "activityByRole", "役割別活性度")),
+    unclassified: pending,
+    pendingReasons: payload.activityPendingReasons || {},
+    distribution,
+    byArea: groups("activityByArea", "地域別活性度"),
+    byRole: groups("activityByRole", "役割別活性度"),
     issues,
   };
 }
@@ -434,8 +462,8 @@ export function regionsModel(payload) {
         rosterUsers: requiredCount(row.rosterUsers, "地域対象者"),
         activeUsers: requiredCount(row.activeUsers, "地域利用者"),
         questions: requiredCount(row.questions, "地域質問"),
-        adoptionRate: nullableNumber(row.adoptionRate, "地域利用率"),
-        returnRate: nullableNumber(row.returnRate, "地域再訪率"),
+        adoptionRate: nullableRate(row.adoptionRate, "地域利用率"),
+        returnRate: nullableRate(row.returnRate, "地域再訪率"),
       }];
     } catch (error) {
       issues.push(`${index + 1}行目: ${error.message}`);

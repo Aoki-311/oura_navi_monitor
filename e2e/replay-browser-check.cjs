@@ -65,8 +65,13 @@ async function verify() {
     assert.equal(newsDetail.totals.contentClicks, 2);
     for (const kind of ["summary", "user"]) {
       await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=roster_11111111111111111111" : ""));
-      await expect(page.locator("[data-question-attempts]").first()).toHaveText(
-        /初回質問 8件.*回答試行 11件.*対応未確認 1件/, { timeout: 25000 });
+      if (kind === "summary") {
+        await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+        await expect(page.locator('[data-module="kpis"] [data-question-attempts]')).toHaveCount(0);
+      } else {
+        await expect(page.locator("[data-question-attempts]").first()).toHaveText(
+          /初回質問 8件.*回答試行 11件.*対応未確認 1件/, { timeout: 25000 });
+      }
       await expect(page.locator("body")).toContainText(/90(?:\.0)?%/);
       const rows = await downloadRows(kind === "summary" ? "overview_users" : "user_detail", kind + "-replayed.csv");
       if (kind === "summary") {

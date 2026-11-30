@@ -84,7 +84,7 @@ function fieldValue(row, field) {
 function fieldLabel(field, value) {
   if (field === "employmentType") return ({社員: "社員MR", コントラクト: "コントラクトMR"})[value] || value;
   if (field === "successRate" && value !== "-") return (Number(value) / 10).toFixed(1) + "%";
-  if (field === "activityLevel") return value === "-" ? "履歴確認中" : activityLabels[value] || value;
+  if (field === "activityLevel") return value === "-" ? "判定保留" : activityLabels[value] || value;
   if (field === "lastDate") return value === "-" ? value : value.replaceAll("-", "/");
   return value;
 }

@@ -129,7 +129,7 @@ class UsageTrendRow(AnalyticsModel):
 
 
 class ActivitySegment(AnalyticsModel):
-    key: Literal["high", "middle", "low", "dormant", "unused"]
+    key: Literal["high", "middle", "low", "dormant", "unused", "pending"]
     label: str
     count: int
     rate: float | None
@@ -342,6 +342,7 @@ class ActivityResponse(UsagePanelResponse):
     activityHeavyMinDays: int
     activityCoreMinDays: int
     activityUnclassified: int = 0
+    activityPendingReasons: dict[Literal["unbound", "question_coverage", "history_coverage"], int] = Field(default_factory=dict)
     activityDistribution: list[ActivitySegment]
     activityByArea: list[ActivityStack]
     activityByRole: list[ActivityStack]

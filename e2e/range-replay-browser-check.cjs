@@ -106,7 +106,12 @@ async function verify() {
     for (const n of [newsOverview, newsDetail]) assert.equal(n.totals.contentClicks, 2);
     for (const kind of ["summary", "user"]) {
       await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=roster_11111111111111111111" : ""));
-      await expect(page.locator("[data-question-attempts]").first()).toHaveText(/初回質問 2件.*回答試行 4件.*対応未確認 1件/);
+      if (kind === "summary") {
+        await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+        await expect(page.locator('[data-module="kpis"] [data-question-attempts]')).toHaveCount(0);
+      } else {
+        await expect(page.locator("[data-question-attempts]").first()).toHaveText(/初回質問 2件.*回答試行 4件.*対応未確認 1件/);
+      }
       const rows = await download(kind === "summary" ? "overview_users" : "user_detail", "range-" + kind + ".csv");
       if (kind === "summary") {
         assert.equal(rows.length, 1);

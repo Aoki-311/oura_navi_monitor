@@ -83,6 +83,65 @@ test("overview integrates four news charts with measured totals and useful hover
   }
 });
 
+test("News distinguishes a tab visit from a click, and a missing breakdown from zero", async ({ page }) => {
+  await setup(page);
+  const payload = newsPayload();
+  const visit = { tabViews: 1, newsTabViews: 1, societyTabViews: 0, contentClicks: 0, newsContentClicks: 0, societyContentClicks: 0 };
+  payload.totals = { ...visit, newsDomesticClicks: 0, newsOverseasClicks: 0 };
+  payload.trend = [{ date: "2026-09-05", ...visit }];
+  payload.newsCategories = [];
+  payload.societyCategories = [];
+  await page.route(/\/api\/news-usage\/overview(?:\?.*)?$/, (route) => route.fulfill({ json: payload }));
+  await page.goto("/dashboard");
+  const panel = (key) => page.locator(`[data-module="${key}"]`);
+  await expect(panel("newsShare")).toContainText("タブは1回開かれました。記事の詳細表示と原文リンクのクリックは0回です。");
+  await expect(panel("newsCategories")).toContainText("ニュース記事の詳細表示と原文リンクのクリックは0回");
+  await expect(panel("societyCategories")).toContainText("学会情報の詳細表示と原文リンクのクリックは0回");
+  const ticks = await panel("newsTrend").locator("canvas").evaluate((canvas) => Chart.getChart(canvas).scales.y.ticks.map((tick) => tick.value));
+  expect(ticks.length).toBeGreaterThan(1);
+  expect(ticks.every(Number.isInteger)).toBe(true);
+  payload.totals = { ...payload.totals, contentClicks: 1, newsContentClicks: 1, newsDomesticClicks: 1 };
+  payload.trend = [{ ...payload.trend[0], contentClicks: 1, newsContentClicks: 1 }];
+  await panel("newsTrend").locator("[data-range-refresh]").click();
+  await expect(panel("newsCategories")).toContainText("合計と内訳の件数が一致しません");
+  await expect(panel("newsCategories")).not.toContainText("0回");
+  const pie = panel("newsShare").locator("canvas");
+  await expect(pie).toBeVisible();
+  expect(await pie.evaluate((canvas) => {
+    const chart = Chart.getChart(canvas);
+    return { axes: Object.keys(chart.scales), tooltip: chart.options.plugins.tooltip.callbacks.label({ raw: 1, label: "ニュース" }) };
+  })).toEqual({ axes: [], tooltip: "ニュース　1回（100%）" });
+  payload.newsCategories = [{ key: "other", label: "その他", clicks: 1, domesticClicks: 0, overseasClicks: 0, unknownGeographyClicks: 1 }];
+  payload.totals.newsDomesticClicks = 0;
+  payload.totals.newsUnknownGeographyClicks = 1;
+  await panel("newsTrend").locator("[data-range-refresh]").click();
+  await expect(panel("newsCategories").locator("canvas")).toBeVisible();
+  expect(await panel("newsCategories").locator("canvas").evaluate((canvas) => Chart.getChart(canvas).scales.x.ticks.every((tick) => Number.isInteger(tick.value)))).toBe(true);
+  await expect(panel("newsCategories").locator("tbody td").last()).toHaveText("1");
+  payload.totals = { ...visit, tabViews: 0, newsTabViews: 0, newsDomesticClicks: 0, newsOverseasClicks: 0 };
+  payload.trend = [{ date: "2026-09-05", ...payload.totals }];
+  payload.newsCategories = [];
+  await panel("newsTrend").locator("[data-range-refresh]").click();
+  await expect(panel("newsTrend")).toContainText("この期間のタブ訪問と記事のクリックはいずれも0回です");
+  await expect(panel("newsTrend").locator("canvas")).toHaveCount(0);
+});
+
+test("an invalid News total never turns empty breakdowns into measured zeros", async ({ page }) => {
+  const payload = { ...newsPayload(), totals: null, trend: [], newsCategories: [], societyCategories: [] };
+  await setup(page);
+  await page.route(/\/api\/news-usage\/overview(?:\?.*)?$/, (route) => route.fulfill({ json: payload }));
+  await page.goto("/dashboard");
+  for (const name of ["newsTrend", "newsShare", "newsCategories", "societyCategories"]) {
+    const section = page.locator(`[data-module="${name}"]`);
+    await expect(section.getByRole("alert")).toContainText("確認できません");
+    await expect(section).not.toContainText("0回");
+  }
+  payload.trend = newsPayload().trend;
+  await page.locator('[data-module="newsTrend"] [data-range-refresh]').click();
+  await expect(page.locator('[data-module="newsTrend"] canvas')).toBeVisible();
+  await expect(page.locator('[data-module="newsCategories"]').getByRole("alert")).toContainText("確認できません");
+});
+
 test("main custom period applies separately and survives reread and browser reload", async ({ page }) => {
   const requests = [];
   await setup(page, requests);

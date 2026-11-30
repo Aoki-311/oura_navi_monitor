@@ -64,7 +64,7 @@ export function bindUserLogDialog(dialog, onExport) {
       update();
     } catch (error) {
       if (controller.signal.aborted || isCancellation(error)) return;
-      message.textContent = error.message || "出力項目を取得できませんでした。";
+      message.textContent = "出力する列を読み込めませんでした。「項目を再読み込み」を押してください。";
       retry.hidden = false;
     }
   }

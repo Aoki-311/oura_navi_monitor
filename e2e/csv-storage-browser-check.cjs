@@ -136,8 +136,8 @@ async function main() {
       assert.equal((await guest.request.get(large.job.downloadUrl)).status(), 401);
       const empty = await save("empty", { preset: "all", overview_q: "roster_ffffffffffffffffffff" }, 0);
       assert(empty.job.filename.includes("_0rows_asof-"));
-      await expect(page.locator("#exportStatus")).toContainText("対象者は0件");
-      await expect(page.locator("#exportStatus")).toContainText("データ反映時点");
+      await expect(page.locator("#exportFeedback")).toBeVisible();
+      await expect(page.locator("#exportStatus")).toContainText("対象のデータがないため、ファイルには見出しだけが入っています。");
       const expired = await context.request.patch(empty.url + "?updateMask.fieldPaths=expires_at",
         { data: { fields: { expires_at: { timestampValue: "2020-01-01T00:00:00Z" } } } });
       assert.equal(expired.status(), 200);

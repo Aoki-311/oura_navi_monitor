@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from google.api_core.exceptions import ServiceUnavailable
 
+from app.contracts.analytics import UserFilters
 from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
 from app.repositories.user_directory import UserDirectoryRepository
 from app.routers.export import ExportJobRequest, _create_content
@@ -122,7 +123,7 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
     totals = {row["key"]: row["count"] for row in overview["activityDistribution"]}
     assert totals["unused"] == totals["dormant"] == 1
     summary = service.overview_users(window=window)
-    expected = ["休眠ユーザー", "履歴確認中", "未利用ユーザー"]
+    expected = sorted(["休眠ユーザー", "判定保留", "未利用ユーザー"])
     assert sorted(row["activityLabel"] for row in summary["users"]) == expected
     assert sorted(row["activityLabel"] for row in service.users(window=window)["users"]) == expected
     request = ExportJobRequest(kind="overview_users", idempotencyKey="activity-replay-coverage",
@@ -132,3 +133,8 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
         expectedWindowTimezone=summary["windowTimezone"])
     _, contents, _, _ = _create_content(request, service, settings)
     assert sorted(row["活性度"] for row in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))) == expected
+    pending = UserFilters(activityLevel=["-"])
+    filtered = service.overview_users(window=window, filters=pending)
+    assert [row["activityLabel"] for row in filtered["users"]] == ["判定保留"]
+    _, selected_csv, _, _ = _create_content(request.model_copy(update={"filters": pending}), service, settings)
+    assert [row["活性度"] for row in csv.DictReader(io.StringIO(selected_csv.lstrip("\ufeff")))] == ["判定保留"]

@@ -69,11 +69,13 @@ test("a News download can be retried and its saved link clears when the News per
   });
   await page.goto("/dashboard");
   await chooseReport(page, "news");
-  await expect(page.locator("#exportStatus")).toContainText("時間をおいて再度お試しください");
+  await expect(page.locator("#exportStatus")).toContainText("少し時間をおいて、もう一度お試しください");
   await expect(page.locator("#exportDownload")).toBeHidden();
   const download = page.waitForEvent("download");
-  await chooseReport(page, "news");
+  await page.getByRole("button", { name: "もう一度試す" }).click();
   expect(await downloadText(await download)).toContain("active_users");
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+  await expect(page.locator("#exportStatus")).toHaveText("News・学会の利用レポートのダウンロードを開始しました。");
   const saved = page.locator("#exportDownload");
   await expect(saved).toBeVisible();
   const second = page.waitForEvent("download");
@@ -92,7 +94,7 @@ test("a change to the News period clears only errors for the previous News repor
   await page.route("**/api/export/jobs", failed);
   await page.goto("/dashboard");
   const status = page.locator("#exportStatus");
-  const message = "時間をおいて再度お試しください";
+  const message = "少し時間をおいて、もう一度お試しください";
   await chooseReport(page, "news");
   await expect(status).toContainText(message);
   await applyPreset(page.locator("#news-period"), "last_14d");
@@ -258,7 +260,15 @@ test("summary CSV is anchored to the visible run and the browser can save and re
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("monitor-job_1.csv");
   expect(await downloadText(download)).toContain('"roster_11111111111111111111","high","id_asc"');
-  await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました（1行）");
+  const feedback = page.locator("#exportFeedback");
+  await expect(feedback).toBeVisible();
+  await expect(feedback.getByRole("status")).toHaveText("ユーザー一覧のダウンロードを開始しました。");
+  await expect(page.locator("#exportControls")).toHaveText("CSV出力");
+  await feedback.getByRole("button", { name: "ダウンロードの通知を閉じる" }).click();
+  await expect(feedback).toBeHidden();
+  await page.getByRole("button", { name: "CSV出力", exact: true }).click();
+  await page.getByRole("button", { name: "前回のダウンロードを確認" }).click();
+  await expect(feedback).toBeVisible();
 
   const create = requests.find((row) => row.method === "POST" && row.path === "/api/export/jobs");
   expect(create.body).toMatchObject({
@@ -354,7 +364,7 @@ for (const scenario of [
     releaseFirstCreate();
     expect((await cancelled).failure().errorText).toContain("ERR_ABORTED");
     expect(downloadCount).toBe(0);
-    await expect(page.locator("#toast")).not.toContainText("CSVのダウンロードを開始しました");
+    await expect(page.locator("#exportFeedback")).toBeHidden();
     await expect(button).toBeEnabled();
     const firstCreateBody = exportCreates(requests)[0].body;
     expect(exportDownloads(requests, "job_1")).toHaveLength(0);
@@ -500,7 +510,11 @@ test("CSV receipt errors explain whether to retry or check configuration and kee
   const button = reportOption(page, "overview_users");
   for (const diagnostic of diagnostics) {
     await chooseReport(page, "overview_users");
-    await expect(page.locator("#exportStatus")).toHaveText(diagnostic.message);
+    const expected = diagnostic.code === "export_receipt_configuration"
+      ? "CSVを保存できませんでした。管理者にお問い合わせください。"
+      : "CSVを用意できませんでした。少し時間をおいて、もう一度お試しください。";
+    await expect(page.locator("#exportStatus")).toHaveText(expected);
+    await expect(page.locator("#exportRetryButton")).toBeVisible({ visible: diagnostic.code === "export_receipt_unavailable" });
     await expect(button).toBeEnabled();
   }
   const download = page.waitForEvent("download");
@@ -550,9 +564,9 @@ test("an invalid export response cannot start a download or show false success",
   await installApiMocks(page, { requests, invalidExportResponse: true });
   await page.goto("/dashboard");
   await chooseReport(page, "overview_users");
-  await expect(page.locator("#toast")).toContainText("CSVのダウンロード先が不正です");
+  await expect(page.locator("#exportStatus")).toContainText("CSVを用意できませんでした");
   expect(requests.some((row) => row.path.endsWith("/download"))).toBeFalsy();
-  await expect(page.locator("#toast")).not.toContainText("ダウンロードしました");
+  await expect(page.locator("#exportStatus")).not.toContainText("ダウンロードを開始");
 });
 
 async function downloadNewCsv(page, jobId) {
