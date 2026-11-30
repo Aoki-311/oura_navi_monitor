@@ -194,6 +194,7 @@ export function scopeMetadataModel(payload, expectedScope) {
     scopePolicyVersion,
     rosterFingerprint,
     contentFingerprint,
+    usageFingerprint: String(payload.usageFingerprint || ""),
     publishedRunId,
     windowStart,
     windowEnd,

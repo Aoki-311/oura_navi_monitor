@@ -61,9 +61,11 @@ test("overview integrates four news charts with measured totals and useful hover
   await page.mouse.move(point.x, point.y);
   await expect.poll(() => newsCanvas.evaluate((canvas) => window.Chart.getChart(canvas).tooltip.body?.flatMap((row) => [...row.lines, ...row.after]).join(" "))).toContain("国内 5回");
   await page.getByLabel("活性度の定義").click();
-  await expect(page.locator('.activityHelpContent')).toContainText("6日以上");
-  await expect(page.locator('.activityHelpContent')).toContainText("3〜5日");
-  await expect(page.locator('.activityHelpContent')).toContainText("1〜2日");
+  const definition = page.locator(".activityHelpContent");
+  for (const criterion of ["営業日の50%以上", "営業日の25%以上、50%未満", "1日以上、25%未満",
+    "期間内の営業日に質問がなく、利用履歴がある", "確認できる全履歴に利用記録がない"]) {
+    await expect(definition).toContainText(criterion);
+  }
   const helpBounds = await page.locator('.activityHelpContent').boundingBox();
   expect(helpBounds.x).toBeGreaterThanOrEqual(0);
   await page.getByLabel("活性度の定義").click();

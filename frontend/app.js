@@ -393,6 +393,7 @@ function exportContextKey(state, snapshot) {
     publishedRunId: String(snapshot?.publishedRunId || ""),
     rosterFingerprint: String(snapshot?.rosterFingerprint || ""),
     contentFingerprint: String(snapshot?.contentFingerprint || ""),
+    usageFingerprint: String(snapshot?.usageFingerprint || ""),
     scopePolicyVersion: String(snapshot?.scopePolicyVersion || ""),
     windowStart: String(snapshot?.windowStart || ""),
     windowEnd: String(snapshot?.windowEnd || ""),
@@ -754,6 +755,9 @@ async function startExport(logSelection = null) {
       expectedPublishedRunId: snapshot.publishedRunId,
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,
+      ...(snapshot.usageFingerprint && (!logSelection || (state.page === "overview" &&
+        (state.overviewActivity || ["activeDays", "lastDate", "activityLevel", "questions", "successRate"].some(key => state.overviewFilters?.[key]?.length))))
+        ? { expectedUsageFingerprint: snapshot.usageFingerprint } : {}),
       expectedScopePolicyVersion: snapshot.scopePolicyVersion,
       idempotencyKey: transaction.idempotencyKey,
     }, { signal: controller.signal }));

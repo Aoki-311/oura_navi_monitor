@@ -2,11 +2,18 @@ const { test, expect } = require("@playwright/test");
 const { detail, installApiMocks, makeAnalyticsUsers, users } = require("./fixtures");
 
 test("user detail keeps profile, demand portrait and conversation-message double pane", async ({ page }) => {
-  await installApiMocks(page); await page.goto("/dashboard?page=user&roster=roster_1");
+  const requests = [];
+  await installApiMocks(page, { requests });
+  await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator("main")).toContainText("個人利用サマリー");
   await expect(page.locator("main")).toContainText("同じ地域 · 関西");
   await expect(page.locator("main")).toContainText("ユーザーニーズ傾向");
   await expect(page.locator("main")).toContainText("情報確認");
+  expect(requests.filter(row => row.path.startsWith("/api/trace/"))).toHaveLength(0);
+  await page.locator("[data-open-conversations]").click();
+  await expect(page.locator(".conversationItem").first()).toBeVisible();
+  expect(requests.filter(row => row.path.includes("/messages"))).toHaveLength(0);
+  await page.locator(".conversationItem").first().click();
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");
   await expect(page.locator(".conversationJourney .conversationList")).toBeVisible();
   await expect(page.locator(".conversationJourney .messageList")).toBeVisible();

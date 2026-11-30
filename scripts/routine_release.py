@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
+from app.domain.user_log_columns import USER_LOG_COLUMNS
 from scripts.credential_preflight import approved_credential_path
 from scripts.monitor_legacy_dts import LEGACY_QUERY_SHA256, TRANSFER, transfer_state
 from scripts.configure_history_scheduler import NAME as HISTORY_SCHEDULER, URI as HISTORY_URI, validate_trigger
@@ -410,6 +411,33 @@ def require_reader_pair(receipt: dict, snapshot: dict) -> None:
         raise ValueError("reader queries moved away from the verified publication")
 
 
+def validate_user_log_download(row, receipt, header, records):
+    columns = row.get("selectedColumns")
+    if (not isinstance(columns, list) or not 1 < len(columns) < len(USER_LOG_COLUMNS)
+            or any(not isinstance(key, str) or key not in USER_LOG_COLUMNS for key in columns)
+            or len(set(columns)) != len(columns) or "questionAt" not in columns
+            or header != [USER_LOG_COLUMNS[key] for key in columns]):
+        raise ValueError("user log CSV headers must match the selected subset in order")
+    start, end = row.get("startDate"), row.get("endDate")
+    if not all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in (start, end)):
+        raise ValueError("user log CSV requires Japanese calendar dates")
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if (first > last or row["filename"] != f"monitor_user_logs_{start}_{end}_JST.csv"
+            or row.get("publishedRunId") != receipt["chatPublishedRunId"]):
+        raise ValueError("user log CSV dates, filename or publication differ from the selection")
+    time_column = columns.index("questionAt")
+    count = 0
+    for record in records:
+        if len(record) != len(header):
+            raise ValueError("user log CSV contains unselected or missing fields")
+        day = datetime.strptime(record[time_column], "%Y-%m-%d %H:%M:%S").date()
+        if not first <= day <= last:
+            raise ValueError("user log CSV includes a question outside the selected calendar dates")
+        count += 1
+    if not count or type(row.get("rowCount")) is not int or count != row["rowCount"]:
+        raise ValueError("user log CSV row count differs from the export response")
+
+
 def validate_candidate_downloads(path: Path, manifest: dict, receipt: dict) -> None:
     evidence = load(path)
     origin = receipt["origin"]
@@ -420,10 +448,11 @@ def validate_candidate_downloads(path: Path, manifest: dict, receipt: dict) -> N
         "summary": ("monitor_summary_", {"期間内質問数", "期間内利用日数"}),
         "person": ("monitor_user_", {"セクション", "項目", "値"}),
         "news": ("news-usage-", {"record_type", "active_users"}),
+        "user_logs": ("monitor_user_logs_", set()),
     }
     downloads = evidence.get("downloads", {})
     if not isinstance(downloads, dict) or set(downloads) != set(reports):
-        raise ValueError("require one candidate browser download each for summary, person and News")
+        raise ValueError("require candidate browser downloads for summary, person, News and user logs")
     job_urls = set()
     for kind, (prefix, headers) in reports.items():
         row = downloads[kind]
@@ -454,7 +483,10 @@ def validate_candidate_downloads(path: Path, manifest: dict, receipt: dict) -> N
         try:
             with downloaded.open(encoding="utf-8-sig", newline="") as stream:
                 records = csv.reader(stream, strict=True)
-                if not headers.issubset(next(records, [])) or not any(next(records, [])):
+                header = next(records, [])
+                if kind == "user_logs":
+                    validate_user_log_download(row, receipt, header, records)
+                elif not headers.issubset(header) or not any(next(records, [])):
                     raise ValueError(f"candidate {kind} attachment lacks the expected CSV report or data")
         except (UnicodeError, csv.Error) as exc:
             raise ValueError(f"candidate {kind} attachment is not a readable CSV") from exc
@@ -490,8 +522,8 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
         artifacts.append("denialEvidence")
     if manifest.get("firstV2Upgrade"):
         artifacts.append("historicalTurnsEvidence")
-        if stage == "candidate-software":
-            artifacts.append("csvDownloadEvidence")
+    if stage == "candidate-software":
+        artifacts.append("csvDownloadEvidence")
     for kind in artifacts:
         artifact = receipt.get(kind, {})
         source = Path(artifact.get("path", ""))
@@ -512,9 +544,9 @@ def validate_acceptance(receipt: dict, manifest: dict, inventory: dict, stage: s
             raise ValueError("acceptance publication changed; capture a new read-only receipt")
     if stage in {"candidate-v2", "production-v2"} and inventory["pipeline"]["published"].get("scope_policy_version") not in {"summary_role_v1", "summary_department_v2"}:
         raise ValueError("candidate-first proof must read the existing supported publication")
+    if stage == "candidate-software":
+        validate_candidate_downloads(Path(receipt["csvDownloadEvidence"]["path"]), manifest, receipt)
     if manifest.get("firstV2Upgrade"):
-        if stage == "candidate-software":
-            validate_candidate_downloads(Path(receipt["csvDownloadEvidence"]["path"]), manifest, receipt)
         policy = SCOPE_POLICY_VERSION if stage == "production-software-v3" else PREVIOUS_SCOPE_POLICY_VERSION
         snapshot = publication_pair(inventory["pipeline"], policy)
         sample = load(receipt["historicalTurnsEvidence"]["path"])

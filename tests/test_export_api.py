@@ -1,12 +1,13 @@
 import csv
 import io
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 import pytest
 
 from app.dependencies import get_analytics_service, get_export_history_factory, get_export_job_repository
 from app.main import app
+from app.repositories.export_jobs import ExportJobRepository
 from app.settings import get_settings
 
 
@@ -222,18 +223,23 @@ class _ContradictoryRosterDiagnosticsAnalytics(_Analytics):
         return payload
 
 
-class _Exports:
+class _Exports(ExportJobRepository):
     def __init__(self) -> None:
         self.jobs = {}
+        self.retry_ids = {}
 
     def put(self, job):
         self.jobs[job["job_id"]] = dict(job)
         return dict(job)
 
-    def put_idempotent(self, job):
-        existing = self.jobs.get(job["job_id"])
-        if existing is not None:
+    def get_for_retry(self, retry_id):
+        return self.get(self.retry_ids.get(retry_id, retry_id))
+
+    def put_idempotent(self, job, *, retry_id):
+        existing = self.get_for_retry(retry_id)
+        if existing is not None and not self.is_expired(existing):
             return dict(existing)
+        self.retry_ids[retry_id] = job["job_id"]
         return self.put(job)
 
     def cleanup_expired(self, *, limit=200):
@@ -244,10 +250,6 @@ class _Exports:
 
     def delete(self, job_id, *, expected=None):
         self.jobs.pop(job_id, None)
-
-    @staticmethod
-    def is_expired(_job):
-        return False
 
 
 def _settings():
@@ -286,6 +288,56 @@ def user_log_client(monkeypatch):
                "expectedScopePolicyVersion": "policy"}
     with TestClient(app, headers={"x-monitor-admin-email": "admin@example.com"}) as client:
         yield client, request, calls, history
+
+
+@pytest.mark.parametrize("phase", ["cleanup", "lookup", "uncommitted", "committed"])
+def test_same_key_recovers_after_uncertain_firestore_receipt(user_log_client, monkeypatch, phase):
+    from google.api_core import exceptions
+
+    client, request, _, _ = user_log_client
+    repo = app.dependency_overrides[get_export_job_repository]()
+    method = {"cleanup": "cleanup_expired", "lookup": "get_for_retry"}.get(phase, "put_idempotent")
+    original = getattr(repo, method)
+    def interrupted(*args, **kwargs):
+        if phase == "committed":
+            original(*args, **kwargs)
+        if phase == "uncommitted":
+            raise ValueError("transaction retries exhausted") from exceptions.Aborted("busy")
+        if phase == "lookup":
+            raise exceptions.RetryError("retry timeout", exceptions.ServiceUnavailable("offline"))
+        raise exceptions.DeadlineExceeded("response lost")
+
+    monkeypatch.setattr(repo, method, interrupted)
+    failed = client.post("/api/export/jobs", json=request)
+    assert failed.status_code == 503
+    assert failed.json()["detail"]["code"] == "export_receipt_unavailable"
+    assert failed.headers["retry-after"] == "2"
+    before = set(repo.jobs)
+    assert len(before) == int(phase == "committed")
+    monkeypatch.setattr(repo, method, original)
+    recovered = client.post("/api/export/jobs", json=request)
+    assert recovered.status_code == 201
+    job = recovered.json()
+    assert set(repo.jobs) == {job["jobId"]}
+    if before:
+        assert before == {job["jobId"]}
+    assert client.get(job["downloadUrl"]).content.startswith(b"\xef\xbb\xbf")
+    assert client.post("/api/export/jobs", json=request).json()["downloadUrl"] == job["downloadUrl"]
+
+
+def test_firestore_receipt_permission_denial_is_distinct_from_retryable_failure(user_log_client, monkeypatch):
+    from google.api_core.exceptions import PermissionDenied
+
+    client, request, _, _ = user_log_client
+    repo = app.dependency_overrides[get_export_job_repository]()
+    def denied(*args, **kwargs):
+        raise PermissionDenied("configured database is unreadable")
+    monkeypatch.setattr(repo, "get_for_retry", denied)
+    result = client.post("/api/export/jobs", json=request)
+    assert result.status_code == 503
+    assert result.json()["detail"]["code"] == "export_receipt_configuration"
+    assert "retry-after" not in result.headers
+    assert not repo.jobs
 
 
 def test_user_log_catalog_default_and_selected_columns(user_log_client, monkeypatch):
@@ -352,6 +404,42 @@ def test_summary_export_with_unknown_watermark_does_not_claim_a_partial_day() ->
     row = next(csv.DictReader(io.StringIO(contents.lstrip("\ufeff"))))
     assert row["更新状態"] == "更新状態不明"
     assert row["途中集計日"] == ""
+
+
+def test_exports_keep_each_download_generation_and_expire_relative_dates_at_tokyo_midnight(monkeypatch):
+    clock = datetime(2026, 11, 30, 14, 58, tzinfo=timezone.utc)
+    midnight = clock.replace(hour=15, minute=0)
+    monkeypatch.setattr(_Exports, "now", staticmethod(lambda: clock))
+    exports = _Exports()
+    monkeypatch.setitem(app.dependency_overrides, get_settings, _settings)
+    monkeypatch.setitem(app.dependency_overrides, get_analytics_service, _Analytics)
+    monkeypatch.setitem(app.dependency_overrides, get_export_job_repository, lambda: exports)
+    body = {"kind": "overview_users", **_EXPORT_SNAPSHOT, "expectedPublishedRunId": "run-1",
+            "expectedRosterFingerprint": "roster-fingerprint-1", "expectedScopePolicyVersion": "summary_department_v2",
+            "idempotencyKey": "relative-key", "preset": "today"}
+    with TestClient(app, headers={"x-monitor-admin-email": "admin@example.com"}) as client:
+        def issue(payload):
+            result = client.post("/api/export/jobs", json=payload)
+            assert result.status_code == 201, result.text
+            return result.json()
+
+        first = issue(body)
+        absolute = issue({**body, "idempotencyKey": "absolute-key", "preset": "custom"})
+        assert datetime.fromisoformat(first["expiresAt"]) == midnight
+        assert datetime.fromisoformat(absolute["expiresAt"]) == clock + timedelta(hours=1)
+        assert issue(body) == first
+        assert client.get(first["downloadUrl"]).status_code == 200
+        clock = midnight
+        assert client.get(first["downloadUrl"]).status_code == 410
+        assert client.get(absolute["downloadUrl"]).status_code == 200
+        second = issue(body)
+        assert second["jobId"] != first["jobId"]
+        assert client.get(first["downloadUrl"]).status_code == 410
+        assert client.get(second["downloadUrl"]).status_code == 200
+        assert client.delete(first["downloadUrl"].removesuffix("/download")).status_code == 410
+        assert client.get(second["downloadUrl"]).status_code == 200
+        clock = datetime.fromisoformat(absolute["expiresAt"])
+        assert client.get(absolute["downloadUrl"]).status_code == 410
 
 
 def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:

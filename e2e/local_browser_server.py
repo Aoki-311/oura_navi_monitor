@@ -3,6 +3,7 @@ import os
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
+from pathlib import Path
 
 import uvicorn
 from fastapi import HTTPException
@@ -77,6 +78,12 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
         def overview_events(self, *, window, **kwargs):
             return [row for row in self.rows if window.start_utc <= row["question_ts"] < window.end_utc]
 
+        def user_log_events(self, *, window, roster_ids, published_run_id, include_message_ids):
+            assert published_run_id == "browser-local"
+            return sorted((row for row in self.overview_events(window=window)
+                           if row["roster_id"] in roster_ids and row.get("valid_question", True)),
+                          key=lambda row: (row["question_ts"], row["roster_id"], row.get("question_event_id", "")))
+
         def user_detail_events(self, *, roster_id, **kwargs):
             return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
 
@@ -90,7 +97,15 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
         history_fixture.attach(app, facts)
     analytics = AnalyticsService(analytics=facts, pipeline=Publication(), directory=directory, settings=settings)
     from e2e.export_storage_fixture import local_export_files
-    exports = ExportJobRepository(settings, client=client, files=local_export_files())
+    export_repository = ExportJobRepository
+    if clock_file := os.environ.get("MONITOR_LOCAL_EXPORT_CLOCK"):
+        class ClockedExportRepository(ExportJobRepository):
+            @staticmethod
+            def now():
+                return datetime.fromisoformat(Path(clock_file).read_text().strip()).astimezone(timezone.utc)
+
+        export_repository = ClockedExportRepository
+    exports = export_repository(settings, client=client, files=local_export_files())
     history_repository = ConversationHistoryRepository(settings, client=client)
     management = UserManagementService(directory=directory)
     news = NewsUsageService(repository=news_repository if with_news else NewsUsageRepository(settings),
@@ -169,7 +184,7 @@ def first_batch_fixture(settings, directory, client, now):
     jst = timezone(timedelta(hours=9))
     midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
     timestamp = max(midnight, now - timedelta(seconds=90))
-    return [{"roster_id": employee_key, "valid_question": True, "question_ts": timestamp,
+    return [{"roster_id": employee_key, "user_id": f"sub-{employee_chat}", "valid_question": True, "question_ts": timestamp,
                          "question_date": timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
                          "space_id": "lcs", "conversation_id": "edited", "turn_id": "t1", "request_id": "r1",
                          "mode": "internal", "device_class": "desktop"}]

@@ -138,6 +138,7 @@ def candidate_csv(tmp_path, manifest, receipt):
         "summary": (f"monitor_summary_all_{date}_{date}_JST.csv", "期間内質問数,期間内利用日数\n2,1\n"),
         "person": (f"monitor_user_{date}_{date}_JST.csv", "セクション,項目,値\n個人サマリー,質問数,2\n"),
         "news": (f"news-usage-all-{date}-{date}.csv", "record_type,active_users\nsummary,1\n"),
+        "user_logs": (f"monitor_user_logs_{date}_{date}_JST.csv", f"質問日時（日本時間）,利用モード\n{date} 23:59:59,社内モード\n"),
     }
     downloads = {}
     for index, (kind, (filename, content)) in enumerate(samples.items()):
@@ -149,6 +150,8 @@ def candidate_csv(tmp_path, manifest, receipt):
         else:
             url = f"{origin}/api/export/jobs/export_{index:040x}/download"
         downloads[kind] = {"filename": filename, "bytes": path.stat().st_size, "sha256": release.file_digest(path), "url": url}
+    downloads["user_logs"].update(selectedColumns=["questionAt", "mode"], startDate=date, endDate=date,
+                                  publishedRunId=receipt["chatPublishedRunId"], rowCount=1)
     evidence = {"gitSha": manifest["gitSha"], "image": manifest["image"], "origin": origin, "downloads": downloads}
     path = tmp_path / "candidate-csv.json"
     path.write_text(json.dumps(evidence))
@@ -156,10 +159,12 @@ def candidate_csv(tmp_path, manifest, receipt):
 
 
 @pytest.mark.parametrize("corrupt", ["origin", "image", "wrong-route", "duplicate-job", "news-publication",
-                                    "news-roster", "empty", "artifact", "missing-person", "wrong-kind"])
+                                    "news-roster", "empty", "artifact", "missing-person", "wrong-kind", "missing-user-logs",
+                                    "log-columns", "log-outside-dates", "log-row-count", "log-publication",
+                                    "log-extra-cell", "log-filename"])
 def test_first_csv_gate_rechecks_candidate_downloads(tmp_path, corrupt):
     manifest = {"gitSha": "a" * 40, "image": "candidate@sha256:" + "b" * 64}
-    receipt = {"origin": "https://candidate.example", "newsPublishedRunId": "news-v2"}
+    receipt = {"origin": "https://candidate.example", "newsPublishedRunId": "news-v2", "chatPublishedRunId": "chat-v2"}
     path = Path(candidate_csv(tmp_path, manifest, receipt)["path"])
     release.validate_candidate_downloads(path, manifest, receipt)
     data = json.loads(path.read_text())
@@ -184,8 +189,27 @@ def test_first_csv_gate_rechecks_candidate_downloads(tmp_path, corrupt):
         path_to_file = tmp_path / "candidate-person.csv"
         path_to_file.write_bytes((tmp_path / "candidate-summary.csv").read_bytes())
         rows["person"].update(bytes=path_to_file.stat().st_size, sha256=release.file_digest(path_to_file))
-    else:
+    elif corrupt == "missing-person":
         del rows["person"]
+    elif corrupt == "missing-user-logs":
+        del rows["user_logs"]
+    elif corrupt == "log-columns":
+        rows["user_logs"]["selectedColumns"].reverse()
+    elif corrupt == "log-row-count":
+        rows["user_logs"]["rowCount"] = 2
+    elif corrupt == "log-publication":
+        rows["user_logs"]["publishedRunId"] = "prior"
+    elif corrupt == "log-filename":
+        rows["user_logs"]["filename"] = "monitor_user_logs_wrong_JST.csv"
+    else:
+        file = tmp_path / "candidate-user_logs.csv"
+        text = file.read_text(encoding="utf-8-sig")
+        if corrupt == "log-outside-dates":
+            text = text.replace("2026-11-20 23:59:59", "2026-11-21 00:00:00")
+        else:
+            text = text.replace("社内モード", "社内モード,another cell")
+        file.write_text(text, encoding="utf-8-sig")
+        rows["user_logs"].update(bytes=file.stat().st_size, sha256=release.file_digest(file))
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         release.validate_candidate_downloads(path, manifest, receipt)
@@ -399,7 +423,7 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
             if stage == "complete":
                 receipt.update(stage="production-software-v3", chatPublishedRunId="published-run", newsPublishedRunId="news_usage-run")
             receipt["origin"] = "https://candidate.example" if receipt["stage"] == "candidate-software" else "https://production.example"
-            if first and receipt["stage"] == "candidate-software":
+            if receipt["stage"] == "candidate-software":
                 receipt["csvDownloadEvidence"] = candidate_csv(tmp_path, m, receipt)
             if first:
                 sample = {"sampleIdHash": "b"*64, "dateJst": "2026-11-20", "verifiedTurns": 2, "readerTurns": 2,

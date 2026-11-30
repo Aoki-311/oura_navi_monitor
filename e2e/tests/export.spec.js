@@ -317,6 +317,33 @@ for (const scenario of [
   });
 }
 
+test("CSV receipt errors explain whether to retry or check configuration and keep the same key", async ({ page }) => {
+  await installApiMocks(page, { requests: [] });
+  const keys = [];
+  const diagnostics = [
+    { code: "export_receipt_unavailable", message: "CSVの作成結果を確認できません。少し待って、同じ条件で再試行してください。" },
+    { code: "export_receipt_configuration", message: "CSVの作成記録にアクセスできません。管理者に保存先と権限の確認を依頼してください。" },
+  ];
+  await page.route("**/api/export/jobs", async route => {
+    keys.push(route.request().postDataJSON().idempotencyKey);
+    const detail = diagnostics[keys.length - 1];
+    if (detail) return route.fulfill({ status: 503, json: { detail } });
+    return route.fallback();
+  });
+  await page.goto("/dashboard");
+  const button = page.locator("#exportButton");
+  for (const diagnostic of diagnostics) {
+    await button.click();
+    await expect(page.locator("#exportStatus")).toHaveText(diagnostic.message);
+    await expect(button).toBeEnabled();
+  }
+  const download = page.waitForEvent("download");
+  await button.click();
+  expect(await downloadText(await download)).toContain(keys[0]);
+  expect(keys).toHaveLength(3);
+  expect(new Set(keys).size).toBe(1);
+});
+
 test("same export context reuses its idempotency key but a changed context gets a new key", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
@@ -404,13 +431,13 @@ test("Tokyo midnight removes yesterday's CSV link and a new file downloads", asy
   const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T23:55:00+09:00");
   const period = page.locator("#mainPeriod [data-applied-range]");
   await expect(period).toHaveText("2026/08/23");
-  // Cross midnight while the one-hour receipt is still within its lifetime.
+  // A relative report expires at Tokyo midnight even inside its first hour.
   await advanceMinutes(10);
   await expect(period).toHaveText("2026/08/24");
   await expect(page.locator("#exportDownload")).toBeHidden();
   await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
+  expect((await page.request.get(oldUrl)).status()).toBe(410);
   await downloadNewCsv(page, "job_2");
-  await advanceMinutes(51);
   expect((await page.request.get(oldUrl)).status()).toBe(410);
   await expect(page.locator("#exportDownload")).toBeVisible();
 });

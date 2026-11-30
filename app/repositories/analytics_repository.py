@@ -270,6 +270,7 @@ class AnalyticsRepository:
         news = ""
         news_roster = ""
         news_join = ""
+        news_data_through = "CAST(NULL AS TIMESTAMP)"
         news_coverage = "FALSE"
         news_period_coverage = "FALSE"
         if with_news:
@@ -278,7 +279,8 @@ class AnalyticsRepository:
                 SELECT roster_id, occurred_at, TRUE, FALSE FROM {self._view('news_usage_published_events')}
                 WHERE roster_id IN UNNEST(@people) AND source_service = 'lcs-rag-app'
                   AND usage_date_jst BETWEEN DATE(@news_start, 'Asia/Tokyo') AND DATE(publication_data_through, 'Asia/Tokyo')
-                  AND occurred_at >= @news_start AND occurred_at < publication_data_through
+                  AND occurred_at >= @news_start AND occurred_at < LEAST(publication_data_through, @through)
+                  AND source_ts < @through
                   AND (event_name IN UNNEST(@news_actions) OR (event_name = 'summary_view' AND trigger = 'manual'))
             """
             news_roster = f""", news_people AS (
@@ -291,6 +293,7 @@ class AnalyticsRepository:
                 GROUP BY r.roster_id HAVING COUNT(*) = 1
             )"""
             news_join = "LEFT JOIN news_people n ON n.roster_id = p.roster_id"
+            news_data_through = "MAX(n.news_through)"
             news_coverage = "COALESCE(MAX(n.news_through) >= @history_required_through, FALSE)"
             news_period_coverage = "COALESCE(MAX(n.news_through) >= @period_required_through, FALSE)"
         sql = f"""
@@ -331,7 +334,8 @@ class AnalyticsRepository:
                 COUNT(DISTINCT IF(a.is_question AND a.in_period AND a.weekday, a.jst_day, NULL)) AS business_question_days,
                 COUNTIF(a.is_question AND a.in_period AND a.weekday) AS business_question_count,
                 COUNTIF(a.is_question AND a.in_period AND NOT a.weekday) AS weekend_question_count,
-                COUNT(DISTINCT IF(a.counts_day AND a.in_period AND a.weekday, a.jst_day, NULL)) AS business_usage_days,
+                ARRAY_AGG(DISTINCT IF(a.counts_day AND a.in_period AND a.weekday, a.jst_day, NULL) IGNORE NULLS) AS business_usage_dates,
+                {news_data_through} AS news_data_through,
                 {news_coverage} AS news_covered, {news_period_coverage} AS news_period_covered
             FROM people p LEFT JOIN dated a USING (roster_id) {news_join} GROUP BY p.roster_id
         """

@@ -1122,7 +1122,7 @@ export class OverviewPage {
     const chartBox = (rows, id, label, className = "") => Array.isArray(rows) ? `<div class="chartBox ${className}"><canvas id="${id}"></canvas></div>` : moduleMessage(`${label}を確認できません。`, "error");
     const thresholds = activityThresholdText(model);
     const coverage = model.unclassified > 0
-      ? moduleMessage(`履歴を確認できない${displayCount(model.unclassified)}人は、5区分の集計から除外しています。`, "warning") : "";
+      ? moduleMessage(`履歴確認中の${displayCount(model.unclassified)}人は、5区分の集計に含まれていません。`, "warning") : "";
     const totals = (model.distribution || []).map((row) =>
       `<tr><th scope="row"><i class="activitySwatch ${escapeHtml(row.key)}" aria-hidden="true"></i>${escapeHtml(row.label)}</th><td>${displayCount(row.count)}人</td><td>${displayRate(row.rate)}</td></tr>`
     ).join("");

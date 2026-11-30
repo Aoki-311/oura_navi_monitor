@@ -1,6 +1,6 @@
 import copy
-import shutil
 import subprocess
+from zipfile import ZipFile
 from pathlib import Path
 
 import pytest
@@ -134,11 +134,15 @@ def test_regular_build_is_independent_of_first_upgrade_image():
     assert (root / "deploy/Dockerfile.csv-rollback").read_text().splitlines()[1] == "FROM " + recovery.BASE_IMAGE
 
 def test_reviewed_recipe_uses_the_immutable_git_blobs(tmp_path, monkeypatch):
-    root = Path(recovery.__file__).resolve().parents[1]
-    for name in recovery.RECIPE_FILES:
-        target = tmp_path / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / name, target)
+    # Cloud Build receives a source snapshot without historical Git objects.
+    # This fixture is a git archive of the twelve reviewed inputs at 5a0b73f.
+    archive = Path(__file__).parent / "fixtures/csv-recipe-5a0b73f6826e7a48e37dae2e48fdde1b291431cc.zip"
+    with ZipFile(archive) as sources:
+        for name in recovery.RECIPE_FILES:
+            target = tmp_path / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(sources.read(name))
+
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
     git("init", "-q")

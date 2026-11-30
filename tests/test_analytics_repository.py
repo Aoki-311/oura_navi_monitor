@@ -162,6 +162,7 @@ def test_activity_query_scopes_request_days_and_actual_news_operations_to_each_p
     assert "snapshot_run_id = @published_run_id" in sql
     assert "QUALIFY ROW_NUMBER()" in sql and "history_identity_pending" in sql
     assert "event_name = 'summary_view' AND trigger = 'manual'" in sql
+    assert "occurred_at < LEAST(publication_data_through, @through)" in sql and "source_ts < @through" in sql
     assert "r.snapshot_run_id = n.roster_snapshot_run_id" in sql
     assert "HAVING COUNT(*) = 1" in sql
     assert "user_message_count" in sql and "assistant_message_count" in sql

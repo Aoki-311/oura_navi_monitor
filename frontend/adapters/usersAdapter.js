@@ -61,7 +61,8 @@ export function usersModel(payload, expectedScope = "user_map") {
     try {
       const rowIssues = [];
       const activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
-      if (!activity) rowIssues.push("活性度は未計測です。");
+      const checkingHistory = !activity && ["履歴未確認", "履歴確認中"].includes(row?.activityLabel);
+      if (!activity && !checkingHistory) rowIssues.push("活性度は未計測です。");
       const activeDays7 = Number.isInteger(row?.activeDays7) && row.activeDays7 >= 0 ? row.activeDays7 : null;
       const userMessageCount7 = Number.isInteger(row?.userMessageCount7) && row.userMessageCount7 >= 0 ? row.userMessageCount7 : null;
       if (activeDays7 == null || userMessageCount7 == null) rowIssues.push("直近7日の利用値は未計測です。");
@@ -91,14 +92,14 @@ export function usersModel(payload, expectedScope = "user_map") {
         lastActiveAt: optionalText(row?.lastActiveAt),
         activeDays7,
         userMessageCount7,
-        activeDaysInPeriod: requiredNumber(row?.activeDaysInPeriod, "期間内利用日数", { integer: true }),
+        activeDaysInPeriod: requiredNumber(row?.activeDaysInPeriod, "期間内利用日数", { integer: true, nullable: true }),
         answerAttempts: Number.isInteger(row?.answerAttempts) ? row.answerAttempts : null,
         unlinkedAttempts: Number.isInteger(row?.unlinkedAttempts) ? row.unlinkedAttempts : null,
         p95Latency,
         userMessageCountInPeriod: requiredNumber(row?.userMessageCountInPeriod, "期間内質問数", { integer: true }),
         completeDelivery,
         activity,
-        activityLabel: activity ? ACTIVITY_LABELS[activity] : (row?.activityLabel === "履歴未確認" ? "履歴未確認" : "未測定"),
+        activityLabel: activity ? ACTIVITY_LABELS[activity] : (checkingHistory ? "履歴確認中" : "未測定"),
         businessQuestionDays: row.businessQuestionDays,
         businessQuestionCount: row.businessQuestionCount,
         businessUsageDays: row.businessUsageDays,
@@ -191,7 +192,7 @@ export function userSummaryModel(payload) {
     lastActiveAt: optionalText(summary.lastActiveAt),
     answerAttempts: summary.answerAttempts,
     unlinkedAttempts: summary.unlinkedAttempts,
-    activeDays: safe("利用日数", () => requiredNumber(summary.activeDays, "利用日数", { integer: true })),
+    activeDays: safe("利用日数", () => requiredNumber(summary.activeDays, "利用日数", { integer: true, nullable: true })),
     questions: safe("質問数", () => requiredNumber(summary.questions, "質問数", { integer: true })),
     questionsPerActiveDay: safe("1日平均質問", () => requiredNumber(summary.questionsPerActiveDay, "1日平均質問", { nullable: true })),
     completeDelivery: safe("回答成功率", () => measurementModel(summary.completeDelivery)),

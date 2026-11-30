@@ -238,7 +238,7 @@ async function installApiMocks(page, {
   const exportJobs = new Map();
   const getDownload = (jobId) => {
     const job = exportJobs.get(jobId);
-    return job && exportNow() > job.expiresAtMs ? { status: 410 } : job;
+    return job && exportNow() >= job.expiresAtMs ? { status: 410 } : job;
   };
   if (page.attachmentServer) {
     page.attachmentServer.download = (pathname) => {
@@ -405,16 +405,19 @@ async function installApiMocks(page, {
       const body = request.postDataJSON();
       const idempotencyKey = String(body?.idempotencyKey || "");
       let jobId = exportJobIdsByKey.get(idempotencyKey);
-      if (!jobId) {
+      if (!jobId || !exportJobs.has(jobId) || exportNow() >= exportJobs.get(jobId).expiresAtMs) {
         jobId = `job_${++exportSequence}`;
         exportJobIdsByKey.set(idempotencyKey, jobId);
       }
-      const job = {
+      const now = exportNow();
+      const relative = body.kind !== "user_logs" && body.preset && body.preset !== "custom";
+      const nextMidnight = (Math.floor((now + 9 * 3600000) / 86400000) + 1) * 86400000 - 9 * 3600000;
+      const job = exportJobs.get(jobId) || {
         jobId,
         body,
         csv: exportCsv(jobId, body),
         filename: `monitor-${jobId}.csv`,
-        expiresAtMs: exportNow() + exportLifetimeMs,
+        expiresAtMs: Math.min(now + exportLifetimeMs, relative ? nextMidnight : Infinity),
       };
       exportJobs.set(jobId, job);
       await wait(exportCreateDelay);

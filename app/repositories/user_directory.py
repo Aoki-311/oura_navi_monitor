@@ -10,10 +10,11 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
+from google.api_core.exceptions import AlreadyExists, GoogleAPICallError, RetryError
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
+from app.domain.chat_usage import ChatUsage, TOKYO, business_dates, event_time
 from app.domain.identity_reconciliation import email_attribution_since, history_emails, reconcile_identities
 from app.domain.production_chat import accepts_child, matches_chat_source, confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
@@ -65,6 +66,26 @@ _LABEL_DOCUMENT_FIELDS = frozenset(
         "updated_by",
     }
 )
+
+
+def _published_replay(receipt, source, generation, watermark, configured_start):
+    from app.jobs.person_replay import instant
+
+    if not isinstance(receipt, dict) or receipt.get("state") != "completed" or receipt.get("source") != source:
+        return False
+    end = instant(receipt.get("through"))
+    target = instant(receipt.get("targetEnd"))
+    first = instant(receipt.get("from"))
+    checked = instant(receipt.get("lastChecked"))
+    if first is None or checked is None or end is None or not first <= end <= checked:
+        return False
+    # Automatic replay freezes the initial retained partition. At completion the
+    # same policy's moving lower edge can only be later. A short manual interval
+    # cannot stand in for the required retained history.
+    retained_start = checked.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=179)
+    required_start = max(retained_start, instant(configured_start) or retained_start)
+    return (first <= required_start and instant(receipt.get("generation")) == generation and target is not None
+            and watermark is not None and generation <= target <= end <= watermark)
 
 
 class UserDirectoryRepository:
@@ -553,61 +574,149 @@ class UserDirectoryRepository:
     def _chat_history_reads(self):
         return PublishedReadCache(max_entries=512)
 
-    def activity_chat_history(self, people, *, through):
-        """Verify a missing published footprint, using identity and timestamps only."""
-        # Share the root lookup and individual results between overview, user
-        # lists and different cohorts at the same published watermark.
+    def confirmed_activity_replays(self, people, *, chat_through, news_through):
+        """Find employees whose current identity was reconciled by both published writers."""
+        from app.domain.legacy_lcs import TURN_ATTRIBUTION_POLICY_VERSION
+        from app.jobs.person_replay import generation_for, instant, replay_results
+
+        roster = {person["roster_id"]: person for person in people}
+        roots = production_roots(self._settings)
+        profile = source_profile(roots)
+        confirmed = set()
+        fields = ("roster_id", "user_id", "chat_user_id", "email", "is_deleted", "identity_review",
+                  "identity_replay_pending", "identity_replay_result", "identity_bound_at",
+                  "identity_email_since", "created_at", "updated_at")
+        references = [self._user_collection().document(key) for key in roster]
+        for offset in range(0, len(references), 100):
+            try:
+                documents = self._client.get_all(references[offset:offset + 100], field_paths=fields)
+                for document in documents:
+                    if not document.exists or document.id not in roster:
+                        continue
+                    current = document.to_dict() or {}
+                    published = roster[document.id]
+                    if (current.get("roster_id") != document.id or current.get("is_deleted")
+                            or current.get("identity_review") or not current.get("user_id") or not current.get("chat_user_id")
+                            or (current.get("user_id") or "") != (published.get("user_id") or "")
+                            or str(current.get("email") or "").strip().casefold() != published["email"].strip().casefold()):
+                        continue
+                    generation = instant(generation_for(current))
+                    revisions = [instant(current[key]) for key in ("identity_replay_pending", "identity_bound_at",
+                                 "identity_email_since") if current.get(key) is not None]
+                    if generation is None or any(when is None or when > generation for when in revisions):
+                        continue
+                    receipts = replay_results(current)
+                    if not (_published_replay(receipts.get("chat"), "chat", generation, chat_through,
+                                              self._settings.monitor_analytics_start_at)
+                            and _published_replay(receipts.get("news"), "news", generation, news_through.get(document.id),
+                                                  self._settings.monitor_news_usage_start_at)):
+                        continue
+                    chat = receipts["chat"]
+                    spaces = chat.get("verifiedSpaces")
+                    if (chat.get("turnAttributionPolicy") == TURN_ATTRIBUTION_POLICY_VERSION
+                            and chat.get("sourceProfile") == profile and isinstance(spaces, list)
+                            and all(space in spaces for space in roots)):
+                        confirmed.add(document.id)
+            except (GoogleAPICallError, RetryError):
+                # Missing proof for this batch does not erase other people's verified activity.
+                continue
+        return confirmed
+
+    def activity_chat_history(self, people, *, through, window, published):
+        """Supplement the published days and last date from verified chat roots."""
         epoch = int(monotonic() // 300)
         verified, states, profile = self._chat_history_reads.read(("roots", epoch), self.connection_roots)
         collections = production_roots(self._settings)
         sources_ready = all(states.get(space) == "ready" for space in collections)
+        period_end = min(window.end_utc, through)
+        period_days = business_dates(window.start_utc, period_end)
+        read_args = {"timeout": self._settings.monitor_firestore_read_timeout_seconds}
 
-        def read(person):
-            subject, email = person.get("user_id"), person["email"].strip().casefold()
-            candidates = [root for root in verified if (subject and root.subject == subject) or root.email == email]
-            spaces = {root.space for root in candidates}
-            if len(spaces) != len(candidates) or any(
-                    not subject or root.subject != subject or not email or root.email != email
-                    for root in candidates):
-                return None, None
-            used, latest, undated = False, None, False
-            try:
-                for root in candidates:
-                    uid = self._client.collection(collections[root.space]).document(root.key)
-                    chats = uid.collection("conversations").select(["space_id", "spaceId"]).stream()
-                    for chat in chats:
-                        if not matches_chat_source(chat.to_dict() or {}, root.space):
+        def message_days(chat, space):
+            latest = None
+            dates = set()
+            undated = False
+            complete = True
+            fields = ["role", "timestamp", "updatedAt", "space_id", "spaceId"]
+            for doc in chat.reference.collection("messages").select(fields).stream(**read_args):
+                payload = doc.to_dict() or {}
+                role = payload.get("role")
+                if role not in {"user", "assistant"} or not accepts_child(payload, space):
+                    continue
+                stamp = event_time(payload.get("timestamp") or payload.get("updatedAt"))
+                if stamp is None:
+                    undated = True
+                    if role == "user":
+                        complete = False
+                elif stamp < through:
+                    latest = max(latest, stamp) if latest else stamp
+                    if role == "user" and window.start_utc <= stamp < period_end:
+                        day = stamp.astimezone(TOKYO).date()
+                        if day.weekday() < 5:
+                            dates.add(day)
+            return ChatUsage(True if latest or undated else False, latest, frozenset(dates), complete)
+
+        def read(person, candidates, known_latest, missing_days):
+            if len({r.space for r in candidates}) != len(candidates) or any(
+                    not person.get("user_id") or r.subject != person["user_id"]
+                    or r.email != person["email"].strip().casefold() for r in candidates):
+                return ChatUsage()
+            dates = set()
+            latest = known_latest
+            used = latest is not None
+            complete = sources_ready
+            for root in candidates:
+                uid = self._client.collection(collections[root.space]).document(root.key)
+                try:
+                    # A message upsert also writes its parent, even when the writer
+                    # does not advance the business updatedAt field. Its Firestore
+                    # version is therefore the conservative bound for live writes.
+                    # An imported older message may precede the parent's createdAt.
+                    chats = uid.collection("conversations").select(["space_id", "spaceId", "updatedAt", "syncToken", "revision"])
+                    candidates_by_date = []
+                    for chat in chats.stream(**read_args):
+                        payload = chat.to_dict() or {}
+                        if not matches_chat_source(payload, root.space):
                             continue
-                        fields = ["role", "timestamp", "updatedAt", "space_id", "spaceId"]
-                        for message in chat.reference.collection("messages").select(fields).stream():
-                            payload = message.to_dict() or {}
-                            if payload.get("role") not in {"user", "assistant"} or not accepts_child(payload, root.space):
+                        revision = chat.update_time
+                        business_updated = event_time(payload.get("updatedAt"))
+                        upper = (max(business_updated, revision) if revision and business_updated
+                                 and payload.get("syncToken") and payload.get("revision") else None)
+                        candidates_by_date.append((upper, chat))
+                    candidates_by_date.sort(key=lambda row: row[0] or datetime.min.replace(tzinfo=timezone.utc),
+                                            reverse=True)
+                    for upper, chat in candidates_by_date:
+                        if upper and latest and upper <= latest:
+                            remaining = missing_days - dates
+                            if not any(day <= upper.astimezone(TOKYO).date() for day in remaining):
                                 continue
-                            stamp = payload.get("timestamp") or payload.get("updatedAt")
-                            try:
-                                stamp = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
-                            except (TypeError, ValueError):
-                                undated = True
-                                continue
-                            if stamp.tzinfo is None:
-                                undated = True
-                            elif stamp < through:
-                                used, latest = True, max(latest, stamp) if latest else stamp
-            except GoogleAPICallError:
-                return (True, latest) if used or undated else (None, None)
-            if used:
-                return True, latest
-            if undated:
-                # A verified message proves use even when an old writer omitted
-                # its timestamp. It supplies neither a date nor a period count.
-                return True, None
-            if not sources_ready:
-                return None, None
-            return False, None
+                        # Incomplete legacy metadata always takes the header path.
+                        # Keep a strict upper endpoint to distinguish an exactly
+                        # excluded midnight from the first instant after it.
+                        cutoff = through if upper is None or upper >= through else None
+                        end_key = min(period_end, upper + timedelta(microseconds=1)) if upper else period_end
+                        key = ("chat-days", root.space, chat.reference.path, chat.update_time, cutoff,
+                               window.start_utc, end_key, None if upper else epoch)
+                        result = self._chat_history_reads.read(key, lambda: message_days(chat, root.space))
+                        used = used or result.used is True
+                        if result.latest is not None:
+                            latest = max(latest, result.latest) if latest else result.latest
+                        dates.update(result.days)
+                        complete = complete and result.complete
+                except (GoogleAPICallError, RetryError):
+                    complete = False
+            return ChatUsage(True if used else (False if complete else None), latest, frozenset(dates), complete)
 
         def cached_read(person):
-            key = ("person", epoch, through, profile, person["roster_id"], person.get("user_id"), person["email"])
-            return person["roster_id"], self._chat_history_reads.read(key, lambda: read(person))
+            rid = person["roster_id"]
+            facts = published.get(rid, {})
+            latest = event_time(facts.get("last_used_at"))
+            missing = period_days.difference(facts.get("business_usage_dates") or ())
+            email = person["email"].strip().casefold()
+            candidates = [r for r in verified if (person.get("user_id") and r.subject == person["user_id"]) or r.email == email]
+            key = ("person", epoch, through, profile, rid, person.get("user_id"), email, latest,
+                   window.start_utc, period_end, tuple(sorted(missing)))
+            return rid, self._chat_history_reads.read(key, lambda: read(person, candidates, latest, missing))
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             return dict(pool.map(cached_read, people))
@@ -622,7 +731,7 @@ class UserDirectoryRepository:
             try:
                 rows = self._client.collection(collection).select(["identityVerified", "subject", "userEmail"]).stream()
                 found = [root for row in rows if (root := read_verified_root(space, row.id, row.to_dict() or {}))]
-            except GoogleAPICallError:
+            except (GoogleAPICallError, RetryError):
                 continue
             if any(root.email and root.subject and "@" not in root.subject for root in found):
                 states[space] = "ready"

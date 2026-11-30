@@ -62,7 +62,8 @@ export function employmentLabel(employmentType, role, department) {
   if (unit && !["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(unit)) return "-";
   if (["社員MR", "本社MR"].includes(role)) return "社員MR";
   if (role === "コントラクトMR") return role;
-  return fieldLabel("employmentType", employmentType || "-");
+  if (!employmentType || employmentType === "-") return "未取得";
+  return fieldLabel("employmentType", employmentType);
 }
 
 function fieldValue(row, field) {
@@ -72,7 +73,7 @@ function fieldValue(row, field) {
       return ({"社員MR": "社員", "コントラクトMR": "コントラクト"})[label] || label;
     }
     case "lastDate": return Number.isFinite(Date.parse(row.lastActiveAt)) ? jstDate(row.lastActiveAt) : "-";
-    case "activeDays": return String(row.activeDaysInPeriod);
+    case "activeDays": return row.activeDaysInPeriod == null ? "-" : String(row.activeDaysInPeriod);
     case "questions": return String(row.userMessageCountInPeriod);
     case "successRate": return row.completeDelivery?.value == null ? "-" : String(Math.round(row.completeDelivery.value * 1000));
     case "activityLevel": return row.activity || "-";
@@ -83,7 +84,7 @@ function fieldValue(row, field) {
 function fieldLabel(field, value) {
   if (field === "employmentType") return ({社員: "社員MR", コントラクト: "コントラクトMR"})[value] || value;
   if (field === "successRate" && value !== "-") return (Number(value) / 10).toFixed(1) + "%";
-  if (field === "activityLevel") return activityLabels[value] || value;
+  if (field === "activityLevel") return value === "-" ? "履歴確認中" : activityLabels[value] || value;
   if (field === "lastDate") return value === "-" ? value : value.replaceAll("-", "/");
   return value;
 }

@@ -49,6 +49,11 @@ class _Collection:
 
 class _Transaction:
     @staticmethod
+    def create(reference, payload):
+        assert not reference.get().exists
+        reference.set(payload)
+
+    @staticmethod
     def set(reference: _DocumentReference, payload: dict[str, Any]) -> None:
         reference.set(payload)
 
@@ -77,7 +82,7 @@ def _execute_transaction_body(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_idempotent_export_keeps_live_job_and_only_replaces_expired_job() -> None:
+def test_idempotent_export_keeps_live_job_and_issues_a_new_receipt_after_expiry() -> None:
     client = _Client()
     repository = ExportJobRepository(
         Settings(monitor_project_id="test-project"),
@@ -90,18 +95,19 @@ def test_idempotent_export_keeps_live_job_and_only_replaces_expired_job() -> Non
         "expires_at": now + timedelta(hours=1),
     }
     competing = {
-        "job_id": "export_same",
+        "job_id": "export_other",
         "filename": "competing.csv",
         "expires_at": now + timedelta(hours=1),
     }
 
-    assert repository.put_idempotent(first)["filename"] == "first.csv"
-    assert repository.put_idempotent(competing)["filename"] == "first.csv"
+    assert repository.put_idempotent(first, retry_id="shared_key")["filename"] == "first.csv"
+    assert repository.put_idempotent(competing, retry_id="shared_key")["filename"] == "first.csv"
     assert repository.get("export_same")["filename"] == "first.csv"
 
     client.store["export_same"]["expires_at"] = now - timedelta(seconds=1)
-    assert repository.put_idempotent(competing)["filename"] == "competing.csv"
-    assert repository.get("export_same")["filename"] == "competing.csv"
+    assert repository.put_idempotent(competing, retry_id="shared_key")["filename"] == "competing.csv"
+    assert repository.get("export_same")["filename"] == "first.csv"
+    assert repository.get("export_other")["filename"] == "competing.csv"
 
     repository.delete("export_same")
     assert repository.get("export_same") is None
@@ -162,10 +168,10 @@ def test_content_is_separate_and_a_competing_upload_cannot_overwrite_the_winner(
     client = _Client()
     repo = ExportJobRepository(Settings(), client=client, files=files)
     initial = {"job_id": "export_test", "content": "初", "expires_at": datetime.now(timezone.utc) + timedelta(hours=1)}
-    saved = repo.put_idempotent(initial)
+    saved = repo.put_idempotent(initial, retry_id="shared_key")
     assert "content" not in repo.get("export_test")
     assert saved["file"]["size"] == len("初".encode())
-    assert repo.put_idempotent({**initial, "content": "競合"}) == saved
+    assert repo.put_idempotent({**initial, "job_id": "export_other", "content": "競合"}, retry_id="shared_key") == saved
     assert list(files.objects.values()) == ["初".encode()]
     repo.delete("export_test")
     assert files.objects == {}
@@ -179,3 +185,26 @@ def test_storage_misconfiguration_is_local_to_file_operations():
         Settings(monitor_export_bucket="misw_rag_source")
     with pytest.raises(ExportStorageUnavailable):
         ExportFiles("").write("export_test", b"test")
+
+def test_one_retry_key_keeps_live_receipt_and_never_reuses_a_download_after_expiration():
+    client = _Client()
+    repo = ExportJobRepository(Settings(monitor_project_id="test-project"), client=client)
+    now = repo.now()
+    retry_id = "export_" + "0" * 40
+    legacy = {"job_id": retry_id, "expires_at": now + timedelta(hours=1), "kind": "overview_users"}
+    client.store[retry_id] = legacy.copy()
+    first = {**legacy, "job_id": "export_" + "1" * 40}
+    second = {**legacy, "job_id": "export_" + "2" * 40}
+    assert repo.get_for_retry(retry_id) == legacy
+    assert repo.put_idempotent(first, retry_id=retry_id) == legacy
+    client.store[retry_id]["expires_at"] = now - timedelta(seconds=1)
+    assert repo.put_idempotent(first, retry_id=retry_id) == first
+    assert "job_id" not in repo.get(retry_id)
+    assert repo.put_idempotent(second, retry_id=retry_id) == first
+    assert repo.get(second["job_id"]) is None
+    client.store[first["job_id"]]["expires_at"] = now - timedelta(seconds=1)
+    assert repo.put_idempotent(second, retry_id=retry_id) == second
+    assert repo.get_for_retry(retry_id) == second
+    assert repo.is_expired(repo.get(first["job_id"]))
+    repo.delete(first["job_id"])
+    assert repo.get_for_retry(retry_id) == second

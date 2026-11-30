@@ -39,9 +39,9 @@ python scripts/routine_release.py preflight-schedulers \
 - 连续性样本须选旧 v2 已能查到提问的员工和日期。在冻结水位由现有 v2 读端实际取得至少 1 轮，记录该值为 `oldPublishedCount`，在 `oldReaderEvidence.{path,sha256}` 引用独立保存的旧端读数回执。其字段为旧正式 `origin`、`revision`、两路发布编号、`chatDataThrough`、`sampleIdHash`、`dateJst`、`oldPublishedCount`。切换后继续使用冻结时同一份回执，发布器会比对摘要。冻结期间读写端均核对这一已存在的历史。归档漏记样本从 0 轮回放到 2 轮是另一项核对；尚待回放的业务量不能当作冻结时的旧端读数。如果历史已在先前的数据准备中补齐，应按冻结时重新读到的数值登记。
 - `verifiedTurns` 为依照实际来源可证实的提问轮数，至少 1 轮。`readerTurns` 是本次网页实际显示的轮数，两者须一致。`oldPublishedCount`、`restoredTurns`、`removedRepeatAttempts` 记录旧计数、据证据补回的轮数和剔除的重复尝试。三数按“旧计数 + 补回 − 去重 = 本次轮数”核对。正式和候选必须核对同一员工、同一天，并给出相同的业务计数。
 
-管理员在候选入口使用同一统计范围下载总览、个人、News 三种 CSV，核对日期、已发布数据和人数或轮数。选择三份文件都有数据行的期间。分析页显示分析编号，用户管理页显示姓名、邮箱，三种 CSV 均排除人员识别列。
+每次软件发布，在 `candidate-software` 阶段用已登录的管理员浏览器实际下载四种 CSV。选择有数据的样本期间，核对总览和个人的轮数、News 的发布号。打开问答明细日历，填写日本时间起止日期，确认默认全选，再仅勾选「質問日時（日本時間）」和「利用モード」下载。核对文件只有所选列，日期位于选段内，数据行数与创建导出接口返回的 `rowCount` 相同。
 
-在首发的 `candidate-software` 回执中填写 `csvDownloadEvidence.path`（下载记录 JSON 的绝对路径）和 `csvDownloadEvidence.sha256`。该 JSON 的 `gitSha`、`image`、`origin` 取自本次候选，`downloads` 下的 `summary`、`person`、`news` 分别填写浏览器实际取得的 `url`、原始 `filename`、文件 `bytes` 和 `sha256`。三份原始文件在 JSON 同目录分别保存为 `candidate-summary.csv`、`candidate-person.csv`、`candidate-news.csv`。总览和个人分别记录各自的下载任务地址。News 从浏览器 Network 面板取得 `/api/news-usage/report.csv` 的完整请求 URL，保留本次的发布编号和名单指纹。
+在回执中填写 `csvDownloadEvidence.path` 和 `csvDownloadEvidence.sha256`。下载记录 JSON 的 `gitSha`、`image`、`origin` 取自本次候选。`downloads` 下的 `summary`、`person`、`news`、`user_logs` 各记录文件的实际 `url`、原始 `filename`、`bytes` 和 `sha256`。把四份实下文件保存在 JSON 同目录，分别命名为 `candidate-summary.csv`、`candidate-person.csv`、`candidate-news.csv` 和 `candidate-user_logs.csv`。三个导出任务各记录自己的下载地址，News 从浏览器 Network 面板保留带发布号和名单指纹的完整请求 URL。问答明细额外记录日历的 `startDate`、`endDate`（YYYY-MM-DD）、导出请求中的 `selectedColumns`（按发送顺序，如 `["questionAt", "mode"]`）、该请求使用的 `publishedRunId`（取 `expectedPublishedRunId`）和创建结果的 `rowCount`。
 
 首位获准进入管理页的管理员会触发网页在 Monitor 的 Firestore 内原子创建应用配置 `monitor_web_configuration/management_refs_v1`，后续进程沿用该配置。
 

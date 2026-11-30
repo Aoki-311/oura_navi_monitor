@@ -33,6 +33,7 @@ from app.domain.question_categories import (
     analytics_question_category,
     question_category_label,
 )
+from app.domain.chat_usage import ChatUsage
 from app.domain.roster_records import read_canonical_roster_collection
 from app.domain.label_records import read_canonical_label_collection
 from app.domain.published_roster import (
@@ -49,7 +50,7 @@ LOGGER = logging.getLogger(__name__)
 _ACTIVITY_ORDER = ("high", "middle", "low", "dormant", "unused")
 _ACTIVITY_LABELS = {
     "high": "ヘビーユーザー", "middle": "コアユーザー", "low": "ライトユーザー",
-    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "履歴未確認",
+    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "履歴確認中",
 }
 _REPRESENTATIVE_DELIVERY_PROFILES = {
     "complete_delivery_full",
@@ -195,11 +196,17 @@ def _usage_facets(row: dict[str, Any], timezone_name: str) -> dict[str, str]:
     rate = row["completeDelivery"]["value"]
     return {
         "lastDate": last.astimezone(ZoneInfo(timezone_name)).date().isoformat() if last else "-",
-        "activeDays": str(row["activeDaysInPeriod"]),
+        "activeDays": str(row["activeDaysInPeriod"]) if row["activeDaysInPeriod"] is not None else "-",
         "questions": str(row["userMessageCountInPeriod"]),
         "successRate": str(int(rate * 1000 + 0.5)) if rate is not None else "-",
         "activityLevel": row["activity"] or "-",
     }
+
+
+def _usage_fingerprint(metrics):
+    """Bind cross-source numbers to the displayed rows, independent of sort order."""
+    canonical = json.dumps(sorted(metrics), separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _attempt_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1141,29 +1148,42 @@ class AnalyticsService:
             window=window, roster_ids=[person["roster_id"] for person in roster],
             published_run_id=self._run_versioned_snapshot_id(publication), data_through=through,
         )} if roster else {}
-        unchecked = [person for person in roster if not history.get(person["roster_id"], {}).get("has_history")]
-        live = self._directory.activity_chat_history(unchecked, through=through) if unchecked and through else {}
+        live = self._directory.activity_chat_history(roster, through=through, window=window, published=history) if roster and through else {}
+        negatives = [person for person in roster
+                     if (facts := history.get(person["roster_id"], {})).get("news_covered")
+                     and not facts.get("has_history") and not facts.get("business_question_days")
+                     and live.get(person["roster_id"], ChatUsage()).used is False]
+        confirmed = self._directory.confirmed_activity_replays(
+            negatives, chat_through=through,
+            news_through={p["roster_id"]: _as_datetime(history[p["roster_id"]].get("news_data_through"))
+                          for p in negatives},
+        ) if negatives else set()
         business_days = _business_days(window)
+        tokyo = ZoneInfo("Asia/Tokyo")
         rows = {}
         for person in roster:
             rid = person["roster_id"]
             facts = history.get(rid, {})
-            firestore_used, firestore_last = live.get(rid, (None, None))
-            last = facts.get("last_used_at") or firestore_last
+            chat = live.get(rid, ChatUsage())
+            firestore_used = chat.used
+            last = max((stamp for stamp in (_as_datetime(facts.get("last_used_at")), chat.latest)
+                        if stamp is not None), default=None)
+            usage_dates = set(facts.get("business_usage_dates") or [])
+            usage_dates.update(chat.days)
             chat_covered = bool(through and REFRESH_POLICY.fresh_until(through) >= window.end_utc and facts)
-            complete = chat_covered and facts.get("news_covered")
             usage_covered = chat_covered and facts.get("news_period_covered", facts.get("news_covered"))
             used = bool(facts.get("has_history") or firestore_used)
-            if not used and not (complete and firestore_used is False):
+            if not used and rid not in confirmed:
                 used = None
             days = int(facts.get("business_question_days") or 0)
             rows[rid] = {
                 "activity": _activity_level(days, business_days, used) if chat_covered else None,
                 "businessQuestionDays": days if chat_covered else None,
                 "businessQuestionCount": int(facts.get("business_question_count") or 0) if chat_covered else None,
-                "businessUsageDays": int(facts.get("business_usage_days") or 0) if usage_covered else None,
+                "businessUsageDays": (len(usage_dates) if usage_covered and chat.complete
+                                      and (usage_dates or used is not None) else None),
                 "weekendQuestionCount": int(facts.get("weekend_question_count") or 0) if chat_covered else None,
-                "activityLastUsedAt": last.isoformat() if isinstance(last, (datetime, date)) else last,
+                "activityLastUsedAt": last.astimezone(tokyo).isoformat() if last else None,
             }
         return rows
 
@@ -1403,14 +1423,10 @@ class AnalyticsService:
                 "workplace": display_workplace(user.get("workplace")),
                 "role": str(user.get("role") or ""),
                 "department": str(user.get("department") or ""),
-                "lastActiveAt": (
-                    parsed_last_active.isoformat()
-                    if (parsed_last_active := _as_datetime(metric.get("last_active_at")))
-                    else ""
-                ),
+                "lastActiveAt": person_activity["activityLastUsedAt"] or "",
                 "activeDays7": int(metric.get("active_days_7") or 0),
                 "userMessageCount7": int(metric.get("user_message_count_7") or 0),
-                "activeDaysInPeriod": len({str(item.get("question_date")) for item in selected_events if item.get("question_date")}),
+                "activeDaysInPeriod": person_activity["businessUsageDays"],
                 "userMessageCountInPeriod": len(_turns(selected_events)),
                 "modes": _attempt_modes(_turns(selected_events))["attemptModes"],
                 "attemptModes": _attempt_modes(selected_events)["attemptModes"],
@@ -1463,6 +1479,10 @@ class AnalyticsService:
             "cohort": SummaryCohort(cohort).value,
             "scopeUserCount": len(roster),
             "freshness": freshness,
+            "usageFingerprint": _usage_fingerprint(
+                (row["rosterId"], row["lastActiveAt"], row["activeDaysInPeriod"], row["activity"])
+                for row in rows
+            ),
             "filterOptions": {key: sorted(values) for key, values in options.items()},
             "users": rows,
         }
@@ -1538,12 +1558,14 @@ class AnalyticsService:
         usage_filtered = bool(_USAGE_FILTER_FIELDS.intersection(selected_filters))
         selection_window = selection_window or window
         matched_numbers = None
+        usage_fingerprint = ""
         if usage_filtered or activity:
             table = self._users_for_scope(scope=scope, cohort=cohort, q=q, area_key=area_key,
                                           activity=activity, filters=filters, window=selection_window)
             if table["publishedRunId"] != run:
                 raise AnalyticsSnapshotConflictError("The publication changed while selecting users")
             matched_numbers = {row["rosterId"] for row in table["users"]}
+            usage_fingerprint = table["usageFingerprint"]
         selected = {}
         for row in scoped:
             if area_key and row["area_key"] != area_key or q and not matches_person_number(row, q.lower()):
@@ -1601,7 +1623,7 @@ class AnalyticsService:
         if self._run_versioned_snapshot_id(self._publication_snapshot()) != run:
             raise AnalyticsSnapshotConflictError("The publication changed while exporting user logs")
         return {**self._scope_metadata(scope=scope, snapshot=snapshot, publication=publication, window=window),
-                "freshness": self._freshness(publication), "rows": result}
+                "freshness": self._freshness(publication), "usageFingerprint": usage_fingerprint, "rows": result}
 
     def _fill_log_text(self, groups, *, scope, history, columns):
         # The published roster provides the report population. Verify today's binding and
@@ -1688,7 +1710,6 @@ class AnalyticsService:
             )
         attempts = _attempt_rows(events)
         events = _turns(attempts)
-        dates = {str(item.get("question_date") or "") for item in attempts}
         day_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in attempts:
             day_rows[str(item.get("question_date") or "")].append(item)
@@ -1737,18 +1758,14 @@ class AnalyticsService:
         ]
         modes = Counter(measured_modes)
         devices = Counter(measured_devices)
-        user_metric = next(
-            (
-                item
-                for item in self._analytics.user_metrics(
-                    window=window,
-                    published_run_id=self._run_versioned_snapshot_id(publication),
-                )
-                if str(item.get("roster_id") or "") == roster_id
-            ),
-            {},
+        compared = [row for row in peer_roster if row["area"] == user["area"] or row["role"] == user["role"]]
+        person_usage = self._activity_rows(compared, window, publication)
+        usage = person_usage[roster_id]
+        active_days = usage["businessUsageDays"]
+        weekday_questions = sum(
+            stamp.astimezone(ZoneInfo("Asia/Tokyo")).weekday() < 5
+            for item in events if (stamp := _as_datetime(item.get("question_ts"))) is not None
         )
-        last_active = _as_datetime(user_metric.get("last_active_at"))
         peer_ids = {str(item["roster_id"]) for item in peer_roster}
         peer_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in self._analytics.overview_events(
@@ -1759,8 +1776,8 @@ class AnalyticsService:
             if peer_id in peer_ids and bool(item.get("valid_question", True)):
                 peer_events[peer_id].append(item)
         comparisons = {
-            "area": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, field="area"),
-            "role": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, field="role"),
+            "area": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="area"),
+            "role": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="role"),
         }
         partial_days = _partial_published_days(
             window,
@@ -1779,6 +1796,10 @@ class AnalyticsService:
                 events,
                 source_pipeline=self._source_pipeline_quality(publication),
             ),
+            "usageFingerprint": _usage_fingerprint(
+                (rid, value["activityLastUsedAt"], value["businessUsageDays"], value["activity"])
+                for rid, value in person_usage.items()
+            ),
             "profile": {
                 "rosterId": number,
                 "area": user["area"],
@@ -1790,11 +1811,11 @@ class AnalyticsService:
                 "mrExperience": user.get("mr_experience") or "-",
             },
             "summary": {
-                "lastActiveAt": last_active.isoformat() if last_active else "",
-                "activeDays": len(dates),
+                "lastActiveAt": usage["activityLastUsedAt"] or "",
+                "activeDays": active_days,
                 "questions": len(events),
                 **_attempt_counts(attempts),
-                "questionsPerActiveDay": _rate(len(events), len(dates)),
+                "questionsPerActiveDay": _rate(weekday_questions, active_days) if active_days is not None else None,
                 "completeDelivery": _complete_delivery_measurement(attempts),
                 "p95Latency": _complete_latency_measurement(attempts),
             },
@@ -1877,6 +1898,7 @@ class AnalyticsService:
         user: dict[str, Any],
         roster: list[dict[str, Any]],
         events: dict[str, list[dict[str, Any]]],
+        usage: dict[str, dict[str, Any]],
         field: str,
     ) -> dict[str, Any]:
         label = str(user.get(field) or "-")
@@ -1888,10 +1910,7 @@ class AnalyticsService:
             and str(item.get(field) or "-") == label
         ]
         questions = [len(_turns(_attempt_rows(events.get(str(item["roster_id"]), [])))) for item in peers]
-        active_days = [
-            len({str(event.get("question_date") or "") for event in events.get(str(item["roster_id"]), [])})
-            for item in peers
-        ]
+        active_days = [usage[item["roster_id"]]["businessUsageDays"] for item in peers]
         complete_rates: list[float] = []
         unmeasured_reasons: list[str] = []
         for item in peers:
@@ -1913,7 +1932,7 @@ class AnalyticsService:
             "label": label,
             "peerCount": len(peers),
             "averageQuestions": sum(questions) / len(questions) if questions else None,
-            "averageActiveDays": sum(active_days) / len(active_days) if active_days else None,
+            "averageActiveDays": sum(active_days) / len(active_days) if active_days and None not in active_days else None,
             "averageCompleteDelivery": {
                 "value": (
                     sum(complete_rates) / len(complete_rates)

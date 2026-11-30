@@ -130,7 +130,7 @@ class _Transaction:
 
 
 class _Client:
-    def get_all(self, refs, *, transaction=None):
+    def get_all(self, refs, *, transaction=None, field_paths=None):
         return [ref.get() for ref in refs]
 
     def __init__(self) -> None:

@@ -5,13 +5,16 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import unicodedata
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 import requests
+from google.api_core import exceptions as google_errors
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 
@@ -54,6 +57,7 @@ class _ExportSelection(BaseModel):
     expectedPublishedRunId: str = Field(min_length=1, max_length=160)
     expectedRosterFingerprint: str = Field(min_length=1, max_length=160)
     expectedContentFingerprint: str = Field(min_length=1, max_length=160)
+    expectedUsageFingerprint: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
     expectedScopePolicyVersion: str = Field(min_length=1, max_length=80)
     idempotencyKey: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
 
@@ -182,6 +186,7 @@ def _assert_snapshot(
     actual_run: str,
     actual_roster: str,
     actual_content: str,
+    actual_usage: str = "",
     actual_policy: str,
     actual_window_start: str,
     actual_window_end: str,
@@ -192,6 +197,7 @@ def _assert_snapshot(
         actual_run != request.expectedPublishedRunId
         or actual_roster != request.expectedRosterFingerprint
         or actual_content != request.expectedContentFingerprint
+        or (request.expectedUsageFingerprint and actual_usage != request.expectedUsageFingerprint)
         or actual_policy != request.expectedScopePolicyVersion
         or actual_window_start != request.expectedWindowStart
         or actual_window_end != request.expectedWindowEnd
@@ -301,7 +307,7 @@ def _create_content(
         _assert_snapshot(
             actual_run=payload.publishedRunId,
             actual_roster=payload.rosterFingerprint,
-            actual_content=payload.contentFingerprint,
+            actual_content=payload.contentFingerprint, actual_usage=payload.usageFingerprint,
             actual_policy=payload.scopePolicyVersion,
             actual_window_start=payload.windowStart,
             actual_window_end=payload.windowEnd,
@@ -401,7 +407,7 @@ def _create_content(
     _assert_snapshot(
         actual_run=payload.publishedRunId,
         actual_roster=payload.rosterFingerprint,
-        actual_content=payload.contentFingerprint,
+        actual_content=payload.contentFingerprint, actual_usage=payload.usageFingerprint,
         actual_policy=payload.scopePolicyVersion,
         actual_window_start=payload.windowStart,
         actual_window_end=payload.windowEnd,
@@ -554,6 +560,7 @@ def _create_user_log_content(request: UserLogExportRequest, service: AnalyticsSe
     if (data["publishedRunId"] != request.expectedPublishedRunId
             or data["rosterFingerprint"] != request.expectedRosterFingerprint
             or data["contentFingerprint"] != request.expectedContentFingerprint
+            or (request.expectedUsageFingerprint and data.get("usageFingerprint") != request.expectedUsageFingerprint)
             or data["scopePolicyVersion"] != request.expectedScopePolicyVersion):
         raise HTTPException(409, detail={"code": "snapshot_changed",
                                        "message": "公開データが更新されました。画面を再読込してください。"})
@@ -603,6 +610,28 @@ def _job_response(job: dict[str, object], repository: ExportJobRepository, job_i
     }
 
 
+@contextmanager
+def _receipt_errors():
+    """Translate Firestore receipt errors without changing the idempotent operation."""
+    try:
+        yield
+    except (GoogleAPICallError, google_errors.RetryError, ValueError) as exc:
+        cause = exc.cause if isinstance(exc, google_errors.RetryError) else exc
+        if isinstance(exc, ValueError):
+            # Firestore wraps an exhausted transaction-conflict retry in ValueError.
+            cause = exc.__cause__
+        if isinstance(cause, (google_errors.Forbidden, google_errors.Unauthorized,
+                              google_errors.NotFound, google_errors.FailedPrecondition)):
+            raise HTTPException(503, detail={"code": "export_receipt_configuration",
+                "message": "CSVの作成記録にアクセスできません。管理者に保存先と権限の確認を依頼してください。"}) from exc
+        if isinstance(exc, google_errors.RetryError) or isinstance(cause, (
+                google_errors.Aborted, google_errors.TooManyRequests, google_errors.ServiceUnavailable,
+                google_errors.InternalServerError, google_errors.GatewayTimeout, google_errors.BadGateway)):
+            raise HTTPException(503, headers={"Retry-After": "2"}, detail={"code": "export_receipt_unavailable",
+                "message": "CSVの作成結果を確認できません。少し待って、同じ条件で再試行してください。"}) from exc
+        raise
+
+
 @router.post("/jobs", status_code=201, response_model=ExportJobResponse)
 def create_export_job(
     request: Annotated[ExportJobRequest | UserLogExportRequest, Body(discriminator="kind")],
@@ -612,20 +641,25 @@ def create_export_job(
     settings: Settings = Depends(get_settings),
     history_factory: Callable[[], ConversationHistoryRepository] = Depends(get_export_history_factory),
 ) -> dict:
-    repository.cleanup_expired(limit=10)
+    started_at = repository.now()
     owner = admin.email.strip().lower()
+    request_shape = request.model_dump(exclude={"idempotencyKey"}, mode="json")
+    if not request.expectedUsageFingerprint:
+        request_shape.pop("expectedUsageFingerprint")
     request_hash = hashlib.sha256(
         json.dumps(
-            request.model_dump(exclude={"idempotencyKey"}, mode="json"),
+            request_shape,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    job_id = "export_" + hashlib.sha256(
+    retry_id = "export_" + hashlib.sha256(
         f"{owner}\0{request.idempotencyKey}".encode("utf-8")
     ).hexdigest()[:40]
-    existing = repository.get(job_id)
+    with _receipt_errors():
+        repository.cleanup_expired(limit=10)
+        existing = repository.get_for_retry(retry_id)
     if existing is not None and not repository.is_expired(existing):
         if (
             existing.get("created_by") != owner
@@ -638,7 +672,7 @@ def create_export_job(
                     "message": "同じCSV作成キーが別の条件で使われました。画面を再読込してください。",
                 },
             )
-        return _job_response(existing, repository, job_id)
+        return _job_response(existing, repository, existing["job_id"])
 
     try:
         if isinstance(request, UserLogExportRequest):
@@ -653,23 +687,31 @@ def create_export_job(
                 "message": "公開済み分析スナップショットを一貫して確認できないため、CSVを作成できません。",
             },
         ) from exc
-    now = datetime.now(timezone.utc)
+    now = repository.now()
+    expires_at = now + timedelta(hours=1)
+    if isinstance(request, ExportJobRequest) and request.preset not in ("", "custom"):
+        local_start = started_at.astimezone(ZoneInfo("Asia/Tokyo"))
+        midnight = (local_start + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        expires_at = min(expires_at, midnight.astimezone(timezone.utc))
+        if expires_at <= now:
+            raise HTTPException(409, "日本時間の日付が変わりました。画面を更新してCSVを再作成してください。")
     job_data = {
-        "job_id": job_id,
+        "job_id": "export_" + secrets.token_hex(20),
         "status": "ready",
         "filename": filename,
         "content": content,
         "row_count": row_count,
         "created_by": owner,
         "created_at": now,
-        "expires_at": now + timedelta(hours=1),
+        "expires_at": expires_at,
         "kind": request.kind,
         "csv_privacy_version": CSV_PRIVACY_VERSION,
         "request_hash": request_hash,
         "snapshot_metadata": snapshot_metadata,
     }
     try:
-        job = repository.put_idempotent(job_data)
+        with _receipt_errors():
+            job = repository.put_idempotent(job_data, retry_id=retry_id)
     except (ExportStorageUnavailable, GoogleAuthError, requests.RequestException) as exc:
         raise HTTPException(503, "CSVを保管できませんでした。保存先の設定と権限を確認してください。") from exc
     if job.get("created_by") != owner or job.get("request_hash") != request_hash:
@@ -680,7 +722,9 @@ def create_export_job(
                 "message": "同じCSV作成キーが別の条件で使われました。画面を再読込してください。",
             },
         )
-    return _job_response(job, repository, job_id)
+    if repository.is_expired(job):
+        raise HTTPException(409, "CSVの有効期限を過ぎました。画面を更新してCSVを再作成してください。")
+    return _job_response(job, repository, job["job_id"])
 
 
 def _owned_job(job_id: str, *, admin: AdminIdentity, repository: ExportJobRepository) -> dict:

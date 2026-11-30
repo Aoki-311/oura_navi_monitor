@@ -46,7 +46,7 @@ def main():
         "status": "ready", "csv_privacy_version": CSV_PRIVACY_VERSION,
         "content": raw.decode("utf8"), "row_count": count, "created_by": "admin@example.invalid",
         "created_at": now, "expires_at": now + timedelta(hours=1),
-    })
+    }, retry_id="export_" + "d" * 40)
     install_local_iap(app, settings)
     app.dependency_overrides[get_export_job_repository] = lambda: repo
     app.dependency_overrides[get_settings] = lambda: settings

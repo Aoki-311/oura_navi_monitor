@@ -24,13 +24,27 @@ class ExportJobRepository:
         self._collection = settings.monitor_firestore_export_collection
         self.files = files or ExportFiles(settings.monitor_export_bucket)
 
-    def put_idempotent(self, job: dict[str, Any]) -> dict[str, Any]:
-        """Create one export per deterministic job id, replacing only an expired job."""
+    def _retry_target(self, reference, transaction=None) -> dict | None:
+        claim = reference.get(transaction=transaction).to_dict() or {}
+        public_id = claim.get("active_export_id")
+        if not public_id:
+            # Older releases stored the file receipt directly under the retry key.
+            return claim or None
+        receipt = self._client.collection(self._collection).document(public_id).get(transaction=transaction)
+        return receipt.to_dict() if receipt.exists else None
+
+    def get_for_retry(self, retry_id: str) -> dict | None:
+        return self._retry_target(self._client.collection(self._collection).document(retry_id))
+
+    def put_idempotent(self, job: dict[str, Any], *, retry_id: str) -> dict[str, Any]:
+        """Publish a unique download receipt and its retry-key pointer atomically."""
 
         job_id = str(job.get("job_id") or "").strip()
-        if not job_id:
-            raise ValueError("job_id is required")
-        reference = self._client.collection(self._collection).document(job_id)
+        if not job_id or not retry_id or retry_id == job_id:
+            raise ValueError("A download receipt and its retry key require distinct IDs")
+        collection = self._client.collection(self._collection)
+        reference = collection.document(job_id)
+        claim_ref = collection.document(retry_id)
 
         metadata = dict(job)
         content = metadata.pop("content", None)
@@ -39,11 +53,11 @@ class ExportJobRepository:
 
         @firestore.transactional
         def commit(transaction: Any) -> tuple[dict, dict | None]:
-            snapshot = reference.get(transaction=transaction)
-            current = dict(snapshot.to_dict() or {}) if snapshot.exists else None
+            current = self._retry_target(claim_ref, transaction=transaction)
             if current is not None and not self.is_expired(current):
                 return current, None
-            transaction.set(reference, metadata)
+            transaction.create(reference, metadata)
+            transaction.set(claim_ref, {"active_export_id": job_id, "expires_at": metadata["expires_at"]})
             return metadata, current
 
         # A commit timeout may have persisted the pointer. Never remove that upload on
@@ -88,7 +102,7 @@ class ExportJobRepository:
     def cleanup_expired(self, *, limit: int = 200) -> int:
         query = (
             self._client.collection(self._collection)
-            .where(filter=FieldFilter("expires_at", "<", datetime.now(timezone.utc)))
+            .where(filter=FieldFilter("expires_at", "<", self.now()))
             .limit(max(1, min(int(limit), 500)))
         )
         removed = 0
@@ -99,9 +113,13 @@ class ExportJobRepository:
         return removed
 
     @staticmethod
-    def is_expired(job: dict[str, Any]) -> bool:
+    def now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @classmethod
+    def is_expired(cls, job: dict[str, Any]) -> bool:
         value = job.get("expires_at")
         if not isinstance(value, datetime):
             return True
         timestamp = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return timestamp < datetime.now(timezone.utc)
+        return timestamp <= cls.now()

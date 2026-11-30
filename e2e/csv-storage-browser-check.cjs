@@ -8,7 +8,7 @@ const { spawnSync } = require("node:child_process");
 
 async function main() {
   const [dir, project, mode = "all"] = process.argv.slice(2);
-  assert(["all", "large", "periods"].includes(mode));
+  assert(["all", "large", "periods", "lifetime"].includes(mode));
   const roster = mode === "periods" ? "roster_11111111111111111111" : "roster_00000000000000000001";
   assert(/^demo-monitor-fixture-[0-9]+$/.test(project));
   const emulator = process.env.FIRESTORE_EMULATOR_HOST;
@@ -79,10 +79,53 @@ async function main() {
       receipts.push({ label, filename: job.filename, rows: result.rows, bytes: bytes.length,
         firestoreMetadataBytes: JSON.stringify(doc).length, sha256: createHash("sha256").update(bytes).digest("hex") });
       console.log("Downloaded", label, job.rowCount, bytes.length);
-      return { job, bytes, url: metadataUrl };
+      return { job, bytes, raw, url: metadataUrl };
     }
     const results = { chromium: browser.version(), mode, files: receipts };
-    if (mode !== "periods") {
+    if (mode === "lifetime") {
+      const clockFile = process.env.MONITOR_LOCAL_EXPORT_CLOCK;
+      assert(clockFile, "Start the loopback fixture with a shared export clock file");
+      const day = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+      const midnight = Date.parse(day + "T00:00:00+09:00") + 86400000;
+      async function clockAt(time) {
+        await fs.writeFile(clockFile + ".next", new Date(time).toISOString());
+        await fs.rename(clockFile + ".next", clockFile);
+      }
+      async function issue(data) {
+        const response = await context.request.post("/api/export/jobs", { data });
+        assert.equal(response.status(), 201, await response.text());
+        return response.json();
+      }
+      await clockAt(midnight - 120000);
+      const relative = await save("relative", { preset: "today" }, null);
+      const fixed = await save("fixed", { preset: "custom", start: day, end: day }, null);
+      assert.equal(Date.parse(relative.job.expiresAt), midnight);
+      assert.equal(Date.parse(fixed.job.expiresAt), midnight + 58 * 60000);
+      assert.equal((await issue(relative.raw)).jobId, relative.job.jobId);
+      await clockAt(midnight);
+      assert.equal((await context.request.get(relative.job.downloadUrl)).status(), 410);
+      assert.equal((await context.request.get(fixed.job.downloadUrl)).status(), 200);
+      const [first, retry] = await Promise.all([issue(relative.raw), issue(relative.raw)]);
+      assert.equal(first.jobId, retry.jobId);
+      assert.notEqual(first.downloadUrl, relative.job.downloadUrl);
+      const oldStatus = (await context.request.get(relative.job.downloadUrl)).status();
+      assert([404, 410].includes(oldStatus));
+      const transfer = page.waitForEvent("download");
+      await page.evaluate(url => {
+        const a = document.createElement("a"); a.href = url; a.download = "";
+        document.body.append(a); a.click(); a.remove();
+      }, first.downloadUrl);
+      const renewed = await transfer;
+      assert.equal(await renewed.failure(), null);
+      const renewedPath = path.join(dir, "renewed.csv");
+      await renewed.saveAs(renewedPath);
+      assert((await fs.readFile(renewedPath)).equals(relative.bytes));
+      await clockAt(Date.parse(fixed.job.expiresAt));
+      assert.equal((await context.request.get(fixed.job.downloadUrl)).status(), 410);
+      results.lifetime = { relativeExpiry: relative.job.expiresAt, fixedExpiry: fixed.job.expiresAt,
+        oldStatusAfterRenewal: oldStatus, concurrentSameKeySameReceipt: true, renewedBytes: relative.bytes.length };
+    }
+    if (mode === "all" || mode === "large") {
       const large = await save("large", { preset: "all" }, 4402);
       assert(large.bytes.length > 1048576);
       const repeated = await context.request.get(large.job.downloadUrl);
@@ -99,7 +142,7 @@ async function main() {
       assert.equal((await context.request.get(empty.job.downloadUrl)).status(), 410);
       results.access = { anonymous: 401, otherAdmin: 404, expired: 410, repeatMatches: true };
     }
-    if (mode !== "large") {
+    if (mode === "all" || mode === "periods") {
       const day = n => new Date(Date.now() - n * 86400000 + 9 * 3600000).toISOString().slice(0,10);
       const presets = ["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"];
       for (const preset of presets) {

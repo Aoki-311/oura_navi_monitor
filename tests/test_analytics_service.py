@@ -14,6 +14,7 @@ from app.services.analytics_service import (
     _activity_level, _business_days,
     _published_hour_axis,
 )
+from app.domain.chat_usage import ChatUsage
 from app.settings import Settings
 from app.time_window import MetricsTimeWindow
 
@@ -147,7 +148,7 @@ class _Analytics:
             weekdays = [day for day in days if day.weekday() < 5]
             records.append({"roster_id":rid, "business_question_days":len(set(weekdays)),
                             "business_question_count":len(weekdays), "weekend_question_count":len(days)-len(weekdays),
-                            "business_usage_days":len(set(weekdays)), "has_history":bool(times),
+                            "business_usage_dates":sorted(set(weekdays)), "has_history":bool(times),
                             "last_used_at":max(times,default=None), "news_covered":True})
         return records
 
@@ -288,7 +289,7 @@ def test_independent_usage_panels_share_overview_formulas_without_activity_query
 
 
 def test_user_period_counts_come_from_selected_events_not_seven_day_metrics():
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 11, 18, 2, tzinfo=timezone.utc)
     rows = [{"roster_id": "field_1", "valid_question": True,
              "question_ts": now - timedelta(hours=1), "question_date": now.date().isoformat()} for _ in range(2)]
     analytics = _Analytics(rows, metrics=[{"roster_id": "field_1", "active_days_7": 6, "user_message_count_7": 99}])
@@ -920,7 +921,7 @@ def test_user_metrics_reuses_the_exact_page_window_for_list_and_detail() -> None
     service.overview_users(window=window)
     service.user_detail("field_1", window=window)
 
-    assert analytics.metric_windows == [window, window]
+    assert analytics.metric_windows == [window]  # Detail uses the all-source activity reader.
 
 
 def test_label_catalog_failure_cannot_erase_summary_or_region_bodies() -> None:
@@ -1324,8 +1325,11 @@ def test_product_ranking_and_matrix_account_for_every_first_question() -> None:
 def test_user_detail_uses_actual_last_seen_even_when_outside_selected_window() -> None:
     now = datetime.now(timezone.utc)
     last_seen = now - timedelta(days=30, hours=3)
+    analytics = _Analytics([])
+    analytics.activity_history = lambda **kw: [{"roster_id": "field_1", "last_used_at": last_seen,
+                                                "has_history": True, "news_covered": True}]
     service = AnalyticsService(
-        analytics=_Analytics([], metrics=[{"roster_id": "field_1", "last_active_at": last_seen}]),
+        analytics=analytics,
         pipeline=_Pipeline(),
         directory=_Directory(),
         settings=Settings(),
@@ -1333,7 +1337,7 @@ def test_user_detail_uses_actual_last_seen_even_when_outside_selected_window() -
 
     payload = service.user_detail("field_1", window=_window(now))
 
-    assert payload["summary"]["lastActiveAt"] == last_seen.isoformat()
+    assert datetime.fromisoformat(payload["summary"]["lastActiveAt"]) == last_seen
     assert payload["summary"]["questions"] == 0
 
 
@@ -1360,7 +1364,7 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
     comparison = _ProductionAnalyticsService._peer_comparison(
         user=roster[0],
         roster=roster,
-        field="area",
+        field="area", usage={"one": {"businessUsageDays": 0}, "two": {"businessUsageDays": 0}},
         events={
             "one": [{"question_date": "2026-08-23", "measurement_available": True, "complete_delivery": True}],
             "two": [{"space_id": "lcs", "roster_id": "two", "conversation_id": "c", "turn_id": "t", "question_date": "2026-08-23", "measurement_available": False, "complete_delivery": False}],
@@ -1403,7 +1407,7 @@ def test_activity_business_days_use_jst_weekdays_including_holidays():
     [
         (3, True, False, None, False, "high", None),
         (0, False, False, False, False, None, None),
-        (0, False, True, None, False, None, 0),
+        (0, False, True, None, False, None, None),
         (0, False, True, True, False, "dormant", 0),
         (0, False, True, False, False, "unused", 0),
         (0, False, True, False, True, None, None),
@@ -1419,40 +1423,41 @@ def test_activity_classification_requires_published_coverage_and_verified_histor
     service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
     facts = {
         "roster_id": "field_1", "business_question_days": days, "business_question_count": days + 1 if days else 0,
-        "business_usage_days": days, "weekend_question_count": 0, "last_used_at": None,
+        "business_usage_dates": [], "weekend_question_count": 0, "last_used_at": None,
         "has_history": history, "news_covered": news_covered,
     }
+    directory.completed_activity_replays = {"field_1"}
     read_people = []
     analytics.activity_history = lambda **kw: [facts]
 
-    def chat_lookup(people, *, through):
+    def chat_lookup(people, *, through, window, published):
         read_people.extend(p["roster_id"] for p in people)
-        return {"field_1": (firestore, None)}
+        return {"field_1": ChatUsage(used=firestore, complete=firestore is not None)}
 
     directory.activity_chat_history = chat_lookup
     cutoff = now - timedelta(days=2) if stale else now
     record = service._activity_rows(directory.users[:1], window, {
         **service._publication_snapshot(), "data_through": cutoff,
     })["field_1"]
-    assert read_people == ([] if history else ["field_1"])
+    assert read_people == ["field_1"]
     assert record["activity"] == expected
     assert record["businessUsageDays"] == usage_days
     assert record["activityLastUsedAt"] is None
 
 
-def test_historical_period_can_count_usage_days_without_proving_all_time_nonuse():
+def test_unbound_person_with_no_trace_does_not_get_zero_days_from_publication_alone():
     now = datetime.now(timezone.utc)
     analytics = _Analytics([])
     directory = _Directory()
     service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
     analytics.activity_history = lambda **kw: [{
         "roster_id": "field_1", "has_history": False, "news_covered": False,
-        "news_period_covered": True, "business_usage_days": 0,
+        "news_period_covered": True, "business_usage_dates": [],
     }]
     record = service._activity_rows(directory.users[:1], _window(now - timedelta(days=30)),
                                     service._publication_snapshot())["field_1"]
     assert record["activity"] is None
-    assert record["businessUsageDays"] == 0
+    assert record["businessUsageDays"] is None
 
 
 @pytest.mark.parametrize("measured", [True, False])
@@ -1687,7 +1692,7 @@ def test_log_export_uses_the_table_period_for_metric_filters_and_the_chosen_date
         "valid_question": True, "turn_linked": True, "is_turn_start": True,
         "question_date": "2026-11-18", "question_ts": chart.end_utc - timedelta(hours=1),
     }
-    directory, analytics = _Directory(), _Analytics([])
+    directory, analytics = _Directory(), _Analytics([record])
     service = AnalyticsService(analytics=analytics, pipeline=_Pipeline(), directory=directory, settings=Settings())
     analytics.overview_events = lambda *, window, **_: [record] if window == chart else []
     calls = []

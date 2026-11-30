@@ -47,7 +47,10 @@ function localizedError(status, detail) {
   if (status === 404) return new ApiError("対象データが見つかりません。", { status, code: "not_found" });
   if (status === 409) return new ApiError(parsed.message || "他の更新と競合しました。再読込してください。", { status, code: parsed.code || "conflict" });
   if (status === 422) return new ApiError(parsed.message || "入力内容を確認してください。", { status, code: parsed.code || "invalid_input" });
-  if (["content_snapshot_incomplete", "snapshot_unavailable", "publication_snapshot_conflict"].includes(parsed.code) && parsed.message) return new ApiError(parsed.message, { status, code: parsed.code });
+  if (["content_snapshot_incomplete", "snapshot_unavailable", "publication_snapshot_conflict",
+    "export_receipt_unavailable", "export_receipt_configuration"].includes(parsed.code) && parsed.message) {
+    return new ApiError(parsed.message, { status, code: parsed.code });
+  }
   if (status >= 500) return new ApiError("データを読み込めませんでした。時間をおいて再度お試しください。", { status, code: "server_error" });
   return new ApiError("通信に失敗しました。", { status, code: parsed.code || "request_failed" });
 }

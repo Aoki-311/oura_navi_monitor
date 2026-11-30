@@ -241,7 +241,7 @@ class UserRow(AttemptCounts):
     lastActiveAt: str
     activeDays7: int
     userMessageCount7: int
-    activeDaysInPeriod: int = Field(ge=0)
+    activeDaysInPeriod: int | None = Field(ge=0)
     userMessageCountInPeriod: int = Field(ge=0)
     completeDelivery: RateMeasurement
     activity: Literal["high", "middle", "low", "dormant", "unused"] | None
@@ -266,7 +266,7 @@ class UserProfile(AnalyticsModel):
 
 class UserSummary(AttemptCounts):
     lastActiveAt: str
-    activeDays: int
+    activeDays: int | None
     questions: int
     questionsPerActiveDay: float | None
     completeDelivery: RateMeasurement
@@ -393,6 +393,7 @@ class RegionsResponse(AnalyticsModel):
 
 
 class UsersResponse(AnalyticsModel):
+    usageFingerprint: str = ""
     cohort: Literal["all", "dm", "hcs", "block"] = "all"
     scope: Literal["global", "user_map"]
     scopePolicyVersion: str
@@ -410,6 +411,7 @@ class UsersResponse(AnalyticsModel):
 
 
 class UserDetailResponse(AnalyticsModel):
+    usageFingerprint: str = ""
     scope: Literal["user_map"]
     scopePolicyVersion: str
     rosterFingerprint: str

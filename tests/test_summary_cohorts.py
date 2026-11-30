@@ -45,6 +45,7 @@ def chat_service():
             ("inactive", "MR(HCS)", "社員MR", "関西", False),
         ]
     ]
+    directory.completed_activity_replays = {"dm_idle", "hcs_idle"}
     rows = [
         {"roster_id": user["roster_id"], "question_ts": now - timedelta(hours=1),
          "question_date": now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat(), "valid_question": True,
