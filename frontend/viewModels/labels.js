@@ -16,6 +16,10 @@ export const ACTIVITY_LABELS = Object.freeze({
   unused: "未利用ユーザー",
 });
 
+export const NO_ACTIVITY_RECORD = "記録なし";
+export const ACTIVITY_DATA_GAP = "集計データ不足";
+export const MIXED_ACTIVITY_DATA = NO_ACTIVITY_RECORD + "・" + ACTIVITY_DATA_GAP;
+
 export const ACTIVITY_DEFINITIONS = Object.freeze({
   high: "営業日の50%以上で質問",
   middle: "営業日の25%以上、50%未満で質問",

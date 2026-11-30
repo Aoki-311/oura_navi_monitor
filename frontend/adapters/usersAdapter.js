@@ -2,7 +2,7 @@ import { analyticsMetadataModel, coverageModel, measurementModel, scopeMetadataM
 import { canonicalDepartment, displayDepartment, isSummaryUser } from "../contracts/analysisScopes.js";
 import { contentDiagnosticsModel as parseContentDiagnostics } from "./contentDiagnosticsAdapter.js";
 
-import { ACTIVITY_LABELS } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, NO_ACTIVITY_RECORD } from "../viewModels/labels.js";
 
 function requiredText(value, key) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${key}を確認できません。`);
@@ -61,8 +61,16 @@ export function usersModel(payload, expectedScope = "user_map") {
     try {
       const rowIssues = [];
       const activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
-      const checkingHistory = !activity && ["判定保留", "履歴未確認", "履歴確認中"].includes(row?.activityLabel);
-      if (!activity && !checkingHistory) rowIssues.push("活性度は未計測です。");
+      let activityLabel = ACTIVITY_LABELS[activity];
+      if (!activity) {
+        activityLabel = row.activityLabel;
+        if (["判定保留", "履歴未確認", "履歴確認中"].includes(activityLabel)) {
+          activityLabel = Number.isInteger(row.businessQuestionDays) ? NO_ACTIVITY_RECORD : ACTIVITY_DATA_GAP;
+        } else if (![NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP].includes(activityLabel)) {
+          activityLabel = "未測定";
+          rowIssues.push("活性度は未計測です。");
+        }
+      }
       const activeDays7 = Number.isInteger(row?.activeDays7) && row.activeDays7 >= 0 ? row.activeDays7 : null;
       const userMessageCount7 = Number.isInteger(row?.userMessageCount7) && row.userMessageCount7 >= 0 ? row.userMessageCount7 : null;
       if (activeDays7 == null || userMessageCount7 == null) rowIssues.push("直近7日の利用値は未計測です。");
@@ -99,7 +107,7 @@ export function usersModel(payload, expectedScope = "user_map") {
         userMessageCountInPeriod: requiredNumber(row?.userMessageCountInPeriod, "期間内質問数", { integer: true }),
         completeDelivery,
         activity,
-        activityLabel: activity ? ACTIVITY_LABELS[activity] : (checkingHistory ? "判定保留" : "未測定"),
+        activityLabel,
         businessQuestionDays: row.businessQuestionDays,
         businessQuestionCount: row.businessQuestionCount,
         businessUsageDays: row.businessUsageDays,

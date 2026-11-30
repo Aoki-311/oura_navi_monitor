@@ -1099,15 +1099,16 @@ export class OverviewPage {
       historyCoverage > 0 && `過去の利用歴を確認できない方が${displayCount(historyCoverage)}人います。`,
     ].filter(Boolean);
     const coverage = model.unclassified > 0 ? moduleMessage(
-      reasons.join(" ") || "判定に必要な利用記録を確認できない方は「判定保留」に含まれます。", "warning",
+      reasons.join(" ") || "一部の方は活性度の判定に必要な記録が不足しています。", "warning",
     ) : "";
+    const pendingLabel = model.distribution?.find(row => row.key === "pending")?.label;
     const totals = (model.distribution || []).map((row) =>
       `<tr><th scope="row"><i class="activitySwatch ${escapeHtml(row.key)}" aria-hidden="true"></i>${escapeHtml(row.label)}</th><td>${displayCount(row.count)}人</td><td>${displayRate(row.rate)}</td></tr>`
     ).join("");
     body.innerHTML = `${coverage}<p class="activityThresholds">${thresholds}</p><div class="activityGrid"><article><h4>対象MRの内訳${totalPeople == null ? "" : `（${displayCount(totalPeople)}人）`}</h4>${chartBox(model.distribution, "activityChart", "対象MRの内訳", "donut")}${totals ? `<table class="activityCounts" aria-label="活性度別の人数と構成比"><thead><tr><th scope="col">活性度</th><th scope="col">人数</th><th scope="col">構成比</th></tr></thead><tbody>${totals}</tbody></table>` : ""}</article><article><h4>地域別構成</h4>${chartBox(model.byArea, "areaActivityChart", "地域別構成")}</article><article><h4>役割別構成</h4>${chartBox(model.byRole, "roleActivityChart", "役割別構成")}</article></div>`;
     if (body.querySelector("#activityChart")) doughnutChart(body.querySelector("#activityChart"), model.distribution, { summary: "対象MR全員に占める活性度別の割合", colors: activityColors, shareUnit: "人", showLegend: false });
-    if (body.querySelector("#areaActivityChart")) stackedChart(body.querySelector("#areaActivityChart"), model.byArea, { summary: "地域別の活性度構成" });
-    if (body.querySelector("#roleActivityChart")) stackedChart(body.querySelector("#roleActivityChart"), model.byRole, { summary: "役割別の活性度構成" });
+    if (body.querySelector("#areaActivityChart")) stackedChart(body.querySelector("#areaActivityChart"), model.byArea, { summary: "地域別の活性度構成", pendingLabel });
+    if (body.querySelector("#roleActivityChart")) stackedChart(body.querySelector("#roleActivityChart"), model.byRole, { summary: "役割別の活性度構成", pendingLabel });
   }
 
   renderProducts(model) {

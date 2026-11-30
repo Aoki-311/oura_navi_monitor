@@ -1,3 +1,4 @@
+import { NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA } from "../viewModels/labels.js";
 import { contentDiagnosticsModel } from "./contentDiagnosticsAdapter.js";
 
 function requiredArray(payload, key, label) {
@@ -383,14 +384,23 @@ export function activityModel(payload) {
         || (payload.activityUnclassified != null && payload.activityUnclassified !== pending)) {
       throw new Error("対象人数と活性度の内訳が一致しません。");
     }
-    if (pending && !reported) rows.push({ key: "pending", label: "判定保留", count: pending });
+    if (pending && ![NO_ACTIVITY_RECORD, ACTIVITY_DATA_GAP, MIXED_ACTIVITY_DATA].includes(reported?.label)) {
+      const { unbound = 0, history_coverage = 0, question_coverage = 0 } = payload.activityPendingReasons || {};
+      let label = "内訳不明";
+      if (unbound + history_coverage + question_coverage === pending) {
+        if (!question_coverage) label = NO_ACTIVITY_RECORD;
+        else label = question_coverage === pending ? ACTIVITY_DATA_GAP : MIXED_ACTIVITY_DATA;
+      }
+      if (reported) reported.label = label;
+      else rows.push({ key: "pending", label, count: pending });
+    }
     return rows.map((row) => ({ ...row, rate: total ? row.count / total : null }));
   });
   const pending = distribution?.find(row => row.key === "pending")?.count;
   const groups = (field, label) => safePart(issues, label, () => {
     const rows = requiredArray(payload, field, label);
     if (pending && rows.reduce((n, group) => n + (group.segments?.find(row => row.key === "pending")?.count || 0), 0) !== pending) {
-      throw new Error("判定保留を含む内訳を確認できません。");
+      throw new Error("対象者全員の内訳を確認できません。");
     }
     return rows;
   });

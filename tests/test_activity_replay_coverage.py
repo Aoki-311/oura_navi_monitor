@@ -104,7 +104,7 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
     directory = _Directory()
     base = directory.users[0]
     directory.users = [{**base, "roster_id": key, "user_id": key, "email": key + "@example.invalid"}
-                       for key in ("pending", "verified", "has_news")]
+                       for key in ("pending", "verified", "has_news", "coverage_gap")]
     storage = _Client()
     repo = UserDirectoryRepository(Settings(), client=storage)
     for row in directory.users:
@@ -115,15 +115,19 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
     directory.confirmed_activity_replays = repo.confirmed_activity_replays
     analytics = _Analytics([])
     analytics.activity_history = lambda **kw: [{"roster_id": key, "has_history": key == "has_news",
-        "news_covered": True, "news_data_through": now} for key in kw["roster_ids"]]
+        "news_covered": True, "news_data_through": now} for key in kw["roster_ids"] if key != "coverage_gap"]
     settings = Settings(monitor_analytics_start_at="2026-03-16T00:00:00+09:00")
     service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=settings)
     overview = service.overview(window=window)
-    assert overview["activityUnclassified"] == 1
+    assert overview["activityUnclassified"] == 2
+    for segments in [overview["activityDistribution"], *(g["segments"] for g in overview["activityByArea"] + overview["activityByRole"])]:
+        pending_segment = next(item for item in segments if item["key"] == "pending")
+        assert pending_segment["label"] == "記録なし・集計データ不足"
+        assert pending_segment["count"] == 2
     totals = {row["key"]: row["count"] for row in overview["activityDistribution"]}
     assert totals["unused"] == totals["dormant"] == 1
     summary = service.overview_users(window=window)
-    expected = sorted(["休眠ユーザー", "判定保留", "未利用ユーザー"])
+    expected = sorted(["休眠ユーザー", "記録なし", "未利用ユーザー", "集計データ不足"])
     assert sorted(row["activityLabel"] for row in summary["users"]) == expected
     assert sorted(row["activityLabel"] for row in service.users(window=window)["users"]) == expected
     request = ExportJobRequest(kind="overview_users", idempotencyKey="activity-replay-coverage",
@@ -135,6 +139,12 @@ def test_activity_overview_both_lists_and_export_separate_pending_unused_and_pos
     assert sorted(row["活性度"] for row in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))) == expected
     pending = UserFilters(activityLevel=["-"])
     filtered = service.overview_users(window=window, filters=pending)
-    assert [row["activityLabel"] for row in filtered["users"]] == ["判定保留"]
+    assert sorted(row["activityLabel"] for row in filtered["users"]) == sorted(["記録なし", "集計データ不足"])
     _, selected_csv, _, _ = _create_content(request.model_copy(update={"filters": pending}), service, settings)
-    assert [row["活性度"] for row in csv.DictReader(io.StringIO(selected_csv.lstrip("\ufeff")))] == ["判定保留"]
+    assert sorted(row["活性度"] for row in csv.DictReader(io.StringIO(selected_csv.lstrip("\ufeff")))) == sorted(["記録なし", "集計データ不足"])
+    assert {"no_record", "data_gap"}.issubset(summary["filterOptions"]["activityLevel"])
+    for value, label in (("no_record", "記録なし"), ("data_gap", "集計データ不足")):
+        filters = UserFilters(activityLevel=[value])
+        assert [r["activityLabel"] for r in service.users(window=window, filters=filters)["users"]] == [label]
+        _, contents, _, _ = _create_content(request.model_copy(update={"filters": filters}), service, settings)
+        assert [r["活性度"] for r in csv.DictReader(io.StringIO(contents.lstrip("\ufeff")))] == [label]

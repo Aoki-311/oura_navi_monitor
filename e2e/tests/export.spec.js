@@ -87,6 +87,52 @@ test("a News download can be retried and its saved link clears when the News per
   await expect(saved).not.toHaveAttribute("href");
 });
 
+async function startSlowFullPeriodNewsExport(page) {
+  await page.clock.install({ time: new Date("2026-08-23T12:00:00+09:00") });
+  await installApiMocks(page, { newsUsageOverride: {
+    windowStart: "2026-03-15T15:00:00Z", windowEnd: "2026-08-23T01:00:00Z",
+  } });
+  let receiveRoute;
+  const pending = new Promise(resolve => { receiveRoute = resolve; });
+  await page.route(/\/api\/news-usage\/report\.csv\?/, route => receiveRoute(route));
+  await page.goto("/dashboard?preset=all");
+  await chooseReport(page, "news");
+  const route = await pending;
+  await page.clock.fastForward(19000);
+  return route;
+}
+
+test("a slow full-period News export downloads the CSV for the displayed snapshot", async ({ page }) => {
+  const route = await startSlowFullPeriodNewsExport(page);
+  const params = new URL(route.request().url()).searchParams;
+  expect(Object.fromEntries(params)).toMatchObject({
+    start: "2026-03-15T15:00:00Z", end: "2026-08-23T01:00:00Z",
+    expected_published_run_id: "news_pub_1", expected_roster_fingerprint: "roster_fixture",
+  });
+  const csv = "record_type,active_users\nsummary,4\n";
+  const [file] = await Promise.all([
+    page.waitForEvent("download", { timeout: 10000 }),
+    route.fulfill({ contentType: "text/csv; charset=utf-8", body: csv }),
+  ]);
+  expect(await file.failure()).toBeNull();
+  expect(file.suggestedFilename()).toBe("news-usage-all-2026-03-16-2026-08-23.csv");
+  expect(await downloadText(file)).toBe(csv);
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+});
+
+test("changing the News period cancels a slow export without downloading the old dates", async ({ page }) => {
+  const downloads = [];
+  page.on("download", file => downloads.push(file));
+  const route = await startSlowFullPeriodNewsExport(page);
+  const cancelled = page.waitForEvent("requestfailed", request => request === route.request());
+  await applyPreset(page.locator("#news-period"), "last_14d");
+  await route.fulfill({ contentType: "text/csv", body: "active_users\n4\n" });
+  expect((await cancelled).failure().errorText).toContain("ERR_ABORTED");
+  await expect(reportOption(page, "news")).toBeEnabled();
+  await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
+  expect(downloads).toHaveLength(0);
+});
+
 test("a change to the News period clears only errors for the previous News report", async ({ page }) => {
   await installApiMocks(page);
   const failed = route => route.fulfill({ status: 503, json: { detail: "unavailable" } });

@@ -1437,6 +1437,7 @@ def test_activity_business_days_use_jst_weekdays_including_holidays():
         (0, False, True, True, False, "dormant", 0),
         (0, False, True, False, False, "unused", 0),
         (0, False, True, False, True, None, None),
+        (0, True, True, True, True, None, None),
     ],
 )
 def test_activity_classification_requires_published_coverage_and_verified_history(
@@ -1467,6 +1468,8 @@ def test_activity_classification_requires_published_coverage_and_verified_histor
     })["field_1"]
     assert read_people == ["field_1"]
     assert record["activity"] == expected
+    if expected is None:
+        assert record["activityLabel"] == ("集計データ不足" if stale else "記録なし")
     assert record["businessUsageDays"] == usage_days
     assert record["activityLastUsedAt"] is None
 

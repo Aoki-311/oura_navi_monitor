@@ -1,5 +1,5 @@
 import { escapeHtml } from "./dom.js";
-import { ACTIVITY_LABELS, currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, NO_ACTIVITY_RECORD, currentModeRows, MIXED_ACTIVITY_DATA, MODE_LABELS } from "../viewModels/labels.js";
 import { compareNullable } from "./collection.js";
 import { displayCount, displayMeasuredRate, displayDateTime } from "../viewModels/formatters.js";
 import { canonicalDepartment } from "../contracts/analysisScopes.js";
@@ -15,7 +15,7 @@ const userColumns = {
   success: ["回答成功率", "successRate"],
   activity: ["活性度", "activityLevel"],
 };
-const activityLabels = ACTIVITY_LABELS;
+const activityLabels = { ...ACTIVITY_LABELS, no_record: NO_ACTIVITY_RECORD, data_gap: ACTIVITY_DATA_GAP, "-": MIXED_ACTIVITY_DATA };
 const MAX_FILTER_VALUES = 100;
 const filterFields = Object.values(userColumns).map(([, field]) => field).filter((field) => field !== "rosterId");
 const filterIcon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 3h12l-4.7 5.4v4.1l-2.6 1V8.4Z" stroke-linejoin="round"/></svg>';
@@ -76,7 +76,10 @@ function fieldValue(row, field) {
     case "activeDays": return row.activeDaysInPeriod == null ? "-" : String(row.activeDaysInPeriod);
     case "questions": return String(row.userMessageCountInPeriod);
     case "successRate": return row.completeDelivery?.value == null ? "-" : String(Math.round(row.completeDelivery.value * 1000));
-    case "activityLevel": return row.activity || "-";
+    case "activityLevel":
+      if (row.activity) return row.activity;
+      if (row.activityLabel === NO_ACTIVITY_RECORD) return "no_record";
+      return row.activityLabel === ACTIVITY_DATA_GAP ? "data_gap" : "-";
     default: return String(row[field] || "-");
   }
 }
@@ -84,7 +87,7 @@ function fieldValue(row, field) {
 function fieldLabel(field, value) {
   if (field === "employmentType") return ({社員: "社員MR", コントラクト: "コントラクトMR"})[value] || value;
   if (field === "successRate" && value !== "-") return (Number(value) / 10).toFixed(1) + "%";
-  if (field === "activityLevel") return value === "-" ? "判定保留" : activityLabels[value] || value;
+  if (field === "activityLevel") return activityLabels[value] || value;
   if (field === "lastDate") return value === "-" ? value : value.replaceAll("-", "/");
   return value;
 }
@@ -109,7 +112,8 @@ export function chooserRows(users, filters, query, sort) {
     return fieldValue(row, userColumns[key][1]);
   };
   return users.filter((row) => row.rosterId.toLowerCase().includes(query.trim().toLowerCase())
-    && Object.entries(filters).every(([field, selected]) => selected.includes(fieldValue(row, field))))
+    && Object.entries(filters).every(([field, selected]) => selected.includes(fieldValue(row, field))
+      || (field === "activityLevel" && selected.includes("-") && !row.activity)))
     .sort((a, b) => compareUserColumn(sortValue(a), sortValue(b), direction) || compareUserColumn(a.rosterId, b.rosterId, "asc"));
 }
 

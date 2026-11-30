@@ -1,11 +1,11 @@
 import { requestDateRange } from "../components/dateRangeControl.js";
 
 const DEFAULT_TIMEOUT_MS = 18000;
-const FULL_PERIOD_REPORT_TIMEOUT_MS = 120000;
+const LONG_REPORT_TIMEOUT_MS = 120000;
 
 function reportTimeout(path, params) {
   const report = path.startsWith("/api/analytics/") || path.startsWith("/api/news-usage/");
-  return report && params?.preset === "all" ? FULL_PERIOD_REPORT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+  return report && params?.preset === "all" ? LONG_REPORT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
 }
 
 export class ApiError extends Error {
@@ -167,7 +167,9 @@ export const getActivity = (params = {}, options = {}) => requestJson("GET", "/a
 export const getProducts = (params = {}, options = {}) => requestJson("GET", "/api/analytics/products", { params, ...options });
 export const getEnvironment = (params = {}, options = {}) => requestJson("GET", "/api/analytics/environment", { params, ...options });
 export const getUsageTrend = (params = {}, options = {}) => requestJson("GET", "/api/analytics/trend", { params, ...options });
-export const downloadNewsReport = (params, options = {}) => requestBlob("/api/news-usage/report.csv", { params, ...options });
+export const downloadNewsReport = (params, options = {}) => requestBlob("/api/news-usage/report.csv", {
+  params, timeoutMs: LONG_REPORT_TIMEOUT_MS, ...options,
+});
 export const getNewsUsageOverview = (params = {}, options = {}) => requestJson("GET", "/api/news-usage/overview", { params, ...options });
 export const getNewsUsageUser = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/news-usage/users/${encodeURIComponent(rosterId)}`, { params, ...options });
 export const getOverviewUsers = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview/users", { params, ...options });
