@@ -15,7 +15,7 @@ import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } 
 import { escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
 import { PublicationWarnings } from "../components/freshnessBanner.js";
 import { renderJapanMap } from "../components/japanMap.js";
-import { renderProductMatrix } from "../components/productMatrix.js";
+import { productCoverage, productMatrix, productRanking } from "../components/productMatrix.js";
 import {
   displayCount, displayDateTime, displayMeasuredDuration, displayMeasuredRate,
   displayRate,
@@ -74,6 +74,7 @@ export class OverviewPage {
     this.refreshSequence = 0;
     this.areaKey = state.area;
     this.cohort = state.cohort || "all";
+    this.productScope = "top";
     this.signal = signal;
     this.isCurrent = isCurrent;
     this.setArea = setArea;
@@ -280,7 +281,7 @@ export class OverviewPage {
       <section class="panel" data-module="activity"><div class="panelHead"><div><p class="sectionIndex">04</p><h3>活性度分布 <details class="activityHelp"><summary aria-label="活性度の定義">?</summary><div class="activityHelpContent"><strong>営業日の質問日数で判定</strong><p>日本時間の月〜金を数え、祝日も含めます。同じ日に何度質問しても1日です。基準日数は切り上げ、重なる場合は上位を優先します。</p><dl>${Object.entries(ACTIVITY_LABELS).map(([key, label]) => `<div><dt>${label}</dt><dd>${ACTIVITY_DEFINITIONS[key]}</dd></div>`).join("")}</dl></div></details></h3></div></div><div class="moduleDateControls" data-module-date="activity"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="panel" data-module="users"><div class="panelHead"><div><p class="sectionIndex">05</p><h3>ユーザー一覧</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="twoGrid mapGrid"><article class="panel" data-module="map"><div class="panelHead"><div><p class="sectionIndex">06</p><h3>日本利用マップ</h3></div><small>色の濃さ: 利用率</small></div><div class="moduleDateControls" data-module-date="map"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="ranking"><div class="panelHead"><h3>地域ランキング</h3><small>利用率順</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
-      <section class="panel" data-module="products"><div class="panelHead"><div><p class="sectionIndex">07</p><h3>製品ニーズ</h3></div><small>製品 Top 10 × 質問種類</small></div><div class="moduleDateControls" data-module-date="products"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <section class="panel" data-module="products"><div class="panelHead"><div><p class="sectionIndex">07</p><h3>製品ニーズ</h3></div></div><div class="moduleDateControls" data-module-date="products"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="twoGrid newsUsageDashboard" aria-label="ニュース・学会の利用状況">
         <article class="panel" data-module="newsTrend"><div class="panelHead"><div><p class="sectionIndex">08</p><h3>ニュース・学会 利用推移</h3></div></div><div class="moduleDateControls" data-module-date="news"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="newsShare"><div class="panelHead"><div><p class="sectionIndex">09</p><h3>ニュース・学会 クリック割合</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
@@ -1133,13 +1134,46 @@ export class OverviewPage {
 
   renderProducts(model) {
     const body = this.body("products");
-    if (model.resolution?.measurementState === "no_usage") { body.innerHTML = moduleMessage("この期間に利用記録はありません。", "empty"); return; }
-    if (model.resolution?.measurementState === "not_measured") { body.innerHTML = moduleMessage("この期間の製品情報の記録はありません。", "empty"); return; }
-    const ranking = Array.isArray(model.topProducts) ? '<div class="chartBox primaryChart"><canvas id="productChart"></canvas></div>' : moduleMessage("製品ランキングを確認できません。", "error");
-    const matrix = Array.isArray(model.matrix) ? '<div id="productMatrix" class="productMatrix"></div>' : moduleMessage("製品マトリクスを確認できません。", "error");
-    body.innerHTML = `<div class="twoGrid productGrid"><article class="subPanel"><h4>質問対象（製品）Top 10</h4>${ranking}</article><article class="subPanel matrixPanel"><h4>製品 × 質問種類</h4>${matrix}</article></div>`;
-    if (body.querySelector("#productChart")) barChart(body.querySelector("#productChart"), model.topProducts, { horizontal: true, label: "質問数", color: "#7f88ff", summary: "質問対象製品の上位10件" });
-    if (body.querySelector("#productMatrix")) renderProductMatrix(body.querySelector("#productMatrix"), model.matrix);
+    const coverage = productCoverage(model.breakdown);
+    if (!Array.isArray(model.ranking)) {
+      body.innerHTML = coverage + moduleMessage("製品別の質問数を取得できません。", "error");
+      return;
+    }
+    if (!model.ranking.length) {
+      const message = model.resolution?.measurementState === "no_usage" ? "この期間に初回質問はありません。"
+        : model.resolution?.measurementState === "not_measured" ? "この期間の製品情報は記録されていません。"
+        : "この期間に主製品を特定できた初回質問はありません。";
+      body.innerHTML = coverage + moduleMessage(message, "empty");
+      return;
+    }
+    const hasMore = model.completeRanking && model.ranking.length > 10;
+    const showAll = hasMore && this.productScope === "all";
+    const rows = showAll ? model.ranking : model.ranking.slice(0, 10);
+    const shownCount = rows.reduce((sum, row) => sum + row.count, 0);
+    const remainder = model.breakdown && hasMore
+      ? `<span>11位以下 ${displayCount(model.ranking.length - 10)}製品・${displayCount(model.breakdown.primaryProductQuestions - model.breakdown.topTenQuestions)}件</span>` : "";
+    const scope = hasMore ? `<div class="productScope" role="group" aria-label="ランキングと質問種類に表示する製品">
+      <button type="button" data-product-scope="top" aria-pressed="${!showAll}">上位10製品</button>
+      <button type="button" data-product-scope="all" aria-pressed="${showAll}">全製品（${displayCount(model.ranking.length)}）</button></div>` : "";
+    const included = showAll ? "全製品" : model.completeRanking && !hasMore ? `全${displayCount(rows.length)}製品` : "上位製品";
+    const matrix = Array.isArray(model.matrix) ? productMatrix(model.matrix, rows) : moduleMessage("質問種類の内訳を取得できません。", "error");
+    const manyTypes = new Set((model.matrix || []).map(row => row.task)).size > 7;
+    const detailsOpen = body.querySelector(".productExplanation")?.open;
+    body.innerHTML = `${coverage}<div class="productScopeBar">${scope}
+      <div class="productScopeCounts"><strong>${included}の初回質問 <span data-product-metric="${showAll ? "allQuestions" : "topTenQuestions"}">${displayCount(shownCount)}</span>件</strong>${remainder}</div></div>
+      <div class="productGrid${manyTypes ? " manyTypes" : ""}">
+        <article class="subPanel"><h4>製品別の初回質問</h4>${productRanking(rows)}</article>
+        <article class="subPanel"><h4>製品 × 質問種類</h4><p class="productMatrixUnit">初回質問は1問につき1件。複数の質問種類に該当する場合は、各種類に1件ずつ計上します。</p>${matrix}</article>
+      </div>`;
+    if (detailsOpen && coverage) body.querySelector(".productExplanation").open = true;
+    body.querySelectorAll("[data-product-scope]").forEach(button => {
+      button.addEventListener("click", () => {
+        if (button.dataset.productScope === this.productScope) return;
+        this.productScope = button.dataset.productScope;
+        this.renderProducts(model);
+        body.querySelector(`[data-product-scope="${this.productScope}"]`)?.focus({ preventScroll: true });
+      });
+    });
   }
 
   renderRegionsModel(model, mapStage, renderCharts) {

@@ -1274,6 +1274,53 @@ def test_product_ranking_discloses_unresolved_governed_product_candidates() -> N
     }
 
 
+def test_product_ranking_and_matrix_account_for_every_first_question() -> None:
+    now = datetime.now(timezone.utc)
+    base = {
+        "question_ts": now - timedelta(hours=1), "question_date": now.date().isoformat(),
+        "area_key": "関西", "roster_id": "field_1", "valid_question": True,
+        "product_measurement_state": "measured", "product_candidate_count": 1, "product_resolved_count": 1,
+        "task_measurement_state": "measured", "analytics_tasks": ["fact_lookup"],
+    }
+    # Reverse order makes equal-count ranks independent of input order.
+    rows = [{**base, "primary_product_name": f"Product {i:02}"} for i in range(11, 0, -1)]
+    rows[0]["analytics_tasks"] = ["fact_lookup", "explanation", "fact_lookup", "unclassified"]
+    rows[1]["analytics_tasks"] = []
+    rows[2]["analytics_tasks"] = ["unclassified"]
+    rows[3]["task_measurement_state"] = "unmeasured"
+    rows.extend([
+        {**base, "product_measurement_state": "unmeasured", "primary_product_name": "stale"},
+        {**base, "product_candidate_count": 0, "product_resolved_count": 0},
+        {**base, "product_resolved_count": 0},
+        {**base, "product_candidate_count": 2, "product_names": ["possible secondary"]},
+        {**base, "is_turn_start": False, "turn_linked": True, "primary_product_name": "later attempt"},
+        {**base, "is_turn_start": False, "turn_linked": False, "primary_product_name": "unlinked attempt"},
+    ])
+    rows[0]["request_id"] = "same-request"
+    rows.append(dict(rows[0]))
+    service = AnalyticsService(
+        analytics=_Analytics(rows), pipeline=_Pipeline(), directory=_Directory(), settings=Settings(),
+    )
+    result = service.overview(window=_window(now))
+    assert result["productBreakdown"] == {
+        "answerAttempts": 17, "firstQuestions": 15, "linkedExtraAttempts": 1, "unlinkedAttempts": 1,
+        "primaryProductQuestions": 11, "topTenQuestions": 10, "typedProductQuestions": 8,
+        "untypedProductQuestions": 3, "taskAssignments": 9,
+        "missingProductReasons": {"unmeasured": 1, "noCandidate": 1, "unresolved": 1, "noPrimary": 1},
+        "missingTypeReasons": {"unmeasured": 1, "empty": 1, "unclassified": 1},
+    }
+    assert result["productRanking"] == [{"label": f"Product {i:02}", "count": 1} for i in range(1, 12)]
+    assert result["topProducts"] == result["productRanking"][:10]
+    matrix = result["productTaskMatrix"]
+    assert {cell["product"] for cell in matrix} == {row["label"] for row in result["productRanking"]}
+    assert {(cell["task"], cell["count"]) for cell in matrix if cell["product"] == "Product 11"} == {
+        ("fact_lookup", 1), ("explanation", 1),
+    }
+    unknown = [cell for cell in matrix if cell["task"] == "type_not_recorded"]
+    assert [cell["product"] for cell in unknown] == ["Product 08", "Product 09", "Product 10"]
+    assert all(cell["count"] == 1 and cell["taskLabel"] == "種類未判定" for cell in unknown)
+
+
 def test_user_detail_uses_actual_last_seen_even_when_outside_selected_window() -> None:
     now = datetime.now(timezone.utc)
     last_seen = now - timedelta(days=30, hours=3)

@@ -270,7 +270,7 @@ small { display: block; color: var(--muted); }
 .chartBox.compactChart { height: 220px; }
 .chartBox.tall { height: 330px; }
 .chartBox.donut { height: 260px; }
-.productGrid, .mapGrid { align-items: stretch; }
+.mapGrid { align-items: stretch; }
 .mapGrid { grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr); }
 
 .kpiGrid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
@@ -513,20 +513,72 @@ td small { margin-top: 3px; }
   font-weight: 800;
 }
 
-.productMatrix { display: grid; gap: 4px; min-width: 720px; }
-.matrixRow { display: contents; }
-.matrixPanel { overflow: auto; }
-.matrixHeader, .matrixProduct, .matrixCell, .matrixCorner {
-  display: grid;
-  place-items: center;
-  min-height: 45px;
-  padding: 6px;
-  border-radius: 7px;
-  font-size: 10px;
+[data-module="products"] [data-module-body] { container: products / inline-size; }
+.productCoverage { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 14px 0 8px; }
+.productCoverage > div { padding-left: 14px; border-left: 2px solid var(--line-strong); }
+.productCoverage > div:last-child { border-left-color: var(--cyan); }
+.productCoverage dt, .productScopeCounts span, .productMatrixUnit { color: var(--text-soft); font-size: 14px; }
+.productCoverage dd { display: flex; align-items: baseline; gap: 4px; margin: 2px 0 0; font-size: 14px; }
+.productCoverage strong { font-size: 24px; font-variant-numeric: tabular-nums; }
+.productExplanation { margin: 12px 0; color: var(--text-soft); font-size: 14px; }
+.productExplanation summary { width: fit-content; padding: 4px 0; cursor: pointer; color: #a7c9ec; }
+.productExplanation p { line-height: 1.6; }
+.productReasons { display: flex; flex-wrap: wrap; gap: 9px 24px; }
+.productReasons div { display: flex; gap: 8px; }
+.productReasons dd { margin: 0; color: var(--text); font-weight: 650; }
+.productScopeBar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin: 16px 0 12px; }
+.productScope { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--line-strong); border-radius: 10px; }
+.productScope button { min-height: 32px; padding: 3px 12px; border: none; border-radius: 7px; color: var(--text-soft); background: transparent; font-size: 14px; }
+.productScope button[aria-pressed=true] { background: #2b455f; color: white; font-weight: 700; }
+.productScopeCounts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 15px; }
+.productScopeCounts strong span { color: inherit; font-size: inherit; }
+.productGrid { display: grid; gap: 16px; align-items: start; }
+.productGrid .subPanel { padding: clamp(12px, 1.2vw, 20px); }
+.productGrid h4 { margin: 0 0 12px; font-size: 17px; }
+.productRanking { list-style: none; margin: 0; padding: 0; }
+.productRanking li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 12px; padding: 7px 0; break-inside: avoid; font-size: 15px; }
+.productName { overflow-wrap: anywhere; text-wrap: balance; }
+.productRanking strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.productRanking small { display: inline; margin-left: 2px; font-size: 12px; font-weight: 500; color: var(--text-soft); }
+.productBar { grid-column: 1/-1; height: 5px; background: #25344a; border-radius: 3px; }
+.productBar i { display: block; height: 100%; border-radius: inherit; background: #9d98f4; }
+.productMatrixUnit { margin: -4px 0 12px; line-height: 1.6; }
+.productMatrix { table-layout: fixed; white-space: normal; font-size: 15px; font-variant-numeric: tabular-nums; }
+.productMatrix :is(th,td) { padding: 9px 5px; text-align: center; vertical-align: middle; line-height: 1.4; overflow-wrap: anywhere; }
+.productMatrix th { position: static; z-index: auto; letter-spacing: normal; font-size: inherit; }
+.productMatrix thead th { color: var(--text-soft); background: #16263a; font-size: 14px; }
+.productMatrix th:first-child { width: 24%; text-align: left; }
+.productMatrix tbody th { color: var(--text); background: transparent; font-weight: 600; text-wrap: balance; }
+.productMatrix td[data-task] { background: rgba(36,184,174,var(--heat)); }
+.productMatrix td[data-count="0"] { color: var(--muted); }
+.productQuestionTotal { font-weight: 750; }
+.productMobileLabel, .productMobileUnit { display: none; }
+@container products (min-width: 1040px) {
+  .productGrid:not(.manyTypes) { grid-template-columns: minmax(265px, .46fr) minmax(0, 1fr); }
 }
-.matrixHeader, .matrixCorner { color: var(--muted); background: rgba(7, 16, 29, .46); font-weight: 800; }
-.matrixProduct { justify-items: start; background: rgba(7, 16, 29, .36); font-weight: 750; }
-.matrixCell { background: rgba(36, 184, 174, var(--heat)); font-weight: 850; }
+@container products (min-width: 610px) and (max-width: 1039px) {
+  .productRanking { columns: 2; column-gap: 30px; }
+}
+@container products (min-width: 1040px) {
+  .manyTypes .productRanking { columns: 2; column-gap: 36px; }
+}
+@container products (max-width: 609px) {
+  .productCoverage { gap: 10px 15px; }
+  .productCoverage > div { padding-left: 8px; }
+  .productCoverage strong { font-size: 21px; }
+  .productMatrix, .productMatrix tbody { display: block; }
+  .productMatrix thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .productMatrix tr { display: grid; grid-template-columns: minmax(0,1fr); border-top: 1px solid var(--line); padding: 9px 0; }
+  .productMatrix :is(th,td) { border: 0; padding: 4px 0; text-align: start; }
+  .productMatrix th:first-child { width: auto; }
+  .productMatrix td.productQuestionTotal { padding: 0 0 5px; }
+  .productQuestionTotal .productMobileLabel { margin-right: 6px; }
+  .productMobileUnit { display: inline; margin-left: 2px; font-size: 13px; font-weight: 500; }
+  .productMatrix td[data-task] { display: flex; grid-column: 1/-1; justify-content: space-between; gap: 6px; padding: 3px 7px; margin: 2px 0; border-radius: 4px; }
+  .productMatrix td[data-count="0"] { display: none; }
+  .productMissingTypes { grid-column: 1/-1; }
+  .productMobileLabel { display: inline; margin-right: 4px; color: var(--text-soft); font-size: 14px; }
+}
 
 .profilePanel { padding: 22px; }
 .profileMain { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px; }

@@ -153,6 +153,33 @@ class ProductTaskCell(AnalyticsModel):
     count: int
 
 
+class MissingProductReasons(AnalyticsModel):
+    unmeasured: int
+    noCandidate: int
+    unresolved: int
+    noPrimary: int
+
+
+class MissingTaskReasons(AnalyticsModel):
+    unmeasured: int
+    empty: int
+    unclassified: int
+
+
+class ProductBreakdown(AnalyticsModel):
+    answerAttempts: int
+    firstQuestions: int
+    linkedExtraAttempts: int
+    unlinkedAttempts: int
+    primaryProductQuestions: int
+    topTenQuestions: int
+    typedProductQuestions: int
+    untypedProductQuestions: int
+    taskAssignments: int
+    missingProductReasons: MissingProductReasons
+    missingTypeReasons: MissingTaskReasons
+
+
 class ProductResolution(AnalyticsModel):
     candidateCount: int
     resolvedCount: int
@@ -343,6 +370,8 @@ class OverviewResponse(AnalyticsModel):
     activityByArea: list[ActivityStack]
     activityByRole: list[ActivityStack]
     topProducts: list[CountRow]
+    productRanking: list[CountRow]
+    productBreakdown: ProductBreakdown
     productTaskMatrix: list[ProductTaskCell]
     productResolution: ProductResolution
 

@@ -1111,6 +1111,56 @@ test("one malformed product or trend row is isolated without erasing valid rows"
   await expect(page.locator('[data-module="products"]')).not.toContainText("製品マトリクス 2行目");
 });
 
+test("product scope switches both charts and keeps unique questions separate from task counts on desktop and mobile", async ({ page }) => {
+  const primary = "メディセーフウィズSmartリモコン";
+  const products = Array.from({ length: 12 }, (_, i) => ({ label: i === 0 ? primary : `製品${i + 1}`, count: i === 0 ? 3 : 1 }));
+  const matrix = products.map(({label, count}, i) => ({
+    product: label, task: i === 11 ? "type_not_recorded" : "fact_lookup",
+    taskLabel: i === 11 ? "種類未判定" : "情報確認", count,
+  }));
+  matrix.push({ product: primary, task: "comparison_selection", taskLabel: "比較・選定", count: 1 });
+  await installApiMocks(page, { overviewOverride: {
+    productRanking: products, topProducts: products.slice(0, 10), productTaskMatrix: matrix,
+    productBreakdown: {
+      answerAttempts: 22, firstQuestions: 20, linkedExtraAttempts: 1, unlinkedAttempts: 1,
+      primaryProductQuestions: 14, topTenQuestions: 12, typedProductQuestions: 13,
+      untypedProductQuestions: 1, taskAssignments: 14,
+      missingProductReasons: { noCandidate: 3, unresolved: 1, noPrimary: 1, unmeasured: 1 },
+    },
+  } });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/dashboard");
+  const panel = page.locator('[data-module="products"]');
+  await expect(panel.locator('[data-product-metric="primaryProductQuestions"]')).toHaveText("14");
+  await expect(panel.locator('[data-product-metric="topTenQuestions"]')).toHaveText("12");
+  await expect(panel.locator("#productChart li")).toHaveCount(10);
+  await expect(panel.locator("#productMatrix tbody tr")).toHaveCount(10);
+  const first = panel.locator(`#productMatrix tr[data-product="${primary}"]`);
+  await expect(first).toHaveAttribute("data-count", "3");
+  await expect(first.locator('[data-task="fact_lookup"]')).toHaveAttribute("data-count", "3");
+  await expect(first.locator('[data-task="comparison_selection"]')).toHaveAttribute("data-count", "1");
+  await panel.locator('[data-product-scope="all"]').click();
+  await expect(panel.locator("#productChart li")).toHaveCount(12);
+  await expect(panel.locator("#productMatrix tbody tr")).toHaveCount(12);
+  const unknownType = panel.locator('tr[data-product="製品12"] [data-task="type_not_recorded"]');
+  await expect(unknownType).toHaveAttribute("data-count", "1");
+  for (const width of [1440, 390, 360]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(unknownType).toBeVisible();
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+    expect(await unknownType.evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(14);
+    expect(await first.locator("th").evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(14);
+    if (width < 400) {
+      const title = await first.locator("th").boundingBox();
+      const count = await first.locator(".productQuestionTotal").boundingBox();
+      expect(count.y).toBeGreaterThanOrEqual(title.y + title.height - 1);
+    }
+  }
+  await expect(unknownType.locator(".productMobileLabel")).toBeVisible();
+  await panel.locator('[data-product-scope="top"]').click();
+  await expect(panel.locator("#productMatrix tbody tr")).toHaveCount(10);
+});
+
 test("unresolved product candidates do not add technical notes beside product analytics", async ({ page }) => {
   await installApiMocks(page, {
     overviewOverride: {

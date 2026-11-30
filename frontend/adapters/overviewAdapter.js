@@ -374,12 +374,23 @@ export function activityModel(payload) {
 
 export function productsModel(payload) {
   const issues = [];
+  const completeRanking = Array.isArray(payload.productRanking);
   return {
-    topProducts: safePart(issues, "製品ランキング", () => tolerantRows(
-      payload, "topProducts", "製品ランキング",
+    completeRanking,
+    ranking: safePart(issues, "製品ランキング", () => tolerantRows(
+      payload, completeRanking ? "productRanking" : "topProducts", "製品ランキング",
       (row) => ({ label: requiredText(row?.label, "製品名"), count: requiredCount(row?.count, "製品ランキング") }),
       issues,
     )),
+    breakdown: payload.productBreakdown == null ? null : safePart(issues, "製品の集計内訳", () => {
+      const data = payload.productBreakdown;
+      const counts = (source, keys) => Object.fromEntries(keys.map(key => [key, requiredCount(source?.[key], "製品集計")]));
+      return {
+        ...counts(data, ["answerAttempts", "firstQuestions", "linkedExtraAttempts", "unlinkedAttempts",
+          "primaryProductQuestions", "topTenQuestions", "typedProductQuestions", "untypedProductQuestions", "taskAssignments"]),
+        missingProductReasons: counts(data.missingProductReasons, ["unmeasured", "noCandidate", "unresolved", "noPrimary"]),
+      };
+    }),
     matrix: safePart(issues, "製品マトリクス", () => tolerantRows(
       payload, "productTaskMatrix", "製品マトリクス",
       (row) => ({

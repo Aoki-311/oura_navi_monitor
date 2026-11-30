@@ -114,6 +114,14 @@ class FakeAnalyticsService:
             "activityByArea": [],
             "activityByRole": [],
             "topProducts": [],
+            "productRanking": [],
+            "productBreakdown": {
+                "answerAttempts": 64, "firstQuestions": 64, "linkedExtraAttempts": 0, "unlinkedAttempts": 0,
+                "primaryProductQuestions": 0, "topTenQuestions": 0,
+                "typedProductQuestions": 0, "untypedProductQuestions": 0, "taskAssignments": 0,
+                "missingProductReasons": {"unmeasured": 64, "noCandidate": 0, "unresolved": 0, "noPrimary": 0},
+                "missingTypeReasons": {"unmeasured": 0, "empty": 0, "unclassified": 0},
+            },
             "productTaskMatrix": [],
             "productResolution": {
                 "candidateCount": 0,

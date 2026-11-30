@@ -443,6 +443,89 @@ def _product_is_measured(item: dict[str, Any]) -> bool:
     return str(item.get("product_measurement_state") or "").strip() == "measured"
 
 
+def _overview_products(attempts: list[dict], first_questions: list[dict]) -> dict:
+    products = Counter()
+    product_tasks: dict[str, Counter] = defaultdict(Counter)
+    missing_product = dict.fromkeys(("unmeasured", "noCandidate", "unresolved", "noPrimary"), 0)
+    missing_type = dict.fromkeys(("unmeasured", "empty", "unclassified"), 0)
+    candidate_count = resolved_count = questions_with_unresolved_candidates = 0
+    typed_questions = task_assignments = 0
+    unmeasured = []
+    for question in first_questions:
+        if not _product_is_measured(question):
+            unmeasured.append(question)
+            missing_product["unmeasured"] += 1
+            continue
+        candidates = int(question.get("product_candidate_count") or 0)
+        resolved = int(question.get("product_resolved_count") or 0)
+        candidate_count += candidates
+        resolved_count += resolved
+        questions_with_unresolved_candidates += resolved < candidates
+        product = str(question.get("primary_product_name") or "").strip()
+        if not product:
+            if resolved:
+                missing_product["noPrimary"] += 1
+            elif candidates:
+                missing_product["unresolved"] += 1
+            else:
+                missing_product["noCandidate"] += 1
+            continue
+
+        products[product] += 1
+        tasks = set(_tasks_for_measured_item(question))
+        tasks.discard("unclassified")
+        if tasks:
+            product_tasks[product].update(tasks)
+            typed_questions += 1
+            task_assignments += len(tasks)
+        else:
+            product_tasks[product]["type_not_recorded"] += 1
+            if question.get("task_measurement_state") != "measured":
+                missing_type["unmeasured"] += 1
+            elif not question.get("analytics_tasks"):
+                missing_type["empty"] += 1
+            else:
+                missing_type["unclassified"] += 1
+
+    ranking = [
+        {"label": product, "count": count}
+        for product, count in sorted(products.items(), key=lambda entry: (-entry[1], entry[0]))
+    ]
+    top_ten = ranking[:10]
+    question_count = len(first_questions)
+    unlinked_attempts = sum(not item["turn_linked"] for item in attempts)
+    return {
+        "topProducts": top_ten,
+        "productRanking": ranking,
+        "productTaskMatrix": [
+            {"product": row["label"], "task": task,
+             "taskLabel": "種類未判定" if task == "type_not_recorded" else analytics_task_label(task),
+             "count": count}
+            for row in ranking for task, count in sorted(product_tasks[row["label"]].items())
+        ],
+        "productBreakdown": {
+            "answerAttempts": len(attempts),
+            "firstQuestions": question_count,
+            "linkedExtraAttempts": len(attempts) - question_count - unlinked_attempts,
+            "unlinkedAttempts": unlinked_attempts,
+            "primaryProductQuestions": sum(products.values()),
+            "topTenQuestions": sum(row["count"] for row in top_ten),
+            "typedProductQuestions": typed_questions,
+            "untypedProductQuestions": sum(missing_type.values()),
+            "taskAssignments": task_assignments,
+            "missingProductReasons": missing_product,
+            "missingTypeReasons": missing_type,
+        },
+        "productResolution": {
+            "candidateCount": candidate_count,
+            "resolvedCount": resolved_count,
+            "unresolvedQuestions": questions_with_unresolved_candidates,
+            "resolutionRate": _rate(resolved_count, candidate_count),
+            **_measurement_coverage(question_count - len(unmeasured), question_count, unmeasured_rows=unmeasured),
+        },
+    }
+
+
 def _analytics_quality(
     rows: list[dict[str, Any]],
     *,
@@ -1114,27 +1197,6 @@ class AnalyticsService:
         for item in attempts:
             roster_id = str(item.get("roster_id") or "")
             days_by_user[roster_id].add(str(item.get("question_date") or ""))
-        products = Counter()
-        matrix = Counter()
-        product_measured_count = 0
-        product_candidate_count = 0
-        product_resolved_count = 0
-        product_unresolved_questions = 0
-        for item in events:
-            item_tasks = _tasks_for_measured_item(item)
-            if _product_is_measured(item):
-                product_measured_count += 1
-                candidate_count = int(item.get("product_candidate_count") or 0)
-                resolved_count = int(item.get("product_resolved_count") or 0)
-                product_candidate_count += candidate_count
-                product_resolved_count += resolved_count
-                product_unresolved_questions += resolved_count < candidate_count
-                product = str(item.get("primary_product_name") or "").strip()
-                if product:
-                    products[product] += 1
-                    for task in item_tasks:
-                        matrix[(product, task)] += 1
-
         business_days = _business_days(window)
         activity_rows = self._activity_rows(roster, window, publication)
         levels = {rid: row["activity"] for rid, row in activity_rows.items()}
@@ -1186,31 +1248,7 @@ class AnalyticsService:
             "activityDistribution": self._stacked_activity("", activity_counter)["segments"],
             "activityByArea": [self._stacked_activity(label, values) for label, values in sorted(by_area.items())],
             "activityByRole": [self._stacked_activity(label, values) for label, values in sorted(by_role.items())],
-            "topProducts": [{"label": key, "count": value} for key, value in products.most_common(10)],
-            "productTaskMatrix": [
-                {
-                    "product": product,
-                    "task": task,
-                    "taskLabel": analytics_task_label(task),
-                    "count": count,
-                }
-                for (product, task), count in matrix.items()
-                if product in {name for name, _count in products.most_common(10)}
-            ],
-            "productResolution": {
-                "candidateCount": product_candidate_count,
-                "resolvedCount": product_resolved_count,
-                "unresolvedQuestions": product_unresolved_questions,
-                "resolutionRate": _rate(
-                    product_resolved_count,
-                    product_candidate_count,
-                ),
-                **_measurement_coverage(
-                    product_measured_count,
-                    len(events),
-                    unmeasured_rows=[item for item in events if not _product_is_measured(item)],
-                ),
-            },
+            **_overview_products(attempts, events),
         }
 
     @staticmethod
