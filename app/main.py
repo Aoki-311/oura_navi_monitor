@@ -66,6 +66,18 @@ async def add_security_headers(request: Request, call_next) -> Response:
         response = RedirectResponse(request.url.path + (f"?{query}" if query else ""), status_code=303)
     else:
         response = await call_next(request)
+    # The native browser download streams outside fetch. A short-lived, per-click
+    # receipt lets the dashboard distinguish an accepted file from an HTTP error.
+    if request.method == "GET" and re.fullmatch(r"/api/export/jobs/export_[0-9a-f]{40}/download", request.url.path):
+        transfer = request.query_params.get("transfer", "")
+        if re.fullmatch(r"[0-9a-f]{32}", transfer):
+            status = response.status_code
+            if status == 200 and not response.headers.get("content-disposition", "").startswith("attachment;"):
+                status = 502
+            response.set_cookie(
+                f"monitor_csv_{transfer}", str(status), max_age=120,
+                path="/dashboard", samesite="strict", secure=request.url.scheme == "https",
+            )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "no-referrer")

@@ -307,7 +307,8 @@ export class UserAnalysisPage {
         this.hasCommittedView = true;
         if (!committedRosterId && chooserResult.status === "fulfilled") {
           this.chooserCache = { asOf: nextAsOf, model: chooserResult.value };
-        } else if (this.chooserCache?.model.scopeMetadata?.publishedRunId !== stagedSnapshot?.publishedRunId) {
+        } else if (this.chooserCache?.model.scopeMetadata?.publishedRunId !== stagedSnapshot?.publishedRunId
+          || this.chooserCache?.model.scopeMetadata?.newsPublishedRunId !== stagedSnapshot?.newsPublishedRunId) {
           this.chooserCache = null;
         }
         // Staging may clamp a now-invalid page after a roster shrinks. URL
@@ -602,7 +603,7 @@ export class UserAnalysisPage {
       ? `<article class="benchmark insufficient"><span>${escapeHtml(label)}</span><strong>比較情報を確認できません</strong></article>`
       : row.peerCount < 2
         ? `<article class="benchmark insufficient"><span>${label} · ${escapeHtml(row.label)}</span><strong>比較対象不足</strong><small>有効な比較対象 ${displayCount(row.peerCount)}名</small></article>`
-        : `<article class="benchmark"><span>${label} · ${escapeHtml(row.label)} ${displayCount(row.peerCount)}名平均</span><div><strong>${row.averageQuestions == null ? "-" : Number(row.averageQuestions).toFixed(1)}件</strong>${difference(summary.questions, row.averageQuestions, "件")}</div><small>利用日 ${row.averageActiveDays == null ? "-" : Number(row.averageActiveDays).toFixed(1)}日 ${difference(summary.activeDays, row.averageActiveDays, "日")} / 回答成功率 ${displayMeasuredRate(row.averageCompleteDelivery)}</small></article>`;
+        : `<article class="benchmark"><span>${label} · ${escapeHtml(row.label)} ${displayCount(row.peerCount)}名平均</span><div><strong>${row.averageQuestions == null ? "-" : Number(row.averageQuestions).toFixed(1)}件</strong>${difference(summary.questions, row.averageQuestions, "件")}</div><small>利用日 ${row.averageActiveDays == null ? "-" : Number(row.averageActiveDays).toFixed(1)}日 ${difference(summary.activeDays, row.averageActiveDays, "日")} / 回答成功率 ${displayMeasuredRate(row.averageCompleteDelivery)}（対象${displayCount(row.peerCount)}名のうち計測${displayCount(row.averageCompleteDelivery.measuredCount)}名）</small></article>`;
     const body = this.body("summary");
     const completeCard = summary.completeDelivery
       ? `<article class="kpiCard measurementCard ${escapeHtml(summary.completeDelivery.measurementState)}"><span>回答成功率</span><strong class="${summary.completeDelivery.measurementState === "not_measured" ? "textValue" : ""}">${displayMeasuredRate(summary.completeDelivery)}</strong></article>`

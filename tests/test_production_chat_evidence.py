@@ -209,7 +209,6 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     from app.main import app
     from app.repositories.conversation_history import ConversationHistoryRepository
     from app.settings import get_settings
-    from types import SimpleNamespace
 
     config = Settings(monitor_misw_chat_collection="misw_chat_users", monitor_misw_source_evidence="different-key/conversations/shared",
                       monitor_allow_unverified_local=True, monitor_admin_allowlist="operator@example.com")
@@ -226,8 +225,8 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     app.dependency_overrides[get_settings] = lambda: config
     app.dependency_overrides[get_conversation_history_repository] = lambda: repository
     numbers = TestNumberDirectory()
-    app.dependency_overrides[get_user_directory_repository] = lambda: SimpleNamespace(
-        list_users=lambda **_kw: [user], ensure_analytics_numbers=numbers.ensure_analytics_numbers)
+    numbers.list_users = lambda **_kw: [user]
+    app.dependency_overrides[get_user_directory_repository] = lambda: numbers
     try:
         endpoint = TestClient(app)
         headers = {"x-monitor-admin-email": "operator@example.com"}

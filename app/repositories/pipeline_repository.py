@@ -118,6 +118,29 @@ class PipelineRepository:
                 values[field] = value.replace(tzinfo=timezone.utc)
         return values
 
+    def _news_published_run(self) -> str:
+        return f"""(SELECT published_run_id FROM {self._table}
+                    WHERE source = 'news_usage' AND status = 'succeeded'
+                    ORDER BY updated_at DESC LIMIT 1)"""
+
+    def publication_versions(self) -> tuple[str, str]:
+        """Fresh completion fence; never join a lookup started before the fact reads."""
+        try:
+            config = self._query_config()
+            config.use_query_cache = False
+            rows = self._client.query(
+                f"""SELECT published_run_id, {self._news_published_run()} AS news_published_run_id
+                FROM {self._table} WHERE source = 'published' AND status = 'succeeded'
+                ORDER BY updated_at DESC LIMIT 1""",
+                job_config=config, location=self._settings.monitor_bq_location,
+            ).result()
+            row = next(iter(rows), None)
+        except GoogleAPICallError as error:
+            logger.warning("Could not verify the current analytics publication",
+                           extra={"monitor_error_code": self._provider_error_code(error)})
+            return "", ""
+        return (str(row["published_run_id"] or ""), str(row["news_published_run_id"] or "")) if row else ("", "")
+
     def publication_snapshot(self) -> dict[str, Any]:
         # Parallel page modules share only an in-flight lookup. A later refresh
         # re-reads the pointer and latest-run diagnostics even after a failure.
@@ -142,6 +165,7 @@ class PipelineRepository:
                     SELECT
                       data_through,
                       published_run_id,
+                      {self._news_published_run()} AS news_published_run_id,
                       JSON_VALUE(
                         TO_JSON_STRING(publication),
                         '$.scope_policy_version'

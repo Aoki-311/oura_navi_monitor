@@ -192,6 +192,7 @@ export function scopeMetadataModel(payload, expectedScope) {
   const rosterFingerprint = requiredText(payload.rosterFingerprint, "名簿スナップショット");
   const contentFingerprint = requiredText(payload.contentFingerprint, "表示内容スナップショット");
   const publishedRunId = requiredText(payload.publishedRunId, "公開データ版");
+  const newsPublishedRunId = payload.newsPublishedRunId ?? null;
   const windowStart = requiredText(payload.windowStart, "分析開始時刻");
   const windowEnd = requiredText(payload.windowEnd, "分析終了時刻");
   const windowTimezone = requiredText(payload.windowTimezone, "分析タイムゾーン");
@@ -202,6 +203,7 @@ export function scopeMetadataModel(payload, expectedScope) {
     contentFingerprint,
     usageFingerprint: String(payload.usageFingerprint || ""),
     publishedRunId,
+    newsPublishedRunId,
     windowStart,
     windowEnd,
     windowTimezone,
@@ -214,6 +216,7 @@ export function scopeMetadataModel(payload, expectedScope) {
       rosterFingerprint,
       contentFingerprint,
       publishedRunId,
+      newsPublishedRunId,
       windowStart,
       windowEnd,
       windowTimezone,
@@ -341,12 +344,15 @@ export function usageTrendModel(payload) {
   const issues = [];
   const rows = safePart(issues, "利用推移", () => tolerantRows(
     payload, "usageTrend", "利用推移",
-    (row) => ({
-      date: requiredText(row?.date, "利用推移の日付"),
-      activeUsers: requiredCount(row?.activeUsers, "利用推移"),
-      questions: requiredCount(row?.questions, "利用推移"),
-      isPartial: requiredBoolean(row?.isPartial, "利用推移の途中集計状態"),
-    }),
+    (row) => {
+      const date = requiredText(row?.date, "利用推移の日付");
+      return {
+        date,
+        questions: safePart(issues, date, () => requiredCount(row.questions, "質問数")),
+        activeUsers: safePart(issues, date, () => requiredCount(row.activeUsers, "利用人数")),
+        isPartial: safePart(issues, date, () => requiredBoolean(row.isPartial, "途中集計の状態")),
+      };
+    },
     issues,
   ));
   return { rows, issues };

@@ -1069,7 +1069,12 @@ export class OverviewPage {
   renderUsage(model) {
     const body = this.body("usage");
     if (!Array.isArray(model.rows)) { body.innerHTML = moduleMessage("利用推移を確認できません。", "error"); return; }
-    body.innerHTML = `<div class="chartBox primaryChart"><canvas id="usageChart"></canvas></div>`;
+    if (!model.rows.length && model.issues.length) {
+      body.innerHTML = moduleMessage("日付を確認できないため、利用推移を表示できません。", "error");
+      return;
+    }
+    const notice = model.issues.length ? moduleMessage("一部の日付や数値を確認できません。確認できた分を表示しています。") : "";
+    body.innerHTML = `${notice}<div class="chartBox primaryChart"><canvas id="usageChart"></canvas></div>`;
     usageTrendChart(body.querySelector("#usageChart"), model.rows);
   }
 

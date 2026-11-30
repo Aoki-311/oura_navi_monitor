@@ -123,8 +123,8 @@ class DistributionRow(AnalyticsModel):
 
 class UsageTrendRow(AnalyticsModel):
     date: str
-    activeUsers: int
-    questions: int
+    activeUsers: int | None = None
+    questions: int | None = None
     isPartial: bool
 
 
@@ -314,6 +314,7 @@ class UsagePanelResponse(AnalyticsModel):
     rosterFingerprint: str
     contentFingerprint: str
     publishedRunId: str
+    newsPublishedRunId: str = ""
     windowStart: str
     windowEnd: str
     windowTimezone: str
@@ -379,6 +380,7 @@ class RegionsResponse(AnalyticsModel):
     rosterFingerprint: str
     contentFingerprint: str
     publishedRunId: str
+    newsPublishedRunId: str = ""
     windowStart: str
     windowEnd: str
     windowTimezone: str
@@ -396,6 +398,7 @@ class UsersResponse(AnalyticsModel):
     rosterFingerprint: str
     contentFingerprint: str
     publishedRunId: str
+    newsPublishedRunId: str = ""
     windowStart: str
     windowEnd: str
     windowTimezone: str
@@ -413,6 +416,7 @@ class UserDetailResponse(AnalyticsModel):
     rosterFingerprint: str
     contentFingerprint: str
     publishedRunId: str
+    newsPublishedRunId: str = ""
     windowStart: str
     windowEnd: str
     windowTimezone: str

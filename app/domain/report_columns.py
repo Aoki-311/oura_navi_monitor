@@ -13,7 +13,7 @@ SUMMARY_COLUMNS = (
     "質問との対応未確認", "P95応答時間（ミリ秒）", "応答時間の計測件数",
     *(f"{section}・{label}" for section in ("初回質問", "回答試行")
       for label in (*MODE_LABELS.values(), UNKNOWN_MODE_LABEL)),
-    "更新状態", "途中集計日",
+    "更新状態", "途中集計日", ISOLATED_COUNT_COLUMN,
 )
 DETAIL_COLUMNS = (
     "セクション", "項目", "値", "measurement_state", "計測状態",
@@ -24,12 +24,15 @@ NEWS_COLUMN_LABELS = {
     "content_event_version": "記事の版", "business_unit": "対象BU", "geography": "国内・海外",
     "source_id": "情報源", "category": "カテゴリー", "department": "部門", "region": "エリア",
     "workplace": "勤務地", "role": "役割", "scope_users": "対象者数", "active_users": "利用者数",
-    "actions": "操作数", "detail_views": "詳細閲覧数", "outbound_clicks": "外部リンクのクリック数",
+    "actions": "操作数", "detail_views": "詳細閲覧数", "outbound_clicks": "外部リンクのクリック数（全種類）",
     "active_days": "利用日数", "last_active_at": "最終利用", "freshness": "更新状態",
     "data_through": "データ反映時点", "partial_dates": "途中集計日",
+    "date": "日付", "tab_views": "タブ訪問数", "content_clicks": "記事クリック数（詳細閲覧・原文リンク）",
+    "domestic_clicks": "国内記事クリック数", "overseas_clicks": "海外記事クリック数",
+    "unknown_geography_clicks": "地域未分類の記事クリック数",
 }
 REPORT_COLUMNS = {
-    "overview_users": (*SUMMARY_COLUMNS, ISOLATED_COUNT_COLUMN),
+    "overview_users": SUMMARY_COLUMNS,
     "user_detail": DETAIL_COLUMNS,
     "news": tuple(NEWS_COLUMN_LABELS),
 }

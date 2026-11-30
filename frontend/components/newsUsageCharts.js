@@ -30,8 +30,7 @@ export function newsDashboardShareChart(canvas, totals) {
   return doughnutChart(canvas, [{ label: "ニュース", count: totals.newsContentClicks }, { label: "学会", count: totals.societyContentClicks }], { summary: "ニュースと学会のコンテンツクリック割合", shareUnit: "回" });
 }
 
-export function newsCategoryRankingChart(canvas, sourceRows, { society = false } = {}) {
-  const rows = [...sourceRows].sort((a, b) => b.clicks - a.clicks || a.label.localeCompare(b.label, "ja-JP"));
+export function newsCategoryRankingChart(canvas, rows, { society = false } = {}) {
   return managedChart(canvas, {
     type: "bar",
     data: { labels: rows.map((row) => row.label), datasets: [{ label: "コンテンツクリック", data: rows.map((row) => row.clicks), backgroundColor: society ? chartPalette.violet : chartPalette.blue, borderRadius: 6 }] },
@@ -39,7 +38,7 @@ export function newsCategoryRankingChart(canvas, sourceRows, { society = false }
       afterLabel(context) {
         const row = rows[context.dataIndex];
         return society
-          ? [...row.sources].sort((a, b) => b.clicks - a.clicks || a.label.localeCompare(b.label, "ja-JP")).map((item) => `${item.label} ${number(item.clicks)}回`)
+          ? row.sources.map((item) => `${item.label} ${number(item.clicks)}回`)
           : [`国内 ${number(row.domesticClicks)}回`, `海外 ${number(row.overseasClicks)}回`, ...(row.unknownGeographyClicks > 0 ? [`未分類 ${number(row.unknownGeographyClicks)}回`] : [])];
       },
     } } } },

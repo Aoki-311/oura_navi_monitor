@@ -89,7 +89,11 @@ class AnalyticsRepository:
                  FROM {self._view('dashboard_events_v2')}(@start_date, @end_date, @published_run_id) facts
                  JOIN {self._view('dashboard_turn_index')}(@history_start_date, @end_date) turns
                    USING (question_event_id, question_ts, question_date, user_id, roster_id, space_id)
-                 WHERE facts.conversation_id IS NOT DISTINCT FROM turns.conversation_id)""",
+                 WHERE facts.conversation_id IS NOT DISTINCT FROM turns.conversation_id
+                   AND facts.question_ts < (
+                     SELECT data_through FROM {self._view('pipeline_state')}
+                     WHERE source = 'published' AND status = 'succeeded' AND published_run_id = @published_run_id
+                   ))""",
             [
                 bigquery.ScalarQueryParameter("history_start_date", "DATE", self._history_start_date()),
                 bigquery.ScalarQueryParameter(
@@ -258,13 +262,14 @@ class AnalyticsRepository:
         )
 
     def activity_history(self, *, window: MetricsTimeWindow, roster_ids: list[str],
-                         published_run_id: str, data_through: datetime | None) -> list[dict]:
+                         published_run_id: str, data_through: datetime | None,
+                         news_published_run_id: str | None = None) -> list[dict]:
         """Aggregate history through each source's publication, independent of the selected dates."""
         self._required_published_run_id(published_run_id)
         if not roster_ids or data_through is None:
             return []
         news_enabled = self._settings.news_usage_configuration_status == "enabled"
-        args = (window, roster_ids, published_run_id, data_through)
+        args = (window, roster_ids, published_run_id, data_through, news_published_run_id)
         if news_enabled:
             try:
                 return self._activity_history(*args, with_news=True)
@@ -273,7 +278,7 @@ class AnalyticsRepository:
                 pass
         return self._activity_history(*args, with_news=False)
 
-    def _activity_history(self, window, roster_ids, run, data_through, *, with_news):
+    def _activity_history(self, window, roster_ids, run, data_through, news_published_run_id, *, with_news):
         news = ""
         news_roster = ""
         news_join = ""
@@ -285,6 +290,7 @@ class AnalyticsRepository:
                 UNION ALL
                 SELECT roster_id, occurred_at, TRUE, FALSE FROM {self._view('news_usage_published_events')}
                 WHERE roster_id IN UNNEST(@people) AND source_service = 'lcs-rag-app'
+                  AND (@news_run IS NULL OR publication_run_id = @news_run)
                   AND usage_date_jst BETWEEN DATE(@news_start, 'Asia/Tokyo') AND DATE(publication_data_through, 'Asia/Tokyo')
                   AND occurred_at >= @news_start AND occurred_at < LEAST(publication_data_through, @through)
                   AND source_ts < @through
@@ -295,6 +301,7 @@ class AnalyticsRepository:
                 FROM {self._view('news_usage_publication_state')} n
                 JOIN {self._view('user_scope')} r ON r.snapshot_run_id = n.roster_snapshot_run_id
                 WHERE n.source_service = 'lcs-rag-app' AND n.status = 'succeeded'
+                  AND (@news_run IS NULL OR n.published_run_id = @news_run)
                   AND NULLIF(n.published_run_id, '') IS NOT NULL AND n.data_through IS NOT NULL
                   AND r.is_active AND r.user_map_scope_enabled AND r.roster_id IN UNNEST(@people)
                 GROUP BY r.roster_id HAVING COUNT(*) = 1
@@ -358,6 +365,7 @@ class AnalyticsRepository:
         ]
         if with_news:
             parameters.extend([
+                bigquery.ScalarQueryParameter("news_run", "STRING", news_published_run_id),
                 bigquery.ArrayQueryParameter("news_actions", "STRING", sorted(ACTIVE_EVENT_NAMES)),
                 bigquery.ScalarQueryParameter("period_required_through", "TIMESTAMP",
                     window.end_utc - timedelta(minutes=REFRESH_POLICY.freshness_stale_after_minutes)),
@@ -373,9 +381,10 @@ class AnalyticsRepository:
         *,
         window: MetricsTimeWindow,
         published_run_id: str | None,
+        data_through: datetime | None = None,
     ) -> list[dict[str, Any]]:
         run_id = self._required_published_run_id(published_run_id)
-        as_of = window.end_utc.astimezone(timezone.utc)
+        as_of = min(window.end_utc, data_through or window.end_utc).astimezone(timezone.utc)
         parameters = [
             bigquery.ScalarQueryParameter(
                 "history_start_date", "DATE", self._history_start_date()

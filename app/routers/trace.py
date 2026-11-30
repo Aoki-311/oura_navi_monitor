@@ -5,12 +5,10 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.domain.user_identity import analytics_person_number, attach_person_numbers, matches_person_number
+from app.domain.user_identity import analytics_person_number
 from app.contracts.analytics import ConversationsResponse
 from app.contracts.trace import TraceMessagesResponse
 from app.dependencies import get_conversation_history_repository, get_user_directory_repository
-from app.domain.analysis_scopes import AnalysisScope
-from app.domain.roster_records import read_canonical_roster_collection
 from app.repositories.conversation_history import ConversationHistoryRepository, MessageHistoryChanged
 from app.repositories.user_directory import UserDirectoryRepository
 from app.security.management_refs import ManagementRefs, management_key
@@ -37,26 +35,10 @@ def _trace_target(
 
 
 def _trace_user(directory: UserDirectoryRepository, roster_id: str, view: HistoryView) -> dict:
-    records = read_canonical_roster_collection(
-        directory.list_users(include_inactive=True)
-    )
-    if view == "analysis":
-        records = [record for record in records if record.identity_eligible and record.evaluation.membership.includes(AnalysisScope.USER_MAP)]
-        attach_person_numbers([record.value for record in records], directory)
-    matches = [
-        record
-        for record in records
-        if (matches_person_number(record.value, roster_id) if view == "analysis" else record.value.get("roster_id") == roster_id)
-    ]
-    if len(matches) != 1 or not matches[0].identity_eligible:
+    user = directory.trace_user(roster_id, view)
+    if user is None:
         raise HTTPException(status_code=404, detail="user not found")
-    record = matches[0]
-    if view == "inactive_management":
-        if record.value.get("is_active") is not False:
-            raise HTTPException(status_code=404, detail="user not found")
-    elif not record.evaluation.membership.includes(AnalysisScope.USER_MAP):
-        raise HTTPException(status_code=404, detail="user not found")
-    return record.value
+    return user
 
 
 def _title_identity_text(value: object) -> str:

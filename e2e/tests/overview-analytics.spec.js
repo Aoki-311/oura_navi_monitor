@@ -717,18 +717,18 @@ test("a transient snapshot mismatch converges within the bounded retry and commi
   expect(requestCounts).toEqual({ overview: 2, regions: 2, users: 2 });
 });
 
-test("a content-only A/B mismatch fails the sibling locally and disables CSV", async ({ page }) => {
-  await installApiMocks(page, {
-    regionsOverride: { contentFingerprint: "content-other-publication" },
-  });
-  await page.goto("/dashboard");
+for (const receipt of ["contentFingerprint", "newsPublishedRunId"]) {
+  test(`a ${receipt} mismatch fails the sibling locally and disables CSV`, async ({ page }) => {
+    await installApiMocks(page, { regionsOverride: { [receipt]: "other-publication" } });
+    await page.goto("/dashboard");
 
-  await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
-  await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#regionRanking")).toHaveCount(0);
-  await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
-  await expect(reportOption(page, "overview_users")).toBeDisabled();
-});
+    await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+    await expect(page.locator("#overviewUsers")).toContainText("roster_1");
+    await expect(page.locator("#regionRanking")).toHaveCount(0);
+    await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
+    await expect(reportOption(page, "overview_users")).toBeDisabled();
+  });
+}
 
 test("a content-only mismatch on refresh preserves the verified Summary body", async ({ page }) => {
   await installApiMocks(page);
@@ -1145,7 +1145,12 @@ test("one malformed product or trend row is isolated without erasing valid rows"
   await page.goto("/dashboard");
 
   await expect(page.locator('[data-module="usage"] #usageChart')).toHaveCount(1);
-  await expect(page.locator('[data-module="usage"]')).not.toContainText("2行目");
+  const usage = page.locator('[data-module="usage"]');
+  await expect(usage).toContainText("確認できた分を表示しています");
+  const day = usage.locator("tbody tr").filter({ hasText: "2026-08-23" }).last();
+  await expect(day.locator("td").nth(1)).toHaveText("62");
+  await expect(day.locator("td").nth(2)).toHaveText("未確認");
+  expect(await usage.locator("canvas").evaluate(canvas => window.Chart.getChart(canvas).data.datasets[1].data.at(-1))).toBeNull();
   await expect(page.locator('[data-module="products"] #productChart')).toHaveCount(1);
   await expect(page.locator('[data-module="products"] #productMatrix')).toContainText("テルフュージョン");
   await expect(page.locator('[data-module="products"]')).not.toContainText("製品マトリクス 2行目");

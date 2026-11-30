@@ -430,6 +430,8 @@ def test_selected_report_columns_match_full_download_and_retry_identity(monkeypa
         assert file.status_code == 200
         return list(csv.reader(io.StringIO(file.content.decode("utf-8-sig"))))
     full = download(body)
+    all_columns = [item["key"] for item in catalog.json()["columns"]]
+    assert download({**body, "columns": all_columns, "idempotencyKey": "explicit-all-columns"}) == full
     assert client.post("/api/export/jobs", json={**body, "columns": columns}).status_code == 409
     subset = download({**body, "columns": columns, "idempotencyKey": "selected-report-columns"})
     assert subset[0] == columns
@@ -499,6 +501,16 @@ def test_export_is_job_only_owner_scoped_and_not_legacy_get_csv() -> None:
         job_id = response.json()["jobId"]
         download = client.get(f"/api/export/jobs/{job_id}/download", headers=headers)
         assert download.status_code == 200
+        assert "set-cookie" not in download.headers
+        token = "4" * 32
+        receipt = client.get(response.json()["downloadUrl"], params={"transfer": token}, headers=headers)
+        assert receipt.cookies[f"monitor_csv_{token}"] == "200"
+        assert "Path=/dashboard" in receipt.headers["set-cookie"]
+        assert "set-cookie" not in client.get(response.json()["downloadUrl"], params={"transfer": "invalid"}, headers=headers).headers
+        denied = client.get(response.json()["downloadUrl"], params={"transfer": token},
+                            headers={"x-monitor-admin-email": "second@example.com"})
+        assert denied.status_code in (403, 404)
+        assert denied.cookies[f"monitor_csv_{token}"] == str(denied.status_code)
         assert "利用者" not in download.text
         assert "roster_1" not in download.text and "user@example.com" not in download.text
         assert "'=危険な式" in download.text

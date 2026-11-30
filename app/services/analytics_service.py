@@ -4,6 +4,7 @@ import hashlib
 import math
 import json
 import logging
+from functools import wraps
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -74,6 +75,36 @@ class AnalyticsSnapshotConflictError(RuntimeError):
     """The published pointer and its run-versioned BQ projection disagree."""
 
     code = "analytics_snapshot_conflict"
+
+
+def _publication_versions(publication: dict[str, Any]) -> tuple[str, str]:
+    return str(publication.get("published_run_id") or ""), str(publication.get("news_published_run_id") or "")
+
+
+def _consistent_publication(read):
+    """Read one committed generation, retrying once if a publisher commits mid-read.
+
+    The production refresh and replay publishers commit facts and their new run
+    ID atomically, even for a replay that keeps the same watermark.
+    """
+    @wraps(read)
+    def checked(self, *args, **kwargs):
+        for _ in range(2):
+            publication = self._publication_snapshot()
+            opened = _publication_versions(publication)
+            try:
+                result = read(self, *args, publication=publication, **kwargs)
+            except (AnalyticsSnapshotConflictError, KeyError):
+                # If the selected person or their receipt changed during the
+                # read, try the new roster. A stable error keeps its own status.
+                if not opened[0] or self._current_publication_versions() == opened:
+                    raise
+                continue
+            if self._current_publication_versions() == opened:
+                return result
+        raise AnalyticsSnapshotConflictError("The analytics publication changed during the read")
+
+    return checked
 
 
 def _as_datetime(value: Any) -> datetime | None:
@@ -678,6 +709,12 @@ class AnalyticsService:
             return dict(snapshot) if isinstance(snapshot, dict) else {}
         return {"data_through": self._pipeline.data_through()}
 
+    def _current_publication_versions(self) -> tuple[str, str]:
+        reader = getattr(self._pipeline, "publication_versions", None)
+        if callable(reader):
+            return reader()
+        return _publication_versions(self._publication_snapshot())
+
     @staticmethod
     def _run_versioned_snapshot_id(
         publication: dict[str, Any],
@@ -853,6 +890,7 @@ class AnalyticsService:
             "rosterFingerprint": roster_fingerprint,
             "contentFingerprint": content_fingerprint_value,
             "publishedRunId": str(publication.get("published_run_id") or ""),
+            "newsPublishedRunId": str(publication.get("news_published_run_id") or ""),
             "windowStart": window.start_utc.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
             "windowEnd": window.end_utc.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
             "windowTimezone": window.timezone,
@@ -1104,8 +1142,7 @@ class AnalyticsService:
             "issues": issues,
         }
 
-    def _summary_panel_scope(self, window, area_key, cohort):
-        publication = self._publication_snapshot()
+    def _summary_panel_scope(self, window, area_key, cohort, publication):
         snapshot = self._roster_snapshot(AnalysisScope.GLOBAL, publication=publication)
         roster = [row for row in snapshot.rows if summary_cohort_matches(row, cohort)
                   and (not area_key or str(row.get("area_key") or "") == area_key)]
@@ -1116,7 +1153,7 @@ class AnalyticsService:
             "scopeUserCount": len(roster),
             "freshness": self._freshness(publication),
         }
-        return publication, snapshot, roster, metadata
+        return snapshot, roster, metadata
 
     def _period_attempts(self, window, publication, roster):
         roster_ids = {str(person["roster_id"]) for person in roster}
@@ -1131,8 +1168,9 @@ class AnalyticsService:
         ]
         return _attempt_rows(events)
 
-    def _usage_panel(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+    @_consistent_publication
+    def _usage_panel(self, *, publication, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        _, roster, metadata = self._summary_panel_scope(window, area_key, cohort, publication)
         attempts = self._period_attempts(window, publication, roster)
         return {
             **metadata,
@@ -1157,6 +1195,7 @@ class AnalyticsService:
         history = {item["roster_id"]: item for item in self._analytics.activity_history(
             window=window, roster_ids=[person["roster_id"] for person in roster],
             published_run_id=self._run_versioned_snapshot_id(publication), data_through=through,
+            news_published_run_id=str(publication.get("news_published_run_id") or ""),
         )} if roster else {}
         live = self._directory.activity_chat_history(roster, through=through, window=window, published=history) if roster and through else {}
         negatives = [person for person in roster
@@ -1206,8 +1245,9 @@ class AnalyticsService:
             }
         return rows
 
-    def overview(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication, scope_snapshot, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+    @_consistent_publication
+    def overview(self, *, publication, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        scope_snapshot, roster, metadata = self._summary_panel_scope(window, area_key, cohort, publication)
         data_through = _as_datetime(metadata["freshness"]["dataThrough"])
         attempts = self._period_attempts(window, publication, roster)
         events = _turns(attempts)
@@ -1239,13 +1279,15 @@ class AnalyticsService:
             **_overview_products(attempts, events),
         }
 
-    def products(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+    @_consistent_publication
+    def products(self, *, publication, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        _, roster, metadata = self._summary_panel_scope(window, area_key, cohort, publication)
         attempts = self._period_attempts(window, publication, roster)
         return {**metadata, **_overview_products(attempts, _turns(attempts))}
 
-    def activity(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+    @_consistent_publication
+    def activity(self, *, publication, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        _, roster, metadata = self._summary_panel_scope(window, area_key, cohort, publication)
         return {**metadata, **self._activity_distribution(roster, window, publication)}
 
     def _activity_distribution(self, roster, window, publication):
@@ -1287,8 +1329,8 @@ class AnalyticsService:
             "segments": segments,
         }
 
-    def regions(self, *, window: MetricsTimeWindow, cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication = self._publication_snapshot()
+    @_consistent_publication
+    def regions(self, *, publication, window: MetricsTimeWindow, cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
         freshness = self._freshness(publication)
         roster_snapshot = self._roster_snapshot(
             AnalysisScope.GLOBAL,
@@ -1353,6 +1395,7 @@ class AnalyticsService:
     def _users_for_scope(
         self,
         *,
+        publication,
         scope: AnalysisScope,
         cohort: SummaryCohort = SummaryCohort.ALL,
         q: str = "",
@@ -1362,7 +1405,6 @@ class AnalyticsService:
         filters: UserFilters | None = None,
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
-        publication = self._publication_snapshot()
         freshness = self._freshness(publication)
         scope_snapshot = self._roster_snapshot(
             scope,
@@ -1377,23 +1419,27 @@ class AnalyticsService:
             for item in scope_roster
             if not area_key or str(item.get("area_key") or "") == area_key
         ]
-        metrics = {
-            str(item.get("roster_id") or ""): item
-            for item in self._analytics.user_metrics(
-                window=window,
-                published_run_id=self._run_versioned_snapshot_id(publication),
-            )
-        }
+        run_id = self._run_versioned_snapshot_id(publication)
         roster_ids = {str(item["roster_id"]) for item in roster}
-        completion_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for item in self._analytics.overview_events(
-            window=window, roster_ids=sorted(roster_ids),
-            published_run_id=self._run_versioned_snapshot_id(publication),
-        ):
-            if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True)):
-                completion_by_user[str(item.get("roster_id") or "")].append(item)
+        # These reads all use the same publication. Overlap their network waits
+        # instead of making the list wait for three consecutive round trips.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            metric_read = pool.submit(
+                self._analytics.user_metrics, window=window,
+                data_through=_as_datetime(publication.get("data_through")), published_run_id=run_id,
+            )
+            event_read = pool.submit(
+                self._analytics.overview_events, window=window,
+                roster_ids=sorted(roster_ids), published_run_id=run_id,
+            )
+            activity_rows = self._activity_rows(roster, window, publication)
+            metrics = {str(item.get("roster_id") or ""): item for item in metric_read.result()}
+            completion_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for item in event_read.result():
+                person = str(item.get("roster_id") or "")
+                if person in roster_ids and bool(item.get("valid_question", True)):
+                    completion_by_user[person].append(item)
         attempts_by_user = {rid: _attempt_rows(items) for rid, items in completion_by_user.items()}
-        activity_rows = self._activity_rows(roster, window, publication)
         label_diagnostics = self._label_diagnostics(
             snapshot=scope_snapshot
         )
@@ -1491,9 +1537,11 @@ class AnalyticsService:
             "users": rows,
         }
 
+    @_consistent_publication
     def overview_users(
         self,
         *,
+        publication,
         cohort: SummaryCohort = SummaryCohort.ALL,
         q: str = "",
         area_key: str = "",
@@ -1503,7 +1551,7 @@ class AnalyticsService:
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
         return self._users_for_scope(
-            scope=AnalysisScope.GLOBAL,
+            publication=publication, scope=AnalysisScope.GLOBAL,
             cohort=cohort,
             q=q,
             area_key=area_key,
@@ -1513,9 +1561,11 @@ class AnalyticsService:
             window=window,
         )
 
+    @_consistent_publication
     def users(
         self,
         *,
+        publication,
         q: str = "",
         area_key: str = "",
         activity: str = "",
@@ -1524,7 +1574,7 @@ class AnalyticsService:
         window: MetricsTimeWindow,
     ) -> dict[str, Any]:
         return self._users_for_scope(
-            scope=AnalysisScope.USER_MAP,
+            publication=publication, scope=AnalysisScope.USER_MAP,
             q=q,
             area_key=area_key,
             activity=activity,
@@ -1533,13 +1583,13 @@ class AnalyticsService:
             window=window,
         )
 
+    @_consistent_publication
     def user_log_rows(
-        self, *, window: MetricsTimeWindow, scope: AnalysisScope, columns, history=None,
+        self, *, publication, window: MetricsTimeWindow, scope: AnalysisScope, columns, history=None,
         selection_window: MetricsTimeWindow | None = None,
         roster_id: str = "", cohort: SummaryCohort = SummaryCohort.ALL, q: str = "",
         area_key: str = "", activity: str = "", filters: UserFilters | None = None, expected_run: str = "",
     ) -> dict[str, Any]:
-        publication = self._publication_snapshot()
         run = self._run_versioned_snapshot_id(publication)
         if expected_run and expected_run != run:
             raise AnalyticsSnapshotConflictError("The displayed publication has changed")
@@ -1564,10 +1614,8 @@ class AnalyticsService:
         matched_numbers = None
         usage_fingerprint = ""
         if usage_filtered or activity:
-            table = self._users_for_scope(scope=scope, cohort=cohort, q=q, area_key=area_key,
+            table = self._users_for_scope(publication=publication, scope=scope, cohort=cohort, q=q, area_key=area_key,
                                           activity=activity, filters=filters, window=selection_window)
-            if table["publishedRunId"] != run:
-                raise AnalyticsSnapshotConflictError("The publication changed while selecting users")
             matched_numbers = {row["rosterId"] for row in table["users"]}
             usage_fingerprint = table["usageFingerprint"]
         selected = {}
@@ -1624,8 +1672,6 @@ class AnalyticsService:
             if history is None:
                 raise RuntimeError("conversation reader required for question/answer text")
             self._fill_log_text(text_groups, scope=scope, history=history, columns=columns)
-        if self._run_versioned_snapshot_id(self._publication_snapshot()) != run:
-            raise AnalyticsSnapshotConflictError("The publication changed while exporting user logs")
         return {**self._scope_metadata(scope=scope, snapshot=snapshot, publication=publication, window=window),
                 "freshness": self._freshness(publication), "usageFingerprint": usage_fingerprint, "rows": result}
 
@@ -1667,8 +1713,8 @@ class AnalyticsService:
                 for (_, output), bodies in zip(pairs, texts, strict=True):
                     output.update(bodies)
 
-    def user_detail(self, roster_id: str, *, window: MetricsTimeWindow, export_receipt: bool = False) -> dict[str, Any]:
-        publication = self._publication_snapshot()
+    @_consistent_publication
+    def user_detail(self, roster_id: str, *, publication, window: MetricsTimeWindow, export_receipt: bool = False) -> dict[str, Any]:
         freshness = self._freshness(publication)
         data_through = _as_datetime(freshness.get("dataThrough"))
         peer_snapshot = self._roster_snapshot(
@@ -1691,12 +1737,17 @@ class AnalyticsService:
         # links can still request that receipt; the file omits the number.
         number = roster_id if export_receipt else analytics_person_number(user)
         roster_id = str(user["roster_id"])
-        events = self._analytics.user_detail_events(
-            roster_id=roster_id,
-            window=window,
+        compared = [row for row in peer_roster if row["area"] == user["area"] or row["role"] == user["role"]]
+        compared_ids = {str(row["roster_id"]) for row in compared}
+        peer_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in self._analytics.overview_events(
+            window=window, roster_ids=sorted(compared_ids),
             published_run_id=self._run_versioned_snapshot_id(publication),
-        )
-        events = [item for item in events if str(item.get("roster_id") or "") == roster_id and bool(item.get("valid_question", True))]
+        ):
+            person = str(item.get("roster_id") or "")
+            if person in compared_ids and bool(item.get("valid_question", True)):
+                peer_events[person].append(item)
+        events = peer_events[roster_id]
         label_diagnostics = self._label_diagnostics(
             snapshot=peer_snapshot
         )
@@ -1762,7 +1813,6 @@ class AnalyticsService:
         ]
         modes = Counter(measured_modes)
         devices = Counter(measured_devices)
-        compared = [row for row in peer_roster if row["area"] == user["area"] or row["role"] == user["role"]]
         person_usage = self._activity_rows(compared, window, publication)
         usage = person_usage[roster_id]
         active_days = usage["businessUsageDays"]
@@ -1770,15 +1820,6 @@ class AnalyticsService:
             stamp.astimezone(ZoneInfo("Asia/Tokyo")).weekday() < 5
             for item in events if (stamp := _as_datetime(item.get("question_ts"))) is not None
         )
-        peer_ids = {str(item["roster_id"]) for item in peer_roster}
-        peer_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for item in self._analytics.overview_events(
-            window=window,
-            published_run_id=self._run_versioned_snapshot_id(publication),
-        ):
-            peer_id = str(item.get("roster_id") or "")
-            if peer_id in peer_ids and bool(item.get("valid_question", True)):
-                peer_events[peer_id].append(item)
         comparisons = {
             "area": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="area"),
             "role": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="role"),

@@ -622,16 +622,61 @@ test("Tokyo midnight removes yesterday's CSV link and a new file downloads", asy
   await expect(page.locator("#exportDownload")).toBeVisible();
 });
 
-test("a failed native transfer leaves a same-job retry", async ({ page }) => {
+test("a failed native transfer reports failure and retries the same file", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, exportDownloadFailures: 1 });
   await page.goto("/dashboard");
   await chooseReport(page, "overview_users");
   await expect.poll(() => exportDownloads(requests).length).toBe(1);
+  await expect(page.locator("#exportStatus")).toContainText("CSVをダウンロードできませんでした");
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "error");
   await expect(page.locator("#exportDownload")).toBeVisible();
   const retry = page.waitForEvent("download", download => download.failure().then(error => error === null));
   await page.locator("#exportDownload").click();
   const downloaded = await retry;
   expect(await downloadText(downloaded)).toContain('"job_1"');
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
   expect(exportCreates(requests)).toHaveLength(1);
+});
+
+test("a gateway error without a Monitor receipt offers a retry instead of a CSV", async ({ page }) => {
+  await installApiMocks(page);
+  const normal = page.attachmentServer.download;
+  let first = true;
+  page.attachmentServer.download = pathname => {
+    if (!first) return normal(pathname);
+    first = false;
+    return { status: 503, omitReceipt: true };
+  };
+  await page.goto("/dashboard");
+  await chooseReport(page, "overview_users");
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "error");
+  const saved = page.waitForEvent("download");
+  await page.locator("#exportDownload").click();
+  expect(await downloadText(await saved)).toContain('"job_1"');
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+});
+
+test("each tab waits for its own download and reports an unconfirmed response on timeout", async ({ page, context }) => {
+  await page.clock.install();
+  await installApiMocks(page);
+  const second = await context.newPage();
+  second.attachmentServer = page.attachmentServer;
+  await installApiMocks(second);
+  let intercept;
+  const intercepted = new Promise(resolve => { intercept = resolve; });
+  await page.route(/\/download\?transfer=/, route => intercept(route));
+  await Promise.all([page.goto("/dashboard"), second.goto("/dashboard")]);
+  await chooseReport(page, "overview_users");
+  const held = await intercepted;
+  const saved = second.waitForEvent("download");
+  await chooseReport(second, "overview_users");
+  expect(await downloadText(await saved)).toContain('"job_1"');
+  await expect(second.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+  await expect(page.locator("#exportStatus")).toHaveText("CSVを取得しています。");
+  await page.clock.fastForward(121000);
+  await expect(page.locator("#exportStatus")).toContainText("開始を確認できませんでした");
+  await expect(page.locator("#exportDownload")).toBeVisible();
+  await held.abort().catch(() => {});
+  await second.close();
 });

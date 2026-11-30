@@ -239,3 +239,17 @@ def test_optional_diagnostics_query_defect_preserves_published_body() -> None:
     assert snapshot["published_run_id"] == "run-1"
     assert snapshot["quality_diagnostics_available"] is False
     assert snapshot["quality_diagnostics_error_code"] == "query_invalid"
+
+
+def test_completion_check_reads_current_chat_and_news_without_reusing_an_earlier_query():
+    client = _Client([{"published_run_id": "chat-1", "news_published_run_id": "news-1"}],
+                     [{"published_run_id": "chat-1", "news_published_run_id": "news-2"}],
+                     ServiceUnavailable("cannot verify publications"))
+    repo = PipelineRepository(Settings(), client=client)
+    assert repo.publication_versions() == ("chat-1", "news-1")
+    assert repo.publication_versions() == ("chat-1", "news-2")
+    assert repo.publication_versions() == ("", "")
+    for sql, config, _ in client.calls:
+        assert "source = 'published'" in sql and "source = 'news_usage'" in sql
+        assert "pipeline_runs" not in sql
+        assert config.use_query_cache is False

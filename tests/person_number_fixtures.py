@@ -6,6 +6,10 @@ class TestNumberDirectory:
     """In-memory counterpart to the durable registry, for tests with synthetic snapshots."""
     __test__ = False
 
+    def trace_user(self, key, view):
+        from app.repositories.trace_roster import trace_lookup
+        return trace_lookup(self.list_users(include_inactive=True), self).get((view, key))
+
     def activity_chat_history(self, people, *, through, window, published):
         return {p["roster_id"]: ChatUsage(used=False, complete=True) for p in people}
 

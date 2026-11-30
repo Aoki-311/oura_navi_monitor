@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.analysis_scopes import AnalysisScope, display_department, display_employment
 from app.domain.user_log_columns import USER_LOG_COLUMNS
-from app.domain.report_columns import DETAIL_COLUMNS, ISOLATED_COUNT_COLUMN, SUMMARY_COLUMNS, column_choices, validate_columns
+from app.domain.report_columns import DETAIL_COLUMNS, SUMMARY_COLUMNS, column_choices, validate_columns
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
@@ -55,6 +55,7 @@ class _ExportSelection(BaseModel):
     activity: str = Field(default="", pattern="^(|high|middle|low|dormant|unused)$")
     sort: str = Field(default="last_desc", pattern=USER_SORT_PATTERN)
     filters: UserFilters = Field(default_factory=UserFilters)
+    expectedNewsPublishedRunId: str | None = Field(default=None, max_length=160)
     expectedPublishedRunId: str = Field(min_length=1, max_length=160)
     expectedRosterFingerprint: str = Field(min_length=1, max_length=160)
     expectedContentFingerprint: str = Field(min_length=1, max_length=160)
@@ -189,6 +190,7 @@ def _measurement_fields(
 def _assert_snapshot(
     *,
     actual_run: str,
+    actual_news_run: str,
     actual_roster: str,
     actual_content: str,
     actual_usage: str = "",
@@ -200,6 +202,7 @@ def _assert_snapshot(
 ) -> None:
     if (
         actual_run != request.expectedPublishedRunId
+        or (request.expectedNewsPublishedRunId is not None and actual_news_run != request.expectedNewsPublishedRunId)
         or actual_roster != request.expectedRosterFingerprint
         or actual_content != request.expectedContentFingerprint
         or (request.expectedUsageFingerprint and actual_usage != request.expectedUsageFingerprint)
@@ -310,7 +313,7 @@ def _create_content(
             ),
         )
         _assert_snapshot(
-            actual_run=payload.publishedRunId,
+            actual_run=payload.publishedRunId, actual_news_run=payload.newsPublishedRunId,
             actual_roster=payload.rosterFingerprint,
             actual_content=payload.contentFingerprint, actual_usage=payload.usageFingerprint,
             actual_policy=payload.scopePolicyVersion,
@@ -332,8 +335,6 @@ def _create_content(
         if through and payload.freshness.state != "unknown":
             end = min(window.end_utc, datetime.fromisoformat(through.replace("Z", "+00:00")))
             partial_days = "; ".join(partial_local_days(window.start_utc, end, window.timezone))
-        include_isolated = bool(payload.contentDiagnostics.rosterIsolatedCount) or ISOLATED_COUNT_COLUMN in (request.columns or ())
-        headers = (*SUMMARY_COLUMNS, ISOLATED_COUNT_COLUMN) if include_isolated else SUMMARY_COLUMNS
         rows = [
             [
                 display_employment(item.role, item.department),
@@ -362,13 +363,13 @@ def _create_content(
                 *_mode_counts(item.modes, item.userMessageCountInPeriod),
                 *_mode_counts(item.attemptModes, item.answerAttempts),
                 _FRESHNESS_LABELS[payload.freshness.state], partial_days,
-                *([payload.contentDiagnostics.rosterIsolatedCount] if include_isolated else []),
+                payload.contentDiagnostics.rosterIsolatedCount,
             ]
             for item in payload.users
         ]
         return (
             _report_filename(f"monitor_summary_{request.cohort}", window, row_count=len(rows), data_through=through),
-            _csv_text(headers, rows, request.columns),
+            _csv_text(SUMMARY_COLUMNS, rows, request.columns),
             len(rows),
             {
                 "published_run_id": payload.publishedRunId,
@@ -402,7 +403,7 @@ def _create_content(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="user not found") from exc
     _assert_snapshot(
-        actual_run=payload.publishedRunId,
+        actual_run=payload.publishedRunId, actual_news_run=payload.newsPublishedRunId,
         actual_roster=payload.rosterFingerprint,
         actual_content=payload.contentFingerprint, actual_usage=payload.usageFingerprint,
         actual_policy=payload.scopePolicyVersion,
@@ -557,6 +558,7 @@ def _create_user_log_content(request: UserLogExportRequest, service: AnalyticsSe
     except (GoogleAPICallError, GoogleAuthError) as exc:
         raise HTTPException(503, "ログの取得に失敗しました。時間をおいて再実行してください。") from exc
     if (data["publishedRunId"] != request.expectedPublishedRunId
+            or (request.expectedNewsPublishedRunId is not None and data.get("newsPublishedRunId", "") != request.expectedNewsPublishedRunId)
             or data["rosterFingerprint"] != request.expectedRosterFingerprint
             or data["contentFingerprint"] != request.expectedContentFingerprint
             or (request.expectedUsageFingerprint and data.get("usageFingerprint") != request.expectedUsageFingerprint)
@@ -646,6 +648,8 @@ def create_export_job(
     if isinstance(request, ExportJobRequest) and request.columns is None:
         # Preserve the retry identity of existing full-report downloads.
         request_shape.pop("columns")
+    if request.expectedNewsPublishedRunId is None:
+        request_shape.pop("expectedNewsPublishedRunId", None)
     if not request.expectedUsageFingerprint:
         request_shape.pop("expectedUsageFingerprint")
     request_hash = hashlib.sha256(

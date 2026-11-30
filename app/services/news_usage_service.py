@@ -135,6 +135,12 @@ def _is_active_event(item: dict[str, Any]) -> bool:
     )
 
 
+def _is_content_click(item: dict[str, Any]) -> bool:
+    return item["event_name"] == "detail_view" or (
+        item["event_name"] == "outbound_click" and item.get("link_kind") == "primary"
+    )
+
+
 def _export_operation_key(item: dict[str, Any]) -> tuple[str, str, str]:
     return (
         _text(item.get("roster_id")),
@@ -678,12 +684,12 @@ class NewsUsageService:
 
     @staticmethod
     def _article_rows(
-        rows: list[dict[str, Any]], *, primary_action: str
+        rows: list[dict[str, Any]], *, primary_action: str, for_csv: bool = False
     ) -> tuple[list[dict[str, Any]], int]:
         grouped: dict[tuple[str, ...], dict[str, Any]] = {}
         for item in rows:
             content_id = _text(item.get("content_event_id"))
-            if not content_id:
+            if not content_id and not for_csv:
                 continue
             key = (
                 content_id,
@@ -713,6 +719,8 @@ class NewsUsageService:
                 aggregate["detailViews"] += 1
             if _text(item.get("event_name")) == "outbound_click":
                 aggregate["outboundClicks"] += 1
+            if for_csv and _is_content_click(item):
+                aggregate["contentClicks"] = aggregate.get("contentClicks", 0) + 1
             aggregate["_users"].add(_text(item.get("roster_id")))
         output = []
         for aggregate in grouped.values():
@@ -728,7 +736,7 @@ class NewsUsageService:
                 row["contentEventVersion"],
             )
         )
-        return output[:MAX_POPULAR_ARTICLES], len(output)
+        return (output if for_csv else output[:MAX_POPULAR_ARTICLES]), len(output)
 
     @staticmethod
     def _organization_rows(
@@ -778,6 +786,7 @@ class NewsUsageService:
         roster: list[dict[str, Any]],
         active_rows: list[dict[str, Any]],
         query: NewsUsageQuery,
+        *, include_numbers: bool,
     ) -> list[dict[str, Any]]:
         events_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in active_rows:
@@ -803,7 +812,7 @@ class NewsUsageService:
             timestamps = [event["occurred_at"] for event in events]
             output.append(
                 {
-                    "rosterId": analytics_person_number(item),
+                    "rosterId": analytics_person_number(item) if include_numbers else "",
                     "area": _text(item.get("area")),
                     "areaKey": _text(item.get("area_key")),
                     "workplace": _text(item.get("workplace")),
@@ -976,10 +985,7 @@ class NewsUsageService:
                 for target in (totals, bucket):
                     target["tabViews"] += 1
                     target[f"{prefix}TabViews"] += 1
-            is_click = name == "detail_view" or (
-                name == "outbound_click" and item.get("link_kind") == "primary"
-            )
-            if not is_click:
+            if not _is_content_click(item):
                 continue
             for target in (totals, bucket):
                 target["contentClicks"] += 1
@@ -1055,6 +1061,7 @@ class NewsUsageService:
         _roster_id: str = "",
         _area_key: str = "",
         _dashboard: bool = False,
+        _for_csv: bool = False,
         cohort: SummaryCohort = SummaryCohort.ALL,
     ) -> dict[str, Any]:
         cohort = SummaryCohort(cohort)
@@ -1185,7 +1192,7 @@ class NewsUsageService:
                     item for item in roster
                     if str(item.get("area_key") or "") == _area_key
                 ]
-            if _roster_id or not _dashboard:
+            if _roster_id or selection.query or not (_dashboard or _for_csv):
                 attach_person_numbers(roster, self._directory)
             storage_key = ""
             if _roster_id:
@@ -1251,20 +1258,32 @@ class NewsUsageService:
             self._validate_events(raw_events, publication)
         )
         roster_by_id = {_text(item.get("roster_id")): item for item in roster}
+        visible_start = max(window.start_utc, measurement_start)
+        visible_end = min(window.end_utc, data_through)
         filtered = [
             item
             for item in events
-            if _text(item.get("roster_id")) in roster_by_id
+            if visible_start <= item["occurred_at"] < visible_end
+            and _text(item.get("roster_id")) in roster_by_id
             and (not storage_key or _text(item.get("roster_id")) == storage_key)
             and self._matches(item, selection, roster_by_id)
         ]
         active = [item for item in filtered if _is_active_event(item)]
-        if _dashboard:
-            return self._dashboard_report(
+        if _dashboard or _for_csv:
+            dashboard = self._dashboard_report(
                 rows=filtered, window=window, publication=publication,
                 measurement_start=measurement_start, scope=_scope,
                 roster_id=_roster_id, now=now, cohort=cohort,
             )
+            if _dashboard:
+                return dashboard
+            article_events = [row for row in filtered if row["event_name"] in {"detail_view", "outbound_click"}]
+            articles, _ = self._article_rows(article_events, primary_action="detail", for_csv=True)
+            return {
+                **dashboard,
+                "windowTimezone": window.timezone, "selection": self._selection(selection),
+                "organizations": self._organizations(roster, active, selection, include_numbers=False), "articles": articles,
+            }
         diagnostics = self._repository.unmatched_event_diagnostics(
             window=window,
             publication_data_through=data_through,
@@ -1522,27 +1541,60 @@ class NewsUsageService:
                     - {""}
                 ),
             },
-            "organizations": {
-                "users": self._user_rows(roster, active_rows, query),
-                "departments": self._organization_rows(
-                    roster,
-                    active_rows,
-                    key_field="department",
-                    label_field="department",
-                ),
-                "regions": self._organization_rows(
-                    roster,
-                    active_rows,
-                    key_field="area_key",
-                    label_field="area",
-                ),
-            },
+            "organizations": self._organizations(roster, active_rows, query),
         }
+
+    def _organizations(
+        self, roster: list[dict[str, Any]], active_rows: list[dict[str, Any]], query: NewsUsageQuery,
+        *, include_numbers: bool = True,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return {
+            "users": self._user_rows(roster, active_rows, query, include_numbers=include_numbers),
+            "departments": self._organization_rows(roster, active_rows, key_field="department", label_field="department"),
+            "regions": self._organization_rows(roster, active_rows, key_field="area_key", label_field="area"),
+        }
+
+    @staticmethod
+    def _dashboard_csv_rows(report: dict[str, Any]):
+        totals = report["totals"]
+        for channel in ("news", "society"):
+            row = {
+                "record_type": "channel_total", "channel": channel,
+                "tab_views": totals[f"{channel}TabViews"], "content_clicks": totals[f"{channel}ContentClicks"],
+            }
+            if channel == "news":
+                row.update(domestic_clicks=totals["newsDomesticClicks"], overseas_clicks=totals["newsOverseasClicks"],
+                           unknown_geography_clicks=totals["newsUnknownGeographyClicks"])
+            yield row
+        for day in report["trend"]:
+            for channel in ("news", "society"):
+                yield {
+                    "record_type": "daily_channel", "date": day["date"], "channel": channel,
+                    "tab_views": day[f"{channel}TabViews"], "content_clicks": day[f"{channel}ContentClicks"],
+                }
+        for item in report["newsCategories"]:
+            yield {
+                "record_type": "news_category", "channel": "news", "key": item["key"], "label": item["label"],
+                "content_clicks": item["clicks"], "domestic_clicks": item["domesticClicks"],
+                "overseas_clicks": item["overseasClicks"], "unknown_geography_clicks": item["unknownGeographyClicks"],
+            }
+        for item in report["societyCategories"]:
+            yield {
+                "record_type": "society_category", "channel": "society", "key": item["key"],
+                "label": item["label"], "content_clicks": item["clicks"],
+            }
+            for source in item["sources"]:
+                yield {
+                    "record_type": "society_source", "channel": "society", "category": item["key"],
+                    "source_id": source["key"], "label": source["label"], "content_clicks": source["clicks"],
+                }
 
     @staticmethod
     def csv_bytes(report: dict[str, Any], selected_columns: list[str] | None = None) -> bytes:
         columns = REPORT_COLUMNS["news"] if selected_columns is None else selected_columns
         rows: list[dict[str, Any]] = []
+        if report.get("contractVersion") == "news_usage_dashboard_v1":
+            rows.extend(NewsUsageService._dashboard_csv_rows(report))
         for item in report.get("organizations", {}).get("users", []):
             rows.append(
                 {
@@ -1576,6 +1628,7 @@ class NewsUsageService:
                 )
         seen_articles: set[tuple[str, ...]] = set()
         article_collections = (
+            report.get("articles", []),
             report.get("detailBehavior", {}).get("popularArticles", []),
             report.get("outboundBehavior", {}).get("popularArticles", []),
         )
@@ -1606,6 +1659,7 @@ class NewsUsageService:
                     "active_users": item.get("activeUsers"),
                     "detail_views": item.get("detailViews"),
                     "outbound_clicks": item.get("outboundClicks"),
+                    "content_clicks": item.get("contentClicks", 0) if "articles" in report else None,
                 }
             )
         state = report.get("state", {})

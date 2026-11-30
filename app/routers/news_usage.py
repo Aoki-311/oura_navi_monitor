@@ -89,6 +89,7 @@ def _report(
     q: str,
     cohort: SummaryCohort = SummaryCohort.ALL,
     area_key: str = "",
+    for_csv: bool = False,
 ) -> dict:
     window = _window(
         settings=settings,
@@ -102,6 +103,7 @@ def _report(
         return service.report(
             window=window,
             cohort=cohort,
+            _for_csv=for_csv,
             **({"_area_key": area_key} if area_key else {}),
             query=_selection(
                 channel=channel,
@@ -264,6 +266,7 @@ def news_usage_report_csv(
         q=q,
         cohort=cohort,
         area_key=area_key,
+        for_csv=True,
     )
     if report.get("state", {}).get("availability") != "available":
         raise HTTPException(

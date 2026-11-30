@@ -21,6 +21,7 @@ from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
 from app.repositories.iap_queue import IapQueue, public as public_iap
 from app.repositories.person_numbers import PersonNumberRegistry
+from app.repositories.trace_roster import LiveTraceRoster
 from app.repositories.read_cache import PublishedReadCache
 from app.settings import Settings
 
@@ -132,6 +133,13 @@ class UserDirectoryRepository:
     @cached_property
     def _numbers(self):
         return PersonNumberRegistry(self._client, self._claim_collection())
+
+    @cached_property
+    def _trace_roster(self):
+        return LiveTraceRoster(self, self._client, self._users, self._settings.monitor_firestore_read_timeout_seconds)
+
+    def trace_user(self, key, view):
+        return self._trace_roster.get(key, view)
 
     def ensure_analytics_numbers(self, roster_ids: list[str]) -> dict[str, str]:
         return self._numbers.ensure(roster_ids)

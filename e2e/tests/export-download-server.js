@@ -13,11 +13,14 @@ const nativeExportTest = test.extend({
   attachmentServer: async ({}, use) => {
     const fixture = {};
     const server = createServer(async (request, response) => {
-      const pathname = new URL(request.url, "http://localhost").pathname;
+      const url = new URL(request.url, "http://localhost");
+      const pathname = url.pathname;
       try {
         if (request.method === "GET" && /^\/api\/export\/jobs\/[\w-]+\/download$/.test(pathname)) {
           const job = fixture.download?.(pathname);
-          if (!job || job.status) { response.writeHead(job?.status || 404).end(); return; }
+          const token = url.searchParams.get("transfer");
+          if (token && !job?.omitReceipt) response.setHeader("Set-Cookie", `monitor_csv_${token}=${job?.status || (job ? 200 : 404)}; Path=/dashboard; SameSite=Strict`);
+          if (!job || job.status) { response.writeHead(job?.status || 404, {"Content-Type": "text/plain"}).end("Download unavailable"); return; }
           response.writeHead(200, { "Content-Type": "text/csv; charset=utf-8",
             "Content-Disposition": `attachment; filename="${job.filename}"`, "Cache-Control": "no-store" });
           response.end(job.csv);

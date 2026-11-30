@@ -52,6 +52,8 @@ def test_partitioned_dashboard_queries_always_bind_partition_dates() -> None:
         assert "question_date BETWEEN @start_date AND @end_date" in sql
         assert "valid_question = TRUE" in sql
         assert "dashboard_events_v2" in sql
+        assert "facts.question_ts < (" in sql and "SELECT data_through FROM" in sql
+        assert "AND published_run_id = @published_run_id" in sql
         parameters = {item.name: item.value for item in config.query_parameters}
         assert str(parameters["start_date"]) == "2026-08-23"
         assert str(parameters["end_date"]) == "2026-08-24"
@@ -76,6 +78,14 @@ def test_user_metrics_binds_history_and_exact_as_of_to_the_transaction_window() 
     assert parameters["as_of"].value == _window().end_utc
     assert parameters["published_run_id"].value == "run-1"
     assert "today" not in parameters
+
+
+def test_partial_day_user_metrics_stop_at_the_publication_cutoff():
+    client = _Client()
+    repository = AnalyticsRepository(Settings(monitor_analytics_start_at="2026-03-16T00:00:00Z"), client=client)
+    cutoff = _window().start_utc
+    repository.user_metrics(window=_window(), published_run_id="run-1", data_through=cutoff)
+    assert next(p.value for p in client.calls[0][1].query_parameters if p.name == "as_of") == cutoff
 
 
 def test_published_roster_snapshot_is_read_only_from_the_captured_run() -> None:
@@ -164,11 +174,14 @@ def test_activity_query_scopes_request_days_and_actual_news_operations_to_each_p
         monitor_news_usage_start_at="2026-03-16T00:00:00+09:00",
     ), client=client)
     repository.activity_history(window=_window(), roster_ids=["b", "a", "a"],
-                                published_run_id="published", data_through=_window().end_utc)
+                                published_run_id="published", data_through=_window().end_utc,
+                                news_published_run_id="news-run")
     sql, config, _ = client.calls[0]
     params = {item.name: item for item in config.query_parameters}
     assert params["people"].values == ["a", "b"]
     assert set(params["news_actions"].values) == ACTIVE_EVENT_NAMES
+    assert params["news_run"].value == "news-run"
+    assert "publication_run_id = @news_run" in sql and "n.published_run_id = @news_run" in sql
     assert "question_date BETWEEN @history_start_date" in sql
     assert "snapshot_run_id = @published_run_id" in sql
     assert "QUALIFY ROW_NUMBER()" in sql and "history_identity_pending" in sql

@@ -18,8 +18,7 @@ test("user detail keeps profile, demand portrait and conversation-message double
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");
   await expect(page.locator(".conversationJourney .conversationList")).toBeVisible();
   await expect(page.locator(".conversationJourney .messageList")).toBeVisible();
-  await expect(page.locator('[data-module="summary"]')).not.toContainText("8 / 10名を計測");
-  await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率 84.0%");
+  await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率 84.0%（対象10名のうち計測8名）");
   await expect(page.locator('[data-module="summary"]')).not.toContainText("8 / 10件を計測");
 });
 

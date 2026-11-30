@@ -250,3 +250,58 @@ def test_analysis_title_omits_owner_identity_and_preserves_other_conversation_ti
         assert [row["title"] for row in response.json()["conversations"]] == ["", "", "商品説明"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_live_trace_reads_one_user_after_cold_load_and_sees_legacy_edits(monkeypatch):
+    import os
+    from uuid import uuid4
+
+    import pytest
+    from google.api_core.exceptions import ServiceUnavailable
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import firestore
+    from app.repositories import trace_roster
+    from app.repositories.user_directory import UserDirectoryRepository
+
+    if not os.getenv("FIRESTORE_EMULATOR_HOST", "").startswith(("127.0.0.1:", "localhost:")):
+        pytest.skip("loopback Firestore emulator required")
+    client = firestore.Client(project="demo-trace-" + uuid4().hex[:14], credentials=AnonymousCredentials())
+    directory = UserDirectoryRepository(_local_settings(), client=client)
+    people = directory._user_collection()
+    row = _Directory("DM専任").get_user("roster_1")
+    users = {"roster_1": row, "roster_2": {**row, "roster_id": "roster_2", "email": "two@example.invalid", "chat_user_id": "chat_2"}}
+    for key, user in users.items():
+        people.document(key).set(user)
+    lookups = []
+    def count_build(rows, owner):
+        rows = list(rows)
+        lookups.append(len(rows))
+        return build(rows, owner)
+    build = trace_roster.trace_lookup
+    monkeypatch.setattr(trace_roster, "trace_lookup", count_build)
+    number = expected_number("roster_1")
+    index = directory._trace_roster
+    try:
+        assert directory.trace_user(number, "analysis")["roster_id"] == "roster_1"
+        assert directory.trace_user(number, "analysis")["roster_id"] == "roster_1"
+        assert lookups == [2]
+        # An out-of-band edit bypasses every Monitor writer and its unique claims.
+        people.document("roster_2").update({"email": " USER@EXAMPLE.COM "})
+        assert directory.trace_user(number, "analysis") is None
+        people.document("roster_2").delete()
+        assert directory.trace_user(number, "analysis")["roster_id"] == "roster_1"
+        people.document("roster_1").update({"is_active": False})
+        assert directory.trace_user(number, "analysis") is None
+        assert directory.trace_user("roster_1", "inactive_management")["roster_id"] == "roster_1"
+        index._close()  # Cloud Run instance idle / expired stream
+        assert directory.trace_user(number, "analysis") is None
+        people.document("roster_1").update({"is_active": True})
+        assert directory.trace_user(number, "analysis")["roster_id"] == "roster_1"
+        def disconnected(_):
+            raise ServiceUnavailable("simulated disconnected watch")
+        monkeypatch.setattr(index, "_synchronize", disconnected)
+        people.document("roster_1").delete()
+        assert directory.trace_user(number, "analysis") is None
+    finally:
+        index._close()
+        client.close()

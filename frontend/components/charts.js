@@ -205,7 +205,7 @@ export function usageTrendChart(canvas, rows) {
       ],
     },
     options: { ...baseOptions, interaction: { intersect: false, mode: "index" }, scales: { ...baseOptions.scales, y: countAxis, y1: countRightAxis } },
-  }, { summary: "日別の質問数と利用人数", headers: ["日付", "質問数", "利用人数"], rows: rows.map((row) => [row.date, row.questions, row.activeUsers]) });
+  }, { summary: "日別の質問数と利用人数", headers: ["日付", "質問数", "利用人数"], rows: rows.map((row) => [row.date, row.questions ?? "未確認", row.activeUsers ?? "未確認"]) });
 }
 
 export function newsUsageTrendChart(canvas, rows) {

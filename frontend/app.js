@@ -24,6 +24,7 @@ const exportRetryButton = document.querySelector("#exportRetryButton");
 const exportStatus = document.querySelector("#exportStatus");
 const exportDownload = document.querySelector("#exportDownload");
 let exportExpiryTimer = 0;
+let nativeTransfer = null;
 let newsSnapshot = null;
 const toastElement = document.querySelector("#toast");
 const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]);
@@ -402,6 +403,7 @@ function exportContextKey(state, snapshot) {
   return JSON.stringify({
     ...exportRouteContext(state),
     publishedRunId: String(snapshot?.publishedRunId || ""),
+    newsPublishedRunId: snapshot?.newsPublishedRunId ?? null,
     rosterFingerprint: String(snapshot?.rosterFingerprint || ""),
     contentFingerprint: String(snapshot?.contentFingerprint || ""),
     usageFingerprint: String(snapshot?.usageFingerprint || ""),
@@ -478,6 +480,8 @@ function updateExportControls() {
 }
 
 function clearDownload() {
+  nativeTransfer?.abort();
+  nativeTransfer = null;
   window.clearTimeout(exportExpiryTimer);
   if (exportDownload.href.startsWith("blob:")) URL.revokeObjectURL(exportDownload.href);
   exportDownload.hidden = true;
@@ -850,11 +854,77 @@ exportMenu.addEventListener("click", (event) => {
   }
 });
 
-function offerDownload(kind, url, filename, expiresAt) {
+function nativeDownloadStatus(url, signal) {
+  // Keep the file on the browser's download stream. Only the response status
+  // crosses back into the dashboard; each tab and each retry has its own token.
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const name = "monitor_csv_" + token;
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.title = "CSVダウンロード";
+  const target = new URL(url);
+  target.searchParams.set("transfer", token);
+  return new Promise(resolve => {
+    const receipt = () => Number(document.cookie.split("; ").find(value => value.startsWith(name + "="))?.split("=")[1]) || 0;
+    const done = status => {
+      window.clearInterval(poll);
+      window.clearTimeout(timeout);
+      frame.onload = null;
+      frame.remove();
+      signal.removeEventListener("abort", cancel);
+      document.cookie = name + "=; Path=/dashboard; Max-Age=0; SameSite=Strict";
+      resolve(status);
+    };
+    const cancel = () => done(0);
+    const poll = window.setInterval(() => {
+      const status = receipt();
+      if (status) done(status);
+    }, 100);
+    const timeout = window.setTimeout(() => done(-1), 120000);
+    signal.addEventListener("abort", cancel, { once: true });
+    frame.onload = () => {
+      // Attachments don't replace the frame document. An error page from IAP
+      // or a proxy does, even when the request didn't reach Monitor.
+      try { if (frame.contentWindow.location.href === "about:blank") return; } catch { /* cross-origin error or sign-in */ }
+      done(receipt());
+    };
+    frame.src = target.href;
+    document.body.append(frame);
+  });
+}
+
+exportDownload.addEventListener("click", async event => {
+  const kind = exportDownload.dataset.kind;
+  if (!kind || kind === "news") return;
+  event.preventDefault();
+  nativeTransfer?.abort();
+  const controller = new AbortController();
+  nativeTransfer = controller;
+  setExportStatus("CSVを取得しています。", kind);
+  const status = await nativeDownloadStatus(exportDownload.href, controller.signal);
+  if (controller.signal.aborted) return;
+  nativeTransfer = null;
+  if (status === 200) {
+    setExportStatus(downloadStartedMessage(kind, exportDownload.dataset.empty === "true"), kind, "success");
+  } else if (status === -1) {
+    setExportStatus("ダウンロードの開始を確認できませんでした。ブラウザのダウンロード履歴を確認し、見当たらない場合はもう一度お試しください。", kind, "error");
+  } else if (status === 404 || status === 410) {
+    clearDownload();
+    setExportStatus("このダウンロードリンクは使えません。「CSV出力」からもう一度作成してください。", kind, "error");
+  } else if (status === 401 || status === 403) {
+    clearDownload();
+    setExportStatus("ダウンロードする権限を確認できませんでした。ログインし直してお試しください。", kind, "error");
+  } else {
+    setExportStatus("CSVをダウンロードできませんでした。少し時間をおいて「もう一度ダウンロード」を押してください。", kind, "error");
+  }
+});
+
+function offerDownload(kind, url, filename, expiresAt, empty = false) {
   clearDownload();
   exportDownload.href = url;
   exportDownload.download = filename;
   exportDownload.dataset.kind = kind;
+  exportDownload.dataset.empty = String(empty);
   exportDownload.hidden = false;
   exportExpiryTimer = window.setTimeout(() => {
     clearDownload();
@@ -903,6 +973,7 @@ async function startReport(kind, selection = {}) {
       ...scope,
       ...report,
       expectedPublishedRunId: snapshot.publishedRunId,
+      ...(snapshot.newsPublishedRunId != null ? { expectedNewsPublishedRunId: snapshot.newsPublishedRunId } : {}),
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,
       ...(snapshot.usageFingerprint && (kind !== "user_logs" || (state.page === "overview" &&
@@ -918,8 +989,7 @@ async function startReport(kind, selection = {}) {
       return;
     }
     transaction.phase = "committed";
-    offerDownload(kind, job.downloadUrl, job.filename, Date.parse(job.expiresAt));
-    setExportStatus(downloadStartedMessage(kind, job.rowCount === 0), kind, "success");
+    offerDownload(kind, job.downloadUrl, job.filename, Date.parse(job.expiresAt), job.rowCount === 0);
   } catch (error) {
     if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
       showExportError(error, kind, selection);
