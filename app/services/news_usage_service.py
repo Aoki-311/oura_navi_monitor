@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.domain.news_activity import ACTIVE_EVENT_NAMES
+from app.domain.report_columns import REPORT_COLUMNS
 
 import csv
 import io
@@ -1539,32 +1540,8 @@ class NewsUsageService:
         }
 
     @staticmethod
-    def csv_bytes(report: dict[str, Any]) -> bytes:
-        columns = (
-            "record_type",
-            "key",
-            "label",
-            "channel",
-            "content_event_version",
-            "business_unit",
-            "geography",
-            "source_id",
-            "category",
-            "department",
-            "region",
-            "workplace",
-            "role",
-            "scope_users",
-            "active_users",
-            "actions",
-            "detail_views",
-            "outbound_clicks",
-            "active_days",
-            "last_active_at",
-            "freshness",
-            "data_through",
-            "partial_dates",
-        )
+    def csv_bytes(report: dict[str, Any], selected_columns: list[str] | None = None) -> bytes:
+        columns = REPORT_COLUMNS["news"] if selected_columns is None else selected_columns
         rows: list[dict[str, Any]] = []
         for item in report.get("organizations", {}).get("users", []):
             rows.append(

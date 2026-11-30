@@ -1,3 +1,4 @@
+const { reportOption } = require("../export-menu.cjs");
 const { test, expect } = require("@playwright/test");
 const {
   detail,
@@ -75,7 +76,7 @@ test("summary isolates non-exact roles, keeps valid rows, and disables CSV", asy
   });
   expect(modelState.scopeUserCount).toBeNull();
   expect(modelState.contentDiagnostics.exportAvailable).toBeFalsy();
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requests.some((row) => row.path === "/api/export/jobs")).toBeFalsy();
 });
 

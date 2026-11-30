@@ -1,6 +1,22 @@
 const { test, expect } = require("@playwright/test");
 const { openManagedUser, installApiMocks, makeManagedUsers, managedLabels, managedUsers } = require("./fixtures");
 
+test("opening the staff form immediately focuses the name and lets the operator move straight to email", async ({ page }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard?page=management");
+  const focus = await page.locator("#newUser").evaluate(async (button) => {
+    button.click();
+    const initial = document.activeElement.name;
+    document.querySelector("#userForm [name=email]").focus();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return [initial, document.activeElement.name];
+  });
+  expect(focus).toEqual(["name", "email"]);
+  await page.keyboard.type("example@example.invalid");
+  await expect(page.locator("#userForm [name=email]")).toHaveValue("example@example.invalid");
+  await expect(page.locator("#userForm [name=name]")).toHaveValue("");
+});
+
 test("user management edits roster fields without label, employment or manual replay controls", async ({ page }) => {
   const requests = []; await installApiMocks(page, { requests }); await openManagedUser(page);
   await expect(page.locator(".drawer")).toBeVisible();
@@ -387,163 +403,6 @@ test("a readback_conflict response is treated as committed and can only retry ca
   await expect(page.locator("#toast")).toContainText("ユーザー情報を保存しました");
   expect(patchCount).toBe(1);
   expect(readbackCount).toBe(2);
-});
-
-test("a normalized duplicate label can be repaired by renaming one exact row while unsafe catalog edits stay locked", async ({ page }) => {
-  const safeLabel = managedLabels.labels[0];
-  const duplicateA = {
-    labelId: "label_dup_a", name: " ＴＥＳＴ ", color: "#386dff", usageCount: 0,
-    isActive: true, labelIssues: ["duplicate_label_name"], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com",
-  };
-  const duplicateB = {
-    labelId: "label_dup_b", name: "test", color: "#ffb340", usageCount: 0,
-    isActive: true, labelIssues: ["duplicate_label_name"], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com",
-  };
-  const repairedA = {
-    ...duplicateA,
-    name: "重点フォロー",
-    labelIssues: [],
-    updatedAt: "2026-08-24T01:00:04Z",
-  };
-  const repairedB = { ...duplicateB, labelIssues: [] };
-  let repaired = false;
-  let patchCount = 0;
-  let patchBody = null;
-  await installApiMocks(page);
-  await page.route(/\/api\/admin\/labels(?:\?.*)?$/, async (route) => {
-    if (route.request().method() !== "GET") return route.fallback();
-    return route.fulfill({
-      status: 200,
-      json: { labels: repaired ? [safeLabel, repairedA, repairedB] : [safeLabel, duplicateA, duplicateB] },
-    });
-  });
-  await page.route("**/api/admin/labels/label_dup_a", async (route) => {
-    if (route.request().method() !== "PATCH") return route.fallback();
-    patchCount += 1;
-    patchBody = route.request().postDataJSON();
-    repaired = true;
-    return route.fulfill({ status: 200, json: repairedA });
-  });
-  await page.goto("/dashboard?page=management&management_tab=labels");
-
-  await page.getByRole("tab", { name: /ユーザー管理/ }).click();
-  await page.locator('[data-edit-user="manage_test_1"]').first().click();
-  await expect(page.locator("#userForm")).not.toContainText("管理ラベル");
-  await page.getByRole("button", { name: "キャンセル" }).click();
-  await page.getByRole("tab", { name: /ラベル管理/ }).click();
-  await expect(page.getByRole("button", { name: "ラベルを追加" })).toBeDisabled();
-  await expect(page.locator('[data-edit-label="label_1"]')).toBeDisabled();
-  await expect(page.locator('[data-edit-label="label_dup_a"]')).toBeEnabled();
-  await expect(page.locator('[data-edit-label="label_dup_a"]')).toHaveText("名称を修復");
-  await page.locator('[data-edit-label="label_dup_a"]').click();
-  await expect(page.locator("#labelForm fieldset")).toHaveAttribute("disabled", "");
-  await expect(page.getByRole("button", { name: "削除" })).toBeDisabled();
-  await page.locator('#labelForm input[name="name"]').fill("重点フォロー");
-  await page.locator("#labelForm").getByRole("button", { name: "名称を修復" }).click();
-
-  await expect(page.locator(".drawer")).toHaveCount(0);
-  await expect(page.locator("#managementPanel")).toContainText("重点フォロー");
-  await expect(page.getByRole("button", { name: "ラベルを追加" })).toBeEnabled();
-  expect(patchCount).toBe(1);
-  expect(patchBody).toMatchObject({
-    name: "重点フォロー",
-    color: duplicateA.color,
-    is_active: duplicateA.isActive,
-    expected_updated_at: duplicateA.updatedAt,
-  });
-});
-
-test("an in-flight label delete blocks leaving and a failed delete is shown inline", async ({ page }) => {
-  const unusedLabel = {
-    labelId: "label_free", name: "未使用", color: "#5f6285", usageCount: 0,
-    isActive: true, labelIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com",
-  };
-  let releaseDelete;
-  let markDeleteStarted;
-  const deleteStarted = new Promise((resolve) => { markDeleteStarted = resolve; });
-  const deleteReleased = new Promise((resolve) => { releaseDelete = resolve; });
-  await installApiMocks(page, { managedLabelsOverride: { labels: [...managedLabels.labels, unusedLabel] } });
-  await page.route("**/api/admin/labels/label_free", async (route) => {
-    if (route.request().method() !== "DELETE") return route.fallback();
-    markDeleteStarted();
-    await deleteReleased;
-    return route.fulfill({ status: 409, json: { detail: { code: "conflict", message: "削除結果を確認できませんでした" } } });
-  });
-  await page.goto("/dashboard?page=management&management_tab=labels");
-  await page.locator('[data-edit-label="label_free"]').click();
-  await page.evaluate(() => {
-    window.__unexpectedPrompts = [];
-    window.confirm = (message) => {
-      if (String(message).includes("未使用ラベルを削除")) return true;
-      window.__unexpectedPrompts.push(String(message));
-      return false;
-    };
-  });
-  await page.getByRole("button", { name: "削除" }).click();
-  await deleteStarted;
-
-  await page.evaluate(() => document.querySelector('.mainNav [data-page="overview"]').click());
-  await expect(page).toHaveURL(/page=management/);
-  await expect(page.locator("#toast")).toContainText("削除結果を確認中");
-  expect(await page.evaluate(() => window.__unexpectedPrompts)).toEqual([]);
-
-  releaseDelete();
-  await expect(page.locator("#labelFormError")).toContainText("削除結果を確認できませんでした");
-  await expect(page.locator(".drawer")).toBeVisible();
-});
-
-test("a successful label delete stays leave-blocked through its catalog readback", async ({ page }) => {
-  const unusedLabel = {
-    labelId: "label_free", name: "未使用", color: "#5f6285", usageCount: 0,
-    isActive: true, labelIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com",
-  };
-  let deleteCommitted = false;
-  let releaseDelete;
-  let markDeleteStarted;
-  let releaseReadback;
-  let markReadbackStarted;
-  const deleteStarted = new Promise((resolve) => { markDeleteStarted = resolve; });
-  const deleteReleased = new Promise((resolve) => { releaseDelete = resolve; });
-  const readbackStarted = new Promise((resolve) => { markReadbackStarted = resolve; });
-  const readbackReleased = new Promise((resolve) => { releaseReadback = resolve; });
-  await installApiMocks(page, { managedLabelsOverride: { labels: [...managedLabels.labels, unusedLabel] } });
-  await page.route("**/api/admin/labels/label_free", async (route) => {
-    if (route.request().method() !== "DELETE") return route.fallback();
-    markDeleteStarted();
-    await deleteReleased;
-    deleteCommitted = true;
-    return route.fulfill({ status: 204, body: "" });
-  });
-  await page.route(/\/api\/admin\/labels(?:\?.*)?$/, async (route) => {
-    if (route.request().method() !== "GET" || !deleteCommitted) return route.fallback();
-    markReadbackStarted();
-    await readbackReleased;
-    return route.fulfill({ status: 200, json: managedLabels });
-  });
-  await page.goto("/dashboard?page=management&management_tab=labels");
-  await page.locator('[data-edit-label="label_free"]').click();
-  await page.evaluate(() => {
-    window.confirm = (message) => String(message).includes("未使用ラベルを削除");
-  });
-  await page.getByRole("button", { name: "削除" }).click();
-  await deleteStarted;
-
-  await page.evaluate(() => document.querySelector('.mainNav [data-page="overview"]').click());
-  await expect(page).toHaveURL(/page=management/);
-  await expect(page.locator("#toast")).toContainText("削除結果を確認中");
-
-  releaseDelete();
-  await readbackStarted;
-  await page.evaluate(() => document.querySelector('.mainNav [data-page="overview"]').click());
-  await expect(page).toHaveURL(/page=management/);
-  await expect(page.locator("#toast")).toContainText("変更は受付済み");
-
-  releaseReadback();
-  await expect(page.locator(".drawer")).toHaveCount(0);
-  await expect(page.locator("#toast")).toContainText("ラベルを削除しました");
-  await page.getByRole("button", { name: "全体サマリー" }).click();
-  await expect(page.locator(".overviewHeading h2")).toHaveText("全体サマリー");
-  await expect.poll(() => new URL(page.url()).searchParams.get("page")).toBeNull();
 });
 
 test("editing the roster leaves active, inactive and orphan label assignments untouched", async ({ page }) => {

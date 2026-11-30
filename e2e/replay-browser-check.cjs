@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Real loopback UI/API against local_browser_server with MONITOR_LOCAL_REPLAY=1.
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
@@ -21,10 +22,10 @@ async function verify() {
     assert.equal(res.status(), 200, endpoint);
     return res.json();
   };
-  const downloadRows = async (selector, filename) => {
-    const control = page.locator(selector);
+  const downloadRows = async (kind, filename) => {
+    const control = reportOption(page, kind);
     await expect(control).toBeEnabled({ timeout: 20000 });
-    const [download] = await Promise.all([page.waitForEvent("download"), control.click()]);
+    const [download] = await Promise.all([page.waitForEvent("download"), chooseReport(page, kind)]);
     assert.equal(await download.failure(), null);
     const target = path.join(dir, filename);
     await download.saveAs(target);
@@ -67,7 +68,7 @@ async function verify() {
       await expect(page.locator("[data-question-attempts]").first()).toHaveText(
         /初回質問 8件.*回答試行 11件.*対応未確認 1件/, { timeout: 25000 });
       await expect(page.locator("body")).toContainText(/90(?:\.0)?%/);
-      const rows = await downloadRows("#exportButton", kind + "-replayed.csv");
+      const rows = await downloadRows(kind === "summary" ? "overview_users" : "user_detail", kind + "-replayed.csv");
       if (kind === "summary") {
         assert.equal(rows.length, 1);
         const s = rows[0];
@@ -76,7 +77,7 @@ async function verify() {
           "初回質問・社内モード": "6", "初回質問・社外モード": "1", "初回質問・旧・標準": "1", "初回質問・モード判定不可": "0",
           "回答試行・社内モード": "6", "回答試行・社外モード": "3", "回答試行・旧・標準": "1", "回答試行・モード判定不可": "1" };
         for (const [key, value] of Object.entries(expected)) assert.equal(s[key], value, key);
-        const news = await downloadRows("[data-news-export]", "news-replayed.csv");
+        const news = await downloadRows("news", "news-replayed.csv");
         assert.equal(news.find(r => r.record_type === "user" && !r.key && !r.label && Number(r.actions)).actions, "2");
       } else {
         const values = Object.fromEntries(rows.map(r => [r["項目"], r["値"]]));

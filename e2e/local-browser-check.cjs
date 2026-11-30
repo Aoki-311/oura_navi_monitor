@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Run against e2e.local_browser_server and a disposable, local Firestore emulator.
 const { chromium, expect: baseExpect } = require("playwright/test");
 const expect = baseExpect.configure({ timeout: 25000 });
@@ -63,12 +64,13 @@ async function main() {
         else params.set("overview_q", "roster_11111111111111111111");
         if (preset === "custom") { params.set("start", past); params.set("end", past); }
         await page.goto("/dashboard?" + params);
-        const button = page.locator("#exportButton");
+        const report = kind === "user" ? "user_detail" : "overview_users";
+        const button = reportOption(page, report);
         await expect(button).toBeEnabled({ timeout: 12000 });
         const [created, download] = await Promise.all([
           page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/export/jobs"),
           page.waitForEvent("download", { timeout: 15000 }),
-          button.click(),
+          chooseReport(page, report),
         ]);
         assert.equal(created.status(), 201);
         const job = await created.json();

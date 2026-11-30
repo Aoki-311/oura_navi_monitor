@@ -1,3 +1,4 @@
+const { reportOption } = require("../export-menu.cjs");
 const { test, expect } = require("@playwright/test");
 const { detail, installApiMocks, makeAnalyticsUsers, users } = require("./fixtures");
 
@@ -42,7 +43,7 @@ for (const diagnosticCase of [
     await expect(page.locator('[data-module="profile"]')).toContainText(diagnosticCase.message);
     await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
     await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
-    await expect(page.locator("#exportButton")).toBeDisabled();
+    await expect(reportOption(page, "user_detail")).toBeDisabled();
   });
 }
 
@@ -109,7 +110,7 @@ test("missing legacy P95 and one broken need axis do not erase personal summary 
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
   await expect(page.locator('[data-module="needs"]')).toContainText("デバイス");
   await expect(page.locator('[data-module="needs"]')).not.toContainText("モード分析の計測範囲");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 });
 
 test("missing profile metadata and one malformed trend row keep the valid personal body", async ({ page }) => {
@@ -151,7 +152,7 @@ test("one chart runtime failure on first render keeps every sibling body", async
   await expect(page.locator('[data-module="needs"]')).toContainText("質問テーマ");
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
   await expect(page.locator('[data-module="needs"] #personalCategories')).toHaveCount(1);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
 });
 
 test("malformed chooser metadata never erases valid users", async ({ page }) => {
@@ -249,7 +250,7 @@ test("a pending chooser refresh cannot overwrite a newer roster selection", asyn
   await page.locator('.userChoice[data-roster="roster_1"]').click();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
 
   releaseRefresh();
   await refreshDelivered;
@@ -257,7 +258,7 @@ test("a pending chooser refresh cannot overwrite a newer roster selection", asyn
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator(".chooserPanel")).toHaveCount(0);
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
 });
 
 test("a shrinking chooser snapshot clamps the committed page and URL together", async ({ page }) => {
@@ -369,7 +370,7 @@ test("an expired chooser anchor fetches the selected detail with a fresh anchor"
   expect(detailQuery.get("preset")).toBe("last_7d");
   expect(detailQuery.get("as_of")).toBeTruthy();
   expect(detailQuery.get("as_of")).not.toBe(initialAnchor);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
 });
 
 test("a failed expired chooser transaction keeps the chooser route and disables CSV", async ({ page }) => {
@@ -390,7 +391,7 @@ test("a failed expired chooser transaction keeps the chooser route and disables 
   await expect(page).toHaveURL(/page=user(?!.*roster)/);
   await expect(page.locator(".chooserPanel")).toHaveAttribute("data-expired-anchor-dom", "kept");
   await expect(page.locator('.userChoice[data-roster="roster_1"]')).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 
   const listRequests = requests.filter((row) => row.path === "/api/analytics/users");
   const detailRequests = requests.filter((row) => row.path === "/api/analytics/users/roster_1");
@@ -430,7 +431,7 @@ test("an ordinary failed refresh preserves the committed personal body, URL and 
   await expect(page).toHaveURL(committedUrl);
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-committed-personal", "kept");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-committed-chart", "kept");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 
   releaseRefresh();
   await expect(page.locator("[data-freshness-banner] [data-user-anchor-error]")).toHaveText(
@@ -466,7 +467,7 @@ test("a DOM commit fault preserves the old personal chart instance and body", as
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-commit-fault-body", "kept");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-commit-fault-chart", "kept");
   expect(await page.evaluate(() => window.__committedPersonalDestroyCount)).toBe(0);
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 });
 
 test("a captured model rejection during refresh cannot replace the committed personal analysis", async ({ page }) => {
@@ -493,7 +494,7 @@ test("a captured model rejection during refresh cannot replace the committed per
   await expect(page.locator('[data-module="profile"]')).toHaveAttribute("data-captured-model-dom", "kept");
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("#personalTrend")).toHaveAttribute("data-captured-model-chart", "kept");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 });
 
 test("a same-user analytics refresh reuses the committed conversation journey even if a new trace request would fail", async ({ page }) => {

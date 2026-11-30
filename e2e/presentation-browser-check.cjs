@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Start e2e.local_browser_server on two loopback ports with fresh/stale presentation fixtures.
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
@@ -11,10 +12,10 @@ const ledger = { days: {}, modes: [], downloads: [] };
 const colors = ["#2db77c", "#4f7cff"];
 const names = ["社内モード", "社外モード"];
 
-async function download(page, selector, file) {
-  const button = page.locator(selector);
+async function download(page, kind, file) {
+  const button = reportOption(page, kind);
   await expect(button).toBeEnabled({ timeout: 20000 });
-  const [receipt] = await Promise.all([page.waitForEvent("download"), button.click()]);
+  const [receipt] = await Promise.all([page.waitForEvent("download"), chooseReport(page, kind)]);
   assert.equal(await receipt.failure(), null);
   const local = path.join(out, file);
   await receipt.saveAs(local);
@@ -101,7 +102,7 @@ async function verify(browser, state, port) {
     ledger.days[state] = { today, dataThrough: data.freshness.dataThrough, throughDay,
       usage: await daily(page, "usage", throughDay), news: await daily(page, "newsTrend", throughDay) };
     if (!stale) await page.locator('[data-module="usage"]').screenshot({path: path.join(out, "daily-partial.png")});
-    const csv = await download(page, "#exportButton", state + "-overview.csv");
+    const csv = await download(page, "overview_users", state + "-overview.csv");
     assert(csv.every(row => !("roster_id" in row)));
     const person = csv.find(row => Number(row["期間内質問数"]) > 0);
     assert.equal(person["更新状態"], label);
@@ -109,11 +110,11 @@ async function verify(browser, state, port) {
     for (const [mode, n] of Object.entries({ "社内モード": 5, "社外モード": 7, "旧・標準": 1, "モード判定不可": 1 })) {
       assert.equal(person["初回質問・" + mode], String(n));
     }
-    const news = await download(page, "[data-news-export]", state + "-news.csv");
+    const news = await download(page, "news", state + "-news.csv");
     assert(news.length && news.every(row => row.freshness === state && row.partial_dates.includes(throughDay)));
     await page.goto("/dashboard?page=user&roster=roster_11111111111111111111&preset=last_7d");
     await daily(page, "trend", throughDay);
-    const personal = await download(page, "#exportButton", state + "-personal.csv");
+    const personal = await download(page, "user_detail", state + "-personal.csv");
     assert.equal(personal.find(row => row["項目"] === "更新状態")["値"], label);
     assert(personal.some(row => row["項目"] === throughDay + "・質問数" && row["補足"] === "途中集計"));
     await readModes(page, "#personalModes", [5, 7]);
@@ -123,10 +124,10 @@ async function verify(browser, state, port) {
       await page.goto("/dashboard?preset=today&start=" + yesterday + "&end=" + yesterday);
       await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText(today.replaceAll("-", "/"));
       await daily(page, "usage", today);
-      const todayRows = await download(page, "#exportButton", "reopened-today.csv");
+      const todayRows = await download(page, "overview_users", "reopened-today.csv");
       const since = Date.parse(today + "T00:00:00+09:00");
       assert(todayRows.length && todayRows.every(row => Date.parse(row["分析開始時刻"]) === since));
-      await download(page, "[data-news-export]", "reopened-today-news.csv");
+      await download(page, "news", "reopened-today-news.csv");
       assert(ledger.downloads.at(-1).suggested.includes(today + "-" + today));
       for (const [date, expected] of [[day(-2), [4, 1]], [yesterday, [1, 6]]]) {
         const url = "/dashboard?preset=custom&start=" + date + "&end=" + date;

@@ -9,11 +9,6 @@ export function moduleMessage(message = "データ取得不可", type = "info") 
   return `<div class="moduleMessage" role="${type === "error" ? "alert" : "status"}" data-state="${escapeHtml(type)}">${escapeHtml(message)}</div>`;
 }
 
-export function chips(values) {
-  if (!Array.isArray(values) || !values.length) return "";
-  return values.map((item) => `<span class="chip" style="--chip:${escapeHtml(item.color)}">${escapeHtml(item.name)}</span>`).join("");
-}
-
 export function setBusy(root, busy) {
   root?.setAttribute("aria-busy", busy ? "true" : "false");
   root?.classList.toggle("isLoading", busy);
@@ -43,7 +38,7 @@ export function installDialogLifecycle(dialog, { onClose, initialFocus } = {}) {
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   };
   dialog.addEventListener("keydown", keydown);
-  window.requestAnimationFrame(() => (initialFocus || focusables()[0] || dialog).focus());
+  (initialFocus || focusables()[0] || dialog).focus();
   return () => {
     dialog.removeEventListener("keydown", keydown);
     if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) previouslyFocused.focus();

@@ -1,7 +1,8 @@
+const { chooseReport, reportOption } = require("../export-menu.cjs");
 const { expect } = require("@playwright/test");
 const { nativeExportTest: test } = require("./export-download-server");
 const { readFile } = require("node:fs/promises");
-const { installApiMocks, overviewUsers } = require("./fixtures");
+const { detail, installApiMocks, overviewUsers } = require("./fixtures");
 const { applyPreset } = require("./date-range-helpers");
 
 const exportCreates = (requests) => requests.filter((row) => row.method === "POST" && row.path === "/api/export/jobs");
@@ -21,6 +22,171 @@ async function downloadText(download) {
   return readFile(path, "utf8");
 }
 
+test("the CSV menu shows which reports belong to the current page without requesting a file", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests });
+  const entry = page.locator("#exportMenuButton");
+  const menu = page.locator("#exportMenuDialog");
+  await page.goto("/dashboard");
+  await entry.click();
+  await expect(menu).toBeVisible();
+  await expect(menu.locator("[data-export-kind]")).toHaveCount(4);
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
+  await expect(reportOption(page, "user_logs")).toBeEnabled();
+  await expect(reportOption(page, "news")).toBeEnabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(entry).toBeFocused();
+  await entry.click();
+  await menu.locator('[data-export-page="user"]').click();
+  await expect(page.locator("#userSearch")).toBeVisible();
+  await entry.click();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
+  await menu.locator('[data-export-page="user"]').click();
+  await expect(page.locator("#userSearch")).toBeFocused();
+  await page.locator('.userChoice[data-roster="roster_1"]').click();
+  await entry.click();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
+  await expect(reportOption(page, "news")).toBeDisabled();
+  await menu.locator('[data-export-page="overview"]').click();
+  await expect(page.locator("#overviewUsers")).toBeVisible();
+  for (const route of ["management", "materials"]) {
+    await page.goto("/dashboard?page=" + route);
+    await expect(page.getByRole("button", { name: "CSV出力", exact: true })).toBeHidden();
+  }
+  expect(exportCreates(requests)).toHaveLength(0);
+});
+
+test("a News download can be retried and its saved link clears when the News period changes", async ({ page }) => {
+  await installApiMocks(page);
+  let calls = 0;
+  await page.route(/\/api\/news-usage\/report\.csv\?/, (route) => {
+    calls += 1;
+    return calls === 1 ? route.fulfill({ status: 503, json: { detail: "News CSV unavailable" } })
+      : route.fulfill({ contentType: "text/csv", body: "active_users\n4\n" });
+  });
+  await page.goto("/dashboard");
+  await chooseReport(page, "news");
+  await expect(page.locator("#exportStatus")).toContainText("時間をおいて再度お試しください");
+  await expect(page.locator("#exportDownload")).toBeHidden();
+  const download = page.waitForEvent("download");
+  await chooseReport(page, "news");
+  expect(await downloadText(await download)).toContain("active_users");
+  const saved = page.locator("#exportDownload");
+  await expect(saved).toBeVisible();
+  const second = page.waitForEvent("download");
+  await saved.click();
+  expect(await downloadText(await second)).toContain("active_users");
+  expect(calls).toBe(2);
+  await applyPreset(page.locator("#news-period"), "last_14d");
+  await expect(saved).toBeHidden();
+  await expect(saved).not.toHaveAttribute("href");
+});
+
+test("a change to the News period clears only errors for the previous News report", async ({ page }) => {
+  await installApiMocks(page);
+  const failed = route => route.fulfill({ status: 503, json: { detail: "unavailable" } });
+  await page.route(/\/api\/news-usage\/report\.csv\?/, failed);
+  await page.route("**/api/export/jobs", failed);
+  await page.goto("/dashboard");
+  const status = page.locator("#exportStatus");
+  const message = "時間をおいて再度お試しください";
+  await chooseReport(page, "news");
+  await expect(status).toContainText(message);
+  await applyPreset(page.locator("#news-period"), "last_14d");
+  await expect(status).not.toContainText(message);
+  await chooseReport(page, "overview_users");
+  await expect(status).toContainText(message);
+  await applyPreset(page.locator("#news-period"), "last_7d");
+  await expect(reportOption(page, "news")).toBeEnabled();
+  await expect(status).toContainText(message);
+});
+
+test("leaving News or changing the selected employee cancels their pending download", async ({ page }) => {
+  let releaseNews, releasePersonal;
+  const newsGate = new Promise(resolve => { releaseNews = resolve; });
+  const personalGate = new Promise(resolve => { releasePersonal = resolve; });
+  const requests = [];
+  await installApiMocks(page, {
+    requests,
+    beforeExportCreateResponse: job => job.jobId === "job_1" ? personalGate : undefined,
+  });
+  await page.route(/\/api\/analytics\/users\/roster_2(?:\?.*)?$/, route => route.fulfill({
+    json: { ...detail, profile: { ...detail.profile, rosterId: "roster_2" } },
+  }));
+  await page.route(/\/api\/news-usage\/report\.csv\?/, async route => {
+    await newsGate;
+    await route.fulfill({ contentType: "text/csv", body: "active_users\n4\n" });
+  });
+  let downloads = 0;
+  page.on("download", () => { downloads += 1; });
+  async function startAndLeave(kind, path, leave, release) {
+    const arrived = page.waitForRequest(request => new URL(request.url()).pathname === path);
+    await chooseReport(page, kind);
+    const inflight = await arrived;
+    const cancelled = page.waitForEvent("requestfailed", request => request === inflight);
+    try { await leave(); } finally { release(); }
+    expect((await cancelled).failure().errorText).toContain("ERR_ABORTED");
+    await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
+    expect(downloads).toBe(0);
+  }
+  await page.goto("/dashboard");
+  await startAndLeave("news", "/api/news-usage/report.csv",
+    () => page.locator('.mainNav [data-page="user"]').click(), releaseNews);
+  await page.locator('.userChoice[data-roster="roster_1"]').click();
+  await startAndLeave("user_detail", "/api/export/jobs",
+    () => page.getByRole("button", { name: "ユーザー一覧に戻る" }).click(), releasePersonal);
+  await page.locator('.userChoice[data-roster="roster_2"]').click();
+  await expect(reportOption(page, "user_detail")).toBeEnabled();
+  const received = page.waitForEvent("download");
+  await chooseReport(page, "user_detail");
+  expect(await (await received).failure()).toBeNull();
+  expect(exportCreates(requests).map(item => item.body.rosterId)).toEqual(["roster_1", "roster_2"]);
+});
+
+for (const [kind, columns] of [
+  ["overview_users", ["雇用区分", "部門"]],
+  ["user_detail", ["セクション", "項目"]],
+  ["news", ["record_type", "active_users"]],
+]) {
+  test(`${kind} exports only the selected column and preserves its report snapshot`, async ({ page }) => {
+    const requests = [];
+    await installApiMocks(page, { requests });
+    await page.route(/\/api\/export\/report-columns\?/, (route) => {
+      expect(new URL(route.request().url()).searchParams.get("kind")).toBe(kind);
+      return route.fulfill({ json: { columns: columns.map((key) => ({ key, label: key })) } });
+    });
+    let newsRequest;
+    await page.route(/\/api\/news-usage\/report\.csv\?/, (route) => {
+      newsRequest = new URL(route.request().url());
+      return route.fulfill({ contentType: "text/csv; charset=utf-8", body: "active_users\n3\n" });
+    });
+    await page.goto(kind === "user_detail" ? "/dashboard?page=user&roster=roster_1" : "/dashboard");
+    await page.locator("#exportMenuButton").click();
+    await page.locator(`#exportMenuDialog [data-export-columns="${kind}"]`).click();
+    const dialog = page.locator("#userLogDialog");
+    await expect(dialog.locator("[name=columns]:checked")).toHaveCount(2);
+    await dialog.locator("#userLogAllColumns").uncheck();
+    await expect(dialog.locator("#userLogSubmit")).toBeDisabled();
+    await dialog.getByLabel(columns[1], { exact: true }).check();
+    const received = page.waitForEvent("download");
+    await dialog.locator("#userLogSubmit").click();
+    const file = await received;
+    expect(await file.failure()).toBeNull();
+    if (kind === "news") {
+      expect(JSON.parse(newsRequest.searchParams.get("columns"))).toEqual([columns[1]]);
+      expect(newsRequest.searchParams.get("expected_published_run_id")).toBeTruthy();
+      expect(await downloadText(file)).toContain("active_users");
+    } else {
+      expect(exportCreates(requests).at(-1).body).toMatchObject({
+        kind, columns: [columns[1]], expectedPublishedRunId: "run-20260823-01",
+      });
+    }
+  });
+}
+
 test("user log options require dates and a column and never reuse another selection's file", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
@@ -30,7 +196,7 @@ test("user log options require dates and a column and never reuse another select
   await page.goto("/dashboard?preset=custom&start=2026-08-14&end=2026-08-15");
   const dialog = page.locator("#userLogDialog");
   const open = async () => {
-    await page.locator("#userLogButton").click();
+    await chooseReport(page, "user_logs");
     await expect(dialog.locator("input[name=columns]:checked")).toHaveCount(2);
   };
   const save = async () => {
@@ -69,7 +235,7 @@ test("user log column lookup can recover inside the dialog without creating a fi
       : route.fulfill({ json: { columns: [{ key: "mode", label: "モード" }] } });
   });
   await page.goto("/dashboard");
-  await page.locator("#userLogButton").click();
+  await chooseReport(page, "user_logs");
   const dialog = page.locator("#userLogDialog");
   await expect(dialog.locator("#userLogSubmit")).toBeDisabled();
   await dialog.getByRole("button", { name: "項目を再読み込み" }).click();
@@ -77,7 +243,7 @@ test("user log column lookup can recover inside the dialog without creating a fi
   await expect(dialog.locator("#userLogSubmit")).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await expect(page.locator("#userLogButton")).toBeFocused();
+  await expect(page.locator("#exportMenuButton")).toBeFocused();
   expect(exportCreates(requests)).toHaveLength(0);
 });
 
@@ -85,10 +251,10 @@ test("summary CSV is anchored to the visible run and the browser can save and re
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard?overview_q=roster_11111111111111111111&overview_activity=high&overview_sort=id_asc");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   await expect(button).toBeEnabled();
   const downloadPromise = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("monitor-job_1.csv");
   expect(await downloadText(download)).toContain('"roster_11111111111111111111","high","id_asc"');
@@ -126,7 +292,7 @@ test("summary CSV waits until the latest filter transaction is visible", async (
     overviewUsersDelayByQuery: { "roster_11111111111111111111": 500 },
   });
   await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   await expect(button).toBeEnabled();
 
   await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
@@ -134,7 +300,7 @@ test("summary CSV waits until the latest filter transaction is visible", async (
   await expect(button).toBeEnabled();
 
   const downloadPromise = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   const download = await downloadPromise;
   expect(await downloadText(download)).toContain('"roster_11111111111111111111","","last_desc"');
   const create = exportCreates(requests).at(-1);
@@ -172,7 +338,7 @@ for (const scenario of [
       beforeExportCreateResponse: (job) => job.jobId === "job_1" ? firstCreateGate : undefined,
     });
     await page.goto("/dashboard");
-    const button = page.locator("#exportButton");
+    const button = reportOption(page, "overview_users");
     await expect(button).toBeEnabled();
 
     let downloadCount = 0;
@@ -180,7 +346,7 @@ for (const scenario of [
     const firstCreate = page.waitForRequest((request) => (
       request.method() === "POST" && new URL(request.url()).pathname === "/api/export/jobs"
     ));
-    await button.click();
+    await chooseReport(page, "overview_users");
     const firstRequest = await firstCreate;
     const cancelled = page.waitForEvent("requestfailed", (request) => request === firstRequest);
     await scenario.mutate(page);
@@ -194,7 +360,7 @@ for (const scenario of [
     expect(exportDownloads(requests, "job_1")).toHaveLength(0);
 
     const downloadPromise = page.waitForEvent("download");
-    await button.click();
+    await chooseReport(page, "overview_users");
     const download = await downloadPromise;
     expect(downloadCount).toBe(1);
     const latestCreate = exportCreates(requests).at(-1);
@@ -208,9 +374,9 @@ test("changing filters hides the completed download from the previous context", 
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   const saved = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   await saved;
   await expect(page.locator("#exportDownload")).toBeVisible();
   await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
@@ -230,7 +396,7 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
     },
   });
   await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   const search = page.locator("#overviewUserSearch");
   await expect(button).toBeEnabled();
 
@@ -254,7 +420,7 @@ test("a slow stale search cannot replace the latest export context", async ({ pa
   await expect(page.locator("#overviewUsers")).not.toContainText("検索 A");
 
   const downloadPromise = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   const download = await downloadPromise;
   const create = exportCreates(requests).at(-1);
   expect(create.body.q).toBe("roster_bbbbbbbbbbbbbbbbbbbb");
@@ -287,7 +453,7 @@ for (const scenario of [
       beforeExportCreateResponse: (job) => job.jobId === "job_1" ? firstCreateGate : undefined,
     });
     await page.goto("/dashboard");
-    const button = page.locator("#exportButton");
+    const button = reportOption(page, "overview_users");
     await expect(button).toBeEnabled();
     await scenario.prepare(page);
 
@@ -296,7 +462,7 @@ for (const scenario of [
     const firstCreate = page.waitForRequest((request) => (
       request.method() === "POST" && new URL(request.url()).pathname === "/api/export/jobs"
     ));
-    await button.click();
+    await chooseReport(page, "overview_users");
     const firstRequest = await firstCreate;
     const firstCancelled = page.waitForEvent("requestfailed", (request) => request === firstRequest);
     await scenario.mutate(page);
@@ -307,7 +473,7 @@ for (const scenario of [
     expect(exportDownloads(requests)).toHaveLength(0);
 
     const downloadPromise = page.waitForEvent("download");
-    await button.click();
+    await chooseReport(page, "overview_users");
     const download = await downloadPromise;
     const creates = exportCreates(requests);
     expect(creates).toHaveLength(2);
@@ -331,14 +497,14 @@ test("CSV receipt errors explain whether to retry or check configuration and kee
     return route.fallback();
   });
   await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   for (const diagnostic of diagnostics) {
-    await button.click();
+    await chooseReport(page, "overview_users");
     await expect(page.locator("#exportStatus")).toHaveText(diagnostic.message);
     await expect(button).toBeEnabled();
   }
   const download = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   expect(await downloadText(await download)).toContain(keys[0]);
   expect(keys).toHaveLength(3);
   expect(new Set(keys).size).toBe(1);
@@ -348,13 +514,13 @@ test("same export context reuses its idempotency key but a changed context gets 
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard");
-  const button = page.locator("#exportButton");
+  const button = reportOption(page, "overview_users");
   const first = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   await first;
   await expect(button).toBeEnabled();
   const retryDownloadPromise = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   const retryDownload = await retryDownloadPromise;
   expect(await downloadText(retryDownload)).toContain('"job_1"');
   const retryCreates = exportCreates(requests);
@@ -364,7 +530,7 @@ test("same export context reuses its idempotency key but a changed context gets 
   await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
   await expect(button).toBeEnabled();
   const changedDownloadPromise = page.waitForEvent("download");
-  await button.click();
+  await chooseReport(page, "overview_users");
   const changedDownload = await changedDownloadPromise;
   const changedCreate = exportCreates(requests).at(-1);
   expect(changedCreate.body.idempotencyKey).not.toBe(retryCreates[0].body.idempotencyKey);
@@ -376,21 +542,21 @@ test("user CSV stays disabled when personal analytics fails even if conversation
   await page.goto("/dashboard?page=user&roster=roster_1");
   await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "user_detail")).toBeDisabled();
 });
 
 test("an invalid export response cannot start a download or show false success", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, invalidExportResponse: true });
   await page.goto("/dashboard");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await expect(page.locator("#toast")).toContainText("CSVのダウンロード先が不正です");
   expect(requests.some((row) => row.path.endsWith("/download"))).toBeFalsy();
   await expect(page.locator("#toast")).not.toContainText("ダウンロードしました");
 });
 
 async function downloadNewCsv(page, jobId) {
-  const [download] = await Promise.all([page.waitForEvent("download"), page.locator("#exportButton").click()]);
+  const [download] = await Promise.all([page.waitForEvent("download"), chooseReport(page, "overview_users")]);
   expect(await download.failure()).toBeNull();
   expect(download.suggestedFilename()).toBe(`monitor-${jobId}.csv`);
   expect(await downloadText(download)).toContain(`idempotency_key\n"${jobId}",`);
@@ -446,7 +612,7 @@ test("a failed native transfer leaves a same-job retry", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests, exportDownloadFailures: 1 });
   await page.goto("/dashboard");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await expect.poll(() => exportDownloads(requests).length).toBe(1);
   await expect(page.locator("#exportDownload")).toBeVisible();
   const retry = page.waitForEvent("download", download => download.failure().then(error => error === null));

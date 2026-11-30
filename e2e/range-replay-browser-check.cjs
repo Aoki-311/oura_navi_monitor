@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Exercise the user management UI, its real API, and the isolated local worker.
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
@@ -46,10 +47,10 @@ async function verify() {
     }
     throw new Error("Range worker did not finish " + source);
   }
-  async function download(selector, name) {
-    const control = page.locator(selector);
+  async function download(kind, name) {
+    const control = reportOption(page, kind);
     await expect(control).toBeEnabled({ timeout: 15000 });
-    const [file] = await Promise.all([page.waitForEvent("download"), control.click()]);
+    const [file] = await Promise.all([page.waitForEvent("download"), chooseReport(page, kind)]);
     assert.equal(await file.failure(), null);
     const target = path.join(dir, name);
     await file.saveAs(target);
@@ -106,13 +107,13 @@ async function verify() {
     for (const kind of ["summary", "user"]) {
       await page.goto("/dashboard" + period + (kind === "user" ? "&page=user&roster=roster_11111111111111111111" : ""));
       await expect(page.locator("[data-question-attempts]").first()).toHaveText(/初回質問 2件.*回答試行 4件.*対応未確認 1件/);
-      const rows = await download("#exportButton", "range-" + kind + ".csv");
+      const rows = await download(kind === "summary" ? "overview_users" : "user_detail", "range-" + kind + ".csv");
       if (kind === "summary") {
         assert.equal(rows.length, 1);
         for (const [k,v] of Object.entries({"期間内質問数":"2","回答試行数":"4","質問との対応未確認":"1",
           "回答成功率":"66.7%","計測済み件数":"3","対象件数":"4","P95応答時間（ミリ秒）":"3000"}))
           assert.equal(rows[0][k],v,k);
-        const news = await download("[data-news-export]", "range-news.csv");
+        const news = await download("news", "range-news.csv");
         assert.equal(news.find(r => r.record_type === "user" && !r.key && !r.label && Number(r.actions)).actions, "2");
       } else {
         const values = Object.fromEntries(rows.map(row => [row["項目"], row["値"]]));

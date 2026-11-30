@@ -34,9 +34,7 @@ function localizedError(status, detail) {
     user_not_found: "対象ユーザーが見つかりません。",
     user_deleted: "対象ユーザーは既に削除されています。最新の一覧を確認します。",
     update_conflict: "別の管理者が先に更新しました。最新の内容を読み直してください。",
-    label_in_use: "使用中のラベルは削除できません。",
     duplicate_email: "同じメールアドレスのユーザーが既に登録されています。",
-    duplicate_label: "同じ名前のラベルが既に登録されています。",
     bound_email: "LCSと連携済みのメールアドレスは通常編集できません。",
     invalid_roster_value: "名簿項目の選択内容を確認してください。",
     scope_policy_conflict: "分析対象ポリシーが更新されました。画面を再読込してから、もう一度確認してください。",
@@ -180,6 +178,7 @@ export const getUserConversations = (params = {}, options = {}) => requestJson("
 export const getTraceMessages = (params = {}, options = {}) => requestJson("GET", "/api/trace/messages", { params, ...options });
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, timeoutMs: 150000, ...options });
 export const getUserLogColumns = (options = {}) => requestJson("GET", "/api/export/user-log-columns", options);
+export const getReportColumns = (kind, options = {}) => requestJson("GET", "/api/export/report-columns", { params: { kind }, ...options });
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
 export const getIapOperations = (options = {}) => requestJson("GET", "/api/admin/iap-sync", { params: { open_only: false }, ...options });
 export const getIapOperation = (id, options = {}) => requestJson("GET", `/api/admin/iap-sync/${encodeURIComponent(id)}`, options);
@@ -192,7 +191,3 @@ export const createManagedUser = (body, options = {}) => requestJson("POST", "/a
 export const updateManagedUser = (managementRef, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
 export const resolveManagedIdentity = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/resolve-identity`, { body, ...options });
 export const deleteManagedUser = (managementRef, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
-export const getManagedLabels = (params = {}, options = {}) => requestJson("GET", "/api/admin/labels", { params, ...options });
-export const createManagedLabel = (body, options = {}) => requestJson("POST", "/api/admin/labels", { body, ...options });
-export const updateManagedLabel = (labelId, body, options = {}) => requestJson("PATCH", `/api/admin/labels/${encodeURIComponent(labelId)}`, { body, ...options });
-export const deleteManagedLabel = (labelId, body, options = {}) => requestJson("DELETE", `/api/admin/labels/${encodeURIComponent(labelId)}`, { body, ...options });

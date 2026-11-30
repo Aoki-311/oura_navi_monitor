@@ -1,22 +1,35 @@
 const { test, expect } = require("@playwright/test");
 const { installApiMocks } = require("./fixtures");
 
-test("label management creates a monitor-only label from fixed colors", async ({ page }) => {
-  const requests = []; await installApiMocks(page, { requests }); await page.goto("/dashboard?page=management");
-  await page.getByRole("tab", { name: /ラベル管理/ }).click();
-  await page.getByRole("button", { name: "ラベルを追加" }).click();
-  await page.locator('input[name="name"]').fill("研修対象");
-  await page.locator("#labelForm").getByRole("button", { name: "保存" }).click();
-  await expect.poll(() => requests.some((row) => row.method === "POST" && row.path === "/api/admin/labels" && row.body?.name === "研修対象")).toBeTruthy();
+test("old label bookmarks reopen the roster and retain supported filters on reload and Back", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests, failManagedLabels: true });
+  await page.goto("/dashboard?page=management&management_tab=labels&management_status=active");
+  const expectRoster = async () => {
+    await expect(page.locator("#newUser")).toBeEnabled();
+    await expect(page.locator("#userStatus")).toHaveValue("active");
+    await expect(page.locator("#managementBody")).not.toContainText("ラベル管理");
+    await expect(page.locator("[data-subtab], #labelForm, #newLabel")).toHaveCount(0);
+    const url = new URL(page.url());
+    expect(url.searchParams.has("management_tab")).toBe(false);
+    expect(url.searchParams.get("management_status")).toBe("active");
+  };
+  await expectRoster();
+  await page.reload();
+  await expectRoster();
+  await page.locator('.mainNav [data-page="user"]').click();
+  await expect(page).toHaveURL(/page=user/);
+  await page.goBack();
+  await expectRoster();
+  expect(requests.filter(({ path }) => path.startsWith("/api/admin/labels"))).toEqual([]);
 });
 
-test("label edits carry the displayed revision", async ({ page }) => {
-  const requests = []; await installApiMocks(page, { requests }); await page.goto("/dashboard?page=management");
-  await page.getByRole("tab", { name: /ラベル管理/ }).click();
-  await page.getByRole("button", { name: "編集" }).click();
-  await page.locator('#labelForm input[name="name"]').fill("重点更新");
-  await page.locator("#labelForm").getByRole("button", { name: "保存" }).click();
-  await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/labels/label_1")).toBeTruthy();
-  const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/labels/label_1");
-  expect(update.body).toMatchObject({ name: "重点更新", expected_updated_at: "2026-08-23T01:00:00Z" });
+test("registration works without the former label palette", async ({ page }) => {
+  const requests = [];
+  await installApiMocks(page, { requests, managementMetadataOverride: { labelColors: null } });
+  await page.goto("/dashboard?page=management");
+  await page.locator("#newUser").click();
+  await expect(page.locator("#userDrawerTitle")).toHaveText("ユーザーを追加");
+  await expect(page.locator('[data-edit-label], #labelForm, .colorChoices, #userForm [name=label]')).toHaveCount(0);
+  expect(requests.filter(({ path }) => path.startsWith("/api/admin/labels"))).toEqual([]);
 });

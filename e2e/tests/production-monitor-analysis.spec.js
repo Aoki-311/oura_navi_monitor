@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("../export-menu.cjs");
 const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { installApiMocks, conversations, newsUsage } = require("./fixtures");
@@ -28,13 +29,13 @@ nativeExportTest("combined selections and header sort are reused by the summary 
     await menu.getByRole("button", {name:"適用"}).click();
   };
   await select("area", ["関西", "関東A"]);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   await select("questions", ["12"]);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   await page.locator("#overviewUsers [data-user-sort=id_asc]").click();
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   const downloaded = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await downloaded;
   const posted = requests.find((entry) => entry.method === "POST" && entry.path === "/api/export/jobs").body;
   const query = new URLSearchParams(requests.filter((entry) => entry.path === "/api/analytics/overview/users").at(-1).search);
@@ -44,7 +45,7 @@ nativeExportTest("combined selections and header sort are reused by the summary 
   expect(query.get("sort")).toBe("id_asc");
   expect(posted.sort).toBe("id_asc");
   await page.locator("[data-clear-filters]").click();
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   expect(new URL(page.url()).searchParams.get("overview_filters")).toBeNull();
 });
 
@@ -83,7 +84,7 @@ test("News has a distinct CSV with its own displayed period, population and regi
   });
   await page.goto("/dashboard?cohort=hcs&area=関西");
   const downloaded = page.waitForEvent("download");
-  await page.locator("[data-news-export]").click();
+  await chooseReport(page, "news");
   expect((await downloaded).suggestedFilename()).toBe("news-usage-hcs-2026-08-17-2026-08-23.csv");
   expect(query.get("start")).toBe(newsUsage.windowStart);
   expect(query.get("end")).toBe(newsUsage.windowEnd);

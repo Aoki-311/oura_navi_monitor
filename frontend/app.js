@@ -1,5 +1,5 @@
 import { analyticsRosterId, parseFilters, userSort } from "./components/userTableControls.js";
-import { createExportJob, deleteExportJob, isCancellation } from "./api/client.js";
+import { createExportJob, deleteExportJob, downloadNewsReport, isCancellation } from "./api/client.js";
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
 import { OverviewPage } from "./pages/overviewPage.js";
@@ -14,12 +14,14 @@ const root = document.querySelector("#pageRoot");
 const dateRangeHost = document.querySelector("#mainDateRange");
 let mainDateControl = null;
 let mainDateControlPage = "";
-const exportButton = document.querySelector("#exportButton");
-const userLogButton = document.querySelector("#userLogButton");
-const userLogDialog = bindUserLogDialog(document.querySelector("#userLogDialog"), (selection) => void startExport(selection));
+const exportButton = document.querySelector("#exportMenuButton");
+const exportMenu = document.querySelector("#exportMenuDialog");
+const optionsDialog = document.querySelector("#userLogDialog");
+const exportOptions = bindUserLogDialog(optionsDialog, (kind, selection) => void startReport(kind, selection));
 const exportStatus = document.querySelector("#exportStatus");
 const exportDownload = document.querySelector("#exportDownload");
 let exportExpiryTimer = 0;
+let newsSnapshot = null;
 const toastElement = document.querySelector("#toast");
 const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]);
 const validCohorts = new Set(["all", "dm", "hcs", "block"]);
@@ -35,6 +37,7 @@ let exportTransaction = null;
 let exportRetry = null;
 const exportCleanupJobs = new Set();
 let analyticsSnapshot = null;
+let analyticsExportIssue = "";
 let pageLeaveGuard = null;
 const HISTORY_INDEX_KEY = "monitorHistoryIndex";
 let historyIndex = Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])
@@ -57,6 +60,7 @@ function linkableRoster(value) {
 function cleanDashboardSearch() {
   const url = new URL(window.location.href);
   url.searchParams.delete("management_q");
+  url.searchParams.delete("management_tab");
   const management = url.searchParams.get("page") === "management";
   for (const key of [...url.searchParams.keys()]) {
     if (management ? /^(user_|overview_)/.test(key) : key.startsWith("management_")) url.searchParams.delete(key);
@@ -117,7 +121,6 @@ function stateFromUrl() {
     managementDepartment: params.get("management_department") || "",
     managementSort: validManagementSorts.has(params.get("management_sort") || "name_asc") ? (params.get("management_sort") || "name_asc") : "name_asc",
     managementPage: pageNumber("management_page"),
-    managementSubtab: params.get("management_tab") === "labels" ? "labels" : "users",
   };
 }
 
@@ -155,7 +158,6 @@ function dashboardUrl(state) {
     management_department: state.managementDepartment,
     management_sort: state.managementSort !== "name_asc" ? state.managementSort : "",
     management_page: state.managementPage > 1 ? state.managementPage : "",
-    management_tab: state.managementSubtab !== "users" ? state.managementSubtab : "",
   };
   for (const [key, value] of Object.entries(optional)) {
     if ((state.page === "management") !== key.startsWith("management_")) continue;
@@ -188,12 +190,14 @@ function writeState(state, { replace = false, fromList = null } = {}) {
       dashboardUrl(state),
     );
     renderedUrl = dashboardUrl(state);
+    updateExportControls();
     return;
   }
   historyIndex += 1;
   window.history.pushState({ [HISTORY_INDEX_KEY]: historyIndex, fromList }, "", dashboardUrl(state));
   // Newly pushed pages use native scroll restoration until a list saves its own position.
   window.history.scrollRestoration = "auto";
+  updateExportControls();
 }
 
 function rememberListPosition(code) {
@@ -254,7 +258,6 @@ function navigate(page, values = {}, options = {}) {
     managementDepartment: values.managementDepartment ?? current.managementDepartment,
     managementSort: values.managementSort ?? current.managementSort,
     managementPage: values.managementPage ?? current.managementPage,
-    managementSubtab: values.managementSubtab ?? current.managementSubtab,
   };
   if (options.render !== false && !canLeaveCurrentPage()) return false;
   if (!options.replace && next.page === "user" && next.roster
@@ -262,7 +265,12 @@ function navigate(page, values = {}, options = {}) {
     rememberListPosition(next.roster);
     options = { ...options, fromList: historyIndex };
   }
-  if (exportRouteKey(current) !== exportRouteKey(next)) invalidateExportContext();
+  if (exportRouteKey(current) !== exportRouteKey(next)) {
+    const sameNewsScope = current.page === "overview" && next.page === "overview"
+      && current.area === next.area && current.cohort === next.cohort
+      && current.preset === next.preset && current.start === next.start && current.end === next.end;
+    invalidateExportContext({ keepNews: sameNewsScope });
+  }
   const canStageSamePage = options.render !== false
     && page === current.page
     && (page === "user" || (page === "overview" && next.cohort === current.cohort))
@@ -287,10 +295,11 @@ function navigate(page, values = {}, options = {}) {
   return true;
 }
 
-function toast(message, type = "info") {
+function toast(message, type = "info", reportKind = "") {
   window.clearTimeout(toastTimer);
   toastElement.textContent = String(message || "");
   toastElement.dataset.type = type;
+  toastElement.dataset.reportKind = reportKind;
   toastElement.setAttribute("role", type === "error" ? "alert" : "status");
   toastElement.hidden = false;
   toastTimer = window.setTimeout(() => { toastElement.hidden = true; }, 4200);
@@ -420,38 +429,110 @@ function bestEffortDeleteExportJob(jobId) {
     .finally(() => exportCleanupJobs.delete(normalizedJobId));
 }
 
-function setExportIdle() {
-  exportButton.disabled = !analyticsSnapshot?.publishedRunId;
-  userLogButton.disabled = exportButton.disabled;
-  exportButton.removeAttribute("aria-busy");
-  userLogButton.removeAttribute("aria-busy");
+function reportAvailable(kind, state = stateFromUrl()) {
+  if (exportTransaction) return false;
+  if (kind === "news") return state.page === "overview" && newsSnapshot
+    && state.area === newsSnapshot.areaKey && state.cohort === newsSnapshot.cohort;
+  if (!analyticsSnapshot?.publishedRunId) return false;
+  if (state.page === "overview" && analyticsSnapshot.scope === "global") return kind === "overview_users" || kind === "user_logs";
+  return state.page === "user" && state.roster && analyticsSnapshot.scope === "user_map"
+    && (kind === "user_detail" || kind === "user_logs");
 }
 
-function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true } = {}) {
+function displayedPeriod(snapshot) {
+  return snapshot?.windowStart && snapshot.windowEnd
+    ? `${jstDate(snapshot.windowStart)} ～ ${jstDate(Date.parse(snapshot.windowEnd) - 1)}` : "";
+}
+
+function updateExportControls() {
+  const state = stateFromUrl();
+  const overview = state.page === "overview";
+  const choosingUser = state.page === "user" && !state.roster;
+  document.querySelector("#exportControls").hidden = !overview && state.page !== "user";
+  if (document.querySelector("#exportControls").hidden && exportMenu.open) exportMenu.close();
+  const range = displayedPeriod(analyticsSnapshot);
+  const pending = analyticsExportIssue || "表示対象の集計を確認後に出力できます。";
+  const userScope = "選択中のユーザー";
+  const chooseUser = "ユーザー分析で対象者を選択してください。";
+  const hints = {
+    user_logs: reportAvailable("user_logs", state) ? (overview ? "絞り込み中のユーザー" : userScope) + "のログ。期間と列を選択できます。" : choosingUser ? chooseUser : pending,
+    overview_users: overview ? (range ? `全列をダウンロード · ${range}` : pending) : "全体サマリーで出力できます。",
+    user_detail: reportAvailable("user_detail", state) ? `${userScope}の全列 · ${range}` : state.page === "user" && state.roster ? pending : chooseUser,
+    news: reportAvailable("news", state) ? `08–11 の全列 · ${displayedPeriod(newsSnapshot)}`
+      : overview ? "News・学会の集計を確認後に出力できます。" : "全体サマリーで出力できます。",
+  };
+  for (const button of exportMenu.querySelectorAll("[data-export-kind]")) {
+    const kind = button.dataset.exportKind;
+    button.disabled = !reportAvailable(kind, state);
+    document.getElementById(button.getAttribute("aria-describedby")).textContent = hints[kind];
+    const columns = exportMenu.querySelector(`[data-export-columns="${kind}"]`);
+    if (columns) columns.disabled = button.disabled;
+  }
+  exportMenu.querySelector('[data-export-page="overview"]').hidden = overview;
+  exportMenu.querySelector('[data-export-page="user"]').hidden = !overview && !choosingUser;
+  exportButton.disabled = Boolean(exportTransaction);
+  if (exportTransaction) exportButton.setAttribute("aria-busy", "true");
+  else exportButton.removeAttribute("aria-busy");
+}
+
+function clearDownload() {
+  window.clearTimeout(exportExpiryTimer);
+  if (exportDownload.href.startsWith("blob:")) URL.revokeObjectURL(exportDownload.href);
+  exportDownload.hidden = true;
+  exportDownload.removeAttribute("href");
+  delete exportDownload.dataset.kind;
+}
+
+function setExportStatus(message, kind = "") {
+  exportStatus.textContent = message;
+  exportStatus.dataset.kind = kind;
+}
+
+function setNewsSnapshot(snapshot) {
+  if (newsSnapshot === snapshot) return;
+  newsSnapshot = snapshot;
+  if (exportTransaction?.kind === "news") {
+    exportTransaction.controller.abort();
+    exportTransaction = null;
+  }
+  if (exportDownload.dataset.kind === "news") clearDownload();
+  if (exportStatus.dataset.kind === "news") setExportStatus(analyticsExportIssue || analyticsSnapshot?.exportNotice || "");
+  if (toastElement.dataset.reportKind === "news") {
+    window.clearTimeout(toastTimer);
+    toastElement.hidden = true;
+  }
+  if (optionsDialog.open && optionsDialog.dataset.kind === "news") exportOptions.close();
+  updateExportControls();
+}
+
+function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true, keepNews = false } = {}) {
   const transaction = exportTransaction;
-  if (transaction) {
+  if (transaction && !(keepNews && transaction.kind === "news")) {
     transaction.controller.abort();
     exportTransaction = null;
     if (transaction.jobId && transaction.phase !== "committed") {
       bestEffortDeleteExportJob(transaction.jobId);
     }
   }
-  window.clearTimeout(exportExpiryTimer);
-  exportDownload.hidden = true;
-  exportDownload.removeAttribute("href");
+  if (!keepNews || exportDownload.dataset.kind !== "news") clearDownload();
   if (clearSnapshot) {
-    userLogDialog.close();
+    if (!keepNews) setNewsSnapshot(null);
+    if (!keepNews || optionsDialog.dataset.kind !== "news") exportOptions.close();
     analyticsSnapshot = null;
-    exportStatus.textContent = "対象期間の集計データを読み込むとCSVを作成できます。";
+    analyticsExportIssue = "";
+    if (!exportTransaction && exportDownload.hidden && !(keepNews && exportStatus.dataset.kind === "news")) {
+      setExportStatus("対象期間の集計データを読み込むとCSVを作成できます。");
+    }
   }
   if (resetIdempotency) exportRetry = null;
-  setExportIdle();
+  updateExportControls();
 }
 
 function isCurrentExportTransaction(transaction) {
   return exportTransaction === transaction
     && !transaction.controller.signal.aborted
-    && exportContextKey(stateFromUrl(), analyticsSnapshot) === transaction.contextKey;
+    && (transaction.kind === "news" ? newsSnapshot === transaction.snapshot
+      : exportContextKey(stateFromUrl(), analyticsSnapshot) === transaction.contextKey);
 }
 
 async function render({ focusMain = false, focusCohort = false, requestedState = null, navigation = null, forceAnalyticsRefresh = false } = {}) {
@@ -467,10 +548,6 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     button.classList.toggle("isActive", active);
     if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
   });
-  const showPeriod = ["overview", "user"].includes(state.page);
-  exportButton.hidden = !showPeriod || (state.page === "user" && !state.roster);
-  document.querySelector("#exportControls").hidden = exportButton.hidden;
-  exportButton.textContent = state.page === "user" ? "個人分析CSV" : "総覧のユーザー一覧CSV";
   invalidateExportContext();
   if (state.page === "management" && activePage?.name === "management" && activePage.isCurrent()) {
     try { await activePage.instance.load(); }
@@ -589,15 +666,18 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       return navigate("overview", { preset: currentState.preset, area, overviewPage: 1 });
     },
     setLeaveGuard: (getState) => registerLeaveGuard(controller.signal, getState),
+    setNewsExportSnapshot: (model) => { if (isCurrent()) setNewsSnapshot(model); },
     setAnalyticsSnapshot: (metadata) => {
       if (!isCurrent()) return;
       if (!metadata) {
-        invalidateExportContext();
+        invalidateExportContext({ keepNews: true });
         return;
       }
       if (metadata.exportBlockedReason) {
-        invalidateExportContext();
-        exportStatus.textContent = metadata.exportBlockedReason;
+        invalidateExportContext({ keepNews: true });
+        analyticsExportIssue = metadata.exportBlockedReason;
+        if (!exportTransaction && exportDownload.hidden && exportStatus.dataset.kind !== "news") setExportStatus(analyticsExportIssue);
+        updateExportControls();
         return;
       }
       const expectedScope = state.page === "overview" ? "global" : "user_map";
@@ -607,12 +687,12 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
         analyticsSnapshot
         && exportContextKey(currentState, analyticsSnapshot) !== exportContextKey(currentState, metadata)
       ) {
-        invalidateExportContext();
+        invalidateExportContext({ keepNews: true });
       }
       analyticsSnapshot = { ...metadata };
-      exportButton.disabled = Boolean(exportTransaction);
-      userLogButton.disabled = exportButton.disabled;
-      if (exportDownload.hidden) exportStatus.textContent = metadata.exportNotice || "";
+      analyticsExportIssue = "";
+      updateExportControls();
+      if (!exportTransaction && exportDownload.hidden && exportStatus.dataset.kind !== "news") setExportStatus(metadata.exportNotice || "");
     },
   };
   const instance = state.page === "overview"
@@ -701,42 +781,81 @@ window.addEventListener("pageshow", checkCalendarDay);
 window.addEventListener("focus", checkCalendarDay);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkCalendarDay(); });
 document.addEventListener("click", (event) => {
-  if (event.target.closest?.("#exportButton, #userLogButton, #userLogSubmit, #exportDownload, [data-news-export], [data-news-download]") && checkCalendarDay()) {
+  if (event.target.closest?.("#exportMenuButton, #exportMenuDialog button, #userLogSubmit, #exportDownload") && checkCalendarDay()) {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
 }, true);
 checkCalendarDay();
 
-exportButton.addEventListener("click", () => void startExport());
-userLogButton.addEventListener("click", () => {
-  const state = stateFromUrl();
-  if (!analyticsSnapshot?.publishedRunId || state.page === "management" || (state.page === "user" && !state.roster)) return;
-  userLogDialog.open(state, analyticsSnapshot);
+exportButton.addEventListener("click", () => {
+  updateExportControls();
+  exportMenu.showModal();
+  (exportMenu.querySelector("[data-export-kind]:enabled") || exportMenu.querySelector("[data-export-page]:not([hidden])"))?.focus();
+});
+exportMenu.addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button || button.disabled) return;
+  if (button.dataset.exportPage) {
+    exportMenu.close();
+    const state = stateFromUrl();
+    if (button.dataset.exportPage === "user" && state.page === "user" && !state.roster) {
+      root.querySelector("#userSearch")?.focus();
+    } else navigate(button.dataset.exportPage, { roster: "" });
+    return;
+  }
+  const kind = button.dataset.exportKind || button.dataset.exportColumns;
+  if (!kind || !reportAvailable(kind)) return;
+  exportMenu.close();
+  if (kind === "user_logs" || button.dataset.exportColumns) {
+    const choice = exportMenu.querySelector(`[data-export-kind="${kind}"]`);
+    const hint = kind === "user_logs" ? document.getElementById(choice.getAttribute("aria-describedby")).textContent
+      : displayedPeriod(kind === "news" ? newsSnapshot : analyticsSnapshot);
+    exportOptions.open(kind, choice.textContent, hint, stateFromUrl(), analyticsSnapshot);
+  } else {
+    void startReport(kind);
+  }
 });
 
-async function startExport(logSelection = null) {
+function offerDownload(kind, url, filename, expiresAt) {
+  clearDownload();
+  exportDownload.href = url;
+  exportDownload.download = filename;
+  exportDownload.dataset.kind = kind;
+  exportDownload.hidden = false;
+  exportExpiryTimer = window.setTimeout(() => {
+    clearDownload();
+    exportRetry = null;
+    setExportStatus("再ダウンロードの期限が切れました。CSVを再作成できます。", kind);
+  }, Math.max(0, expiresAt - Date.now()));
+  exportDownload.click();
+}
+
+async function startReport(kind, selection = {}) {
+  const state = stateFromUrl();
+  if (!reportAvailable(kind, state)) return;
+  if (kind === "news") {
+    await startNewsReport(selection.columns);
+    return;
+  }
   const invalidSearch = root.querySelector("input[aria-invalid=true][type=search]");
   if (invalidSearch) { invalidSearch.reportValidity(); return; }
-  const state = stateFromUrl();
-  if (state.page === "management") return;
-  if (state.page === "user" && !state.roster) { toast("先にユーザーを選択してください。", "error"); return; }
-  if (!analyticsSnapshot?.publishedRunId) { toast("画面の分析データを読み込んでからCSVを作成してください。", "error"); return; }
   const snapshot = { ...analyticsSnapshot };
   const contextKey = exportContextKey(state, snapshot);
   const scope = state.page === "user" ? { rosterId: state.roster } : {
     areaKey: state.area, cohort: state.cohort, q: state.overviewQuery,
     activity: state.overviewActivity, sort: state.overviewSort, filters: state.overviewFilters,
   };
-  const report = logSelection ? { kind: "user_logs", ...logSelection,
+  const report = kind === "user_logs" ? { kind, ...selection,
     selectionWindowStart: snapshot.windowStart, selectionWindowEnd: snapshot.windowEnd } : {
-    kind: state.page === "user" ? "user_detail" : "overview_users",
+    kind, ...selection,
     preset: state.preset, expectedWindowStart: snapshot.windowStart,
     expectedWindowEnd: snapshot.windowEnd, expectedWindowTimezone: snapshot.windowTimezone,
   };
   invalidateExportContext({ clearSnapshot: false, resetIdempotency: false });
   const controller = new AbortController();
   const transaction = {
+    kind,
     controller,
     contextKey,
     idempotencyKey: idempotencyKeyFor(JSON.stringify([contextKey, report])),
@@ -744,10 +863,8 @@ async function startExport(logSelection = null) {
     phase: "creating",
   };
   exportTransaction = transaction;
-  exportButton.disabled = true;
-  userLogButton.disabled = true;
-  (logSelection ? userLogButton : exportButton).setAttribute("aria-busy", "true");
-  if (logSelection) exportStatus.textContent = "ユーザーログCSVを作成中…";
+  updateExportControls();
+  setExportStatus(kind === "user_logs" ? "ユーザーログCSVを作成中…" : "CSVを作成中…", kind);
   try {
     const job = exportJobModel(await createExportJob({
       ...scope,
@@ -755,7 +872,7 @@ async function startExport(logSelection = null) {
       expectedPublishedRunId: snapshot.publishedRunId,
       expectedRosterFingerprint: snapshot.rosterFingerprint,
       expectedContentFingerprint: snapshot.contentFingerprint,
-      ...(snapshot.usageFingerprint && (!logSelection || (state.page === "overview" &&
+      ...(snapshot.usageFingerprint && (kind !== "user_logs" || (state.page === "overview" &&
         (state.overviewActivity || ["activeDays", "lastDate", "activityLevel", "questions", "successRate"].some(key => state.overviewFilters?.[key]?.length))))
         ? { expectedUsageFingerprint: snapshot.usageFingerprint } : {}),
       expectedScopePolicyVersion: snapshot.scopePolicyVersion,
@@ -767,28 +884,49 @@ async function startExport(logSelection = null) {
       bestEffortDeleteExportJob(job.jobId);
       return;
     }
-    exportDownload.href = job.downloadUrl;
-    exportDownload.download = job.filename;
-    exportDownload.hidden = false;
-    exportExpiryTimer = window.setTimeout(() => {
-      exportDownload.hidden = true;
-      exportDownload.removeAttribute("href");
-      exportRetry = null;
-      exportStatus.textContent = "再ダウンロードの期限が切れました。CSVを再作成できます。";
-    }, Math.max(0, Date.parse(job.expiresAt) - Date.now()));
     transaction.phase = "committed";
-    exportDownload.click();
-    exportStatus.textContent = `CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${job.emptyNotice}${snapshot.exportNotice || ""}`;
+    offerDownload(kind, job.downloadUrl, job.filename, Date.parse(job.expiresAt));
+    setExportStatus(`CSVのダウンロードを開始しました（${job.rowCount}行）。保存されない場合は再ダウンロードしてください。${job.emptyNotice}${snapshot.exportNotice || ""}`, kind);
     toast(`CSVのダウンロードを開始しました（${job.rowCount}行）。`, "success");
   } catch (error) {
     if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
-      exportStatus.textContent = error.message;
+      setExportStatus(error.message, kind);
       toast(error.message, "error");
     }
   } finally {
     if (exportTransaction === transaction) {
       exportTransaction = null;
-      setExportIdle();
+      updateExportControls();
+    }
+  }
+}
+
+async function startNewsReport(columns) {
+  const snapshot = newsSnapshot;
+  const transaction = { kind: "news", snapshot, controller: new AbortController() };
+  clearDownload();
+  exportTransaction = transaction;
+  updateExportControls();
+  setExportStatus("News・学会のCSVを取得中…", "news");
+  try {
+    const blob = await downloadNewsReport({
+      start: snapshot.windowStart, end: snapshot.windowEnd, cohort: snapshot.cohort, area_key: snapshot.areaKey,
+      expected_published_run_id: snapshot.publishedRunId, expected_roster_fingerprint: snapshot.rosterFingerprint,
+      ...(columns ? { columns: JSON.stringify(columns) } : {}),
+    }, { signal: transaction.controller.signal });
+    if (!isCurrentExportTransaction(transaction)) return;
+    const filename = `news-usage-${snapshot.cohort}-${jstDate(snapshot.windowStart)}-${jstDate(Date.parse(snapshot.windowEnd) - 1)}.csv`;
+    offerDownload("news", URL.createObjectURL(blob), filename, Date.now() + 60 * 60 * 1000);
+    setExportStatus("News・学会の利用レポートのダウンロードを開始しました。", "news");
+  } catch (error) {
+    if (!isCancellation(error) && isCurrentExportTransaction(transaction)) {
+      setExportStatus(error.message, "news");
+      toast(error.message, "error", "news");
+    }
+  } finally {
+    if (exportTransaction === transaction) {
+      exportTransaction = null;
+      updateExportControls();
     }
   }
 }

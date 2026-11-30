@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Run with e2e.local_browser_server, MONITOR_LOCAL_BULK_CSV=1 and a fresh Firestore emulator.
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
@@ -37,11 +38,12 @@ async function main() {
           window.dispatchEvent(new PopStateEvent("popstate"));
         }, url);
       }
-      const button = page.locator("#exportButton");
+      const report = query.page === "user" ? "user_detail" : "overview_users";
+      const button = reportOption(page, report);
       await expect(button).toBeEnabled({ timeout: 160000 });
       const [response, file] = await Promise.all([
         page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/api/export/jobs"), { timeout: 160000 }),
-        page.waitForEvent("download", { timeout: 160000 }), button.click(),
+        page.waitForEvent("download", { timeout: 160000 }), chooseReport(page, report),
       ]);
       assert.equal(response.status(), 201);
       const job = await response.json();
@@ -150,7 +152,7 @@ async function main() {
         await save("user-" + preset, { page: "user", roster, preset, ...extra }, null);
         await save("summary-" + preset, { overview_q: roster, preset, ...extra }, 1);
       }
-      const [news] = await Promise.all([page.waitForEvent("download"), page.locator("[data-news-export]").click()]);
+      const [news] = await Promise.all([page.waitForEvent("download"), chooseReport(page, "news")]);
       assert.equal(await news.failure(), null);
       await news.saveAs(path.join(dir, "news.csv"));
       const newsBytes = await fs.readFile(path.join(dir, "news.csv"));

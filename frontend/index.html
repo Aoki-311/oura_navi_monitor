@@ -26,10 +26,7 @@
       </nav>
       <div class="headerTools">
         <div id="exportControls">
-          <div class="exportActions">
-            <button id="userLogButton" type="button" class="primaryButton" aria-haspopup="dialog" aria-controls="userLogDialog" aria-describedby="exportStatus" disabled>ユーザーログCSV</button>
-            <button id="exportButton" class="ghostButton" aria-describedby="exportStatus" disabled>CSV</button>
-          </div>
+          <button id="exportMenuButton" type="button" class="primaryButton" aria-haspopup="dialog" aria-controls="exportMenuDialog" aria-describedby="exportStatus" disabled>CSV出力</button>
           <small id="exportStatus" role="status">表示対象を確認しています。</small>
           <a id="exportDownload" hidden>CSVをもう一度ダウンロード</a>
         </div>
@@ -38,6 +35,39 @@
     </header>
     <div class="mainDateRange" id="mainDateRange"></div>
     <main id="pageRoot" class="pageRoot" tabindex="-1"></main>
+    <dialog id="exportMenuDialog" class="userLogDialog exportMenuDialog" aria-labelledby="exportMenuTitle">
+      <form method="dialog">
+        <header class="userLogHead">
+          <h2 id="exportMenuTitle">CSV出力</h2>
+          <button type="submit" class="iconButton" data-export-close aria-label="閉じる">×</button>
+        </header>
+        <div class="exportKinds userLogBody">
+          <div class="exportKind">
+            <button type="button" class="exportKindButton" data-export-kind="user_logs" aria-describedby="logExportScope">ユーザーログCSV</button>
+            <small id="logExportScope"></small>
+          </div>
+          <div class="exportKind">
+            <button type="button" class="exportKindButton" data-export-kind="overview_users" aria-describedby="summaryExportScope">総覧のユーザー一覧CSV</button>
+            <button type="button" class="ghostButton exportColumnButton" data-export-columns="overview_users" aria-label="総覧のユーザー一覧CSVの列を選択">列を選択</button>
+            <small id="summaryExportScope"></small>
+          </div>
+          <div class="exportKind">
+            <button type="button" class="exportKindButton" data-export-kind="user_detail" aria-describedby="personExportScope">個人分析CSV</button>
+            <button type="button" class="ghostButton exportColumnButton" data-export-columns="user_detail" aria-label="個人分析CSVの列を選択">列を選択</button>
+            <small id="personExportScope"></small>
+          </div>
+          <div class="exportKind">
+            <button type="button" class="exportKindButton" data-export-kind="news" aria-describedby="newsExportScope">News・学会の利用レポートCSV</button>
+            <button type="button" class="ghostButton exportColumnButton" data-export-columns="news" aria-label="News・学会の利用レポートCSVの列を選択">列を選択</button>
+            <small id="newsExportScope"></small>
+          </div>
+        </div>
+        <footer class="exportMenuNav">
+          <button type="button" class="ghostButton" data-export-page="user">ユーザーを選択</button>
+          <button type="button" class="ghostButton" data-export-page="overview">全体サマリーへ</button>
+        </footer>
+      </form>
+    </dialog>
     <dialog id="userLogDialog" class="userLogDialog" aria-labelledby="userLogTitle">
       <form id="userLogForm">
         <header class="userLogHead">

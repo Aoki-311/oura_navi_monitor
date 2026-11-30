@@ -1,3 +1,4 @@
+const { reportOption } = require("../export-menu.cjs");
 const { test, expect } = require("@playwright/test");
 const {
   installApiMocks, overviewUsers, regions,
@@ -26,7 +27,7 @@ test("an initial cross-module window mismatch isolates the mismatched module and
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="ranking"]')).not.toContainText("異なる期間の地域");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a later user-window mismatch preserves the committed Summary body and disables CSV", async ({ page }) => {
@@ -45,7 +46,7 @@ test("a later user-window mismatch preserves the committed Summary body and disa
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText(regions.regions[0].area);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 
   await page.locator("#overviewUserSearch").fill("roster_00000000000000000009");
 
@@ -54,7 +55,7 @@ test("a later user-window mismatch preserves the committed Summary body and disa
   await expect(page.locator("#regionRanking")).toContainText(regions.regions[0].area);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("異なる期間のユーザー");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requests.filter((row) => row.path === "/api/analytics/overview")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/regions")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/overview/users")).toHaveLength(5);

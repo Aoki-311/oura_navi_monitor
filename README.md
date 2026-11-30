@@ -1,10 +1,13 @@
 # OurA Navi Monitor
 
-LCS RAG APP 专用的用户使用数据分析平台。主导航只保留：
+LCS RAG APP 的用户使用数据分析平台有四个主导航页。
 
 - `全体サマリー`
 - `ユーザー分析`
 - `ユーザー管理`
+- `資料管理`
+
+在全体总览或员工详情页，点击顶部的「CSV出力」可选择问答日志、总览人员一览、个人分析或 News・学会报表。各类报表默认导出完整内容，也支持勾选列。问答日志可用日历指定日本时间起止日期，News 使用总览中 08 所选的期间。
 
 本仓库现在采用一套未版本化的正式契约：没有第二套 dashboard、旧 API
 fallback、旧 BigQuery 读取链或关键词分类器。
@@ -27,7 +30,7 @@ DM/HCS/ブロック MR 合集，比例按合并后的分子、分母重算。本
 
 - `app/`：FastAPI、IAP 管理员校验、分析 API、用户名单/标签管理、
   Firestore 会话读取和增量任务。
-- `frontend/`：三页面原生 ES Modules、Chart.js、日本 SVG 地图和响应式样式。
+- `frontend/`：四个页面的 ES Modules、Chart.js、日本 SVG 地图和响应式样式。
 - `sql/`：同一 `oura_navi_monitor` dataset 内的正式事实表、唯一的
   `dashboard_events_v2` / `dashboard_user_list_v2` run-bound 读取合同和数据质量检查；不维护
   `user_daily` 或第二套 dashboard 快照。

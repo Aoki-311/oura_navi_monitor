@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("./export-menu.cjs");
 // Start e2e.local_browser_server with MONITOR_LOCAL_PRESENTATION=fresh.
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
@@ -47,11 +48,12 @@ async function main() {
         assert.equal(filtered.status(), 200);
         assert.deepEqual((await filtered.json()).users.map(person => person.rosterId), [searched]);
         await expect(users).toContainText(searched);
-        const button = page.locator("#exportButton");
+        const report = "overview_users";
+        const button = reportOption(page, report);
         await expect(button).toBeEnabled({timeout:15000});
         const [created, file] = await Promise.all([
           page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/export/jobs"),
-          page.waitForEvent("download"), button.click(),
+          page.waitForEvent("download"), chooseReport(page, report),
         ]);
         assert.equal(created.status(), 201);
         assert.equal(created.request().postDataJSON().q, searched);

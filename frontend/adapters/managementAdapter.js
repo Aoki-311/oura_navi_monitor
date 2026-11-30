@@ -25,7 +25,7 @@ function rowsModel(payload, key, parse, sourceLabel) {
 }
 
 function parseUser(row) {
-  if (!Array.isArray(row?.labelIds) || typeof row.isActive !== "boolean" || typeof row.identityBound !== "boolean" || typeof row.globalScopeEnabled !== "boolean" || typeof row.userMapScopeEnabled !== "boolean") {
+  if (typeof row?.isActive !== "boolean" || typeof row.identityBound !== "boolean" || typeof row.globalScopeEnabled !== "boolean" || typeof row.userMapScopeEnabled !== "boolean") {
     throw new Error("管理ユーザーの行形式が不正です");
   }
   if (row.isDeleted != null && typeof row.isDeleted !== "boolean") {
@@ -51,7 +51,6 @@ function parseUser(row) {
     team: optionalText(row.team, "team"),
     mrExperience: optionalText(row.mrExperience, "mrExperience") || "-",
     hireYear: row.hireYear ?? null,
-    labelIds: row.labelIds.map((value) => requiredText(value, "labelId")),
     isActive: row.isActive,
     isDeleted: row.isDeleted === true,
     deletedAt: optionalText(row.deletedAt, "deletedAt"),
@@ -69,41 +68,9 @@ function parseUser(row) {
   };
 }
 
-function parseLabel(row) {
-  if (!Number.isInteger(row?.usageCount) || row.usageCount < 0 || typeof row.isActive !== "boolean") {
-    throw new Error("ラベルの行形式が不正です");
-  }
-  const labelIssues = Array.isArray(row.labelIssues)
-    ? row.labelIssues.map((value) => requiredText(value, "label issue"))
-    : ["旧形式のためラベル状態を確認できません"];
-  return {
-    labelId: optionalText(row.labelId, "labelId"),
-    name: optionalText(row.name, "label name") || "（名称未設定）",
-    color: optionalText(row.color, "label color") || "#5f6285",
-    usageCount: row.usageCount,
-    isActive: row.isActive,
-    labelIssues,
-    updatedAt: optionalText(row.updatedAt, "updatedAt"),
-    updatedBy: optionalText(row.updatedBy, "updatedBy"),
-  };
-}
-
 export function managementUsersModel(payload, { includeDeleted = false } = {}) {
   const model = rowsModel(payload, "users", parseUser, "管理ユーザー");
   if (!includeDeleted) model.items = model.items.filter((row) => !row.isDeleted);
-  return model;
-}
-
-export function managementLabelsModel(payload) {
-  const model = rowsModel(payload, "labels", parseLabel, "ラベル");
-  model.items.forEach((item, index) => {
-    if (item.labelIssues.length) {
-      model.issues.push({
-        index,
-        message: `${item.name}: ${item.labelIssues.join(" / ")}`,
-      });
-    }
-  });
   return model;
 }
 
@@ -130,9 +97,8 @@ export function managementMetadataModel(payload) {
     summaryRoles: textList(payload.summaryRoles, "summaryRoles"),
     departments: [...new Set(textList(payload.departments, "departments").map(canonicalDepartment))],
     scopePolicyVersion: requiredText(payload.scopePolicyVersion, "scopePolicyVersion"),
-    labelColors: textList(payload.labelColors, "labelColors"),
   };
-  if (!model.areas.length || !model.roles.length || !model.summaryRoles.length || !model.departments.length || !model.labelColors.length) {
+  if (!model.areas.length || !model.roles.length || !model.summaryRoles.length || !model.departments.length) {
     throw new Error("管理選択肢に必須項目がありません");
   }
   return model;

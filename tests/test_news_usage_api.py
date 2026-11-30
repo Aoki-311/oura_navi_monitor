@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import csv
+import io
+import json
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -211,8 +215,8 @@ class _Service:
         self.calls.append(kwargs)
         return self.payload
 
-    def csv_bytes(self, report):
-        return NewsUsageService.csv_bytes(report)
+    def csv_bytes(self, report, selected_columns=None):
+        return NewsUsageService.csv_bytes(report, selected_columns)
 
 
 def test_news_usage_report_is_admin_only_and_binds_filters() -> None:
@@ -277,6 +281,25 @@ def test_news_usage_csv_requires_the_displayed_snapshot() -> None:
     assert response.content.startswith("\ufeffrecord_type".encode())
     assert b"user" in response.content
     assert b"actor_email_hash" not in response.content
+
+
+def test_selected_news_columns_are_projected_from_the_same_publication(monkeypatch):
+    service = _Service()
+    monkeypatch.setitem(app.dependency_overrides, get_settings, _settings)
+    monkeypatch.setitem(app.dependency_overrides, get_news_usage_service, lambda: service)
+    client = TestClient(app, headers={"x-monitor-admin-email": "admin@example.com"})
+    params = {"expected_published_run_id": "usage-run-1", "expected_roster_fingerprint": "roster-fingerprint-1"}
+    route = "/api/news-usage/report.csv"
+    full = list(csv.DictReader(io.StringIO(client.get(route, params=params).content.decode("utf-8-sig"))))
+    keys = ["actions", "record_type"]
+    response = client.get(route, params={**params, "columns": json.dumps(keys)})
+    assert response.status_code == 200
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert rows == [keys, *[[row[key] for key in keys] for row in full]]
+    count = len(service.calls)
+    for invalid in ("[]", '["email"]', '["actions","actions"]', "null", "not-json"):
+        assert client.get(route, params={**params, "columns": invalid}).status_code == 422
+    assert len(service.calls) == count
 
 
 def test_news_usage_filter_values_are_closed_or_bounded() -> None:

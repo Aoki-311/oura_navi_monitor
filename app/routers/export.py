@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.analysis_scopes import AnalysisScope, display_department, display_employment
 from app.domain.user_log_columns import USER_LOG_COLUMNS
+from app.domain.report_columns import DETAIL_COLUMNS, ISOLATED_COUNT_COLUMN, SUMMARY_COLUMNS, column_choices, validate_columns
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
 from app.csv_safety import safe_csv_cell
@@ -64,6 +65,7 @@ class _ExportSelection(BaseModel):
 
 class ExportJobRequest(_ExportSelection):
     kind: Literal["overview_users", "user_detail"]
+    columns: list[str] | None = Field(default=None, min_length=1, max_length=64)
     expectedWindowStart: str = Field(min_length=1, max_length=80)
     expectedWindowEnd: str = Field(min_length=1, max_length=80)
     expectedWindowTimezone: str = Field(min_length=1, max_length=80)
@@ -72,6 +74,8 @@ class ExportJobRequest(_ExportSelection):
     def _detail_requires_roster(self) -> "ExportJobRequest":
         if self.kind == "user_detail" and not self.rosterId:
             raise ValueError("rosterId is required for user_detail")
+        if self.columns is not None:
+            validate_columns(self.kind, self.columns)
         return self
 
 
@@ -131,11 +135,12 @@ def _csv_cell(value: object) -> str:
     return safe_csv_cell(value)
 
 
-def _csv_text(headers: list[str], rows: Iterable[list[object]]) -> str:
+def _csv_text(headers: Sequence[str], rows: Iterable[list[object]], columns: list[str] | None = None) -> str:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
-    writer.writerow([_csv_cell(value) for value in headers])
-    writer.writerows([_csv_cell(value) for value in row] for row in rows)
+    indices = [headers.index(key) for key in columns] if columns is not None else range(len(headers))
+    writer.writerow([_csv_cell(headers[index]) for index in indices])
+    writer.writerows([_csv_cell(row[index]) for index in indices] for row in rows)
     return "\ufeff" + stream.getvalue()
 
 
@@ -327,6 +332,8 @@ def _create_content(
         if through and payload.freshness.state != "unknown":
             end = min(window.end_utc, datetime.fromisoformat(through.replace("Z", "+00:00")))
             partial_days = "; ".join(partial_local_days(window.start_utc, end, window.timezone))
+        include_isolated = bool(payload.contentDiagnostics.rosterIsolatedCount) or ISOLATED_COUNT_COLUMN in (request.columns or ())
+        headers = (*SUMMARY_COLUMNS, ISOLATED_COUNT_COLUMN) if include_isolated else SUMMARY_COLUMNS
         rows = [
             [
                 display_employment(item.role, item.department),
@@ -355,24 +362,13 @@ def _create_content(
                 *_mode_counts(item.modes, item.userMessageCountInPeriod),
                 *_mode_counts(item.attemptModes, item.answerAttempts),
                 _FRESHNESS_LABELS[payload.freshness.state], partial_days,
-                *([payload.contentDiagnostics.rosterIsolatedCount] if payload.contentDiagnostics.rosterIsolatedCount else []),
+                *([payload.contentDiagnostics.rosterIsolatedCount] if include_isolated else []),
             ]
             for item in payload.users
         ]
         return (
             _report_filename(f"monitor_summary_{request.cohort}", window, row_count=len(rows), data_through=through),
-            _csv_text([
-                "雇用区分", "部門", "エリア", "勤務地",
-                "最終利用", "期間内利用日数", "期間内質問数", "回答成功率", "measurement_state",
-                "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
-                "活性度", "データ反映時点", "公開Run", "対象ポリシー",
-                "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR",
-                "回答試行数", "質問との対応未確認", "P95応答時間（ミリ秒）", "応答時間の計測件数",
-                *(f"{section}・{label}" for section in ("初回質問", "回答試行")
-                  for label in (*MODE_LABELS.values(), UNKNOWN_MODE_LABEL)),
-                "更新状態", "途中集計日",
-                *(["公開名簿の隔離件数（適格者のみ集計）"] if payload.contentDiagnostics.rosterIsolatedCount else []),
-            ], rows),
+            _csv_text(headers, rows, request.columns),
             len(rows),
             {
                 "published_run_id": payload.publishedRunId,
@@ -500,10 +496,7 @@ def _create_content(
     add("除外事項", "会話本文", "通常の分析CSVには含めません")
     return (
         _report_filename("monitor_user", window, row_count=len(rows), data_through=payload.freshness.dataThrough),
-        _csv_text([
-            "セクション", "項目", "値", "measurement_state", "計測状態",
-            "measurement_reason", "計測理由", "計測済み件数", "対象件数", "補足",
-        ], rows),
+        _csv_text(DETAIL_COLUMNS, rows, request.columns),
         len(rows),
         {
             "published_run_id": payload.publishedRunId,
@@ -528,6 +521,11 @@ def _mode_counts(rows: list[DistributionRow], total: int | None) -> list[int | N
 @router.get("/user-log-columns")
 def user_log_columns(admin: AdminIdentity = Depends(require_admin)) -> dict:
     return {"columns": [{"key": key, "label": label} for key, label in USER_LOG_COLUMNS.items()]}
+
+
+@router.get("/report-columns")
+def report_columns(kind: Literal["overview_users", "user_detail", "news"], admin: AdminIdentity = Depends(require_admin)) -> dict:
+    return {"columns": column_choices(kind)}
 
 
 def _create_user_log_content(request: UserLogExportRequest, service: AnalyticsService, settings: Settings,
@@ -645,6 +643,9 @@ def create_export_job(
     started_at = repository.now()
     owner = admin.email.strip().lower()
     request_shape = request.model_dump(exclude={"idempotencyKey"}, mode="json")
+    if isinstance(request, ExportJobRequest) and request.columns is None:
+        # Preserve the retry identity of existing full-report downloads.
+        request_shape.pop("columns")
     if not request.expectedUsageFingerprint:
         request_shape.pop("expectedUsageFingerprint")
     request_hash = hashlib.sha256(

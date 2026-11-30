@@ -1,5 +1,5 @@
 import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, questionAttempts } from "../components/userTableControls.js";
-import { getOverview, getOverviewUsers, getActivity, getProducts, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
+import { getOverview, getOverviewUsers, getActivity, getProducts, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
   productsModel, regionsModel, taskModel, usageTrendModel,
@@ -7,7 +7,7 @@ import {
 import { usersModel } from "../adapters/usersAdapter.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
 import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
-import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, overviewDateFields } from "../components/dateRangeControl.js";
+import { renderDateRangeControl, bindDateRangeControl, normalizeDateRange, requestDateRange, overviewDateFields } from "../components/dateRangeControl.js";
 import {
   barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, stackedChart, usageTrendChart,
 } from "../components/charts.js";
@@ -60,7 +60,7 @@ function capturedModel(create) {
 }
 
 export class OverviewPage {
-  constructor(root, { navigate, state, signal, isCurrent, setArea, setAnalyticsSnapshot }) {
+  constructor(root, { navigate, state, signal, isCurrent, setArea, setAnalyticsSnapshot, setNewsExportSnapshot }) {
     this.root = root;
     this.navigate = navigate;
     this.preset = state.preset;
@@ -79,6 +79,7 @@ export class OverviewPage {
     this.isCurrent = isCurrent;
     this.setArea = setArea;
     this.setAnalyticsSnapshot = setAnalyticsSnapshot;
+    this.setNewsExportSnapshot = setNewsExportSnapshot;
     this.query = state.overviewQuery;
     this.activity = state.overviewActivity;
     this.sort = state.overviewSort;
@@ -182,6 +183,7 @@ export class OverviewPage {
   }
 
   startModuleRequest(name) {
+    if (name === "news") this.setNewsExportSnapshot(null);
     const previous = this.moduleRequests.get(name);
     previous?.controller.abort();
     if (previous?.pending) {
@@ -434,6 +436,7 @@ export class OverviewPage {
       body.replaceChildren();
     }
     if (!model) {
+      if (name === "news") this.setNewsExportSnapshot(null);
       for (const part of this.moduleNames(name)) {
         const body = this.body(part);
         if (body) body.innerHTML = moduleMessage(error || "読み込み中…", error ? "error" : "loading");
@@ -447,6 +450,7 @@ export class OverviewPage {
         else if (name === "map") this.renderRegionCharts(model, model.mapStage);
         else this.renderNewsDashboard(model);
       } catch (_error) {
+        if (name === "news") this.setNewsExportSnapshot(null);
         for (const part of this.moduleNames(name)) this.fail(part, new Error("グラフを表示できませんでした。再読込してください。"));
       }
       if (error) {
@@ -461,6 +465,7 @@ export class OverviewPage {
 
   renderNewsDashboard(model) {
     if (!model.available) {
+      this.setNewsExportSnapshot(null);
       const unavailable = model.state.availability === "unavailable";
       const message = unavailable ? "利用状況を取得できませんでした。"
         : model.state.availability === "before_measurement" ? "選択した期間は計測開始前です。"
@@ -481,41 +486,7 @@ export class OverviewPage {
     render("societyCategories", model.societyCategories.some((row) => row.clicks > 0), (canvas) => newsCategoryRankingChart(canvas, model.societyCategories, { society: true }), { tall: true });
     const panel = this.body("newsTrend");
     this.warnings.showNews(panel, model.state);
-    panel.insertAdjacentHTML("beforeend", '<button type="button" class="ghostButton" data-news-export>News・学会の利用レポートCSV</button><span role="status" data-news-export-status></span> <a data-news-download hidden>CSVをもう一度ダウンロード</a>');
-    const button = panel.querySelector("[data-news-export]");
-    const status = panel.querySelector("[data-news-export-status]");
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      status.textContent = "CSVを取得中…";
-      try {
-        const blob = await downloadNewsReport({
-          start: model.windowStart, end: model.windowEnd, cohort: model.cohort, area_key: model.areaKey,
-          expected_published_run_id: model.publishedRunId, expected_roster_fingerprint: model.rosterFingerprint,
-        }, { signal: this.signal });
-        if (!this.isCurrent() || !button.isConnected) return;
-        const url = URL.createObjectURL(blob);
-        const anchor = panel.querySelector("[data-news-download]");
-        if (anchor.hasAttribute("href")) URL.revokeObjectURL(anchor.href);
-        anchor.href = url;
-        anchor.download = `news-usage-${model.cohort}-${jstDate(model.windowStart)}-${jstDate(Date.parse(model.windowEnd) - 1)}.csv`;
-        anchor.hidden = false;
-        anchor.click();
-        const release = () => {
-          URL.revokeObjectURL(url);
-          if (anchor.href === url) {
-            anchor.removeAttribute("href");
-            anchor.hidden = true;
-          }
-          window.clearTimeout(timer);
-          this.signal.removeEventListener("abort", release);
-        };
-        const timer = window.setTimeout(release, 60 * 60 * 1000);
-        this.signal.addEventListener("abort", release, { once: true });
-        status.textContent = "表示中の期間・地域のNews・学会レポートのダウンロードを開始しました。";
-      } catch (error) {
-        if (!isCancellation(error)) status.textContent = error.message;
-      } finally { button.disabled = false; }
-    });
+    this.setNewsExportSnapshot(model);
   }
 
   fail(name, error) {

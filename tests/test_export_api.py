@@ -406,6 +406,38 @@ def test_summary_export_with_unknown_watermark_does_not_claim_a_partial_day() ->
     assert row["途中集計日"] == ""
 
 
+@pytest.mark.parametrize(("kind", "columns"), [
+    ("overview_users", ["期間内質問数", "雇用区分"]),
+    ("user_detail", ["値", "セクション"]),
+])
+def test_selected_report_columns_match_full_download_and_retry_identity(monkeypatch, kind, columns):
+    exports = _Exports()
+    monkeypatch.setitem(app.dependency_overrides, get_settings, _settings)
+    monkeypatch.setitem(app.dependency_overrides, get_analytics_service, _Analytics)
+    monkeypatch.setitem(app.dependency_overrides, get_export_job_repository, lambda: exports)
+    client = TestClient(app, headers={"x-monitor-admin-email": "admin@example.com"})
+    catalog = client.get("/api/export/report-columns", params={"kind": kind})
+    assert set(columns) <= {item["key"] for item in catalog.json()["columns"]}
+    body = {"kind": kind, "preset": "last_7d", "expectedPublishedRunId": "run-1",
+            "expectedRosterFingerprint": "roster-fingerprint-1", "expectedScopePolicyVersion": "summary_department_v2",
+            **_EXPORT_SNAPSHOT, "idempotencyKey": "full-report-columns"}
+    if kind == "user_detail":
+        body["rosterId"] = "roster_1"
+    def download(request):
+        result = client.post("/api/export/jobs", json=request)
+        assert result.status_code == 201, result.text
+        file = client.get(result.json()["downloadUrl"])
+        assert file.status_code == 200
+        return list(csv.reader(io.StringIO(file.content.decode("utf-8-sig"))))
+    full = download(body)
+    assert client.post("/api/export/jobs", json={**body, "columns": columns}).status_code == 409
+    subset = download({**body, "columns": columns, "idempotencyKey": "selected-report-columns"})
+    assert subset[0] == columns
+    assert subset[1:] == [[row[full[0].index(key)] for key in columns] for row in full[1:]]
+    for invalid in ([], columns[:1] * 2, ["email"]):
+        assert client.post("/api/export/jobs", json={**body, "columns": invalid}).status_code == 422
+
+
 def test_exports_keep_each_download_generation_and_expire_relative_dates_at_tokyo_midnight(monkeypatch):
     clock = datetime(2026, 11, 30, 14, 58, tzinfo=timezone.utc)
     midnight = clock.replace(hour=15, minute=0)

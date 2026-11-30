@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("../export-menu.cjs");
 const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { openManagedUser, installApiMocks, overview, overviewUsers, regions, newsUsage, managedUsers } = require("./fixtures");
@@ -59,7 +60,7 @@ nativeExportTest("MR tabs scope every overview module, preserve filters and roun
     expect(new URLSearchParams(call.search).get("area_key")).toBe("関西");
   }
   const download = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await download;
   expect(requests.find((row) => row.path === "/api/export/jobs" && row.method === "POST").body).toMatchObject({ cohort: "hcs", areaKey: "関西", preset: "last_30d" });
   await page.getByRole("tab", { name: "DM", exact: true }).click();
@@ -80,7 +81,7 @@ test("a failed cohort switch never leaves the previous cohort data under the new
   await expect(page.locator('[data-cohort="hcs"]')).toHaveAttribute("aria-selected", "true");
   await expect(page.locator('[data-module="kpis"]')).toContainText("データを読み込めませんでした");
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a response from another cohort is rejected", async ({ page }) => {
@@ -88,7 +89,7 @@ test("a response from another cohort is rejected", async ({ page }) => {
   await page.goto("/dashboard?cohort=hcs");
   await expect(page.locator('[data-module="kpis"]')).toContainText("選択したMR区分のデータを確認できません");
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("HCS team and MR experience save and reopen, and leaving HCS clears the team", async ({ page }) => {
@@ -169,7 +170,7 @@ nativeExportTest("block has its own overview, news, users and export and survive
   await expect(page.locator("#overviewUsers")).not.toContainText("dm_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("hcs_1");
   const download = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await download;
   expect(requests.find((row) => row.path === "/api/export/jobs" && row.method === "POST").body.cohort).toBe("block");
   await page.reload();

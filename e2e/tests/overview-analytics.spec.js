@@ -1,3 +1,4 @@
+const { chooseReport, reportOption } = require("../export-menu.cjs");
 const { nativeExportTest } = require("./export-download-server");
 const { test, expect } = require("@playwright/test");
 const { applyPreset } = require("./date-range-helpers");
@@ -91,7 +92,7 @@ test("manual refresh keeps the committed DOM mounted until a failed transaction 
   );
   await expect(page.locator('[data-module="kpis"]')).toHaveAttribute("data-committed-dom", "kept");
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 nativeExportTest("page changes made during a full snapshot refresh commit on the latest page", async ({ page }) => {
@@ -146,7 +147,7 @@ nativeExportTest("page changes made during a full snapshot refresh commit on the
   await expect(page.locator("#regionRanking")).toContainText("全量更新 関西");
   await expect(page).toHaveURL(/overview_page=2/);
   const downloadPromise = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await downloadPromise;
   expect(requests.filter((row) => (
     row.method === "POST" && row.path === "/api/export/jobs"
@@ -194,7 +195,7 @@ test("a shrinking full snapshot clamps both the visible page and its URL", async
   await expect(page.locator('[data-module="users"]')).toContainText("1–10 / 10名");
   await expect(page.locator("#overviewUsers tbody tr").first()).toContainText("roster_1");
   await expect(page).not.toHaveURL(/overview_page=/);
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 });
 
 test("a failed preset transaction restores the committed preset and keeps every module body", async ({ page }) => {
@@ -224,7 +225,7 @@ test("a failed preset transaction restores the committed preset and keeps every 
   await expect(page.locator('[data-module="kpis"]')).not.toContainText("14");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a failed area transaction restores the committed area without clearing the overview", async ({ page }) => {
@@ -250,7 +251,7 @@ test("a failed area transaction restores the committed area without clearing the
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("an expired filter anchor refreshes all Summary modules with one new anchor", async ({ page }) => {
@@ -286,7 +287,7 @@ test("an expired filter anchor refreshes all Summary modules with one new anchor
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 });
 
 test("a failed expired-anchor transaction keeps the committed Summary and disables CSV", async ({ page }) => {
@@ -325,7 +326,7 @@ test("a failed expired-anchor transaction keeps the committed Summary and disabl
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a malformed refreshed overview payload is rejected before any committed module changes", async ({ page }) => {
@@ -348,7 +349,7 @@ test("a malformed refreshed overview payload is rejected before any committed mo
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a failed staged map refresh keeps the committed SVG and disables CSV", async ({ page }) => {
@@ -370,7 +371,7 @@ test("a failed staged map refresh keeps the committed SVG and disables CSV", asy
   await expect(page.locator("#japanMap")).toHaveAttribute("data-committed-map", "kept");
   await expect(page.locator("#japanMap svg")).toHaveCount(1);
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("activity threshold text only lists core days that can actually occur", async ({ page }) => {
@@ -405,7 +406,7 @@ test("a chart library failure preserves numerical tables and export", async ({ p
   await expect(usageFallback).toBeVisible();
   await expect(usageFallback).toContainText("質問数");
   await expect(page.locator('[data-module="kpis"]')).toContainText("24");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 });
 
 test("a DOM commit fault cannot destroy the previously committed Overview charts", async ({ page }) => {
@@ -433,7 +434,7 @@ test("a DOM commit fault cannot destroy the previously committed Overview charts
   await expect(page.locator('[data-module="kpis"]')).toHaveAttribute("data-commit-fault-body", "kept");
   await expect(page.locator("#usageChart")).toHaveAttribute("data-commit-fault-chart", "kept");
   expect(await page.evaluate(() => window.__committedOverviewDestroyCount)).toBe(0);
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("an initial map staging failure stays local and renders an explicit module error", async ({ page }) => {
@@ -448,7 +449,7 @@ test("an initial map staging failure stays local and renders an explicit module 
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("an initial adapter failure stays inside its module and cannot publish an export snapshot", async ({ page }) => {
@@ -459,7 +460,7 @@ test("an initial adapter failure stays inside its module and cannot publish an e
   await expect(page.locator('[data-module="usage"] [data-partial-days]')).toHaveText("途中集計：2026-08-23（日本時間）");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("one analytics API failure stays local and does not turn missing data into zero", async ({ page }) => {
@@ -477,7 +478,7 @@ test("a user-list failure cannot erase KPI or region bodies and cannot export st
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator('[data-module="users"]')).toContainText("データを読み込めませんでした");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 for (const diagnosticsCase of [
@@ -512,7 +513,7 @@ for (const diagnosticsCase of [
     await expect(page.locator('[data-module="users"] [data-content-diagnostics]')).toHaveCount(0);
     await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
     await expect(page.locator("#regionRanking")).toContainText("関西");
-    await expect(page.locator("#exportButton")).toBeEnabled();
+    await expect(reportOption(page, "overview_users")).toBeEnabled();
   });
 }
 
@@ -535,7 +536,7 @@ test("partial roster diagnostics keep valid users visible, keep diagnostics out 
   await expect(page.locator('[data-module="users"] [data-content-diagnostics]')).toHaveCount(0);
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#regionRanking")).toContainText("関西");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("Overview roster isolation remains internal without hiding valid KPI bodies", async ({ page }) => {
@@ -557,7 +558,7 @@ test("Overview roster isolation remains internal without hiding valid KPI bodies
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("Regions roster isolation remains internal beside the ranking and keeps the map data visible", async ({ page }) => {
@@ -579,7 +580,7 @@ test("Regions roster isolation remains internal beside the ranking and keeps the
   await expect(page.locator('[data-module="ranking"] [data-region-content-diagnostics]')).toHaveCount(0);
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("contradictory or rolling-old roster diagnostics keep bodies but fail export closed", async ({ page }) => {
@@ -609,7 +610,7 @@ test("contradictory or rolling-old roster diagnostics keep bodies but fail expor
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator('[data-module="ranking"] [data-region-content-diagnostics]')).toHaveCount(0);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("an A/A/B mismatch retries three times and commits only the overview-owned A modules", async ({ page }) => {
@@ -638,7 +639,7 @@ test("an A/A/B mismatch retries three times and commits only the overview-owned 
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toHaveCount(0);
   await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requestCounts).toEqual({ overview: 3, regions: 3, users: 3 });
   expect(transactionAnchors.every(Boolean)).toBeTruthy();
   expect(new Set(transactionAnchors).size).toBe(1);
@@ -673,7 +674,7 @@ test("a transient snapshot mismatch converges within the bounded retry and commi
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("[data-freshness-banner]")).not.toContainText("データを更新できませんでした");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   expect(requestCounts).toEqual({ overview: 2, regions: 2, users: 2 });
 });
 
@@ -687,7 +688,7 @@ test("a content-only A/B mismatch fails the sibling locally and disables CSV", a
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toHaveCount(0);
   await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a content-only mismatch on refresh preserves the verified Summary body", async ({ page }) => {
@@ -714,7 +715,7 @@ test("a content-only mismatch on refresh preserves the verified Summary body", a
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#regionRanking")).not.toContainText("不整合地域");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("new and legacy receipts select the complete sibling majority without co-committing legacy", async ({ page }) => {
@@ -732,7 +733,7 @@ test("new and legacy receipts select the complete sibling majority without co-co
   await expect(page.locator('[data-module="kpis"]')).toContainText("データを更新できませんでした");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toContainText("関西");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requestCounts).toEqual({ overview: 3, regions: 3, users: 3 });
 });
 
@@ -748,7 +749,7 @@ test("an A/B/C mismatch keeps only the overview owner and rejects both sibling b
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
   await expect(page.locator('[data-module="ranking"]')).toContainText("データを更新できませんでした");
   await expect(page.locator('[data-module="users"]')).toContainText("データを更新できませんでした");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a persistent mismatch on a later refresh preserves the previously committed body", async ({ page }) => {
@@ -795,7 +796,7 @@ test("a persistent mismatch on a later refresh preserves the previously committe
   await expect(page.locator("#regionRanking")).not.toContainText("不整合地域");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("不整合ユーザー");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect({ overviewCalls, regionCalls, userCalls }).toEqual({ overviewCalls: 4, regionCalls: 4, userCalls: 5 });
 });
 
@@ -812,13 +813,13 @@ test("a complete-to-legacy user refresh transition runs the full transaction and
   });
   await page.goto("/dashboard");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 
   await page.locator("#overviewUserSearch").fill("roster_00000000000000000004");
   await expect(page.locator("[data-freshness-banner]")).toContainText("データを更新できませんでした");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("混在した旧形式ユーザー");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requests.filter((row) => row.path === "/api/analytics/overview")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/regions")).toHaveLength(4);
   expect(requests.filter((row) => row.path === "/api/analytics/overview/users")).toHaveLength(5);
@@ -900,7 +901,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
 
   await page.locator("#overviewUserSearch").fill("roster_00000000000000000006");
   await expect(page.locator("#overviewUsers")).toContainText("高速Bユーザー");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 
   releaseSlowResponses();
   await expect.poll(() => completedSlowResponses).toBe(3);
@@ -913,7 +914,7 @@ nativeExportTest("a slow full transaction started by search A cannot overwrite n
   await expect(page.locator("#overviewUsers")).toContainText("高速Bユーザー");
   await expect(page.locator("#overviewUsers")).not.toContainText("遅いAユーザー");
   const downloadPromise = page.waitForEvent("download");
-  await page.locator("#exportButton").click();
+  await chooseReport(page, "overview_users");
   await downloadPromise;
   await expect(page.locator("#toast")).toContainText("CSVのダウンロードを開始しました");
   expect(requests.filter((row) => (
@@ -943,7 +944,7 @@ test("an all-legacy Overview preserves usable bodies but fails CSV closed", asyn
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
   expect(requests.filter((row) => row.path === "/api/analytics/overview")).toHaveLength(1);
   expect(requests.filter((row) => row.path === "/api/analytics/regions")).toHaveLength(1);
   expect(requests.filter((row) => row.path === "/api/analytics/overview/users")).toHaveLength(1);
@@ -990,7 +991,7 @@ test("an all-legacy refresh cannot overwrite a previously verified Overview snap
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 
   serveLegacy = true;
   await page.locator("#mainPeriod [data-range-refresh]").click();
@@ -1001,7 +1002,7 @@ test("an all-legacy refresh cannot overwrite a previously verified Overview snap
   await expect(page.locator("#regionRanking")).not.toContainText("旧形式地域");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#overviewUsers")).not.toContainText("旧形式ユーザー");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a refresh failure cannot erase initially rendered legacy bodies", async ({ page }) => {
@@ -1031,7 +1032,7 @@ test("a refresh failure cannot erase initially rendered legacy bodies", async ({
   await expect(page.locator('[data-module="kpis"] .kpiCard').first()).toContainText("24");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("a failed filtered-user refresh keeps committed rows with one stable inline error", async ({ page }) => {
@@ -1046,7 +1047,7 @@ test("a failed filtered-user refresh keeps committed rows with one stable inline
   });
   await page.goto("/dashboard");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
 
   await page.locator("#overviewUserSearch").fill("roster_00000000000000000007");
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
@@ -1054,7 +1055,7 @@ test("a failed filtered-user refresh keeps committed rows with one stable inline
     "ユーザー一覧を更新できませんでした。表示中の内容を保持しています。",
   );
   await expect(page.locator('[data-module="users"] [data-user-refresh-error]')).toHaveCount(1);
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("historical environment gaps are explained without fake unknown charts", async ({ page }) => {
@@ -1383,7 +1384,7 @@ test("rolling old response fields keep valid bodies visible but never enable an 
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toContainText("関西");
   await expect(page.locator("[data-freshness-banner]")).toBeHidden();
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("an invalid analysis window cannot be co-committed with complete summary receipts", async ({ page }) => {
@@ -1395,7 +1396,7 @@ test("an invalid analysis window cannot be co-committed with complete summary re
   await expect(page.locator('[data-module="kpis"]')).toContainText("24");
   await expect(page.locator("#overviewUsers")).toHaveCount(0);
   await expect(page.locator('[data-module="users"]')).toContainText("データを更新できませんでした");
-  await expect(page.locator("#exportButton")).toBeDisabled();
+  await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
 test("one broken KPI field cannot erase valid sibling KPI cards", async ({ page }) => {
@@ -1568,7 +1569,7 @@ test("local pagination cannot cancel an in-flight user filter refresh", async ({
 
   await expect(page.locator('[data-module="users"]')).toContainText("16–30 / 80名");
   await expect(page.locator("#overviewUsers tbody tr").first()).toContainText("検索結果 16");
-  await expect(page.locator("#exportButton")).toBeEnabled();
+  await expect(reportOption(page, "overview_users")).toBeEnabled();
   expect(new URLSearchParams(
     requests.filter((row) => row.path === "/api/analytics/overview/users").at(-1).search,
   ).get("q")).toBe("roster_00000000000000000008");

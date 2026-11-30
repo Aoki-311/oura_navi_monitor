@@ -1,4 +1,4 @@
-import { getUserLogColumns, isCancellation } from "../api/client.js";
+import { getReportColumns, getUserLogColumns, isCancellation } from "../api/client.js";
 import { jstDate } from "./dateRangeControl.js";
 
 export function bindUserLogDialog(dialog, onExport) {
@@ -12,6 +12,7 @@ export function bindUserLogDialog(dialog, onExport) {
   const message = form.querySelector("[data-log-message]");
   const retention = form.querySelector("[data-log-retention]");
   const retry = form.querySelector("[data-log-retry]");
+  const dates = form.querySelector(".userLogDates");
   let request = null;
 
   function choices() { return [...fields.querySelectorAll("input:checked")].map((item) => item.value); }
@@ -23,8 +24,8 @@ export function bindUserLogDialog(dialog, onExport) {
     all.indeterminate = columns.length > 0 && columns.length < total;
     all.disabled = !total;
     count.textContent = total ? `${columns.length} / ${total} 列` : "";
-    retention.hidden = !columns.some((key) => key === "questionText" || key === "answerText");
-    const datesValid = start.validity.valid && end.validity.valid && start.value <= end.value;
+    retention.hidden = dialog.dataset.kind !== "user_logs" || !columns.some((key) => key === "questionText" || key === "answerText");
+    const datesValid = dates.disabled || (start.validity.valid && end.validity.valid && start.value <= end.value);
     submit.disabled = !columns.length || !datesValid;
     if (total) {
       message.textContent = !datesValid ? "今日以前の開始日と終了日を順に指定してください。"
@@ -41,7 +42,9 @@ export function bindUserLogDialog(dialog, onExport) {
     retry.hidden = true;
     message.textContent = "出力項目を読み込み中…";
     try {
-      const { columns } = await getUserLogColumns({ signal: controller.signal });
+      const options = { signal: controller.signal };
+      const kind = dialog.dataset.kind;
+      const { columns } = kind === "user_logs" ? await getUserLogColumns(options) : await getReportColumns(kind, options);
       if (controller.signal.aborted || !dialog.open) return;
       if (!Array.isArray(columns) || !columns.length || columns.some((item) =>
         !item || typeof item.key !== "string" || !item.key || typeof item.label !== "string" || !item.label
@@ -84,20 +87,25 @@ export function bindUserLogDialog(dialog, onExport) {
     event.preventDefault();
     update();
     if (submit.disabled) return;
-    const selection = { startDate: start.value, endDate: end.value, columns: choices() };
+    const kind = dialog.dataset.kind;
+    const selection = { columns: choices() };
+    if (kind === "user_logs") Object.assign(selection, { startDate: start.value, endDate: end.value });
     close();
-    onExport(selection);
+    onExport(kind, selection);
   });
   return {
     close,
-    open(state, snapshot) {
-      start.max = end.max = jstDate();
-      // The published window ends at an exclusive instant. Whole-period pages
-      // have no calendar fields of their own, so show their actual date span.
-      start.value = state.start || jstDate(snapshot.windowStart);
-      end.value = state.end || jstDate(Date.parse(snapshot.windowEnd) - 1);
-      form.querySelector("#userLogScope").textContent = state.page === "user"
-        ? "選択中のユーザーが対象です。" : "全体サマリーの絞り込み条件を適用します。";
+    open(kind, title, scope, state, snapshot) {
+      dialog.dataset.kind = kind;
+      form.querySelector("#userLogTitle").textContent = title;
+      form.querySelector("#userLogScope").textContent = scope;
+      dates.hidden = dates.disabled = kind !== "user_logs";
+      if (!dates.disabled) {
+        start.max = end.max = jstDate();
+        // The published window ends at an exclusive instant.
+        start.value = state.start || jstDate(snapshot.windowStart);
+        end.value = state.end || jstDate(Date.parse(snapshot.windowEnd) - 1);
+      }
       dialog.showModal();
       void loadColumns();
     },

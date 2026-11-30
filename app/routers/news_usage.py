@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from datetime import datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -8,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from app.contracts.news_usage import NewsUsageDashboardResponse, NewsUsageReportResponse
 from app.domain.analysis_scopes import SummaryCohort
+from app.domain.report_columns import validate_columns
 from app.dependencies import get_user_directory_repository
 from app.repositories.news_usage_repository import NewsUsageRepository
 from app.security.auth import AdminIdentity, require_admin
@@ -232,10 +235,18 @@ def news_usage_report_csv(
     q: str = Query(default="", max_length=120),
     expected_published_run_id: str = Query(min_length=1, max_length=160),
     expected_roster_fingerprint: str = Query(min_length=1, max_length=160),
+    columns: str | None = Query(default=None, max_length=2048),
     _admin: AdminIdentity = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     service: NewsUsageService = Depends(get_news_usage_service),
 ) -> Response:
+    selected_columns = None
+    if columns is not None:
+        try:
+            selected_columns = json.loads(columns)
+            validate_columns("news", selected_columns)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(422, "一覧から異なる出力項目を1つ以上選択してください。") from exc
     report = _report(
         settings=settings,
         service=service,
@@ -280,7 +291,7 @@ def news_usage_report_csv(
     last_day = (end - timedelta(microseconds=1)).astimezone(tz).date()
     filename = f"news-usage-{cohort.value}-{first_day}-{last_day}.csv"
     return Response(
-        content=service.csv_bytes(report),
+        content=service.csv_bytes(report, selected_columns),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

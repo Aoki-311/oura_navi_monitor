@@ -1,3 +1,4 @@
+const { reportOption } = require("./export-menu.cjs");
 const { chromium, expect } = require("playwright/test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -54,7 +55,7 @@ async function main() {
     const legacy = await ctx.request.get("/dashboard?roster=private%40example.invalid&overview_q=private%40example.invalid&page=overview",{maxRedirects:0});
     assert.equal(legacy.status(),303); assert.equal(legacy.headers().location,"/dashboard?page=overview");
     await page.goto("/dashboard");
-    await expect(page.locator("#exportButton")).toBeEnabled({timeout: 90000});
+    await expect(reportOption(page, "overview_users")).toBeEnabled({timeout: 90000});
     const ref = "private@example.invalid";
     const sent=[];
     page.on("request",r=>sent.push(decodeURIComponent(r.url())+" "+(r.postData()||"")));

@@ -1,3 +1,4 @@
+const { reportOption } = require("../export-menu.cjs");
 const { test, expect } = require("@playwright/test");
 const { installApiMocks, overview } = require("./fixtures");
 const { openPeriod, showMonth, selectDate, draftPeriod, applyPreset } = require("./date-range-helpers");
@@ -274,7 +275,7 @@ test("searching employees during first load keeps News export and independently 
   } finally {
     releaseFirst();
   }
-  await expect(page.locator("[data-news-export]")).toBeEnabled();
+  await expect(reportOption(page, "news")).toBeEnabled();
   await expect(page.locator("#deviceChart")).toBeVisible();
   await expect(page.locator('#products-period [data-range-trigger-label]')).toContainText("14日");
   await expect(page.locator('[data-module="products"] [data-module-body]')).not.toContainText("読み込み中");
@@ -287,23 +288,24 @@ test("News keeps its applied period after a failed local request and clears stal
     failNews ? route.fulfill({ status: 503, json: { detail: "fixture unavailable" } }) : route.fallback());
   await page.goto(`/dashboard?${initialQuery}`);
   const form = page.locator("#news-period");
-  await expect(page.locator("[data-news-export]")).toBeVisible();
+  await expect(reportOption(page, "news")).toBeEnabled();
   failNews = true;
   await applyPreset(form, "last_14d");
   await expect(page.locator('[data-module="newsTrend"] [role="alert"]')).toContainText("表示中の内容を保持");
   await expect(form.locator("[data-applied-range]")).toHaveText("2026/08/20 — 2026/08/23");
   expect(new URL(page.url()).searchParams.has("news_preset")).toBe(false);
-  await expect(page.locator("[data-news-export]")).toBeEnabled();
+  await expect(reportOption(page, "news")).toBeEnabled();
   await applyPreset(page.locator("#mainPeriod"), "today");
   await expect(page).toHaveURL(/preset=today/);
   await expect(form.locator("[data-applied-range]")).toHaveText("2026/09/06");
   for (const name of ["newsTrend", "newsShare", "newsCategories", "societyCategories"]) {
     await expect(page.locator(`[data-module="${name}"] [role="alert"]`)).toContainText("再読込");
   }
-  await expect(page.locator(".newsUsageDashboard canvas, [data-news-export]")).toHaveCount(0);
+  await expect(page.locator(".newsUsageDashboard canvas")).toHaveCount(0);
+  await expect(reportOption(page, "news")).toBeDisabled();
   failNews = false;
   await form.locator("[data-range-refresh]").click();
-  await expect(page.locator("[data-news-export]")).toBeEnabled();
+  await expect(reportOption(page, "news")).toBeEnabled();
 });
 
 test("a completed environment update preserves the usage popup and its pending draft", async ({ page }) => {
@@ -475,7 +477,7 @@ test.describe("relative dates across Tokyo midnight", () => {
     await expect(label("mainPeriod")).toHaveText("2026/09/06");
     await expect(label("usage-period")).toHaveText("2026/08/31 — 2026/09/06");
     await expect(label("environment-period")).toHaveText("2026/08/01 — 2026/08/03");
-    await expect(page.locator("#exportButton")).toBeEnabled();
+    await expect(reportOption(page, "overview_users")).toBeEnabled();
     let url = new URL(page.url());
     expect(url.searchParams.has("start")).toBe(false);
     expect(url.searchParams.get("trend_preset")).toBe("last_7d");
@@ -485,7 +487,7 @@ test.describe("relative dates across Tokyo midnight", () => {
     await expect(label("mainPeriod")).toHaveText("2026/09/07");
     await expect(label("usage-period")).toHaveText("2026/09/01 — 2026/09/07");
     await expect(label("environment-period")).toHaveText("2026/08/01 — 2026/08/03");
-    await expect(page.locator("#exportButton")).toBeEnabled();
+    await expect(reportOption(page, "overview_users")).toBeEnabled();
     const query = (path) => new URLSearchParams(requests.slice(first).find((row) => row.path === path)?.search || "");
     for (const path of ["/api/analytics/overview", "/api/news-usage/overview"]) {
       expect(query(path).get("start")).toBe("2026-09-07T00:00:00+09:00");
@@ -505,13 +507,13 @@ test.describe("relative dates across Tokyo midnight", () => {
       ? route.fulfill({ status: 503, json: { detail: "unavailable" } }) : route.fallback());
     await page.goto("/dashboard?preset=today");
     await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
-    await expect(page.locator("#exportButton")).toBeEnabled();
+    await expect(reportOption(page, "overview_users")).toBeEnabled();
     offline = true;
     await page.clock.fastForward(125000);
     await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/09/07");
     await expect(page.locator("#pageRoot")).toHaveAttribute("aria-busy", "false");
     await expect(page.locator("#kpis .kpiCard")).toHaveCount(0);
-    await expect(page.locator("#exportButton")).toBeDisabled();
+    await expect(reportOption(page, "overview_users")).toBeDisabled();
     await expect(page.locator("#exportDownload")).toBeHidden();
   });
 

@@ -1,20 +1,15 @@
 import {
-  createManagedLabel,
   createManagedUser,
-  deleteManagedLabel,
   deleteManagedUser,
-  getManagedLabels,
   getManagedUsers,
   getManagementMetadata,
   getPersonDataStatus,
   isCancellation,
   previewManagedUserScope,
   resolveManagedIdentity,
-  updateManagedLabel,
   updateManagedUser,
 } from "../api/client.js";
 import {
-  managementLabelsModel,
   managementMetadataModel,
   scopePreviewModel,
   managementUsersModel,
@@ -120,12 +115,8 @@ export class UserManagementPage {
     this.isCurrent = isCurrent;
     this.setLeaveGuard = setLeaveGuard;
     this.users = [];
-    this.labels = [];
-    this.labelLoad = null;
     this.metadata = null;
-    this.errors = { users: "", labels: "", metadata: "" };
-    this.issues = { users: [], labels: [] };
-    this.subtab = state.managementSubtab;
+    this.errors = { users: "", metadata: "" };
     this.userSearch = "";
     this.userStatus = state.managementStatus;
     this.userDepartment = canonicalDepartment(state.managementDepartment);
@@ -134,15 +125,12 @@ export class UserManagementPage {
     this.userPage = state.managementPage;
     this.dialogCleanup = null;
     this.releaseLeaveGuard = null;
-    this.labelCatalogUsable = false;
     this.compactCollection = bindResponsiveCollection(this.signal, () => this.renderUserRows());
   }
 
   async load() {
-    this.errors = { users: "", labels: "", metadata: "" };
-    this.issues = { users: [], labels: [] };
+    this.errors = { users: "", metadata: "" };
     this.metadata = null;
-    this.labelCatalogUsable = false;
     setBusy(this.root, true);
     if (!this.root.querySelector("#managementBody")) this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー管理</h2></div></div><div id="managementBody">${moduleMessage("読み込み中…", "loading")}</div><div id="drawerHost"></div>`;
     const results = await Promise.allSettled([
@@ -155,7 +143,6 @@ export class UserManagementPage {
       try {
         const model = managementUsersModel(usersResult.value);
         this.users = model.items;
-        this.issues.users = model.issues;
       } catch (error) { this.errors.users = error.message; }
     } else if (!isCancellation(usersResult.reason)) this.errors.users = usersResult.reason.message;
     if (metadataResult.status === "fulfilled") {
@@ -171,7 +158,6 @@ export class UserManagementPage {
         user.rosterIssues.push("分析対象ポリシーを確認できません");
       }
     });
-    this.labelLoad = null;
     if (this.userRole && this.metadata && !this.metadata.roles.includes(this.userRole)) {
       this.userRole = "";
       this.navigate("management", { managementRole: "", managementPage: 1 }, { replace: true, render: false });
@@ -193,32 +179,15 @@ export class UserManagementPage {
     });
   }
 
-  updateLabelCatalogStatus() {
-    this.labelCatalogUsable = !this.errors.labels && this.issues.labels.length === 0;
-  }
-
   applyUsersReadback(model) {
     this.users = model.items;
-    this.issues.users = model.issues;
     this.errors.users = "";
     this.verifyUserScopes(this.users);
-  }
-
-  applyLabelsReadback(model) {
-    this.labels = model.items;
-    this.issues.labels = model.issues;
-    this.errors.labels = "";
-    this.updateLabelCatalogStatus();
   }
 
   assertSameValues(actual, expected, fields, label) {
     for (const field of fields) {
       if (actual[field] !== expected[field]) throw new Error(`${label}の${field}が保存内容と一致しません。`);
-    }
-    const actualLabels = [...(actual.labelIds || [])].sort();
-    const expectedLabels = [...(expected.labelIds || [])].sort();
-    if (JSON.stringify(actualLabels) !== JSON.stringify(expectedLabels)) {
-      throw new Error(`${label}の管理ラベルが保存内容と一致しません。`);
     }
   }
 
@@ -248,39 +217,6 @@ export class UserManagementPage {
     const allModel = managementUsersModel(raw);
     if (allModel.issues.length) throw new Error("保存後のユーザー一覧に不正な行があり、結果を確定できません。");
     return allModel;
-  }
-
-  async verifyLabelReadback(expected) {
-    const raw = await getManagedLabels({ include_inactive: true }, { signal: this.signal });
-    if (!raw || !Array.isArray(raw.labels)) throw new Error("保存後のラベル一覧の形式が不正です。");
-    const candidates = expected.labelId
-      ? raw.labels.filter((row) => row?.labelId === expected.labelId)
-      : raw.labels.filter((row) => normalizeManagementText(row?.name) === expected.name);
-    if (candidates.length !== 1) throw new Error("保存した対象ラベルを一意に確認できません。");
-    const targetModel = managementLabelsModel({ labels: candidates });
-    if (targetModel.items.length !== 1 || targetModel.issues.length) throw new Error("保存した対象ラベルの形式が不正です。");
-    const target = targetModel.items[0];
-    if (expected.labelId && target.labelId !== expected.labelId) throw new Error("保存した対象ラベルIDが一致しません。");
-    if (!target.labelId || !target.updatedAt) throw new Error("保存した対象ラベルのIDまたは版を確認できません。");
-    if (expected.updatedAt && target.updatedAt !== expected.updatedAt) throw new Error("保存した対象ラベルの版が一致しません。");
-    if (!expected.updatedAt && expected.previousUpdatedAt && target.updatedAt === expected.previousUpdatedAt) {
-      throw new Error("保存した対象ラベルの版が更新されていません。");
-    }
-    this.assertSameValues(target, expected, ["name", "color", "isActive"], "保存したラベル");
-    expected.labelId = target.labelId;
-    expected.updatedAt = target.updatedAt;
-    const allModel = managementLabelsModel(raw);
-    if (allModel.issues.length) throw new Error("保存後のラベル一覧に不正な行があり、結果を確定できません。");
-    return allModel;
-  }
-
-  async verifyLabelDeletion(labelId) {
-    const raw = await getManagedLabels({ include_inactive: true }, { signal: this.signal });
-    if (!raw || !Array.isArray(raw.labels)) throw new Error("削除後のラベル一覧の形式が不正です。");
-    if (raw.labels.some((row) => row?.labelId === labelId)) throw new Error("削除したラベルが読込結果に残っています。");
-    const model = managementLabelsModel(raw);
-    if (model.issues.length) throw new Error("削除後のラベル一覧に不正な行があり、結果を確定できません。");
-    return model;
   }
 
   async verifyUserDeletion(expected) {
@@ -362,22 +298,8 @@ export class UserManagementPage {
     if (!body) return;
     body.innerHTML = `
       <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span><span>停用 ${this.users.filter((row) => !row.isActive).length}名</span><span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span><span>要修正 ${this.users.filter((row) => row.rosterIssues.length).length}名</span>${this.users.some((row) => row.identityReview) ? `<span>本人確認待ち ${this.users.filter((row) => row.identityReview).length}名</span>` : ""}</div>
-      <div class="subtabs" role="tablist" aria-label="管理対象">
-        <button role="tab" aria-selected="${this.subtab === "users"}" data-subtab="users" class="${this.subtab === "users" ? "isActive" : ""}">ユーザー管理 <span>${this.users.length}</span></button>
-        <button role="tab" aria-selected="${this.subtab === "labels"}" data-subtab="labels" class="${this.subtab === "labels" ? "isActive" : ""}">ラベル管理</button>
-      </div>
       <section class="panel" id="managementPanel"></section>`;
-    body.querySelectorAll("[data-subtab]").forEach((button) => button.addEventListener("click", () => {
-      const closeButton = this.root.querySelector("#closeDrawer");
-      if (closeButton) {
-        closeButton.click();
-        if (this.root.querySelector(".drawer")) return;
-      }
-      this.subtab = button.dataset.subtab;
-      this.navigate("management", { managementSubtab: this.subtab }, { replace: true, render: false });
-      this.render();
-    }));
-    if (this.subtab === "users") this.renderUsers(); else this.renderLabels();
+    this.renderUsers();
   }
 
   filteredUsers() {
@@ -764,7 +686,6 @@ export class UserManagementPage {
         team: normalizeManagementText(fields.team),
         hireYear: fields.hire_year,
         mrExperience: normalizeManagementText(fields.mr_experience) || "-",
-        labelIds: user?.labelIds || [],
         isActive: fields.is_active,
         globalScopeEnabled: verifiedScopePreview.globalScopeEnabled,
         userMapScopeEnabled: verifiedScopePreview.userMapScopeEnabled,
@@ -1036,164 +957,6 @@ export class UserManagementPage {
           lifecycle.setPhase("idle");
           if (!host.querySelector("#reloadDeleteUser")) confirm.disabled = false;
           form.removeAttribute("aria-busy");
-        }
-      }
-    });
-  }
-
-  async renderLabels() {
-    const panel = this.root.querySelector("#managementPanel");
-    if (!this.labelLoad) {
-      panel.innerHTML = moduleMessage("読み込み中…", "loading");
-      this.labelLoad = getManagedLabels({ include_inactive: true }, { signal: this.signal })
-        .then(raw => this.applyLabelsReadback(managementLabelsModel(raw)))
-        .catch(error => { if (!isCancellation(error)) this.errors.labels = error.message; });
-    }
-    await this.labelLoad;
-    if (!this.isCurrent() || this.subtab !== "labels" || !panel.isConnected) return;
-    if (this.errors.labels) {
-      panel.innerHTML = `<div class="panelHead"><h3>管理ラベル</h3></div>${moduleMessage(this.errors.labels, "error")}`;
-      return;
-    }
-    const hasRepairableConflict = this.labels.some((row) => this.isRepairableLabel(row));
-    const catalogIssue = this.issues.labels.length
-      ? hasRepairableConflict
-        ? moduleMessage("同名として判定されたラベルがあります。対象行は名称の修復だけ可能です。新規追加・削除・色や状態・ユーザーとの関係変更は停止しています。", "error")
-        : moduleMessage(`${this.issues.labels.length}件のラベル異常を検出したため、ラベル編集を停止しています。`, "error")
-      : "";
-    panel.innerHTML = `<div class="panelHead"><div><h3>管理ラベル</h3></div><button id="newLabel" class="primaryButton" ${this.metadata && this.labelCatalogUsable ? "" : "disabled"}>ラベルを追加</button></div>${this.errors.metadata ? moduleMessage(`色の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}${catalogIssue}<div class="labelCards">${this.labels.map((row) => `<article class="labelCard ${row.isActive ? "" : "isInactive"}"><span class="labelSwatch" style="--chip:${escapeHtml(row.color)}"></span><div><strong>${escapeHtml(row.name)}</strong><small>${row.usageCount}名で使用 · ${row.isActive ? "有効" : "停用"}</small>${row.labelIssues.length ? `<small>${escapeHtml(row.labelIssues.join(" / "))}</small>` : ""}</div><button data-edit-label="${escapeHtml(row.labelId)}" class="linkButton" ${this.labelCatalogUsable || this.isRepairableLabel(row) ? "" : "disabled"}>${this.isRepairableLabel(row) ? "名称を修復" : "編集"}</button></article>`).join("") || moduleMessage("ラベルはありません")}</div>`;
-    panel.querySelector("#newLabel")?.addEventListener("click", () => this.openLabel(null));
-    panel.querySelectorAll("[data-edit-label]").forEach((button) => button.addEventListener("click", () => this.openLabel(this.labels.find((row) => row.labelId === button.dataset.editLabel))));
-  }
-
-  isRepairableLabel(label) {
-    return Boolean(
-      label?.labelId
-      && Array.isArray(label.labelIssues)
-      && label.labelIssues.length === 1
-      && label.labelIssues[0] === "duplicate_label_name"
-    );
-  }
-
-  openLabel(label) {
-    const repairMode = !this.labelCatalogUsable && this.isRepairableLabel(label);
-    if (!this.metadata || (!this.labelCatalogUsable && !repairMode)) return;
-    this.dialogCleanup?.();
-    this.releaseLeaveGuard?.();
-    this.releaseLeaveGuard = null;
-    const host = this.root.querySelector("#drawerHost");
-    const isNew = !label;
-    const colors = this.metadata.labelColors;
-    host.innerHTML = `<div class="drawerBackdrop"><aside class="drawer compact" role="dialog" aria-modal="true" aria-labelledby="labelDrawerTitle"><div class="drawerHead"><h3 id="labelDrawerTitle">${repairMode ? "重複したラベル名を修復" : isNew ? "ラベルを追加" : "ラベルを編集"}</h3><button id="closeDrawer" type="button" class="iconButton" aria-label="ラベル編集画面を閉じる">×</button></div><form id="labelForm" class="formGrid">${repairMode ? '<p class="fieldNote">この行の名称だけ変更できます。保存後にラベル全体を再確認し、競合が解消した場合だけ完了します。</p>' : ""}<label>名称<input name="name" required maxlength="40" value="${escapeHtml(label?.name || "")}"></label><fieldset ${repairMode ? "disabled" : ""}><legend>色</legend><div class="colorChoices">${colors.map((color, index) => `<label><input type="radio" name="color" value="${escapeHtml(color)}" ${(label?.color || colors[0]) === color ? "checked" : ""}><span style="--chip:${escapeHtml(color)}" aria-label="色${index + 1}"></span></label>`).join("")}</div></fieldset>${isNew ? "" : `<label class="switchRow"><input type="checkbox" name="is_active" ${label.isActive ? "checked" : ""} ${repairMode ? "disabled" : ""}>有効</label>`}<p class="formError" id="labelFormError" role="alert" hidden></p><div class="formActions">${!isNew ? `<button type="button" id="deleteLabel" class="dangerButton" ${repairMode || label.usageCount > 0 ? "disabled aria-describedby=deleteLabelNote" : ""}>削除</button>` : ""}<button type="button" id="cancelLabel" class="ghostButton">キャンセル</button><button type="submit" class="primaryButton">${repairMode ? "名称を修復" : "保存"}</button></div>${!isNew && (repairMode || label.usageCount > 0) ? `<p id="deleteLabelNote" class="fieldNote">${repairMode ? "修復中は削除・色・有効状態を変更できません。" : `${label.usageCount}名に割り当て中のため削除できません。停用は可能です。`}</p>` : ""}</form></aside></div>`;
-    const form = host.querySelector("#labelForm");
-    const lifecycle = this.installDrawer(form, form.elements.name);
-    host.querySelector("#closeDrawer").addEventListener("click", lifecycle.close);
-    host.querySelector("#cancelLabel").addEventListener("click", lifecycle.close);
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (lifecycle.getPhase() !== "idle") return;
-      const submit = form.querySelector('[type="submit"]');
-      const errorBox = form.querySelector("#labelFormError");
-      const data = new FormData(form);
-      const requestedColor = String(data.get("color") || label?.color || "").trim();
-      const requestedActive = repairMode ? Boolean(label?.isActive) : isNew ? true : data.get("is_active") === "on";
-      submit.disabled = true;
-      form.setAttribute("aria-busy", "true");
-      lifecycle.setPhase("saving");
-      errorBox.hidden = true;
-      const expected = {
-        labelId: isNew ? "" : label.labelId,
-        previousUpdatedAt: label?.updatedAt || "",
-        updatedAt: "",
-        name: normalizeManagementText(data.get("name")),
-        color: requestedColor.toLocaleLowerCase("und"),
-        isActive: requestedActive,
-      };
-      let writeSucceeded = false;
-      const verifyCommitted = () => this.completeCommittedReadback({
-        form,
-        lifecycle,
-        errorBox,
-        verify: () => this.verifyLabelReadback(expected),
-        apply: (model) => this.applyLabelsReadback(model),
-        successMessage: "ラベルを保存しました",
-      });
-      try {
-        const saved = isNew
-          ? await createManagedLabel({ name: data.get("name"), color: requestedColor }, { signal: this.signal })
-          : await updateManagedLabel(label.labelId, { name: data.get("name"), color: requestedColor, is_active: requestedActive, expected_updated_at: label.updatedAt }, { signal: this.signal });
-        writeSucceeded = true;
-        lifecycle.markClean();
-        lifecycle.setPhase("committed_unverified");
-        try {
-          const responseModel = managementLabelsModel({ labels: [saved] });
-          const responseLabel = responseModel.items[0];
-          if (!responseLabel || responseModel.issues.length) throw new Error("保存応答のラベル形式が不正です。");
-          if (!isNew && responseLabel.labelId !== label.labelId) throw new Error("保存応答のラベルIDが一致しません。");
-          this.assertSameValues(responseLabel, expected, ["name", "color", "isActive"], "保存応答");
-          expected.labelId = responseLabel.labelId;
-          expected.updatedAt = responseLabel.updatedAt;
-        } catch (_responseError) {
-          // A successful mutation response is irreversible here. The retry
-          // owner below is read-only even when the response contract is bad.
-        }
-        await verifyCommitted();
-      } catch (error) {
-        if (error?.code === "readback_conflict") {
-          writeSucceeded = true;
-          lifecycle.markClean();
-          lifecycle.setPhase("committed_unverified");
-          await verifyCommitted();
-        } else if (!isCancellation(error)) {
-          errorBox.textContent = error.message;
-          errorBox.hidden = false;
-          this.toast(error.message, "error");
-        }
-      } finally {
-        if (!writeSucceeded) {
-          lifecycle.setPhase("idle");
-          if (submit.isConnected) submit.disabled = false;
-          if (form.isConnected) form.removeAttribute("aria-busy");
-        }
-      }
-    });
-    host.querySelector("#deleteLabel")?.addEventListener("click", async (event) => {
-      if (lifecycle.getPhase() !== "idle") return;
-      if (!window.confirm("この未使用ラベルを削除しますか？")) return;
-      event.currentTarget.disabled = true;
-      lifecycle.setPhase("deleting");
-      const errorBox = form.querySelector("#labelFormError");
-      errorBox.hidden = true;
-      let writeSucceeded = false;
-      const verifyCommitted = () => this.completeCommittedReadback({
-        form,
-        lifecycle,
-        errorBox,
-        verify: () => this.verifyLabelDeletion(label.labelId),
-        apply: (model) => this.applyLabelsReadback(model),
-        successMessage: "ラベルを削除しました",
-      });
-      try {
-        await deleteManagedLabel(label.labelId, { expected_updated_at: label.updatedAt }, { signal: this.signal });
-        writeSucceeded = true;
-        lifecycle.markClean();
-        lifecycle.setPhase("committed_unverified");
-        await verifyCommitted();
-      } catch (error) {
-        if (error?.code === "readback_conflict") {
-          writeSucceeded = true;
-          lifecycle.markClean();
-          lifecycle.setPhase("committed_unverified");
-          await verifyCommitted();
-        } else if (!isCancellation(error)) {
-          errorBox.textContent = error.message;
-          errorBox.hidden = false;
-          this.toast(error.message, "error");
-        }
-      } finally {
-        if (!writeSucceeded) {
-          lifecycle.setPhase("idle");
-          if (event.currentTarget.isConnected) event.currentTarget.disabled = false;
         }
       }
     });

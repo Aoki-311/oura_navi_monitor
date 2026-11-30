@@ -1,3 +1,4 @@
+const { chooseReport } = require("./export-menu.cjs");
 // Keep the same local origin when restarting the web process as the recovery image.
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
@@ -63,11 +64,10 @@ const path = require("node:path");
         const expectedApi = label === "summary" ? "/api/analytics/overview/users" : "/api/analytics/users/roster_11111111111111111111";
         const payloadResponse = page.waitForResponse(r => new URL(r.url()).pathname === expectedApi && r.ok());
         await page.goto("/dashboard?" + query, { waitUntil: "domcontentloaded" });
-        const ready = page.locator("#exportButton:enabled");
-        await ready.waitFor();
+        const kind = label === "summary" ? "overview_users" : "user_detail";
         const [response, download] = await Promise.all([
           page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/api/export/jobs")),
-          page.waitForEvent("download"), ready.click(),
+          page.waitForEvent("download"), chooseReport(page, kind),
         ]);
         assert.equal(response.status(), 201);
         const job = await response.json(), item = await receipt(download, label);
@@ -98,7 +98,7 @@ const path = require("node:path");
         issued.push({ ...legacy, url, ...got });
       }
       await page.goto("/dashboard?preset=last_7d&overview_q=roster_11111111111111111111", { waitUntil: "domcontentloaded" });
-      const [newsFile, newsResponse] = await Promise.all([page.waitForEvent("download"), page.waitForResponse(r => new URL(r.url()).pathname === "/api/news-usage/report.csv" && r.ok()), page.locator("[data-news-export]").click()]);
+      const [newsFile, newsResponse] = await Promise.all([page.waitForEvent("download"), page.waitForResponse(r => new URL(r.url()).pathname === "/api/news-usage/report.csv" && r.ok()), chooseReport(page, "news")]);
       const news = await receipt(newsFile, "news");
       const reportUrl = new URL(newsResponse.url());
       reportUrl.pathname = "/api/news-usage/report";
