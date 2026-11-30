@@ -905,3 +905,43 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .userChoices > .tableScroll {grid-column:1 / -1;}
 .userChoices table .userChoice {display:inline-block; width:auto; padding:.4em; text-align:left;}
 .userChoices td small {display:block;}
+
+.chooserPanel { width: 100%; max-width: none; }
+.userGridTools { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.userGridTools label { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 14px; }
+.userGridTools input { width: 12ch; font-size: 16px; }
+.userGridTools [data-roster-hint]:empty { display: none; }
+.userGridTools [aria-invalid=true] { border-color: var(--danger, #ff8c8c); }
+.userChoices, .userGridScroll { display: block; width: 100%; min-width: 0; }
+.userGridScroll { overflow-x: auto; overscroll-behavior-x: contain; }
+.analyticsUserTable { width: 100%; min-width: 68rem; border-collapse: collapse; font-size: 16px; line-height: 1.5; }
+.analyticsUserTable th, .analyticsUserTable td { padding: 11px 12px; white-space: nowrap; }
+.analyticsUserTable th { background: #142338; font-size: 14px; letter-spacing: normal; }
+.analyticsUserTable tbody tr:nth-child(even) { background: rgba(148,163,184,.035); }
+.analyticsUserTable tbody tr:hover, .analyticsUserTable tbody tr:focus-within { background: rgba(79,124,255,.1); }
+.analyticsUserTable td { font-size: 16px; }
+.analyticsUserTable .gridNumber { text-align: right; font-variant-numeric: tabular-nums; }
+.analyticsUserTable .userGridId { font: 600 16px/1.5 ui-monospace, monospace; }
+.analyticsUserTable .userChoice, .analyticsUserTable .userRowLink { color: #9ddad9; text-decoration: underline; text-underline-offset: .22em; }
+.userChoices table .userChoice { display: inline; min-height: 0; padding: 0; border: 0; background: none; }
+.analyticsUserTable .activityBadge { font-size: 13px; }
+.userGridHead { display: flex; align-items: center; justify-content: space-between; gap: 2px; }
+.userGridHead button { min-height: 32px; background: transparent; border: 0; border-radius: 5px; }
+.userGridHead .gridSort { display: flex; align-items: center; padding: 2px 0; color: var(--text); font-size: 14px; font-weight: 650; }
+.gridSort span { color: #99d9d7; }
+.gridFilter { display: grid; place-items: center; padding: 5px; color: var(--muted); }
+.gridFilter:hover, .gridFilter.isFiltered, .gridFilter[aria-expanded=true] { background: #234454; color: #a5f3e9; }
+.userFilterPopup { position: fixed; inset: auto; width: min(230px,calc(100vw - 16px)); max-height: min(360px, calc(100dvh - 16px)); margin: 0; padding: 12px; color: var(--text); background: #122236; border: 1px solid var(--line-strong); border-radius: 9px; box-shadow: 0 12px 36px rgba(0,0,0,.45); }
+.userFilterPopup form { display: grid; gap: 10px; font-size: 15px; }
+.gridFilterChoices { display: grid; max-height: min(195px, 38dvh); overflow: auto; }
+.gridFilterChoices label { display: flex; align-items: center; gap: 9px; min-height: 34px; cursor: pointer; }
+.gridFilterChoices input { min-height: 0; width: 17px; height: 17px; accent-color: var(--accent); }
+.gridFilterActions { display: flex; justify-content: space-between; padding-top: 6px; border-top: 1px solid var(--line); }
+.analyticsUserTable .gridEmpty { color: var(--muted); text-align: center; padding: 25px; }
+@media (max-width: 820px) {
+  .userGridScroll { border-radius: 8px; }
+  .analyticsUserTable th:first-child, .analyticsUserTable td:first-child { position: sticky; left: 0; z-index: 1; background: #102034; }
+  .analyticsUserTable th:first-child { z-index: 2; }
+}
+
+.gridFilterNumber { display: grid; gap: 5px; }

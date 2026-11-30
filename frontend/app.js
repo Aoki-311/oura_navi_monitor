@@ -51,7 +51,7 @@ function historyQuery(params, key) {
 }
 
 function linkableRoster(value) {
-  return /^roster_(?:[a-f0-9]{20}|[a-f0-9]{40}|[0-9]{1,19})$/.test(String(value || ""));
+  return /^(?:[a-f0-9]{5}|roster_(?:[a-f0-9]{20}|[a-f0-9]{40}|[0-9]{1,19}))$/.test(String(value || ""));
 }
 function cleanDashboardSearch() {
   const url = new URL(window.location.href);
@@ -165,12 +165,16 @@ function dashboardUrl(state) {
   return `/dashboard${query ? `?${query}` : ""}`;
 }
 
-function writeState(state, { replace = false } = {}) {
+function writeState(state, { replace = false, fromList = null } = {}) {
   const entry = replace ? historyIndex : historyIndex + 1;
   const local = {};
   if (state.page !== "management") {
     for (const [key, value] of [["overview_q", state.overviewQuery], ["user_q", state.userQuery]]) {
-      if (/^(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19}$/.test(value || "") && !linkableRoster(value)) local[key] = value;
+      // Partial searches belong to this history entry, including when opening
+      // a match and returning to the list. Only complete IDs appear in the URL.
+      const prefix = key === "user_q" && /^(?:[a-f0-9]{1,4}|roster_[a-f0-9]{0,40})$/.test(value || "");
+      const legacy = /^(?:local|field|roster|user|member|staff|mr|hq)[_-][0-9]{1,19}$/.test(value || "");
+      if ((prefix || legacy) && !linkableRoster(value)) local[key] = value;
     }
   }
   if (Object.keys(local).length) queriesInTab.set(entry, local);
@@ -187,7 +191,41 @@ function writeState(state, { replace = false } = {}) {
     return;
   }
   historyIndex += 1;
-  window.history.pushState({ [HISTORY_INDEX_KEY]: historyIndex }, "", dashboardUrl(state));
+  window.history.pushState({ [HISTORY_INDEX_KEY]: historyIndex, fromList }, "", dashboardUrl(state));
+  // Newly pushed pages use native scroll restoration until a list saves its own position.
+  window.history.scrollRestoration = "auto";
+}
+
+function rememberListPosition(code) {
+  const link = [...root.querySelectorAll("a[data-roster]")].find((item) => item.dataset.roster === code && item.getClientRects().length);
+  const scroller = link?.closest(".userGridScroll, .tableScroll");
+  const listPosition = {
+    code, x: window.scrollX, y: window.scrollY, offset: link?.getBoundingClientRect().top,
+    left: scroller?.scrollLeft || 0, top: scroller?.scrollTop || 0,
+    width: window.innerWidth, height: window.innerHeight,
+  };
+  // The browser would otherwise restore its own, later scroll snapshot after
+  // the asynchronous list render and move the focused row a second time.
+  window.history.scrollRestoration = "manual";
+  window.history.replaceState({ ...window.history.state, listPosition }, "");
+}
+
+function restoreListPosition(position) {
+  const link = [...root.querySelectorAll("a[data-roster]")].find((item) => item.dataset.roster === position.code && item.getClientRects().length);
+  const scroller = link?.closest(".userGridScroll, .tableScroll");
+  scroller?.scrollTo({ left: position.left, top: position.top, behavior: "instant" });
+  // An async freshness banner can still change height while the list mounts.
+  // On the same viewport the saved scroll position is already exact.
+  const resized = window.innerWidth !== position.width || window.innerHeight !== position.height;
+  const y = resized && link && Number.isFinite(position.offset)
+    ? window.scrollY + link.getBoundingClientRect().top - position.offset : position.y;
+  window.scrollTo({ left: position.x, top: y, behavior: "instant" });
+  link?.focus({ preventScroll: true });
+}
+
+function returnToUserList() {
+  if (window.history.state?.fromList === historyIndex - 1) window.history.back();
+  else navigate("user", { roster: "" });
 }
 
 function navigate(page, values = {}, options = {}) {
@@ -220,6 +258,11 @@ function navigate(page, values = {}, options = {}) {
     managementSubtab: values.managementSubtab ?? current.managementSubtab,
   };
   if (options.render !== false && !canLeaveCurrentPage()) return false;
+  if (!options.replace && next.page === "user" && next.roster
+      && (current.page === "overview" || (current.page === "user" && !current.roster))) {
+    rememberListPosition(next.roster);
+    options = { ...options, fromList: historyIndex };
+  }
   if (exportRouteKey(current) !== exportRouteKey(next)) invalidateExportContext();
   const canStageSamePage = options.render !== false
     && page === current.page
@@ -236,7 +279,12 @@ function navigate(page, values = {}, options = {}) {
     return true;
   }
   writeState(next, options);
-  if (options.render !== false) void render({ focusMain: !options.focusCohort, focusCohort: Boolean(options.focusCohort) });
+  if (options.render !== false) {
+    const entry = historyIndex;
+    void render({ focusMain: !options.focusCohort, focusCohort: Boolean(options.focusCohort) }).then(() => {
+      if (options.fromList != null && historyIndex === entry && stateFromUrl().roster) window.scrollTo({ top: 0, behavior: "instant" });
+    });
+  }
   return true;
 }
 
@@ -500,6 +548,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       writeState(committedState, navigation.options);
       renderedHistoryIndex = historyIndex;
       renderedUrl = dashboardUrl(committedState);
+      if (navigation.options.fromList != null && committedState.roster) window.scrollTo({ top: 0, behavior: "instant" });
     }
     reusableUserPage.analyticsAsOf = reusableUserPage.instance.analysisAsOf;
     reusableUserPage.preset = reusableUserPage.instance.preset;
@@ -528,6 +577,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
   setBusy(root, true);
   const shared = {
     navigate,
+    returnToUserList,
     toast,
     state,
     getPreset: () => stateFromUrl().preset,
@@ -611,7 +661,14 @@ window.addEventListener("popstate", (event) => {
     }
     return;
   }
-  render({ focusMain: true });
+  const entry = window.history.state;
+  void render({ focusMain: true }).then(() => {
+    if (historyIndex !== targetIndex) return;
+    const route = stateFromUrl();
+    if (entry?.listPosition && (route.page === "overview" || (route.page === "user" && !route.roster))) {
+      restoreListPosition(entry.listPosition);
+    }
+  });
 });
 window.addEventListener("beforeunload", (event) => {
   if (!activeLeaveState()) return;
@@ -671,7 +728,8 @@ async function startExport(logSelection = null) {
     areaKey: state.area, cohort: state.cohort, q: state.overviewQuery,
     activity: state.overviewActivity, sort: state.overviewSort, filters: state.overviewFilters,
   };
-  const report = logSelection ? { kind: "user_logs", ...logSelection } : {
+  const report = logSelection ? { kind: "user_logs", ...logSelection,
+    selectionWindowStart: snapshot.windowStart, selectionWindowEnd: snapshot.windowEnd } : {
     kind: state.page === "user" ? "user_detail" : "overview_users",
     preset: state.preset, expectedWindowStart: snapshot.windowStart,
     expectedWindowEnd: snapshot.windowEnd, expectedWindowTimezone: snapshot.windowTimezone,

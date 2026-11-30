@@ -67,6 +67,8 @@ test("conversation mode labels retain the reason when history is incomplete", as
       })) },
   }));
   await page.goto("/dashboard?page=user&roster=roster_1");
+  await page.locator("[data-open-conversations]").click();
+  await page.locator(".conversationItem").first().click();
   const labels = page.locator("#messageList .messageBubble header small");
   await expect(labels).toHaveText(examples.map(([, , label]) => label));
 });

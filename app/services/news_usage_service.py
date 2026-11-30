@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
-from app.domain.user_identity import analytics_person_number, is_analytics_person_number
+from app.domain.user_identity import analytics_person_number, attach_person_numbers, is_analytics_person_number, matches_person_number
 from app.csv_safety import safe_csv_cell
 from app.domain.analytics_snapshot import roster_fingerprint
 from app.domain.analysis_scopes import (
@@ -184,9 +184,10 @@ def _count_rows(
 
 
 class NewsUsageService:
-    def __init__(self, *, repository: Any, settings: Any) -> None:
+    def __init__(self, *, repository: Any, settings: Any, directory: Any) -> None:
         self._repository = repository
         self._settings = settings
+        self._directory = directory
 
     @staticmethod
     def _selection(query: NewsUsageQuery) -> dict[str, str]:
@@ -661,6 +662,8 @@ class NewsUsageService:
         if not needle:
             return True
         roster = roster_by_id.get(_text(item.get("roster_id")), {})
+        if roster and matches_person_number(roster, needle):
+            return True
         haystack = " ".join(
             _search_text(value)
             for value in (
@@ -801,7 +804,7 @@ class NewsUsageService:
                         item.get("department"),
                     )
                 )
-                if not roster_match and not events:
+                if not roster_match and not matches_person_number(item, needle) and not events:
                     continue
             timestamps = [event["occurred_at"] for event in events]
             output.append(
@@ -1188,12 +1191,15 @@ class NewsUsageService:
                     item for item in roster
                     if str(item.get("area_key") or "") == _area_key
                 ]
+            if _roster_id or not _dashboard:
+                attach_person_numbers(roster, self._directory)
             storage_key = ""
             if _roster_id:
-                user = next((row for row in roster if analytics_person_number(row) == _roster_id), None)
+                user = next((row for row in roster if matches_person_number(row, _roster_id)), None)
                 if user is None:
                     raise KeyError("user not found")
                 storage_key = _text(user["roster_id"])
+                _roster_id = analytics_person_number(user)
             raw_events = self._repository.published_events(
                 window=window,
                 published_run_id=_text(publication.get("published_run_id")),

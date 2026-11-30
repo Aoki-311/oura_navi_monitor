@@ -103,7 +103,7 @@ test("user map chooser and user detail keep roles outside the summary contract",
 
   await page.locator('[data-roster="roster_1"]').click();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
-  await expect(page.locator('[data-module="profile"]')).toContainText("本社メンバー");
+  await expect(page.locator('[data-module="profile"] .profileFacts > span').filter({ hasText: "雇用区分" })).toHaveText("雇用区分-");
 });
 
 test("management keeps a non-summary role visible as user-analysis only", async ({ page }) => {

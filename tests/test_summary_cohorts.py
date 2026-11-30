@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.dependencies import get_analytics_service, get_export_job_repository
 from app.domain.analysis_scopes import AnalysisScope, SCOPE_POLICY_VERSION
-from app.domain.user_identity import analytics_person_number
+from person_number_fixtures import TestNumberDirectory, expected_number
 from app.main import app
 from app.settings import Settings, get_settings
 from app.services.analytics_service import AnalyticsService as ProductionAnalyticsService, AnalyticsSnapshotConflictError
@@ -24,7 +24,7 @@ from test_news_usage_service import _roster, _service, _window as news_window, _
 
 
 def personnel_number(storage_key):
-    return analytics_person_number({"roster_id": storage_key, "name": storage_key})
+    return expected_number(storage_key)
 
 
 def chat_service():
@@ -232,7 +232,7 @@ def legacy_chat_service():
     service = ProductionAnalyticsService(
         analytics=analytics,
         pipeline=SimpleNamespace(publication_snapshot=lambda: deepcopy(publication)),
-        directory=None, settings=Settings(),
+        directory=TestNumberDirectory(), settings=Settings(),
     )
     return service, _window(now), publication
 

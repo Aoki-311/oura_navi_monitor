@@ -95,7 +95,8 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
     exports = ExportJobRepository(settings, client=client, files=local_export_files())
     history_repository = ConversationHistoryRepository(settings, client=client)
     management = UserManagementService(directory=directory)
-    news = NewsUsageService(repository=news_repository if with_news else NewsUsageRepository(settings), settings=settings)
+    news = NewsUsageService(repository=news_repository if with_news else NewsUsageRepository(settings),
+                            settings=settings, directory=directory)
     def offline_materials():
         raise HTTPException(404, "Material operations are outside this local fixture")
 

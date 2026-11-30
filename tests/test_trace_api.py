@@ -1,15 +1,15 @@
 from fastapi.testclient import TestClient
+from person_number_fixtures import TestNumberDirectory, expected_number
 
 from app.dependencies import (
     get_conversation_history_repository,
     get_user_directory_repository,
 )
-from app.domain.user_identity import analytics_person_number
 from app.main import app
 from app.settings import get_settings
 
 
-class _Directory:
+class _Directory(TestNumberDirectory):
     def __init__(
         self,
         department: str,
@@ -36,7 +36,7 @@ class _Directory:
         return [self.get_user("roster_1")]
 
 
-class _CollectionDirectory:
+class _CollectionDirectory(TestNumberDirectory):
     def __init__(self, users: list[dict]) -> None:
         self.users = users
 
@@ -198,7 +198,7 @@ def test_trace_fails_closed_for_duplicate_identity_but_keeps_other_users() -> No
             assert response.status_code == 404
 
         response = client.get(
-            "/api/trace/messages", params={"roster_id": analytics_person_number({"roster_id": "safe"}), "conversation_id": "conv_1"},
+            "/api/trace/messages", params={"roster_id": expected_number("safe"), "conversation_id": "conv_1"},
             headers=headers,
         )
         assert response.status_code == 200

@@ -4,7 +4,7 @@ import re
 
 import pytest
 from fastapi import HTTPException
-from app.domain.user_identity import analytics_person_number, ROSTER_SEARCH_PATTERN
+from app.domain.user_identity import analytics_person_number, attach_person_numbers, legacy_person_number, ROSTER_SEARCH_PATTERN
 from app.routers.trace import _trace_user
 from app.settings import Settings
 from test_analytics_service import AnalyticsService, _Analytics, _Directory, _QualityPipeline, _window
@@ -17,8 +17,9 @@ def test_legacy_identity_keeps_the_same_facts_under_a_public_number(storage_key)
     directory = _Directory()
     employee = directory.users[0]
     employee.update(roster_id=storage_key, name="社員 甲", email="new.employee@example.invalid")
+    attach_person_numbers([employee], directory)
     number = analytics_person_number(employee)
-    assert re.fullmatch(ROSTER_SEARCH_PATTERN, number) and len(number) == 47
+    assert re.fullmatch(ROSTER_SEARCH_PATTERN, number) and len(number) == 5
     assert number == analytics_person_number({**employee, "name": "改姓", "email": "updated@example.invalid"})
     now = datetime.now(timezone.utc)
     stamp = now - timedelta(hours=1)
@@ -33,6 +34,7 @@ def test_legacy_identity_keeps_the_same_facts_under_a_public_number(storage_key)
         assert get_rows(window=_window(now), q=storage_key)["users"] == []
     detail = analytics.user_detail(number, window=_window(now))
     assert detail["summary"]["questions"] == 1 and detail["profile"]["rosterId"] == number
+    assert analytics.user_detail(legacy_person_number(employee), window=_window(now))["profile"]["rosterId"] == number
     with pytest.raises(KeyError):
         analytics.user_detail(storage_key, window=_window(now))
     assert _trace_user(directory, number, "analysis")["roster_id"] == storage_key
@@ -57,4 +59,4 @@ def test_legacy_identity_keeps_the_same_facts_under_a_public_number(storage_key)
 
 @pytest.mark.parametrize("key", ["roster_" + "a" * 20, "roster_1", "local-02", "field_1"])
 def test_regular_numbers_and_legacy_numeric_keys_keep_their_original_value(key):
-    assert analytics_person_number({"roster_id": key, "name": "試験社員"}) == key
+    assert legacy_person_number({"roster_id": key, "name": "試験社員"}) == key

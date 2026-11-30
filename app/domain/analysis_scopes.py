@@ -48,8 +48,10 @@ def field_department(value: object) -> bool:
 
 
 def employment_type(role: object, department: object) -> str:
+    role = normalize_role(role)
+    if role in ("本部メンバー", "本社メンバー"):
+        return "-"
     if field_department(department):
-        role = normalize_role(role)
         return {"社員MR": "社員", "本社MR": "社員", "コントラクトMR": "コントラクト", "": "未設定"}.get(role, "要確認")
     return "-"
 

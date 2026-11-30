@@ -11,7 +11,7 @@ from app.domain.analysis_scopes import (
     AnalysisScope, Department, SCOPE_POLICY_VERSION, membership_for,
 )
 from app.domain.published_roster import validated_published_roster
-from app.domain.user_identity import analytics_person_number
+from person_number_fixtures import expected_number
 from app.main import app
 from app.routers.news_usage import get_news_usage_service
 from app.settings import Settings, get_settings
@@ -37,7 +37,7 @@ POPULATION = [
 
 
 def person_number(key):
-    return analytics_person_number({"roster_id": key, "name": key})
+    return expected_number(key)
 
 
 def chat_service():

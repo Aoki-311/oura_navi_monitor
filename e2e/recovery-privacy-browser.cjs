@@ -13,7 +13,7 @@ async function main() {
   const page = await context.newPage();
   const keyMode = process.env.MONITOR_LOCAL_RECOVERY_KEY || "";
   const privateKey = "old.recovery.employee@example.invalid";
-  const rid = keyMode === "email" ? "roster_" + require("node:crypto").createHash("sha256").update("monitor-legacy-person-v1\0" + privateKey).digest("hex").slice(0,40)
+  const legacyId = keyMode === "email" ? "roster_" + require("node:crypto").createHash("sha256").update("monitor-legacy-person-v1\0" + privateKey).digest("hex").slice(0,40)
     : keyMode === "numeric" ? "local-03" : "roster_" + "a".repeat(20);
   const name = "回退検証社員", email = "recovery-employee@example.invalid";
   const report = {browser:browser.version()}, errors=[];
@@ -36,6 +36,8 @@ async function main() {
   };
   try {
     await fs.mkdir(dir, {recursive:true});
+    const rid = (await json("/api/analytics/users/" + legacyId)).profile.rosterId;
+    assert.match(rid, /^[0-9a-f]{5}$/);
     const redirect = await context.request.get("/dashboard?page=management&roster="+rid+"&management_q="+email,
                                                {maxRedirects:0});
     assert.equal(redirect.status(), 303);
@@ -102,13 +104,13 @@ async function main() {
       assert.equal(exact.status(),200);
       assert.deepEqual((await exact.json()).users.map(person=>person.rosterId),[rid]);
       await expect(page.locator("#overviewUserSearch")).toHaveValue(rid);
-      assert(!page.url().includes(rid));
-      await page.locator('button[data-roster="' + rid + '"]').first().click();
+      assert(page.url().includes(rid));
+      await page.locator('a[data-roster="' + rid + '"]').first().click();
       await expect(page.locator('[data-module="profile"]')).toContainText(rid);
-      assert(!page.url().includes(rid));
+      assert(page.url().includes(rid));
       await page.goBack(); await page.goForward();
       await expect(page.locator('[data-module="profile"]')).toContainText(rid);
-      assert(!page.url().includes(rid));
+      assert(page.url().includes(rid));
     } else {
       await page.goto("/dashboard?page=user&roster="+rid+"&preset=last_7d");
     }

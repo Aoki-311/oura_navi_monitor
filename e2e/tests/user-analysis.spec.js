@@ -77,6 +77,7 @@ test("malformed detail metadata never erases a valid personal analysis transacti
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
   await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 });
 
@@ -285,18 +286,31 @@ test("a shrinking chooser snapshot clamps the committed page and URL together", 
 });
 
 test("selected user URL survives reload and browser back returns to the chooser", async ({ page }) => {
-  await installApiMocks(page);
+  await installApiMocks(page, { usersOverride: { users: makeAnalyticsUsers(80) } });
   await page.goto("/dashboard?page=user");
-  await page.locator('.userChoice[data-roster="roster_1"]').click();
+  const link = page.locator('.userChoice[data-roster="roster_1"]');
+  await expect(link).toBeVisible();
+  const originalY = await page.evaluate(() => { window.scrollTo(0, 74); return window.scrollY; });
+  expect(originalY).toBeGreaterThan(0);
+  await link.click();
   await expect(page).toHaveURL(/page=user.*roster=roster_1/);
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
 
+  await page.goBack();
+  await expect(link).toBeFocused();
+  // Wait for the browser to apply its own history scroll and lay out the header.
+  const restoredY = await page.evaluate(() => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.scrollY)));
+  }));
+  expect(restoredY).toBe(originalY);
+  await page.goForward();
+  await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await page.reload();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await page.goBack();
   await expect(page).toHaveURL(/page=user(?!.*roster)/);
   await expect(page.locator(".chooserPanel")).toBeVisible();
-  await expect(page.locator("#pageRoot")).toBeFocused();
+  await expect(page.locator('.userChoice[data-roster="roster_1"]')).toBeFocused();
 });
 
 test("chooser and detail share one analysis anchor while trace stays all-history", async ({ page }) => {
@@ -306,6 +320,8 @@ test("chooser and detail share one analysis anchor while trace stays all-history
   await expect(page.locator('.userChoice[data-roster="roster_1"]')).toBeVisible();
   await page.locator('.userChoice[data-roster="roster_1"]').click();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
+  expect(requests.filter(row => row.path.startsWith("/api/trace/"))).toHaveLength(0);
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 
   const chooserRequest = requests.find((row) => row.path === "/api/analytics/users");
@@ -324,7 +340,7 @@ test("chooser and detail share one analysis anchor while trace stays all-history
   expect(traceRequests.every((row) => !new URLSearchParams(row.search).has("as_of"))).toBeTruthy();
 });
 
-test("an expired chooser anchor refreshes list and detail with one new analysis anchor", async ({ page }) => {
+test("an expired chooser anchor fetches the selected detail with a fresh anchor", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard?page=user");
@@ -340,15 +356,12 @@ test("an expired chooser anchor refreshes list and detail with one new analysis 
 
   const listRequests = requests.filter((row) => row.path === "/api/analytics/users");
   const detailRequests = requests.filter((row) => row.path === "/api/analytics/users/roster_1");
-  expect(listRequests).toHaveLength(2);
+  expect(listRequests).toHaveLength(1);
   expect(detailRequests).toHaveLength(1);
-  const refreshedListQuery = new URLSearchParams(listRequests[1].search);
   const detailQuery = new URLSearchParams(detailRequests[0].search);
-  expect(refreshedListQuery.get("preset")).toBe("last_7d");
   expect(detailQuery.get("preset")).toBe("last_7d");
-  expect(refreshedListQuery.get("as_of")).toBeTruthy();
-  expect(refreshedListQuery.get("as_of")).not.toBe(initialAnchor);
-  expect(detailQuery.get("as_of")).toBe(refreshedListQuery.get("as_of"));
+  expect(detailQuery.get("as_of")).toBeTruthy();
+  expect(detailQuery.get("as_of")).not.toBe(initialAnchor);
   await expect(page.locator("#exportButton")).toBeEnabled();
 });
 
@@ -374,12 +387,11 @@ test("a failed expired chooser transaction keeps the chooser route and disables 
 
   const listRequests = requests.filter((row) => row.path === "/api/analytics/users");
   const detailRequests = requests.filter((row) => row.path === "/api/analytics/users/roster_1");
-  expect(listRequests).toHaveLength(2);
+  expect(listRequests).toHaveLength(1);
   expect(detailRequests).toHaveLength(1);
-  const refreshedAnchor = new URLSearchParams(listRequests[1].search).get("as_of");
+  const refreshedAnchor = new URLSearchParams(detailRequests[0].search).get("as_of");
   expect(refreshedAnchor).toBeTruthy();
   expect(refreshedAnchor).not.toBe(initialAnchor);
-  expect(new URLSearchParams(detailRequests[0].search).get("as_of")).toBe(refreshedAnchor);
 });
 
 test("an ordinary failed refresh preserves the committed personal body, URL and charts", async ({ page }) => {
@@ -494,6 +506,8 @@ test("a same-user analytics refresh reuses the committed conversation journey ev
     });
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
+  await page.locator("[data-open-conversations]").click();
+  await page.locator(".conversationItem").first().click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
   await expect(page.locator("#messageList")).toContainText("製品の仕様を教えてください");
   await page.locator('[data-module="conversations"]').evaluate((element) => { element.dataset.committedJourney = "kept"; });
@@ -548,12 +562,14 @@ test("a delayed old-user conversation response cannot overwrite a newly selected
   });
   await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
+  await page.locator("[data-open-conversations]").click();
   await oldConversationStarted;
 
   await page.getByRole("button", { name: "ユーザー一覧に戻る" }).click();
   await expect(page.locator(".chooserPanel")).toBeVisible();
   await page.locator('.userChoice[data-roster="roster_2"]').click();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_2");
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("新ユーザーの会話");
 
   releaseOldConversation();
@@ -576,6 +592,7 @@ test("conversation failure stays inside the journey while personal analytics rem
   await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator('[data-module="conversations"]')).toContainText("データを読み込めませんでした");
 });
 
@@ -583,6 +600,7 @@ test("personal analytics failure does not remove an available conversation journ
   await installApiMocks(page, { failDetail: true });
   await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator('[data-module="profile"]')).toContainText("データを読み込めませんでした");
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 });
 
@@ -598,7 +616,7 @@ test("an older identity-bearing response cannot display names or add a managemen
   await page.goto("/dashboard");
   await expect(page.locator("[data-module=users]")).toContainText("roster_1");
   await expect(page.locator("main")).not.toContainText(/管理専用|private-marker/);
-  await page.locator('[data-module="users"] button[data-roster="roster_1"]').first().click();
+  await page.locator('[data-module="users"] a[data-roster="roster_1"]').first().click();
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator("main")).not.toContainText(/管理専用|private-marker/);
   await expect(page.locator("#editInManagement")).toHaveCount(0);

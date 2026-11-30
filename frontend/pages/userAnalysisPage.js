@@ -1,4 +1,4 @@
-import { validRosterInput, chooserRows, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { validRosterInput, chooserRows, userTableToolbar, renderUserTable, employmentLabel, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import {
   getTraceMessages, getUserConversations, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
   timeRangeQuery,
@@ -27,7 +27,7 @@ function capturedModel(create) {
 export class UserAnalysisPage {
   constructor(root, {
     rosterId = "", navigate, toast, getPreset, state, signal, isCurrent,
-    setAnalyticsSnapshot, analyticsAsOf = "",
+    setAnalyticsSnapshot, analyticsAsOf = "", returnToUserList,
   }) {
     this.root = root;
     this.rosterId = rosterId;
@@ -40,7 +40,8 @@ export class UserAnalysisPage {
     this.preset = state.preset;
     this.start = state.start;
     this.end = state.end;
-    this.chooserScrollTop = 0;
+    this.returnToUserList = returnToUserList;
+    this.chooserCache = null;
     this.newsRequest = null;
     this.warnings = new PublicationWarnings(signal);
     this.analysisAsOf = analyticsAsOf || new Date().toISOString();
@@ -160,7 +161,6 @@ export class UserAnalysisPage {
     if (initial) liveRoot.innerHTML = nextRosterId ? this.shell() : "";
     if (initial && !nextRosterId) this.renderChooserShell();
     if (rosterChanging && nextRosterId && !previous.rosterId) {
-      this.chooserScrollTop = window.scrollY;
       const selected = [...liveRoot.querySelectorAll(".userChoice")].find((button) => button.dataset.roster === nextRosterId);
       selected?.classList.add("isSelected");
       selected?.setAttribute("aria-busy", "true");
@@ -169,10 +169,21 @@ export class UserAnalysisPage {
     setBusy(liveRoot, true);
     this.setAnalyticsSnapshot(null);
     try {
-      const [chooserResult, detailResult] = await Promise.allSettled([
-        this.fetchChooserModel(nextAsOf, nextRange),
-        nextRosterId ? this.fetchDetailPayload(nextRosterId, nextAsOf, nextRange) : Promise.resolve(null),
-      ]);
+      let chooserResult = null;
+      let detailResult = null;
+      if (nextRosterId) {
+        [detailResult] = await Promise.allSettled([this.fetchDetailPayload(nextRosterId, nextAsOf, nextRange)]);
+      }
+      const missingPerson = initial && detailResult?.status === "rejected"
+        && (detailResult.reason?.status === 404 || detailResult.reason?.code === "user_not_found");
+      if (!nextRosterId || missingPerson) {
+        const cache = this.chooserCache;
+        if (previous.rosterId && !missingPerson && !shouldRefreshAnchor && cache?.asOf === nextAsOf) {
+          chooserResult = { status: "fulfilled", value: cache.model };
+        } else {
+          [chooserResult] = await Promise.allSettled([this.fetchChooserModel(nextAsOf, nextRange)]);
+        }
+      }
       if (!this.isCurrent() || generation !== this.operationGeneration) return false;
       // Search and pagination are a local view over the fetched roster. They
       // must survive a full chooser refresh, but only while the server-owned
@@ -186,7 +197,7 @@ export class UserAnalysisPage {
       ) {
         liveChooserContext = { query: this.userQuery, page: this.userPage, filters: this.filters, sort: this.sort };
       }
-      if (!initial && chooserResult.status === "rejected") throw chooserResult.reason;
+      if (!initial && chooserResult?.status === "rejected") throw chooserResult.reason;
       if (!initial && nextRosterId && detailResult.status === "rejected") throw detailResult.reason;
       if (
         !initial
@@ -202,22 +213,12 @@ export class UserAnalysisPage {
         throw failed.reason;
       }
       let committedRosterId = nextRosterId;
-      if (
-        committedRosterId
-        && chooserResult.status === "fulfilled"
-        && !chooserResult.value.users.some((row) => row.rosterId === committedRosterId)
-      ) {
-        throw new Error("対象ユーザーを新しい分析期間で確認できませんでした。");
+      if (missingPerson && chooserResult?.status === "fulfilled") committedRosterId = "";
+      const responseId = detailResult?.value?.profile?.value?.rosterId;
+      if (responseId && /^[a-f0-9]{5}$/.test(nextRosterId) && responseId !== nextRosterId) {
+        throw new Error("選択したユーザーと取得したプロフィールが一致しません。");
       }
-      if (
-        initial
-        && committedRosterId
-        && detailResult.status === "rejected"
-        && (detailResult.reason?.status === 404 || detailResult.reason?.code === "user_not_found")
-        && chooserResult.status === "fulfilled"
-      ) {
-        committedRosterId = "";
-      }
+      if (responseId && /^[a-f0-9]{5}$/.test(responseId)) committedRosterId = responseId;
 
       const stageRoot = document.createElement("div");
       const commitChooserContext = liveChooserContext || { query: nextQuery, page: nextPage, filters: state.userFilters || {}, sort: state.userSort || "id_asc" };
@@ -251,7 +252,7 @@ export class UserAnalysisPage {
           }
         } else {
           stageRoot.innerHTML = this.shell();
-          stageRoot.querySelector("#changeUser").addEventListener("click", () => this.navigate("user", { roster: "" }));
+          stageRoot.querySelector("#changeUser").addEventListener("click", this.returnToUserList);
           // The first usable body is assembled module by module. A local
           // chart/DOM failure must fail only that module and must not replace
           // the valid profile, summary and sibling needs with the chooser.
@@ -304,6 +305,11 @@ export class UserAnalysisPage {
         destroyChartCanvases(previouslyCommittedCanvases);
         publishSnapshot(stagedSnapshot);
         this.hasCommittedView = true;
+        if (!committedRosterId && chooserResult.status === "fulfilled") {
+          this.chooserCache = { asOf: nextAsOf, model: chooserResult.value };
+        } else if (this.chooserCache?.model.scopeMetadata?.publishedRunId !== stagedSnapshot?.publishedRunId) {
+          this.chooserCache = null;
+        }
         // Staging may clamp a now-invalid page after a roster shrinks. URL
         // normalization is a post-commit side effect: never expose the staged
         // route before the new chooser DOM has committed successfully.
@@ -332,9 +338,13 @@ export class UserAnalysisPage {
         this.toast("対象ユーザーは停用済み、または分析対象外です。ユーザー管理から確認してください。", "error");
         this.restoreCommittedRoute("");
       }
-      if (committedRosterId && !carriedConversation) void this.loadConversations().catch(() => {});
+      if (initial && committedRosterId && committedRosterId !== nextRosterId) this.restoreCommittedRoute(committedRosterId);
+      if (committedRosterId && !carriedConversation) {
+        const openHistory = liveRoot.querySelector("[data-open-conversations]");
+        openHistory.addEventListener("click", () => this.loadConversations(), { once: true });
+        openHistory.disabled = false;
+      }
       if (committedRosterId) void this.loadNewsUsage(committedRosterId, nextRange, nextAsOf);
-      else if (previous.rosterId) window.requestAnimationFrame(() => window.scrollTo({ top: this.chooserScrollTop, behavior: "instant" }));
       return true;
     } catch (error) {
       if (isCancellation(error)) throw error;
@@ -362,11 +372,6 @@ export class UserAnalysisPage {
       if (this.hasCommittedView) {
         this.restoreCommittedRoute();
         this.renderAnchorRefreshIssue();
-        if (
-          rosterChanging
-          && previous.rosterId
-          && !liveRoot.querySelector('[data-module="conversations"] .conversationJourney')
-        ) void this.loadConversations(previous.rosterId).catch(() => {});
       } else {
         this.renderChooserShell();
         renderFreshnessBanner(liveRoot.querySelector("[data-freshness-banner]"), null, null, [error?.message || "ユーザー分析を取得できません。"]) ;
@@ -390,7 +395,7 @@ export class UserAnalysisPage {
       <section class="panel" data-module="summary"><div class="panelHead"><h3><span>01</span>個人利用サマリー</h3></div><div data-module-body>${moduleMessage("読み込み中…")}</div><div class="personalNewsModule" data-module="news" aria-label="ニュース・学会の利用"><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></div></section>
       <section class="panel" data-module="trend"><div class="panelHead"><h3><span>02</span>個人利用推移</h3></div><div data-module-body>${moduleMessage("読み込み中…")}</div></section>
       <section class="panel" data-module="needs"><div class="panelHead"><h3><span>03</span>ユーザーニーズ傾向</h3></div><div data-module-body>${moduleMessage("読み込み中…")}</div></section>
-      <section class="panel" data-module="conversations"><div class="panelHead"><h3><span>04</span>会話ジャーニー</h3></div><div data-module-body>${moduleMessage("読み込み中…")}</div></section>`;
+      <section class="panel" data-module="conversations"><div class="panelHead"><h3><span>04</span>会話ジャーニー</h3></div><div data-module-body><button type="button" class="ghostButton" data-open-conversations disabled>会話一覧を開く</button></div></section>`;
   }
 
   body(name) { return this.root.querySelector(`[data-module="${name}"] [data-module-body]`); }
@@ -402,7 +407,7 @@ export class UserAnalysisPage {
   }
 
   renderChooserShell() {
-    this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー分析</h2><p>分析するユーザーを選択</p></div></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel"><div class="collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userQuery)}" placeholder="利用者番号"><small data-roster-hint aria-live="polite"></small></label><label>並び順<select id="chooserSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-chooser-facets></div><div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
+    this.root.innerHTML = `<div class="pageHeading"><h2>ユーザー分析</h2></div><div class="freshnessBanner" data-freshness-banner data-state="loading">更新状況を確認中です。</div><section class="panel chooserPanel">${userTableToolbar("userSearch",this.userQuery)}<div id="userChoices" class="userChoices">${moduleMessage("読み込み中…", "loading")}</div><div id="userChooserPagination"></div></section>`;
   }
 
   async fetchChooserModel(asOf = this.analysisAsOf, preset = { preset: this.preset, start: this.start, end: this.end }) {
@@ -420,32 +425,26 @@ export class UserAnalysisPage {
       model.metadataIssues,
     );
     this.chooserUsers = model.users;
-    const options = model.filterOptions || filterOptions(model.users);
-    const update = () => {
-      this.userPage = 1;
-      this.chooserViewRevision += 1;
-      this.navigate("user", { roster: "", ...this.routeState() }, { replace: true, render: false });
-      this.renderChooserRows();
-    };
+    this.chooserOptions = model.filterOptions;
     const search = this.root.querySelector("#userSearch");
-    const sort = this.root.querySelector("#chooserSort");
     search.addEventListener("input", () => {
       if (!validRosterInput(search, { localPrefix: true })) return;
       this.userQuery = search.value.trim().toLowerCase();
-      update();
+      this.updateChooserTable();
     });
-    sort.addEventListener("change", () => { this.sort = sort.value; update(); });
-    const bindFacets = () => renderFacets(this.root.querySelector("[data-chooser-facets]"), options, this.filters, (filters, clear) => {
-      this.filters = filters;
-      if (clear) {
-        this.userQuery = search.value = "";
-        validRosterInput(search);
-        this.sort = sort.value = "id_asc";
-      }
-      bindFacets();
-      update();
+    this.root.querySelector("[data-clear-filters]").addEventListener("click", () => {
+      this.filters = {};
+      this.userQuery = search.value = "";
+      validRosterInput(search);
+      this.updateChooserTable();
     });
-    bindFacets();
+    this.renderChooserRows();
+  }
+
+  updateChooserTable() {
+    this.userPage = 1;
+    this.chooserViewRevision += 1;
+    this.navigate("user", { ...this.routeState(), roster: "" }, { replace: true, render: false });
     this.renderChooserRows();
   }
 
@@ -461,19 +460,15 @@ export class UserAnalysisPage {
     }
     const choices = this.root.querySelector("#userChoices");
     const pagination = this.root.querySelector("#userChooserPagination");
-    const cards = page.items.map((row) => `<button class="userChoice" data-roster="${escapeHtml(row.rosterId)}"><span><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.area)} · 雇用区分 ${escapeHtml(row.employmentType)} · 入社年度 ${row.hireYear ?? "-"}</small><small>${escapeHtml(row.role)} · ${escapeHtml(row.department)}</small></span><em class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</em></button>`).join("") || moduleMessage("条件に一致するユーザーは0名です。", "empty");
-    if (!this.compactCollection.matches && page.total) {
-      const headings = ["id", "area", "role", "employment", "year", "activity"].map((key) => sortHeader(key, this.sort)).join("");
-      const rowHtml = page.items.map((row) => `<tr><td><button class="userChoice linkButton" data-roster="${escapeHtml(row.rosterId)}">${escapeHtml(row.rosterId)}</button></td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.role)}<small>${escapeHtml(row.department)}</small></td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${escapeHtml(row.activityLabel)}</td></tr>`).join("");
-      choices.innerHTML = `<div class="tableScroll"><table><thead><tr>${headings}</tr></thead><tbody>${rowHtml}</tbody></table></div>`;
-      choices.querySelectorAll("[data-user-sort]").forEach((button) => button.addEventListener("click", () => {
-        const control = this.root.querySelector("#chooserSort");
-        control.value = button.dataset.userSort;
-        control.dispatchEvent(new Event("change"));
-      }));
-    } else choices.innerHTML = cards;
+    const search = this.root.querySelector("#userSearch");
+    this.root.querySelector("[data-clear-filters]").hidden = !this.userQuery && !Object.keys(this.filters).length;
+    renderUserTable(choices, { id: "chooserUsers", caption: "ユーザー分析の利用者一覧", all: this.chooserUsers, page,
+      sort: this.sort, filters: this.filters, query: this.userQuery, options: this.chooserOptions, range: this, search,
+      onSort: (sort) => { this.sort = sort; this.updateChooserTable(); },
+      onFilters: (filters) => { this.filters = filters; this.updateChooserTable(); },
+      onOpen: (roster) => this.navigate("user", { roster }),
+    });
     pagination.innerHTML = page.total ? paginationMarkup(page) : "";
-    choices.querySelectorAll(".userChoice").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
     bindPagination(pagination, page, (next) => {
       this.chooserViewRevision += 1;
       this.userPage = next;
@@ -597,7 +592,7 @@ export class UserAnalysisPage {
     const labelNotice = contentDiagnostics?.notice
       ? moduleMessage(contentDiagnostics.notice, "error")
       : "";
-    body.innerHTML = `${labelNotice}<div class="profileMain"><div><small>利用者番号</small><h3>${escapeHtml(profile.rosterId)}</h3></div></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>役割</small>${escapeHtml(profile.role)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>雇用区分</small>${escapeHtml(profile.employmentType)}</span><span><small>入社年度</small>${profile.hireYear ?? "-"}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
+    body.innerHTML = `${labelNotice}<div class="profileMain"><div><small>利用者番号</small><h3>${escapeHtml(profile.rosterId)}</h3></div></div><div class="profileFacts"><span><small>エリア</small>${escapeHtml(profile.area)}</span><span><small>勤務地</small>${escapeHtml(profile.workplace)}</span><span><small>部門</small>${escapeHtml(profile.department)}</span><span><small>雇用区分</small>${escapeHtml(employmentLabel(profile.employmentType, profile.role, profile.department))}</span><span><small>MR経験</small>${escapeHtml(profile.mrExperience)}</span></div>`;
     body.closest(".panel").classList.add("profilePanel");
   }
 
@@ -718,7 +713,7 @@ export class UserAnalysisPage {
     };
     try {
       const model = conversationsModel(await getUserConversations(
-        { roster_id: rosterId, space, cursor }, { signal: controller.signal },
+        { roster_id: rosterId, space, cursor, limit: 25 }, { signal: controller.signal },
       ));
       if (!current()) return;
       if (!cursor) list.replaceChildren();
@@ -754,7 +749,7 @@ export class UserAnalysisPage {
       if (!shown.size && !model.nextCursor) list.innerHTML = moduleMessage("会話はありません。");
       if (model.issues.length) list.insertAdjacentHTML("beforeend", moduleMessage(model.issues.join(" "), "error"));
       if (model.nextCursor) action("過去の会話をさらに読み込む", model.nextCursor);
-      if (!this.selectedConversation) list.querySelector(".conversationItem")?.click();
+      if (shown.size && !this.selectedConversation) messages.textContent = "会話を選択してください。";
     } catch (error) {
       if (!current() || isCancellation(error)) return;
       if (!cursor) list.replaceChildren();

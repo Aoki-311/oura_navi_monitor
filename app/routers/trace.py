@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.domain.user_identity import analytics_person_number
+from app.domain.user_identity import analytics_person_number, attach_person_numbers, matches_person_number
 from app.contracts.analytics import ConversationsResponse
 from app.contracts.trace import TraceMessagesResponse
 from app.dependencies import get_conversation_history_repository, get_user_directory_repository
@@ -40,10 +40,13 @@ def _trace_user(directory: UserDirectoryRepository, roster_id: str, view: Histor
     records = read_canonical_roster_collection(
         directory.list_users(include_inactive=True)
     )
+    if view == "analysis":
+        records = [record for record in records if record.identity_eligible and record.evaluation.membership.includes(AnalysisScope.USER_MAP)]
+        attach_person_numbers([record.value for record in records], directory)
     matches = [
         record
         for record in records
-        if (analytics_person_number(record.value) if view == "analysis" else record.value.get("roster_id")) == roster_id
+        if (matches_person_number(record.value, roster_id) if view == "analysis" else record.value.get("roster_id") == roster_id)
     ]
     if len(matches) != 1 or not matches[0].identity_eligible:
         raise HTTPException(status_code=404, detail="user not found")

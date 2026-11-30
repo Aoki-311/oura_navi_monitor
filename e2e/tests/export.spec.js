@@ -149,18 +149,28 @@ for (const scenario of [
   },
   {
     name: "activity",
-    mutate: (page) => page.locator("#overviewActivity").selectOption("high"),
-    assertRequest: (body) => expect(body.activity).toBe("high"),
+    mutate: async (page) => {
+      await page.locator('[data-filter-field="activityLevel"]').click();
+      const menu = page.locator(".userFilterPopup:popover-open");
+      await menu.locator('input[value="high"]').check();
+      await menu.getByRole("button", { name: "適用" }).click();
+    },
+    assertRequest: (body) => expect(body.filters.activityLevel).toEqual(["high"]),
   },
   {
     name: "sort",
-    mutate: (page) => page.locator("#overviewSort").selectOption("id_asc"),
+    mutate: (page) => page.locator("#overviewUsers [data-user-sort=id_asc]").click(),
     assertRequest: (body) => expect(body.sort).toBe("id_asc"),
   },
 ]) {
   test(`summary CSV cancels an in-flight export when ${scenario.name} changes`, async ({ page }) => {
     const requests = [];
-    await installApiMocks(page, { requests, exportCreateDelay: 700 });
+    let releaseFirstCreate;
+    const firstCreateGate = new Promise((resolve) => { releaseFirstCreate = resolve; });
+    await installApiMocks(page, {
+      requests,
+      beforeExportCreateResponse: (job) => job.jobId === "job_1" ? firstCreateGate : undefined,
+    });
     await page.goto("/dashboard");
     const button = page.locator("#exportButton");
     await expect(button).toBeEnabled();
@@ -171,10 +181,12 @@ for (const scenario of [
       request.method() === "POST" && new URL(request.url()).pathname === "/api/export/jobs"
     ));
     await button.click();
-    await firstCreate;
+    const firstRequest = await firstCreate;
+    const cancelled = page.waitForEvent("requestfailed", (request) => request === firstRequest);
     await scenario.mutate(page);
-
-    await page.waitForTimeout(900);
+    await expect(button).toBeEnabled();
+    releaseFirstCreate();
+    expect((await cancelled).failure().errorText).toContain("ERR_ABORTED");
     expect(downloadCount).toBe(0);
     await expect(page.locator("#toast")).not.toContainText("CSVのダウンロードを開始しました");
     await expect(button).toBeEnabled();
@@ -335,6 +347,7 @@ test("same export context reuses its idempotency key but a changed context gets 
 test("user CSV stays disabled when personal analytics fails even if conversations remain", async ({ page }) => {
   await installApiMocks(page, { failDetail: true });
   await page.goto("/dashboard?page=user&roster=roster_1");
+  await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
   await expect(page.locator("#exportButton")).toBeDisabled();
 });

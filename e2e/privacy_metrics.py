@@ -52,7 +52,7 @@ def observation(tree):
     listing = analytics.overview_users(window=window)["users"]
     assert len(listing) == 1
     summary = analytics.user_detail(RID, window=window)
-    assert listing[0]["rosterId"] == summary["profile"]["rosterId"] == RID
+    assert listing[0]["rosterId"] == summary["profile"]["rosterId"] == directory.ensure_analytics_numbers([RID])[RID]
 
     def qna(row):
         return {"questions": row.get("questions", row.get("userMessageCountInPeriod")),
@@ -69,7 +69,7 @@ def observation(tree):
                    "data_through":WATERMARK, "updated_at":WATERMARK}
     source.configuration = lambda: NewsUsageConfiguration("enabled","lcs-rag-app",window.start_utc)
     source.publication_snapshot = lambda **kwargs: publication.copy()
-    news = NewsUsageService(repository=source,settings=settings)
+    news = NewsUsageService(repository=source, settings=settings, directory=directory)
     reports = [news.dashboard(window=window, roster_id=rid, now=WATERMARK) for rid in ("", RID)]
     for report in [overview["freshness"]["dataThrough"],summary["freshness"]["dataThrough"],
                    *(report["state"]["dataThrough"] for report in reports)]:

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+from person_number_fixtures import TestNumberDirectory, expected_number
 
 from app.domain.analysis_scopes import AnalysisScope, SCOPE_POLICY_VERSION
 from app.jobs.project_firestore import FirestoreProjector
@@ -70,7 +71,7 @@ class _UnavailablePublicationStatePipeline:
         }
 
 
-class _Directory:
+class _Directory(TestNumberDirectory):
     def __init__(self) -> None:
         self.labels = []
         self.users = [
@@ -1076,7 +1077,7 @@ def test_one_structurally_invalid_roster_row_cannot_erase_valid_analytics() -> N
     detail = service.user_detail("field_1", window=_window(now))
 
     assert overview["scopeUserCount"] == 1
-    assert [row["rosterId"] for row in users["users"]] == ["field_1"]
+    assert [row["rosterId"] for row in users["users"]] == [expected_number("field_1")]
     assert [row["areaKey"] for row in regions["regions"]] == ["関西"]
     assert not {"name", "email", "labels"}.intersection(detail["profile"])
     for payload in (overview, users, regions, detail):
@@ -1418,7 +1419,7 @@ def test_quarantined_roster_csv_uses_scope_evidence_from_the_same_run():
     for selected in ({"area_key": "関西"}, {"filters": UserFilters(area=["関西"])}, {"filters": UserFilters(role=["本社MR"])}):
         scoped = service.overview_users(**params, **selected)
         assert _validated_export_payload(UsersResponse, scoped).contentDiagnostics.exportScopeConfirmed
-        assert [row["rosterId"] for row in scoped["users"]] == ["field_1"]
+        assert [row["rosterId"] for row in scoped["users"]] == [expected_number("field_1")]
     selected_user = service.user_detail("field_1", window=window)
     assert _validated_export_payload(UserDetailResponse, selected_user).contentDiagnostics.exportScopeConfirmed
 
@@ -1499,7 +1500,7 @@ def test_missing_role_remains_a_selectable_value_in_the_real_user_response():
     response = UsersResponse.model_validate(service.users(window=_window(datetime.now(timezone.utc)),
                                                           filters=UserFilters(role=["未設定"])))
     assert "未設定" in response.filterOptions.role
-    assert [user.rosterId for user in response.users] == ["field_1"]
+    assert [user.rosterId for user in response.users] == [expected_number("field_1")]
     assert response.users[0].employmentType == "未設定"
 
 
@@ -1568,3 +1569,36 @@ def test_user_log_groups_text_by_verified_person_space_and_conversation_and_keep
     directory.users[0]["is_active"] = False
     assert service.user_log_rows(**options)["rows"] == [{"answerText": ""}] * 3
     assert len(history.calls) == 1
+
+
+def test_log_export_uses_the_table_period_for_metric_filters_and_the_chosen_dates_for_events():
+    from app.contracts.analytics import UserFilters
+
+    chart = _window(datetime(2026, 11, 18, 15, tzinfo=timezone.utc))
+    log = _window(datetime(2026, 11, 28, 15, tzinfo=timezone.utc))
+    record = {
+        "roster_id": "field_1", "space_id": "lcs", "conversation_id": "chat",
+        "turn_id": "turn-1", "request_id": "req-1", "question_event_id": "req-1",
+        "valid_question": True, "turn_linked": True, "is_turn_start": True,
+        "question_date": "2026-11-18", "question_ts": chart.end_utc - timedelta(hours=1),
+    }
+    directory, analytics = _Directory(), _Analytics([])
+    service = AnalyticsService(analytics=analytics, pipeline=_Pipeline(), directory=directory, settings=Settings())
+    analytics.overview_events = lambda *, window, **_: [record] if window == chart else []
+    calls = []
+
+    def log_events(*, window, roster_ids, **_):
+        calls.append((window, roster_ids))
+        return [{**record, "question_ts": log.start_utc}]
+
+    analytics.user_log_events = log_events
+    filters = UserFilters(activeDays=["1"], questions=["1"], successRate=["-"])
+    listing = service.overview_users(window=chart, filters=filters)
+    assert len(listing["users"]) == 1
+    assert "1" in listing["filterOptions"]["questions"]
+    result = service.user_log_rows(window=log, selection_window=chart, scope=AnalysisScope.GLOBAL,
+                                  filters=filters, columns=["questionAt"])
+    assert len(result["rows"]) == 1 and calls == [(log, ["field_1"])]
+    assert service.user_log_rows(window=log, selection_window=log, scope=AnalysisScope.GLOBAL,
+                                 filters=filters, columns=["questionAt"])["rows"] == []
+    assert len(calls) == 1

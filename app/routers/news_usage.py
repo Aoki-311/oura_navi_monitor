@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from app.contracts.news_usage import NewsUsageDashboardResponse, NewsUsageReportResponse
 from app.domain.analysis_scopes import SummaryCohort
+from app.dependencies import get_user_directory_repository
 from app.repositories.news_usage_repository import NewsUsageRepository
 from app.security.auth import AdminIdentity, require_admin
 from app.services.news_usage_service import (
@@ -26,7 +27,7 @@ router = APIRouter(prefix="/api/news-usage", tags=["news-usage"])
 def get_news_usage_service() -> NewsUsageService:
     settings = get_settings()
     return NewsUsageService(
-        repository=NewsUsageRepository(settings), settings=settings
+        repository=NewsUsageRepository(settings), settings=settings, directory=get_user_directory_repository()
     )
 
 

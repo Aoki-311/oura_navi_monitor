@@ -40,7 +40,8 @@ async function verify() {
     const [overview, detail, people, newsOverview, newsDetail] = data;
     assert.equal(people.users.length, 1);
     const row = people.users[0];
-    assert.equal(row.rosterId, "roster_11111111111111111111");
+    assert.match(row.rosterId, /^[0-9a-f]{5}$/);
+    assert.equal(detail.profile.rosterId, row.rosterId);
     for (const metric of [overview.kpis, detail.summary, row]) {
       assert.equal(metric.questions ?? metric.userMessageCountInPeriod, 8);
       assert.equal(metric.answerAttempts, 11);

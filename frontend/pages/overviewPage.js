@@ -1,4 +1,4 @@
-import { analyticsRosterId, validRosterInput, filterOptions, renderFacets, sortHeader, sortOptions, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, modeCoverage, questionAttempts } from "../components/userTableControls.js";
 import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
@@ -178,11 +178,7 @@ export class OverviewPage {
     const period = this.root.querySelector("[data-overview-period]");
     if (period) period.textContent = `${periodLabel(this.currentContext())}の利用実態を、採用から個人まで順に確認できます。`;
     const search = this.root.querySelector("#overviewUserSearch");
-    const activity = this.root.querySelector("#overviewActivity");
-    const sort = this.root.querySelector("#overviewSort");
     if (search) search.value = this.query;
-    if (activity) activity.value = this.activity;
-    if (sort) sort.value = this.sort;
   }
 
   restoreCommittedScope() {
@@ -1065,7 +1061,7 @@ export class OverviewPage {
 
   installUserControls() {
     const body = this.body("users");
-    body.innerHTML = `<div class="collectionToolbar"><label>ユーザー検索<input id="overviewUserSearch" type="search" value="${escapeHtml(this.query)}" placeholder="利用者番号"><small data-roster-hint aria-live="polite"></small></label><label>活性度<select id="overviewActivity"><option value="">すべて</option><option value="high" ${this.activity === "high" ? "selected" : ""}>高</option><option value="middle" ${this.activity === "middle" ? "selected" : ""}>中</option><option value="low" ${this.activity === "low" ? "selected" : ""}>低</option><option value="dormant" ${this.activity === "dormant" ? "selected" : ""}>休眠</option></select></label><label>並び順<select id="overviewSort">${sortOptions(this.sort)}</select></label></div><div class="userFacets" data-user-facets></div><div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div>`;
+    body.innerHTML = `${userTableToolbar("overviewUserSearch",this.query)}<div id="overviewUserResults">${moduleMessage("読み込み中…", "loading")}</div><div data-users-pagination></div>`;
     body.querySelector("#overviewUserSearch").addEventListener("input", (event) => {
       if (!validRosterInput(event.target)) return;
       this.updateUserCollection({ query: analyticsRosterId(event.target.value), page: 1 });
@@ -1073,12 +1069,9 @@ export class OverviewPage {
       window.clearTimeout(this.userSearchTimer);
       this.userSearchTimer = window.setTimeout(() => this.refreshUsers(), 250);
     });
-    body.querySelector("#overviewActivity").addEventListener("change", (event) => {
-      this.updateUserCollection({ activity: event.target.value, page: 1 });
-      this.refreshUsers();
-    });
-    body.querySelector("#overviewSort").addEventListener("change", (event) => {
-      this.updateUserCollection({ sort: event.target.value, page: 1 });
+    body.querySelector("[data-clear-filters]").addEventListener("click", () => {
+      this.updateUserCollection({ filters: {}, query: "", activity: "", page: 1 });
+      this.commitContext(this.currentContext());
       this.refreshUsers();
     });
   }
@@ -1142,11 +1135,6 @@ export class OverviewPage {
       : "公開版と対象期間の一致を確認できません。再読込してください。" });
     this.userRefreshError = "";
     this.userModel = model;
-    renderFacets(this.root.querySelector("[data-user-facets]"), model.filterOptions || filterOptions(model.users), this.filters, (filters, clear) => {
-      this.updateUserCollection({ filters, ...(clear ? { query: "", activity: "", sort: "last_desc" } : {}), page: 1 });
-      this.commitContext(this.currentContext());
-      this.refreshUsers();
-    });
     this.renderUserRows();
   }
 
@@ -1173,22 +1161,30 @@ export class OverviewPage {
       this.page = page.page;
       if (!this.staging) this.navigate("overview", { overviewPage: this.page }, { replace: true, render: false });
     }
-    const attemptsNote = (row) => row.answerAttempts == null ? "" :
-      `<div class="measurementNote">回答試行 ${displayCount(row.answerAttempts)}件（対応未確認 ${displayCount(row.unlinkedAttempts)}件）</div>`;
-    const latencyNote = (row) => row.p95Latency ?
-      `<div class="measurementNote">P95 ${displayMeasuredDuration(row.p95Latency)}</div>` : "";
-    const rowHtml = page.items.map((row) => `<tr><td><strong>${escapeHtml(row.rosterId)}</strong></td><td>${escapeHtml(row.role)}</td><td>${escapeHtml(row.area)}</td><td>${escapeHtml(row.employmentType)}</td><td>${row.hireYear ?? "-"}</td><td>${displayDateTime(row.lastActiveAt)}</td><td>${displayCount(row.activeDaysInPeriod)}</td><td>${displayCount(row.userMessageCountInPeriod)}${attemptsNote(row)}</td><td>${displayMeasuredRate(row.completeDelivery)}${latencyNote(row)}</td><td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td><td><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細</button></td></tr>`).join("");
-    const cardHtml = page.items.map((row) => `<article class="userCard"><header><div><strong>${escapeHtml(row.rosterId)}</strong><small>${escapeHtml(row.role)}・${escapeHtml(row.department)}</small></div><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></header><dl><div><dt>エリア</dt><dd>${escapeHtml(row.area)}</dd></div><div><dt>雇用区分</dt><dd>${escapeHtml(row.employmentType)}</dd></div><div><dt>入社年度</dt><dd>${row.hireYear ?? "-"}</dd></div><div><dt>最終利用</dt><dd>${displayDateTime(row.lastActiveAt)}</dd></div><div><dt>期間内利用日数</dt><dd>${displayCount(row.activeDaysInPeriod)}日</dd></div><div><dt>期間内質問数</dt><dd>${displayCount(row.userMessageCountInPeriod)}件${attemptsNote(row)}</dd></div><div><dt>回答成功率</dt><dd>${displayMeasuredRate(row.completeDelivery)}${latencyNote(row)}</dd></div></dl><button class="linkButton" data-roster="${escapeHtml(row.rosterId)}">詳細を見る</button></article>`).join("");
-    const refreshErrorNote = this.userRefreshError
-      ? `<p class="measurementNote" data-user-refresh-error role="alert">${escapeHtml(this.userRefreshError)}</p>`
-      : "";
-    target.innerHTML = (page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="全体サマリーユーザー一覧"><table id="overviewUsers"><caption>${COHORT_LABELS[this.cohort]}の利用状況</caption><thead><tr>${["id","role","area","employment","year","last","days","messages","success","activity"].map((key) => sortHeader(key, this.sort)).join("")}<th></th></tr></thead><tbody>${rowHtml}</tbody></table></div></div><div class="mobileCards">${cardHtml}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーは0名です。", "empty")) + refreshErrorNote;
-    target.querySelectorAll("[data-roster]").forEach((button) => button.addEventListener("click", () => this.navigate("user", { roster: button.dataset.roster })));
-    target.querySelectorAll("[data-user-sort]").forEach((button) => button.addEventListener("click", () => {
-      this.updateUserCollection({ sort: button.dataset.userSort, page: 1 });
+    const filters = this.activity ? {...this.filters, activityLevel:[this.activity]} : this.filters;
+    const body = this.body("users");
+    const search = body.querySelector("#overviewUserSearch");
+    body.querySelector("[data-clear-filters]").hidden = !this.query && !Object.keys(filters).length;
+    const update = (choice) => {
+      this.updateUserCollection({ ...choice, page: 1 });
       this.commitContext(this.currentContext());
       this.refreshUsers();
-    }));
-    bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
+    };
+    renderUserTable(target, { id: "overviewUsers", caption: COHORT_LABELS[this.cohort] + "の利用状況", all: rows, page,
+      sort: this.sort, filters, query: this.query, options: this.userModel.filterOptions, range: this, search,
+      onSort: (sort) => update({sort}), onFilters: (next) => update({filters:next,activity:""}),
+      onOpen: (roster) => this.navigate("user", {roster}),
+    });
+    if (this.userRefreshError) {
+      const warning = document.createElement("p");
+      warning.className = "measurementNote";
+      warning.dataset.userRefreshError = "";
+      warning.setAttribute("role","alert");
+      warning.textContent = this.userRefreshError;
+      target.appendChild(warning);
+    }
+    const pagination = body.querySelector("[data-users-pagination]");
+    pagination.innerHTML = page.total ? paginationMarkup(page) : "";
+    bindPagination(pagination, page, (next) => this.updateUserCollection({page: next}));
   }
 }

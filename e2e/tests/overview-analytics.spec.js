@@ -1463,7 +1463,7 @@ test("the real 80-person overview is paginated and never rendered as one long ta
   await page.goto("/dashboard");
   await expect(page.locator("#overviewUsers tbody tr")).toHaveCount(15);
   await expect(page.locator('[data-module="users"]')).toContainText("1–15 / 80名");
-  await page.locator("#overviewSort").selectOption("id_asc");
+  await page.locator("#overviewUsers [data-user-sort=id_asc]").click();
   await page.getByRole("button", { name: "次のページ" }).click();
   await expect(page.locator("#overviewUsers tbody tr").first()).toContainText("roster_16");
 });

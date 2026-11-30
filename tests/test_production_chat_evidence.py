@@ -205,7 +205,7 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     monkeypatch.setattr("app.repositories.conversation_history.firestore.transactional", lambda run: run)
     from fastapi.testclient import TestClient
     from app.dependencies import get_conversation_history_repository, get_user_directory_repository
-    from app.domain.user_identity import analytics_person_number
+    from person_number_fixtures import TestNumberDirectory, expected_number
     from app.main import app
     from app.repositories.conversation_history import ConversationHistoryRepository
     from app.settings import get_settings
@@ -225,11 +225,13 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     repository = ConversationHistoryRepository(config, client=client)
     app.dependency_overrides[get_settings] = lambda: config
     app.dependency_overrides[get_conversation_history_repository] = lambda: repository
-    app.dependency_overrides[get_user_directory_repository] = lambda: SimpleNamespace(list_users=lambda **_kw: [user])
+    numbers = TestNumberDirectory()
+    app.dependency_overrides[get_user_directory_repository] = lambda: SimpleNamespace(
+        list_users=lambda **_kw: [user], ensure_analytics_numbers=numbers.ensure_analytics_numbers)
     try:
         endpoint = TestClient(app)
         headers = {"x-monitor-admin-email": "operator@example.com"}
-        public_id = analytics_person_number(user)
+        public_id = expected_number(user["roster_id"])
         assert endpoint.get("/api/trace/conversations", params={"roster_id": user["roster_id"]}, headers=headers).status_code == 404
         for space in ("lcs", "misw"):
             args = {"space": space, "roster_id": public_id}

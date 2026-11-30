@@ -604,7 +604,7 @@ def _verify_news_usage_contract(
     # Exercise the actual dashboard reader, including its published roster and
     # fingerprint checks. No employee identifiers or event payloads enter receipts.
     dashboard = NewsUsageService(
-        repository=NewsUsageRepository(settings, client=client), settings=settings,
+        repository=NewsUsageRepository(settings, client=client), settings=settings, directory=None,
     ).dashboard(window=MetricsTimeWindow(
         start_utc=max(start, end - timedelta(days=1)), end_utc=end,
         timezone="Asia/Tokyo", source="custom", preset="",

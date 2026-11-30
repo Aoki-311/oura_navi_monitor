@@ -28,6 +28,10 @@ class _Snapshot:
 
 
 class _DocumentReference:
+    @property
+    def id(self):
+        return self.document_id
+
     def __init__(self, client: "_Client", collection: str, document_id: str) -> None:
         self._client = client
         self.collection = collection
@@ -126,6 +130,9 @@ class _Transaction:
 
 
 class _Client:
+    def get_all(self, refs, *, transaction=None):
+        return [ref.get() for ref in refs]
+
     def __init__(self) -> None:
         self.data: dict[str, dict[str, dict[str, Any]]] = {}
 
@@ -151,6 +158,24 @@ def _repository() -> tuple[UserDirectoryRepository, _Client]:
         monitor_project_id="test-project",
     )
     return UserDirectoryRepository(settings, client=client), client
+
+
+def test_anonymous_number_collision_survives_restart_and_archive():
+    directory, client = _repository()
+    first = "roster_" + "abcde" + "1" * 15
+    second = "roster_" + "abcde" + "2" * 15
+    directory.put_user(_user(first, "first@example.com"))
+    first_number = directory.ensure_analytics_numbers([first])[first]
+    assert first_number == "abcde"
+    # Archive releases neither reservation. A new identity with the same prefix gets another number.
+    client.data["monitor_users"][first]["is_deleted"] = True
+    directory.put_user(_user(second, "second@example.com"))
+    old_and_new = directory.ensure_analytics_numbers([second, first])
+    assert len(set(old_and_new.values())) == 2 and all(len(code) == 5 for code in old_and_new.values())
+    assert old_and_new[first] == first_number
+    restarted = UserDirectoryRepository(directory._settings, client=client)
+    assert restarted.ensure_analytics_numbers([first, second]) == old_and_new
+    assert all("analytics_number" not in row for row in client.data["monitor_users"].values())
 
 
 def _user(
@@ -226,7 +251,22 @@ def test_user_claims_and_audit_are_written_in_the_same_transaction() -> None:
     assert {(item["claim_type"], item["target_id"]) for item in claims} == {
         ("email", "roster_a"),
         ("user_id", "roster_a"),
+        ("analytics_owner", "roster_a"),
+        ("analytics_number", "roster_a"),
     }
+
+
+def test_legacy_people_with_the_same_first_five_characters_register_once_in_batches():
+    directory, client = _repository()
+    keys = [f"roster_00000{index:015x}" for index in range(115)]
+    codes = directory.ensure_analytics_numbers(keys)
+    assert "00000" in codes.values() and len(set(codes.values())) == len(keys)
+    assert all(len(code) == 5 for code in codes.values())
+    claims = dict(client.data["monitor_unique_claims"])
+    assert len(claims) == 2 * len(keys)
+    restarted = UserDirectoryRepository(directory._settings, client=client)
+    assert restarted.ensure_analytics_numbers(list(reversed(keys))) == codes
+    assert client.data["monitor_unique_claims"] == claims
 
 
 def test_archive_retains_claims_history_and_legacy_fields_and_hides_only_deleted() -> None:

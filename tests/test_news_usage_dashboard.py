@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from io import StringIO
 
 import pytest
+from person_number_fixtures import expected_number
 
 from app.contracts.news_usage import NewsUsageDashboardResponse
 from app.domain.analytics_snapshot import roster_fingerprint
@@ -283,7 +284,7 @@ def test_registered_dashboard_routes_require_admin_and_check_personal_membership
         assert overview.status_code == personal.status_code == 200
         assert overview.json()["totals"]["contentClicks"] == 0
         assert personal.json()["scope"] == "user_map"
-        assert personal.json()["rosterId"] == "roster-1"
+        assert personal.json()["rosterId"] == expected_number("roster-1")
         assert personal.json()["totals"]["newsContentClicks"] == 1
         assert "actor_email_hash" not in personal.text
         assert client.get(

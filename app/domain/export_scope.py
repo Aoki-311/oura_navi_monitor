@@ -68,7 +68,9 @@ def export_scope_confirmed(
 ) -> bool:
     if scopes is None:
         return False
-    selected = filters or {}
+    # The quarantine receipt proves only roster attributes, never activity metrics.
+    selected = {key: values for key, values in (filters or {}).items()
+                if key in {"area", "role", "employmentType", "hireYear"}}
     selected_ids = {hashlib.sha256(value.encode()).hexdigest() for value in roster_ids}
     for row in scopes:
         if row["idUnknown"] and (not row["disputedIds"] or not selected_ids.isdisjoint(row["disputedIds"])):

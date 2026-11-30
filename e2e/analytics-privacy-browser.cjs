@@ -13,7 +13,7 @@ async function main() {
   await context.addCookies([{ name: "demo_monitor_session", value: "local-admin", url: origin.href, httpOnly: true }]);
   const page = await context.newPage();
   const raw = process.env.MONITOR_LOCAL_PRIVATE_PERSON === "1" ? "legacy.employee@example.invalid" : "";
-  const id = raw ? "roster_" + require("node:crypto").createHash("sha256").update("monitor-legacy-person-v1\0" + raw).digest("hex").slice(0, 40)
+  const legacyId = raw ? "roster_" + require("node:crypto").createHash("sha256").update("monitor-legacy-person-v1\0" + raw).digest("hex").slice(0, 40)
     : "roster_11111111111111111111";
   const name = "試験社員甲";
   const email = "employee-a@example.invalid";
@@ -24,12 +24,20 @@ async function main() {
   const requests = [];
   page.on("request", r => requests.push(new URL(r.url()).pathname));
   try {
+    const shortNumber = async (legacy) => {
+      const response = await context.request.get("/api/analytics/users/" + encodeURIComponent(legacy));
+      assert.equal(response.status(), 200);
+      const number = (await response.json()).profile.rosterId;
+      assert.match(number, /^[0-9a-f]{5}$/);
+      return number;
+    };
+    const id = await shortNumber(legacyId);
     await page.goto("/dashboard");
     const users = page.locator('[data-module="users"]');
     await expect(users).toContainText(id, { timeout: 30000 });
     for (const value of [name, email, privateLabel]) await expect(users).not.toContainText(value);
     if (raw) {
-      for (const searched of ["local-02", id]) {
+      for (const searched of [await shortNumber("local-02"), id]) {
         const response = page.waitForResponse(r => {
           const url = new URL(r.url());
           return url.pathname === "/api/analytics/overview/users" && url.searchParams.get("q") === searched;
@@ -39,7 +47,6 @@ async function main() {
         assert.equal(filtered.status(), 200);
         assert.deepEqual((await filtered.json()).users.map(person => person.rosterId), [searched]);
         await expect(users).toContainText(searched);
-        if (searched === "local-02") assert(!page.url().includes(searched));
         const button = page.locator("#exportButton");
         await expect(button).toBeEnabled({timeout:15000});
         const [created, file] = await Promise.all([
@@ -55,8 +62,10 @@ async function main() {
         findings.filteredCsvDownloads = (findings.filteredCsvDownloads || 0) + 1;
       }
     }
-    await users.locator('button[data-roster="' + id + '"]').first().click();
+    await users.locator('a[data-roster="' + id + '"]').first().click();
     await expect(page.locator('[data-module="profile"]')).toContainText(id);
+    await page.locator("[data-open-conversations]").click();
+    await page.locator(".conversationItem").first().click();
     await expect(page.locator("#conversationList")).toContainText("無題の会話");
     await expect(page.locator("#messageList")).toContainText("Q1 edited");
     for (const value of [name, email, privateLabel]) await expect(page.locator("main")).not.toContainText(value);

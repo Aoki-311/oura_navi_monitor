@@ -73,6 +73,8 @@ class ExportJobRequest(_ExportSelection):
 
 class UserLogExportRequest(_ExportSelection):
     kind: Literal["user_logs"]
+    selectionWindowStart: str = Field(default="", max_length=80)
+    selectionWindowEnd: str = Field(default="", max_length=80)
     startDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     endDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     columns: list[str] = Field(default_factory=lambda: list(USER_LOG_COLUMNS),
@@ -80,6 +82,8 @@ class UserLogExportRequest(_ExportSelection):
 
     @model_validator(mode="after")
     def _validate_selection(self) -> "UserLogExportRequest":
+        if bool(self.selectionWindowStart) != bool(self.selectionWindowEnd):
+            raise ValueError("画面の集計期間を確認してください。")
         if len(set(self.columns)) != len(self.columns) or any(key not in USER_LOG_COLUMNS for key in self.columns):
             raise ValueError("出力項目には一覧から異なる項目を選んでください。")
         start, end = date.fromisoformat(self.startDate), date.fromisoformat(self.endDate)
@@ -390,7 +394,7 @@ def _create_content(
     try:
         payload = _validated_export_payload(
             UserDetailResponse,
-            service.user_detail(request.rosterId, window=window),
+            service.user_detail(request.rosterId, window=window, export_receipt=True),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="user not found") from exc
@@ -527,13 +531,15 @@ def _create_user_log_content(request: UserLogExportRequest, service: AnalyticsSe
     try:
         window = resolve_time_window(settings=settings, days=settings.monitor_default_days, preset="",
                                      start=start.isoformat(), end=end.isoformat())
+        selection_window = resolve_time_window(settings=settings, days=settings.monitor_default_days, preset="",
+            start=request.selectionWindowStart, end=request.selectionWindowEnd) if request.selectionWindowStart else window
     except TimeWindowValidationError as exc:
         raise HTTPException(422, "指定期間が分析対象期間に含まれていません。") from exc
 
     needs_text = bool({"questionText", "answerText"}.intersection(request.columns))
     try:
         data = service.user_log_rows(
-            window=window, columns=request.columns, expected_run=request.expectedPublishedRunId,
+            window=window, columns=request.columns, selection_window=selection_window, expected_run=request.expectedPublishedRunId,
             scope=AnalysisScope.USER_MAP if request.rosterId else AnalysisScope.GLOBAL,
             roster_id=request.rosterId, cohort=request.cohort, q=request.q,
             area_key=request.areaKey, activity=request.activity, filters=request.filters,

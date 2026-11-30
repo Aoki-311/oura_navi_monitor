@@ -16,6 +16,7 @@ from app.domain.identity_reconciliation import email_attribution_since, history_
 from app.domain.production_chat import confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
+from app.repositories.person_numbers import PersonNumberRegistry
 from app.settings import Settings
 
 
@@ -98,6 +99,13 @@ class UserDirectoryRepository:
 
     def _claim_collection(self):
         return self._client.collection(self._claims)
+
+    @cached_property
+    def _numbers(self):
+        return PersonNumberRegistry(self._client, self._claim_collection())
+
+    def ensure_analytics_numbers(self, roster_ids: list[str]) -> dict[str, str]:
+        return self._numbers.ensure(roster_ids)
 
     @staticmethod
     def _claim_document_id(kind: str, value: str) -> str:
@@ -458,6 +466,9 @@ class UserDirectoryRepository:
                 if snapshot.exists and str(claim.get("target_id") or "") != roster_id:
                     code = "duplicate_email" if kind == "email" else "duplicate_identity"
                     raise ManagementError(code, f"{kind} already exists")
+            _, number_writes = self._numbers.prepare(transaction, roster_id)
+            for ref, values in number_writes:
+                transaction.set(ref, values)
             for claim_key, ref in old_claim_refs.items():
                 if claim_key in new_claim_refs:
                     continue

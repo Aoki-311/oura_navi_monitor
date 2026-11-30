@@ -48,6 +48,8 @@ async function main() {
     await expect(page.locator("#resolveIdentity")).toBeVisible();
     await expect(page.locator("section[role=status]").filter({ has: page.locator("#resolveIdentity") })).toContainText("試験社員丁（binding-new@example.invalid）");
     await page.goto("/dashboard?page=user&roster=roster_11111111111111111111");
+    await page.locator("[data-open-conversations]").click();
+    await page.locator(".conversationItem").first().click();
     const messages = page.locator("#messageList .messageBubble p");
     await expect(messages).toHaveText(["Q1 edited", "A1 for edited Q1"]);
     await page.screenshot({ path: path.join(dir, "selected-messages.png") });

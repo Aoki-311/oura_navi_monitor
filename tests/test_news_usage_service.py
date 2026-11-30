@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+from person_number_fixtures import TestNumberDirectory, expected_number
 
 from app.domain.analytics_snapshot import roster_fingerprint
 from app.repositories.news_usage_repository import NewsUsageConfiguration
@@ -194,7 +195,7 @@ class _Repository:
 
 
 def _service(repository) -> NewsUsageService:
-    return NewsUsageService(repository=repository, settings=Settings())
+    return NewsUsageService(repository=repository, settings=Settings(), directory=TestNumberDirectory())
 
 
 def test_all_six_behavior_groups_and_current_roster_are_reported() -> None:
@@ -230,7 +231,7 @@ def test_all_six_behavior_groups_and_current_roster_are_reported() -> None:
         "automaticViews": 1,
         "automaticUsers": 1,
     }
-    assert report["organizations"]["users"][0]["rosterId"] == "roster-1"
+    assert report["organizations"]["users"][0]["rosterId"] == expected_number("roster-1")
     assert not {"name", "email", "userId", "labelIds"}.intersection(report["organizations"]["users"][0])
     assert report["diagnostics"]["unmatchedEventCount"] == 2
     assert repository.diagnostic_kwargs["publication_data_through"] == datetime(
@@ -376,7 +377,7 @@ def test_resolved_roster_id_reports_usage_when_current_roster_has_no_user_id() -
 
     assert report["detailBehavior"]["views"] == 1
     assert report["kpis"]["activeUsers"] == 1
-    assert report["organizations"]["users"][0]["rosterId"] == "roster-1"
+    assert report["organizations"]["users"][0]["rosterId"] == expected_number("roster-1")
     assert "userId" not in report["organizations"]["users"][0]
 
 
@@ -516,4 +517,4 @@ def test_news_report_filters_only_published_analytics_attributes(term, count):
         now=datetime(2026, 9, 6, tzinfo=timezone.utc),
     )
     assert report["kpis"]["totalActions"] == count
-    assert [person["rosterId"] for person in report["organizations"]["users"]] == (["roster-1"] if count else [])
+    assert [person["rosterId"] for person in report["organizations"]["users"]] == ([expected_number("roster-1")] if count else [])

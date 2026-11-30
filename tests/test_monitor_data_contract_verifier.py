@@ -232,7 +232,8 @@ def test_news_release_requires_actual_dashboard_readability(monkeypatch, availab
     calls = []
 
     class DashboardReader:
-        def __init__(self, *, repository, settings):
+        def __init__(self, *, repository, settings, directory):
+            assert directory is None
             assert repository.configuration().source_service == "lcs-rag-app"
 
         def dashboard(self, *, window):

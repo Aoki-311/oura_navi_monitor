@@ -64,7 +64,7 @@ async function main() {
     await expect(page.locator("[data-roster-hint]").first()).toContainText("利用者番号");
     assert.ok(!page.url().includes("private"));
     const analysisNumber = await page.locator("[data-roster]:visible").evaluateAll(buttons =>
-      buttons.map(button => button.dataset.roster).find(number => /^roster_[a-f0-9]{20}$/.test(number)));
+      buttons.map(button => button.dataset.roster).find(number => /^[a-f0-9]{5}$/.test(number)));
     assert.ok(analysisNumber, "expected a published analytics number");
     const wait=page.waitForResponse(r=>new URL(r.url()).searchParams.get("q")===analysisNumber);
     await search.fill(analysisNumber);

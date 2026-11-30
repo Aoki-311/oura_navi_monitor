@@ -77,7 +77,7 @@ def main():
                    "measurement_start_at": first, "source_service": "lcs-rag-app"}
     source.configuration = lambda: NewsUsageConfiguration(state="enabled", source_service="lcs-rag-app", measurement_start_at=first)
     source.publication_snapshot = lambda **kwargs: publication.copy()
-    news = NewsUsageService(repository=source, settings=settings)
+    news = NewsUsageService(repository=source, settings=settings, directory=directory)
     management = UserManagementService(directory=directory)
     exports = ExportJobRepository(settings, client=client, files=local_export_files())
     conversations = ConversationHistoryRepository(settings, client=client)

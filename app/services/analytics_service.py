@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.domain.user_identity import analytics_person_number
+from app.domain.user_identity import analytics_person_number, attach_person_numbers, matches_person_number
 from app.contracts.analytics import UserFilters
 from app.domain.export_scope import export_scope_confirmed
 from app.domain.roster_values import display_workplace
@@ -186,6 +186,21 @@ def _filter_facets(user: dict) -> dict[str, str]:
         "area": str(user["area"]), "role": str(user.get("role") or "未設定"),
         "employmentType": employment_type(user.get("role"), user.get("department")),
         "hireYear": str(user.get("hire_year") or "未設定"),
+    }
+
+
+_USAGE_FILTER_FIELDS = {"lastDate", "activeDays", "questions", "successRate", "activityLevel"}
+
+
+def _usage_facets(row: dict[str, Any], timezone_name: str) -> dict[str, str]:
+    last = _as_datetime(row["lastActiveAt"])
+    rate = row["completeDelivery"]["value"]
+    return {
+        "lastDate": last.astimezone(ZoneInfo(timezone_name)).date().isoformat() if last else "-",
+        "activeDays": str(row["activeDaysInPeriod"]),
+        "questions": str(row["userMessageCountInPeriod"]),
+        "successRate": str(int(rate * 1000 + 0.5)) if rate is not None else "-",
+        "activityLevel": row["activity"],
     }
 
 
@@ -1325,19 +1340,14 @@ class AnalyticsService:
             roster=scope_snapshot,
             labels=label_diagnostics,
         )
+        attach_person_numbers(roster, self._directory)
         keyword = str(q or "").strip().lower()
         rows = []
         selected_storage_keys = set()
         selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
         options: dict[str, set[str]] = {key: set() for key in UserFilters.model_fields}
         for user in roster:
-            employment = employment_type(user.get("role"), user.get("department"))
-            year = user.get("hire_year")
             facets = _filter_facets(user)
-            for key, value in facets.items():
-                options[key].add(value)
-            if any(facets[key] not in values for key, values in selected_filters.items() if values):
-                continue
             metric = metrics.get(str(user["roster_id"]), {})
             level = _activity_level(
                 activity_times.get(str(user["roster_id"]), []),
@@ -1347,16 +1357,15 @@ class AnalyticsService:
             if activity and activity != level:
                 continue
             number = analytics_person_number(user)
-            if keyword and keyword != number.lower():
+            if keyword and not matches_person_number(user, keyword):
                 continue
             selected_events = _attempt_rows(completion_by_user.get(str(user["roster_id"]), []))
-            selected_storage_keys.add(str(user["roster_id"]))
-            rows.append({
+            row = {
                 "rosterId": number,
                 "area": user["area"],
                 "areaKey": user["area_key"],
-                "employmentType": employment,
-                "hireYear": year,
+                "employmentType": facets["employmentType"],
+                "hireYear": user.get("hire_year"),
                 "workplace": display_workplace(user.get("workplace")),
                 "role": str(user.get("role") or ""),
                 "department": str(user.get("department") or ""),
@@ -1376,7 +1385,14 @@ class AnalyticsService:
                 "completeDelivery": _complete_delivery_measurement(selected_events),
                 "activity": level,
                 "activityLabel": _ACTIVITY_LABELS[level],
-            })
+            }
+            facets.update(_usage_facets(row, window.timezone))
+            for key, value in facets.items():
+                options[key].add(value)
+            if any(facets[key] not in values for key, values in selected_filters.items() if values):
+                continue
+            selected_storage_keys.add(str(user["roster_id"]))
+            rows.append(row)
         if scope_snapshot.isolated_count and scope is AnalysisScope.GLOBAL:
             content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
                 scope_snapshot.export_scopes, cohort=cohort, area_key=area_key,
@@ -1461,6 +1477,7 @@ class AnalyticsService:
 
     def user_log_rows(
         self, *, window: MetricsTimeWindow, scope: AnalysisScope, columns, history=None,
+        selection_window: MetricsTimeWindow | None = None,
         roster_id: str = "", cohort: SummaryCohort = SummaryCohort.ALL, q: str = "",
         area_key: str = "", activity: str = "", filters: UserFilters | None = None, expected_run: str = "",
     ) -> dict[str, Any]:
@@ -1470,9 +1487,10 @@ class AnalyticsService:
             raise AnalyticsSnapshotConflictError("The displayed publication has changed")
         snapshot = self._roster_snapshot(scope, publication=publication)
         scoped = snapshot.rows
+        attach_person_numbers(scoped, self._directory)
         user = None
         if scope == AnalysisScope.USER_MAP:
-            matches = [row for row in scoped if analytics_person_number(row) == roster_id]
+            matches = [row for row in scoped if matches_person_number(row, roster_id)]
             if len(matches) != 1:
                 raise KeyError("user not found")
             user, = matches
@@ -1483,22 +1501,33 @@ class AnalyticsService:
             raise ValueError("invalid log export scope")
 
         selected_filters = (filters or UserFilters()).model_dump(exclude_defaults=True)
+        usage_filtered = bool(_USAGE_FILTER_FIELDS.intersection(selected_filters))
+        selection_window = selection_window or window
+        matched_numbers = None
+        if usage_filtered:
+            table = self._users_for_scope(scope=scope, cohort=cohort, q=q, area_key=area_key,
+                                          activity=activity, filters=filters, window=selection_window)
+            if table["publishedRunId"] != run:
+                raise AnalyticsSnapshotConflictError("The publication changed while selecting users")
+            matched_numbers = {row["rosterId"] for row in table["users"]}
         selected = {}
         for row in scoped:
-            if area_key and row["area_key"] != area_key or q and analytics_person_number(row).lower() != q.lower():
+            if area_key and row["area_key"] != area_key or q and not matches_person_number(row, q.lower()):
+                continue
+            if matched_numbers is not None and analytics_person_number(row) not in matched_numbers:
                 continue
             facets = _filter_facets(row)
-            if any(values and facets[key] not in values for key, values in selected_filters.items()):
+            if any(values and facets[key] not in values for key, values in selected_filters.items() if key in facets):
                 continue
             selected[row["roster_id"]] = row
-        if activity and selected:
+        if activity and selected and matched_numbers is None:
             times = defaultdict(list)
-            for item in self._analytics.activity_events(end=window.end_utc, area_key=area_key, published_run_id=run):
+            for item in self._analytics.activity_events(end=selection_window.end_utc, area_key=area_key, published_run_id=run):
                 at = _as_datetime(item.get("question_ts"))
                 if item.get("roster_id") in selected and at is not None:
                     times[item["roster_id"]].append(at)
             selected = {key: row for key, row in selected.items()
-                        if _activity_level(times[key], end=window.end_utc, timezone_name=window.timezone) == activity}
+                        if _activity_level(times[key], end=selection_window.end_utc, timezone_name=selection_window.timezone) == activity}
         if snapshot.isolated_count and not export_scope_confirmed(
             snapshot.export_scopes, roster_ids=selected, user=user, cohort=cohort, area_key=area_key, filters=selected_filters,
         ):
@@ -1586,7 +1615,7 @@ class AnalyticsService:
                 for (_, output), bodies in zip(pairs, texts, strict=True):
                     output.update(bodies)
 
-    def user_detail(self, roster_id: str, *, window: MetricsTimeWindow) -> dict[str, Any]:
+    def user_detail(self, roster_id: str, *, window: MetricsTimeWindow, export_receipt: bool = False) -> dict[str, Any]:
         publication = self._publication_snapshot()
         freshness = self._freshness(publication)
         data_through = _as_datetime(freshness.get("dataThrough"))
@@ -1595,17 +1624,20 @@ class AnalyticsService:
             publication=publication,
         )
         peer_roster = peer_snapshot.rows
+        attach_person_numbers(peer_roster, self._directory)
         user = next(
             (
                 item
                 for item in peer_roster
-                if analytics_person_number(item) == roster_id
+                if matches_person_number(item, roster_id)
             ),
             None,
         )
         if user is None:
             raise KeyError("user not found")
-        number = roster_id
+        # CSV checks its original request against the selected row. Old saved
+        # links can still request that receipt; the file omits the number.
+        number = roster_id if export_receipt else analytics_person_number(user)
         roster_id = str(user["roster_id"])
         events = self._analytics.user_detail_events(
             roster_id=roster_id,

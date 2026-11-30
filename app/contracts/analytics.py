@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MeasurementState = Literal["measured", "partial", "not_measured", "no_usage"]
 MeasurementReason = Literal[
@@ -178,11 +178,25 @@ USER_SORT_PATTERN = r"^(name_asc|(id|role|area|employment|year|last|days|message
 FacetValue = Annotated[str, Field(min_length=1, max_length=120)]
 
 
-class UserFilters(AnalyticsModel):
-    area: list[FacetValue] = Field(default_factory=list, max_length=100)
-    role: list[FacetValue] = Field(default_factory=list, max_length=100)
-    employmentType: list[FacetValue] = Field(default_factory=list, max_length=100)
-    hireYear: list[FacetValue] = Field(default_factory=list, max_length=100)
+class UserFilterOptions(AnalyticsModel):
+    area: list[FacetValue] = Field(default_factory=list)
+    role: list[FacetValue] = Field(default_factory=list)
+    employmentType: list[FacetValue] = Field(default_factory=list)
+    hireYear: list[FacetValue] = Field(default_factory=list)
+    lastDate: list[FacetValue] = Field(default_factory=list)
+    activeDays: list[FacetValue] = Field(default_factory=list)
+    questions: list[FacetValue] = Field(default_factory=list)
+    successRate: list[FacetValue] = Field(default_factory=list)
+    activityLevel: list[FacetValue] = Field(default_factory=list)
+
+
+class UserFilters(UserFilterOptions):
+    @field_validator("*")
+    @classmethod
+    def limit_selections(cls, values: list[str]) -> list[str]:
+        if len(values) > 100:
+            raise ValueError("各列で選択できる条件は100件までです。")
+        return values
 
 
 class UserRow(AttemptCounts):
@@ -353,7 +367,7 @@ class UsersResponse(AnalyticsModel):
     contentDiagnostics: ContentDiagnostics
     scopeUserCount: int
     freshness: DataFreshness
-    filterOptions: UserFilters = Field(default_factory=UserFilters)
+    filterOptions: UserFilterOptions = Field(default_factory=UserFilterOptions)
     users: list[UserRow]
 
 
