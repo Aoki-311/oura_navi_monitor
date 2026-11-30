@@ -136,8 +136,10 @@ export class OverviewPage {
     this.setModuleScopeBusy(scopeChanged);
     const asOf = new Date().toISOString();
     try {
+      const snapshot = this.runSnapshotTransaction(context, snapshotRanges, asOf);
+      const initialOperation = this.operationGeneration;
       const results = await Promise.allSettled([
-        this.runSnapshotTransaction(context, snapshotRanges, asOf),
+        snapshot,
         ...separateModules.map((name) => this.refreshModule(name, ranges[name], {
           deferCommit: true, areaKey: context.areaKey, cohort: context.cohort, asOf,
         })),
@@ -145,7 +147,12 @@ export class OverviewPage {
       if (!this.isCurrent() || sequence !== this.refreshSequence) return false;
       const [core, ...outcomes] = results;
       if (core.status === "rejected") throw core.reason;
-      if (core.value || !this.hasCommittedBody) {
+      // Searching or sorting employees may replace just the core snapshot.
+      // Auxiliary charts still belong to the displayed population and dates.
+      const replacedWithinScope = initialOperation !== this.operationGeneration
+        && context.cohort === this.cohort && context.areaKey === this.areaKey
+        && sameRange(main, normalizeDateRange(this.currentContext()));
+      if (core.value || !this.hasCommittedBody || replacedWithinScope) {
         separateModules.forEach((name, index) => {
           const outcome = outcomes[index];
           if (outcome.status !== "fulfilled" || !outcome.value) return;

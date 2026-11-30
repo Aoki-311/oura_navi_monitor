@@ -252,6 +252,34 @@ test("the top calendar resets all summary modules, local overrides only affect t
   await expect.poll(() => requests.slice(beforeRefresh).map((row) => row.path).sort()).toEqual(inheritedPaths);
 });
 
+test("searching employees during first load keeps News export and independently dated charts", async ({ page }) => {
+  await installApiMocks(page);
+  let firstOverview = true;
+  let releaseFirst;
+  const gate = new Promise((resolve) => { releaseFirst = resolve; });
+  await page.route(/\/api\/analytics\/overview(?:\?.*)?$/, async (route) => {
+    if (firstOverview) {
+      firstOverview = false;
+      await gate;
+    }
+    return route.fallback();
+  });
+  try {
+    await page.goto("/dashboard?preset=last_7d&prod_preset=last_14d");
+    await expect.poll(() => firstOverview).toBe(false);
+    const input = page.locator("#overviewUserSearch");
+    await input.fill("00008");
+    await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
+    await expect(input).toHaveValue("00008");
+  } finally {
+    releaseFirst();
+  }
+  await expect(page.locator("[data-news-export]")).toBeEnabled();
+  await expect(page.locator("#deviceChart")).toBeVisible();
+  await expect(page.locator('#products-period [data-range-trigger-label]')).toContainText("14日");
+  await expect(page.locator('[data-module="products"] [data-module-body]')).not.toContainText("読み込み中");
+});
+
 test("News keeps its applied period after a failed local request and clears stale charts on a global change", async ({ page }) => {
   await installApiMocks(page);
   let failNews = false;
