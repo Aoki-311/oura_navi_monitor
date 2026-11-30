@@ -58,6 +58,7 @@ function parseUser(row) {
     identityBound: row.identityBound,
     identityReview: row.identityReview || null,
     replayPending: row.replayPending === true,
+    iapSync: row.iapSync ?? null,
     globalScopeEnabled: row.globalScopeEnabled,
     userMapScopeEnabled: row.userMapScopeEnabled,
     scopePolicyVersion: scopePolicyVersion || "legacy_unversioned",

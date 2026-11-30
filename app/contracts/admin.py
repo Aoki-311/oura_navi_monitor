@@ -153,10 +153,27 @@ class LabelDelete(BaseModel):
     expected_updated_at: str = Field(default="", max_length=80)
 
 
+class IapAction(BaseModel):
+    email: str
+    grant: bool
+    state: Literal["pending", "running", "done", "failed", "superseded"]
+    outcome: Literal["granted", "already_granted", "already_conditional", "revoked", "already_absent"] | None = None
+    message: str | None = None
+
+
+class IapSync(BaseModel):
+    id: str
+    state: Literal["pending", "running", "done", "failed", "superseded"]
+    actions: list[IapAction]
+    message: str | None = None
+
+
 class UserView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     managementRef: str
+    iapSync: IapSync | None = None
+    registrationOutcome: Literal["already_registered", "already_inactive", "already_archived"] | None = None
     name: str
     email: str
     area: str

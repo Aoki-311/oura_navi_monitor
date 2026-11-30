@@ -56,9 +56,7 @@ BigQuery Refresh Job、候选 API 或页面验收。
 
 ## 本地启动
 
-生产模式读取 IAP 注入的 `x-goog-authenticated-user-email`，规范化邮箱后必须命中
-三名管理员 allowlist；Cloud Run 继续禁止未认证访问。仅本机验收时，显式启用
-本地管理员 header：
+生产模式校验 IAP 签名凭据 `x-goog-iap-jwt-assertion` 和受众，并核对凭据中的邮箱是否在 Monitor 管理员名单中。仅在本机验收时显式启用本地管理员 header。
 
 ```bash
 MONITOR_ALLOW_UNVERIFIED_LOCAL=true \
@@ -139,7 +137,12 @@ Cloud Build 创建无流量候选 Web 版本。正式软件发布独立读回网
 ## 删除Monitor用户
 
 用户管理区分有効、停用和删除。停用用户仍在默认名册中；删除确认后归档名册记录，
-保留身份约束、历史日志及删除审计，默认列表隐藏该用户。删除不撤销OurA-Navi登录权限。
+保留身份约束、历史日志及删除审计，默认列表隐藏该用户。
+
+管理员通过用户管理页新增启用人员或重新启用人员时，Monitor 会登记该邮箱的 IAP 开通请求。停用或删除时，会登记撤销请求。更换邮箱时，先撤旧邮箱再处理新邮箱。目标是生产 `lcs-rag-app` 上的个人 `roles/iap.httpsResourceAccessor`。网页会显示每项处理结果，管理员也可以从「IAP 連携履歴」查看或重试。同一邮箱已有个人授权时保留原授权条件。群组和上级资源另行授予的访问权继续由原策略管理。
+
+首次上线时，专用 Cloud Run Job `oura-navi-monitor-iap` 应使用同版 Monitor 镜像，入口为 `python -m app.jobs.iap_access`，区域为 `us-central1`，运行账号为 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`。Job 需要读写 `lcs-user-data` 中的同步记录，以及读取、更新目标 IAP 服务策略。网页运行账号需要在这个 Job 上有 `run.jobs.run`。网页登记操作后按需启动 Job；普通问答、名单导入和小时统计沿用各自的流程。
+
 管理 API 给浏览器返回当前管理员专用的 `managementRef`，用于编辑、归档、解决绑定冲突和申请补录。分析页显示既有分析编号。首次授权访问管理名单时，网页运行账号在 Monitor Firestore 的 `monitor_web_configuration/management_refs_v1` 建立一份随机密钥配置。各网页实例共享这份配置，长期保留以支持已打开的编辑页和回退版。
 管理员 `DELETE /api/admin/users/{management_ref}` 必须携带当前 `expected_updated_at`
 和 `expected_scope_policy_version`；并发变更拒绝覆盖，归档与审计在同一事务提交。

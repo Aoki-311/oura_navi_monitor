@@ -176,6 +176,9 @@ export const getTraceMessages = (params = {}, options = {}) => requestJson("GET"
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, timeoutMs: 150000, ...options });
 export const getUserLogColumns = (options = {}) => requestJson("GET", "/api/export/user-log-columns", options);
 export const deleteExportJob = (jobId, options = {}) => requestJson("DELETE", `/api/export/jobs/${encodeURIComponent(jobId)}`, options);
+export const getIapOperations = (options = {}) => requestJson("GET", "/api/admin/iap-sync", { params: { open_only: false }, ...options });
+export const getIapOperation = (id, options = {}) => requestJson("GET", `/api/admin/iap-sync/${encodeURIComponent(id)}`, options);
+export const retryIapOperation = (id, options = {}) => requestJson("POST", `/api/admin/iap-sync/${encodeURIComponent(id)}/retry`, options);
 export const getManagedUsers = (params = {}, options = {}) => requestJson("GET", "/api/admin/users", { params, ...options });
 export const getPersonDataStatus = (options = {}) => requestJson("GET", "/api/admin/person-data-status", options);
 export const getManagementMetadata = (options = {}) => requestJson("GET", "/api/admin/metadata", options);

@@ -20,6 +20,7 @@ import {
   managementUsersModel,
 } from "../adapters/managementAdapter.js";
 import { chips, compareJapaneseNames, escapeHtml, installDialogLifecycle, moduleMessage, setBusy } from "../components/dom.js";
+import { showIapDialog } from "../components/managementIapDialog.js";
 import { bindPagination, bindResponsiveCollection, compareNullable, paginate, paginationMarkup } from "../components/collection.js";
 import { canonicalDepartment, displayDepartment } from "../contracts/analysisScopes.js";
 import { displayDateTime } from "../viewModels/formatters.js";
@@ -248,6 +249,7 @@ export class UserManagementPage {
       "name", "email", "area", "workplace", "role", "department", "team", "mrExperience", "hireYear",
       "isActive", "globalScopeEnabled", "userMapScopeEnabled", "scopePolicyVersion",
     ], "保存したユーザー");
+    expected.readbackIap = target.iapSync;
     expected.managementRef = target.managementRef;
     expected.updatedAt = target.updatedAt;
     const allModel = managementUsersModel(raw);
@@ -306,12 +308,13 @@ export class UserManagementPage {
     const raw = await getManagedUsers({ include_inactive: true }, { signal: this.signal });
     if (!raw || !Array.isArray(raw.users)) throw new Error("削除後のユーザー一覧の形式が不正です。");
     if (raw.users.some((row) => row?.managementRef === expected.managementRef)) throw new Error("対象ユーザーが削除後の一覧に残っています。");
+    expected.readbackIap = target.iapSync;
     const remaining = managementUsersModel(raw);
     if (remaining.issues.length) throw new Error("削除後のユーザー一覧を確認できません。");
     return remaining;
   }
 
-  async completeCommittedReadback({ form, lifecycle, errorBox, verify, apply, successMessage, unverifiedMessage = "変更は受付済みですが、保存結果を確認できません。", onUnverified }) {
+  async completeCommittedReadback({ form, lifecycle, errorBox, verify, apply, successMessage, iapResult, showAccessNotice = false, unverifiedMessage = "変更は受付済みですが、保存結果を確認できません。", onUnverified }) {
     const retryId = "committedReadbackRetry";
     const setCommittedState = (message) => {
       lifecycle.setPhase("committed_unverified");
@@ -343,7 +346,11 @@ export class UserManagementPage {
         lifecycle.setPhase("idle");
         this.closeDrawer();
         this.render();
-        this.toast(successMessage, "success");
+        const iap = iapResult?.();
+        if (iap || showAccessNotice) showIapDialog(this.root, {
+          signal:this.signal, operation:iap, rosterMessage:successMessage, noticeOnly:!iap,
+        });
+        else this.toast(successMessage, "success");
         return true;
       } catch (error) {
         if (!isCancellation(error) && form.isConnected) {
@@ -398,7 +405,7 @@ export class UserManagementPage {
       return;
     }
     panel.innerHTML = `
-      <div class="panelHead"><div><h3>登録ユーザー</h3></div><button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div>
+      <div class="panelHead"><div><h3>登録ユーザー</h3></div><div class="iapManagementActions"><button id="openIapActivity" type="button" class="ghostButton">IAP 連携履歴</button><button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div></div>
       ${this.errors.metadata ? moduleMessage(`編集用の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}
       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
       <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
@@ -406,6 +413,7 @@ export class UserManagementPage {
         <button type="button" class="ghostButton" id="loadPersonDataStatus">本番の記録元と名簿を照合</button>
         <div id="personDataResult" role="status"></div></details>
       <div id="managementUserResults"></div>`;
+    panel.querySelector("#openIapActivity").onclick = () => showIapDialog(this.root, { signal:this.signal });
     panel.querySelector("#loadPersonDataStatus").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       const target = panel.querySelector("#personDataResult");
@@ -557,6 +565,7 @@ export class UserManagementPage {
       <label>入社年度<input name="hire_year" type="number" min="1000" max="9999" step="1" value="${escapeHtml(String(user?.hireYear ?? ""))}"></label>
       <label>MR経験<input name="mr_experience" maxlength="80" value="${escapeHtml(user?.mrExperience || "-")}"></label>
       ${isNew ? '<label class="switchRow"><input name="is_active" type="checkbox" checked>登録時から有効</label>' : `<label class="switchRow"><input name="is_active" type="checkbox" ${user.isActive ? "checked" : ""}>このユーザーを有効にする</label>`}
+      <p class="fieldNote accessImpact" id="accessImpact" hidden></p>
       <p class="scopeImpact" id="scopeImpact" role="status"></p><p class="formError" id="userFormError" role="alert" hidden></p>
       <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.managementRef && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
     </form>
@@ -564,6 +573,25 @@ export class UserManagementPage {
     const form = host.querySelector("#userForm");
     form.elements.role.value = user?.role || "";
     const lifecycle = this.installDrawer(form, form.elements.name);
+    const accessImpact = form.querySelector("#accessImpact");
+    const updateAccessImpact = () => {
+      const active = form.elements.is_active.checked;
+      const email = normalizeManagementEmail(form.elements.email.value);
+      const changingEmail = !isNew && email && email !== normalizeManagementEmail(user.email);
+      let message = "";
+      if (changingEmail && active && user.isActive) {
+        message = `保存すると、${user.email} の個別権限を解除し、${email} に lcs-rag-app の利用権限を付与します。`;
+      } else if (active && (isNew || !user.isActive)) {
+        message = "保存すると、このメールに lcs-rag-app の利用権限を付与します。";
+      } else if (!isNew && !active && user.isActive) {
+        message = `保存すると、${user.email} の lcs-rag-app 個別権限を解除します。`;
+      }
+      accessImpact.textContent = message;
+      accessImpact.hidden = !message;
+    };
+    form.elements.email.addEventListener("input", updateAccessImpact);
+    form.elements.is_active.addEventListener("change", updateAccessImpact);
+    updateAccessImpact();
     host.querySelector("#resolveIdentity")?.addEventListener("click", async (event) => {
       if (lifecycle.getPhase() !== "idle" || !duplicate) return;
       if (!window.confirm(`${user.name}（${user.email}）に ${duplicate.name}（${duplicate.email}）の未連携名簿を統合します。編集中の他の項目は保存されません。続行しますか？`)) return;
@@ -636,13 +664,16 @@ export class UserManagementPage {
       this.metadata.departments.includes(form.elements.department.value) ? "" : "部門",
     ].filter(Boolean);
     const updateScopeImpact = async () => {
+      // Normalizing a valid workplace on blur does not change the role,
+      // department or active status sent to the preview service.
+      const unresolvedFields = repairFields();
+      if (!unresolvedFields.length && scopePreviewVerified && verifiedScopeInput === scopeInputKey()) return;
       const generation = ++previewGeneration;
       const target = form.querySelector("#scopeImpact");
       scopePreviewVerified = false;
       verifiedScopePreview = null;
       verifiedScopeInput = "";
       submitButton.disabled = true;
-      const unresolvedFields = repairFields();
       if (unresolvedFields.length) {
         target.textContent = isNew
           ? `${unresolvedFields.join("・")}を入力または選択してください。`
@@ -748,13 +779,23 @@ export class UserManagementPage {
         scopePolicyVersion: verifiedScopePreview.scopePolicyVersion,
       };
       let writeSucceeded = false;
+      let iapReceipt;
+      const expectedAccess = fields.is_active && (isNew || !user.isActive || expected.email !== normalizeManagementEmail(user.email))
+        ? { email:expected.email, grant:true }
+        : !isNew && user.isActive && !fields.is_active ? {email:normalizeManagementEmail(user.email), grant:false} : null;
+      const iapResult = () => {
+        if (iapReceipt) return iapReceipt;
+        const receipt = expected.readbackIap;
+        return expectedAccess && receipt?.id !== user?.iapSync?.id && receipt?.actions?.some(
+          a => a.email === expectedAccess.email && a.grant === expectedAccess.grant) ? receipt : null;
+      };
       const verifyCommitted = () => this.completeCommittedReadback({
         form,
         lifecycle,
         errorBox,
         verify: () => this.verifyUserReadback(expected),
         apply: (model) => this.applyUsersReadback(model),
-        successMessage: "ユーザー情報を保存しました",
+        successMessage: "ユーザー情報を保存しました", iapResult,
       });
       try {
         const saved = isNew
@@ -763,6 +804,33 @@ export class UserManagementPage {
         writeSucceeded = true;
         lifecycle.markClean();
         lifecycle.setPhase("committed_unverified");
+        if (isNew && ["already_registered","already_inactive","already_archived"].includes(saved?.registrationOutcome)) {
+          const outcome = saved.registrationOutcome;
+          const messages = {
+            already_registered: "このメールは有効な名簿に登録済みです。既存の登録内容を保持しました。",
+            already_inactive: "このメールは停用中の名簿に登録されています。名簿と利用権限は変更されていません。",
+            already_archived: "このメールの名簿は削除済みです。名簿と利用権限は変更されていません。",
+          };
+          await this.completeCommittedReadback({
+            form, lifecycle, errorBox,
+            verify: async () => {
+              if (typeof saved.managementRef !== "string" || !saved.managementRef || normalizeManagementEmail(saved.email) !== expected.email) {
+                throw new Error("同じメールの名簿を確認できません。");
+              }
+              if (outcome === "already_archived") return this.verifyUserDeletion({managementRef:saved.managementRef});
+              const raw = await getManagedUsers({include_inactive:true}, {signal:this.signal});
+              const model = managementUsersModel(raw);
+              const hit = model.items.filter(row => row.managementRef === saved.managementRef && normalizeManagementEmail(row.email) === expected.email);
+              if (model.issues.length || hit.length !== 1 || hit[0].isActive !== (outcome === "already_registered")) {
+                throw new Error("名簿の登録状況が変わりました。最新の状態を確認してください。");
+              }
+              return model;
+            },
+            apply: model => this.applyUsersReadback(model), successMessage:messages[outcome],
+            iapResult: () => outcome === "already_registered" ? saved.iapSync : null, showAccessNotice:true,
+          });
+          return;
+        }
         try {
           const responseModel = managementUsersModel({ users: [saved] });
           const responseUser = responseModel.items[0];
@@ -772,6 +840,7 @@ export class UserManagementPage {
             "name", "email", "area", "workplace", "role", "department", "team", "mrExperience", "hireYear",
             "isActive", "globalScopeEnabled", "userMapScopeEnabled", "scopePolicyVersion",
           ], "保存応答");
+          iapReceipt = responseUser.iapSync;
           expected.managementRef = responseUser.managementRef;
           expected.updatedAt = responseUser.updatedAt;
         } catch (_responseError) {
@@ -824,8 +893,8 @@ export class UserManagementPage {
       <div class="drawerHead"><h3 id="deleteUserTitle">ユーザーを削除しますか？</h3><button id="closeDrawer" type="button" class="iconButton" aria-label="削除確認を閉じる">×</button></div>
       <form id="deleteUserForm" class="formGrid">
         <div class="deleteUserIdentity"><strong>${escapeHtml(user.name)}</strong><span>${escapeHtml(user.email)}</span></div>
-        <p id="deleteUserDescription" class="fieldNote">Monitorの名簿から削除します。過去の会話・利用ログは保持します。分析への反映は次回データ更新後です。OurA-Naviのログイン権限は変更されません。削除後はこの画面から編集・再有効化できません。</p>
-        <p class="fieldNote">一時的にMonitorの分析対象から外す場合は、編集画面で「このユーザーを有効にする」をオフにしてください。停用ユーザーは名簿に残ります。</p>
+        <p id="deleteUserDescription" class="fieldNote">Monitor の名簿から削除し、このメールに直接付与された lcs-rag-app の IAP 利用権限を解除します。過去の会話・利用ログは保持します。</p>
+        <p class="fieldNote">グループや上位の設定による権限は引き続き適用されます。削除後にこの画面から再有効化することはできません。</p>
         <p class="formError" id="deleteUserError" role="alert" ${notice ? "" : "hidden"}>${escapeHtml(notice)}</p>
         <div class="formActions"><button id="cancelDeleteUser" type="button" class="ghostButton">キャンセル</button><button id="confirmDeleteUser" type="submit" class="dangerButton">このユーザーを削除</button></div>
       </form></aside></div>`;
@@ -931,11 +1000,14 @@ export class UserManagementPage {
           }
         };
       };
+      let iapReceipt;
       const verifyCommitted = (successMessage = "ユーザーを削除しました。分析には次回のデータ更新後に反映されます。") => this.completeCommittedReadback({
         form, lifecycle, errorBox,
         verify: () => this.verifyUserDeletion(expected),
         apply: (model) => this.applyUsersReadback(model),
         successMessage,
+        iapResult: () => iapReceipt || (expected.readbackIap?.actions?.some(
+          a => !a.grant && a.email === normalizeManagementEmail(user.email)) ? expected.readbackIap : null),
         unverifiedMessage: "削除結果を確認できません。削除操作は繰り返さず、確認を再試行してください。",
         onUnverified: offerReturnToList,
       });
@@ -949,6 +1021,7 @@ export class UserManagementPage {
         const response = managementUsersModel({ users: [saved] }, { includeDeleted: true });
         if (!response.issues.length && response.items[0]?.managementRef === user.managementRef && response.items[0].isDeleted) {
           expected.updatedAt = response.items[0].updatedAt;
+          iapReceipt = response.items[0].iapSync;
         }
         await verifyCommitted();
       } catch (error) {

@@ -45,10 +45,12 @@ def get_export_job_repository() -> ExportJobRepository:
 
 @lru_cache(maxsize=1)
 def get_user_management_service() -> UserManagementService:
+    from app.jobs.iap_access import web_dispatcher
     settings = get_settings()
     return UserManagementService(
         directory=get_user_directory_repository(),
         audit_retention_days=settings.monitor_admin_change_retention_days,
+        iap_wake=web_dispatcher(settings),
     )
 
 

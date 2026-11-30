@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
@@ -43,6 +44,7 @@ class UserDirectory(Protocol):
     def list_users(self, *, include_inactive: bool = True, include_deleted: bool = False) -> list[dict[str, Any]]: ...
     def get_user(self, roster_id: str) -> dict[str, Any] | None: ...
     def find_user_by_email(self, email: str) -> dict[str, Any] | None: ...
+    def confirm_registered_access(self, roster_id, email, change, *, request_active): ...
     def put_user(self, user: dict[str, Any]) -> dict[str, Any]: ...
     def put_user_and_change(
         self,
@@ -124,8 +126,10 @@ class UserManagementService:
         *,
         directory: UserDirectory,
         audit_retention_days: int = 180,
+        iap_wake: Callable[[], None] | None = None,
     ) -> None:
         self._directory = directory
+        self._iap_wake = iap_wake
         self._audit_retention_days = max(1, int(audit_retention_days))
 
     def _change(
@@ -181,7 +185,28 @@ class UserManagementService:
                     "scope_after": scope(after),
                 }
             )
+        if self._iap_wake and target_type == "user" and action in {
+            "create", "update", "delete", "identity_email_merge", "identity_email_update"
+        }:
+            change["interactive_iap"] = True
         return change
+
+    def _dispatch_access(self, stored):
+        if stored.get("iapSync") and self._iap_wake:
+            stored["iapSync"] = self._directory.iap_queue.dispatch(stored["iapSync"], self._iap_wake)
+        return stored
+
+    def iap_operations(self, *, open_only):
+        return self._directory.iap_queue.operations(open_only=open_only) if self._iap_wake else []
+
+    def latest_iap(self, ids):
+        return self._directory.iap_queue.latest(ids) if self._iap_wake else {}
+
+    def iap_operation(self, op, *, retry=False):
+        if not self._iap_wake:
+            raise KeyError("IAP の操作が見つかりません。")
+        queue = self._directory.iap_queue
+        return queue.retry(op, self._iap_wake) if retry else queue.status(op)
 
     def _validate_labels(self, label_ids: list[str]) -> list[str]:
         unique = list(dict.fromkeys(str(value or "").strip() for value in label_ids if str(value or "").strip()))
@@ -338,8 +363,18 @@ class UserManagementService:
     def create_user(self, payload: UserCreate, *, actor: str) -> dict[str, Any]:
         self._require_scope_policy_version(payload.expected_scope_policy_version)
         email = normalize_email(payload.email)
-        if self._directory.find_user_by_email(email) is not None:
-            raise ManagementError("duplicate_email", "email already exists")
+        def existing_result(row):
+            if not self._iap_wake:
+                raise ManagementError("duplicate_email", "email already exists")
+            roster_id = row.get("_document_id") or row["roster_id"]
+            audit = self._change(action="confirm_access", target_type="user", target_id=roster_id,
+                                 actor=actor, before=row, after=row)
+            stored = self._directory.confirm_registered_access(roster_id, email, audit, request_active=payload.is_active)
+            return self._dispatch_access(stored)
+
+        existing = self._directory.find_user_by_email(email)
+        if existing is not None:
+            return existing_result(existing)
         label_ids = self._validate_labels(payload.label_ids)
         department = Department(payload.department)
         area = canonical_area(payload.area)
@@ -374,17 +409,24 @@ class UserManagementService:
             "updated_at": now,
             "updated_by": normalize_email(actor),
         }
-        stored = self._directory.put_user_and_change(
-            user,
-            self._change(
-                action="create",
-                target_type="user",
-                target_id=user["roster_id"],
-                actor=actor,
-                after=user,
-            ),
-        )
-        return stored
+        try:
+            stored = self._directory.put_user_and_change(
+                user,
+                self._change(
+                    action="create",
+                    target_type="user",
+                    target_id=user["roster_id"],
+                    actor=actor,
+                    after=user,
+                ),
+            )
+        except ManagementError as exc:
+            if self._iap_wake and exc.code == "duplicate_email":
+                existing = self._directory.find_user_by_email(email)
+                if existing is not None:
+                    return existing_result(existing)
+            raise
+        return self._dispatch_access(stored)
 
     def update_user(self, roster_id: str, payload: UserPatch, *, actor: str) -> dict[str, Any]:
         current = self._directory.get_user(roster_id)
@@ -469,7 +511,7 @@ class UserManagementService:
             ),
             expected_updated_at=expected_updated_at,
         )
-        return stored
+        return self._dispatch_access(stored)
 
     def delete_user(self, roster_id: str, payload: UserDelete, *, actor: str) -> dict[str, Any]:
         """Archive a roster identity without removing its history or claims."""
@@ -494,9 +536,10 @@ class UserManagementService:
         )
         # A single timestamp owns both the archive marker and the audit receipt.
         change["updated_at"] = now
-        return self._directory.archive_user_and_change(
+        stored = self._directory.archive_user_and_change(
             roster_id, change, expected_updated_at=payload.expected_updated_at,
         )
+        return self._dispatch_access(stored)
 
     def bind_chat_identity(
         self,
@@ -553,9 +596,10 @@ class UserManagementService:
                             duplicate_id="", duplicate_revision=""):
         change = self._change(action="identity_email_merge" if duplicate_id else "identity_email_update",
                               target_type="user", target_id=user["roster_id"], actor=actor)
-        return self._directory.adopt_verified_email(user["roster_id"], email,
+        stored = self._directory.adopt_verified_email(user["roster_id"], email,
             expected_revision=revision_text(user.get("updated_at")), duplicate_id=duplicate_id,
             duplicate_revision=duplicate_revision, change=change)
+        return self._dispatch_access(stored)
 
     def resolve_identity(self, roster_id, payload, *, actor):
         self._require_scope_policy_version(payload.expected_scope_policy_version)

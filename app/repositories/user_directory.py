@@ -18,6 +18,7 @@ from app.domain.identity_reconciliation import email_attribution_since, history_
 from app.domain.production_chat import accepts_child, matches_chat_source, confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
+from app.repositories.iap_queue import IapQueue, public as public_iap
 from app.repositories.person_numbers import PersonNumberRegistry
 from app.repositories.read_cache import PublishedReadCache
 from app.settings import Settings
@@ -102,6 +103,10 @@ class UserDirectoryRepository:
 
     def _claim_collection(self):
         return self._client.collection(self._claims)
+
+    @cached_property
+    def iap_queue(self):
+        return IapQueue(self._client)
 
     @cached_property
     def _numbers(self):
@@ -356,6 +361,31 @@ class UserDirectoryRepository:
             raise ManagementError("duplicate_email", "email identity is ambiguous")
         return matches[0] if matches else None
 
+    def confirm_registered_access(self, roster_id, email, change, *, request_active):
+        ref = self._user_collection().document(roster_id)
+
+        @firestore.transactional
+        def commit(tx):
+            row = ref.get(transaction=tx).to_dict()
+            if (not row or row.get("merged_into") or normalize_roster_email(row.get("email")) != email):
+                raise ManagementError("update_conflict", "対象の名簿が変更されました。再読込してください。")
+            result = {**row, _DOCUMENT_ID_FIELD: roster_id, "registrationOutcome": "already_registered"}
+            if row.get("is_deleted") or row.get("is_active") is not True:
+                result["registrationOutcome"] = "already_archived" if row.get("is_deleted") else "already_inactive"
+                return result
+            if not request_active:
+                return result
+            op_id = row.get("iap_operation")
+            prior = self.iap_queue.ops.document(op_id).get(transaction=tx).to_dict() if op_id else {}
+            if (prior and prior.get("state") in {"pending", "running"} and
+                    any(a["grant"] and a["email"] == email for a in prior["actions"])):
+                return {**result, "iapSync": public_iap(prior, op_id)}
+            receipt = self.iap_queue.stage(tx, row, row, change)
+            tx.update(ref, {"iap_operation": receipt["id"], "iap_managed_email": email})
+            tx.set(self._client.collection(self._changes).document(change["change_id"]), change)
+            return {**result, "iapSync": receipt}
+        return commit(self._client.transaction())
+
     def put_user(self, user: dict[str, Any]) -> dict[str, Any]:
         return self._put_user_transaction(user, change=None)
 
@@ -387,7 +417,7 @@ class UserDirectoryRepository:
             if current_payload.get("is_deleted") is True:
                 raise ManagementError("user_deleted", "deleted user cannot be overwritten")
             if action == "create" and current.exists:
-                raise ValueError("user already exists")
+                raise ManagementError("duplicate_email", "user already exists")
             if action == "update" and not current.exists:
                 raise ValueError("user not found")
             if action == "update" and revision_text(current_payload.get("updated_at")) != str(
@@ -470,6 +500,14 @@ class UserDirectoryRepository:
                     code = "duplicate_email" if kind == "email" else "duplicate_identity"
                     raise ManagementError(code, f"{kind} already exists")
             _, number_writes = self._numbers.prepare(transaction, roster_id)
+            for key in ("iap_managed_email", "iap_operation"):
+                if key in current_payload:
+                    effective_payload[key] = current_payload[key]
+            receipt = None
+            if change and change.get("interactive_iap"):
+                receipt = self.iap_queue.stage(transaction, current_payload, effective_payload, change)
+                if receipt:
+                    effective_payload.update(iap_managed_email=new_email, iap_operation=receipt["id"])
             for ref, values in number_writes:
                 transaction.set(ref, values)
             for claim_key, ref in old_claim_refs.items():
@@ -494,7 +532,7 @@ class UserDirectoryRepository:
                     self._client.collection(self._changes).document(change_id),
                     dict(change),
                 )
-            return effective_payload
+            return {**effective_payload, **({"iapSync": receipt} if receipt else {})}
 
         return commit(self._client.transaction())
 
@@ -800,6 +838,13 @@ class UserDirectoryRepository:
             patch = {"email": email, "identity_email_since": now, "identity_email_history": history,
                      "identity_review": None, "identity_replay_pending": now,
                      "updated_at": now, "updated_by": change["updated_by"]}
+            # A refresh may adopt a verified email for analytics. Only the admin
+            # workflow changes access; keep the last managed address otherwise.
+            receipt = None
+            if change.get("interactive_iap"):
+                receipt = self.iap_queue.stage(tx, current, {**current, **patch}, change)
+                if receipt:
+                    patch.update(iap_managed_email=email, iap_operation=receipt["id"])
             if duplicate_id:
                 tx.update(users_ref.document(duplicate_id), {"is_active": False, "is_deleted": True, "merged_into": roster_id,
                     "deleted_by": change["updated_by"], "deleted_at": now, "updated_at": now, "updated_by": change["updated_by"],
@@ -811,7 +856,7 @@ class UserDirectoryRepository:
                 **change, "changed_fields": ["email", "identity_replay_pending"],
                 "before": {"email": old_email}, "after": {"email": email, "merged_roster_id": duplicate_id,
                 "verified_roots": [{"space": r.space, "root": r.key} for r in roots if r.subject == subject]}})
-            return {**current, **patch}
+            return {**current, **patch, **({"iapSync": receipt} if receipt else {})}
 
         return commit(self._client.transaction())
 
@@ -848,6 +893,11 @@ class UserDirectoryRepository:
                 "updated_at": change["updated_at"],
                 "updated_by": change["updated_by"],
             }
+            receipt = None
+            if change.get("interactive_iap"):
+                receipt = self.iap_queue.stage(transaction, current_payload, {**current_payload, **patch}, change)
+                if receipt:
+                    patch["iap_operation"] = receipt["id"]
             # Do not replace the document or touch label/identity claim rows.
             # A malformed legacy profile must still be safe to archive.
             transaction.update(user_ref, patch)
@@ -855,7 +905,7 @@ class UserDirectoryRepository:
                 self._client.collection(self._changes).document(change_id),
                 dict(change),
             )
-            return {**current_payload, **patch, _DOCUMENT_ID_FIELD: resolved_id}
+            return {**current_payload, **patch, _DOCUMENT_ID_FIELD: resolved_id, **({"iapSync": receipt} if receipt else {})}
 
         return commit(self._client.transaction())
 

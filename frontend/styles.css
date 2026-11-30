@@ -1016,3 +1016,42 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .activitySwatch.low { background: #d99b3d; }
 .activitySwatch.dormant { background: #64748b; }
 .activitySwatch.unused { background: #8b7be8; }
+
+.iapManagementActions, .iapDialogActions { display: flex; gap: 8px; flex-wrap: wrap; }
+.accessImpact { grid-column: 1 / -1; }
+.iapFeedbackDialog {
+  width: min(460px, calc(100% - 28px)); max-height: 85dvh; overflow: auto;
+  border: 1px solid var(--line-strong); border-radius: 16px;
+  background: var(--surface, #101e30); color: var(--text); box-shadow: var(--shadow-lg);
+  padding: 22px;
+}
+.iapFeedbackDialog::backdrop { background: rgba(3, 9, 19, .72); }
+.iapFeedbackDialog[open] { animation: iapEnter .16s ease-out; }
+.iapFeedbackDialog .panelHead { margin: 0 0 14px; }
+.iapFeedbackDialog h3 { margin: 0; font-size: 1.12rem; }
+.iapFeedbackDialog p { margin: 8px 0; line-height: 1.5; }
+#iapRosterResult, .iapHistory span { color: var(--text-soft); font-size: .85rem; }
+.iapState { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.iapStateMark { display: inline-flex; align-items: center; justify-content: center; color: #9cb9ff; }
+.iapStateMark::after { content: "•"; }
+[data-state="done"] .iapStateMark { color: #7feac1; }
+[data-state="done"] .iapStateMark::after { content: "✓"; }
+[data-state="failed"] .iapStateMark { color: #ffba99; }
+[data-state="failed"] .iapStateMark::after { content: "!"; }
+:is([data-state="pending"],[data-state="running"]) .iapStateMark {
+  width: 14px; height: 14px; border-radius: 50%; border: 2px solid #536386;
+  border-top-color: #a9bfff; animation: iapSpin .8s linear infinite;
+}
+:is([data-state="pending"],[data-state="running"]) .iapStateMark::after { content: ""; }
+.iapResultList, .iapHistory { padding: 0; margin: 12px 0; list-style: none; }
+.iapResultList li { display: grid; gap: 5px; padding: 10px 0; border-top: 1px solid var(--line); }
+.iapResultList span, .iapHistory strong { overflow-wrap: anywhere; }
+.iapAccessEmail { font-weight: 700; }
+.iapHistory { display: grid; gap: 8px; }
+.iapHistory button { display: grid; gap: 4px; width: 100%; text-align: start; }
+.iapDialogActions { justify-content: flex-end; margin-top: 16px; }
+@keyframes iapEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes iapSpin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .iapFeedbackDialog[open], .iapFeedbackDialog .iapStateMark { animation: none; }
+}

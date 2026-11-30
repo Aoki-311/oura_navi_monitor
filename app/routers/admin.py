@@ -4,12 +4,13 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 
 from app.contracts.admin import (
     LABEL_COLORS,
     HistoryReplayRequest,
     IdentityResolution,
+    IapSync,
     LabelCreate,
     LabelDelete,
     LabelListResponse,
@@ -239,7 +240,10 @@ def list_users(
     records = read_canonical_roster_collection(
         service.list_users(include_inactive=include_inactive, include_deleted=include_deleted)
     )
-    return {"users": [_user_payload(record, refs) for record in records]}
+    operation_ids = {record.value["iap_operation"] for record in records if record.value.get("iap_operation")}
+    operations = service.latest_iap(operation_ids) if operation_ids else {}
+    return {"users": [{**_user_payload(record, refs), "iapSync": operations.get(record.value.get("iap_operation"))}
+                      for record in records]}
 
 
 _REPLAY_DISPLAY_FIELDS = (
@@ -331,10 +335,13 @@ def scope_preview(
 
 
 @router.post("/users", status_code=status.HTTP_201_CREATED, response_model=UserView)
-def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
+def create_user(payload: UserCreate, response: Response, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
         stored = service.create_user(payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored), refs)
+        if stored.get("registrationOutcome"):
+            response.status_code = status.HTTP_200_OK
+        return {**_user_payload(_post_write_user_record(service, stored), refs), "iapSync": stored.get("iapSync"),
+                "registrationOutcome": stored.get("registrationOutcome")}
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
@@ -343,7 +350,7 @@ def create_user(payload: UserCreate, admin: AdminIdentity = Depends(require_admi
 def update_user(management_ref: str, payload: UserPatch, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
         stored = service.update_user(refs.resolve(management_ref), payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored), refs)
+        return {**_user_payload(_post_write_user_record(service, stored), refs), "iapSync": stored.get("iapSync")}
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
@@ -355,7 +362,7 @@ def resolve_identity(management_ref: str, payload: ManagementIdentityResolution,
         request = IdentityResolution(**payload.model_dump(exclude={"duplicate_ref"}),
                                      duplicate_roster_id=refs.resolve(payload.duplicate_ref))
         stored = service.resolve_identity(refs.resolve(management_ref), request, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored), refs)
+        return {**_user_payload(_post_write_user_record(service, stored), refs), "iapSync": stored.get("iapSync")}
     except (KeyError, ValueError) as exc:
         raise _translated(exc) from exc
 
@@ -364,8 +371,34 @@ def resolve_identity(management_ref: str, payload: ManagementIdentityResolution,
 def delete_user(management_ref: str, payload: UserDelete, admin: AdminIdentity = Depends(require_admin), refs: ManagementRefs = Depends(management_refs), service: UserManagementService = Depends(get_user_management_service)) -> dict[str, Any]:
     try:
         stored = service.delete_user(refs.resolve(management_ref), payload, actor=admin.email)
-        return _user_payload(_post_write_user_record(service, stored), refs)
+        return {**_user_payload(_post_write_user_record(service, stored), refs), "iapSync": stored.get("iapSync")}
     except (KeyError, ValueError) as exc:
+        raise _translated(exc) from exc
+
+
+@router.get("/iap-sync")
+def open_iap_operations(open_only: bool = True, _admin: AdminIdentity = Depends(require_admin),
+                        service: UserManagementService = Depends(get_user_management_service)):
+    return {"operations": service.iap_operations(open_only=open_only)}
+
+
+@router.get("/iap-sync/{operation_id}", response_model=IapSync)
+def iap_operation(operation_id: str = Path(pattern=r"^[0-9a-f]{32}$"),
+                  _admin: AdminIdentity = Depends(require_admin),
+                  service: UserManagementService = Depends(get_user_management_service)):
+    try:
+        return service.iap_operation(operation_id)
+    except KeyError as exc:
+        raise _translated(exc) from exc
+
+
+@router.post("/iap-sync/{operation_id}/retry", response_model=IapSync)
+def retry_iap_operation(operation_id: str = Path(pattern=r"^[0-9a-f]{32}$"),
+                        _admin: AdminIdentity = Depends(require_admin),
+                        service: UserManagementService = Depends(get_user_management_service)):
+    try:
+        return service.iap_operation(operation_id, retry=True)
+    except KeyError as exc:
         raise _translated(exc) from exc
 
 
