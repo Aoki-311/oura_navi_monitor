@@ -19,7 +19,7 @@ import {
   scopePreviewModel,
   managementUsersModel,
 } from "../adapters/managementAdapter.js";
-import { chips, compareJapaneseNames, escapeHtml, installDialogLifecycle, moduleMessage, setBusy } from "../components/dom.js";
+import { compareJapaneseNames, escapeHtml, installDialogLifecycle, moduleMessage, setBusy } from "../components/dom.js";
 import { showIapDialog } from "../components/managementIapDialog.js";
 import { bindPagination, bindResponsiveCollection, compareNullable, paginate, paginationMarkup } from "../components/collection.js";
 import { canonicalDepartment, displayDepartment } from "../contracts/analysisScopes.js";
@@ -121,6 +121,7 @@ export class UserManagementPage {
     this.setLeaveGuard = setLeaveGuard;
     this.users = [];
     this.labels = [];
+    this.labelLoad = null;
     this.metadata = null;
     this.errors = { users: "", labels: "", metadata: "" };
     this.issues = { users: [], labels: [] };
@@ -146,11 +147,10 @@ export class UserManagementPage {
     if (!this.root.querySelector("#managementBody")) this.root.innerHTML = `<div class="pageHeading"><div><h2>ユーザー管理</h2></div></div><div id="managementBody">${moduleMessage("読み込み中…", "loading")}</div><div id="drawerHost"></div>`;
     const results = await Promise.allSettled([
       getManagedUsers({ include_inactive: true }, { signal: this.signal }),
-      getManagedLabels({ include_inactive: true }, { signal: this.signal }),
       getManagementMetadata({ signal: this.signal }),
     ]);
     if (!this.isCurrent()) return;
-    const [usersResult, labelsResult, metadataResult] = results;
+    const [usersResult, metadataResult] = results;
     if (usersResult.status === "fulfilled") {
       try {
         const model = managementUsersModel(usersResult.value);
@@ -158,13 +158,6 @@ export class UserManagementPage {
         this.issues.users = model.issues;
       } catch (error) { this.errors.users = error.message; }
     } else if (!isCancellation(usersResult.reason)) this.errors.users = usersResult.reason.message;
-    if (labelsResult.status === "fulfilled") {
-      try {
-        const model = managementLabelsModel(labelsResult.value);
-        this.labels = model.items;
-        this.issues.labels = model.issues;
-      } catch (error) { this.errors.labels = error.message; }
-    } else if (!isCancellation(labelsResult.reason)) this.errors.labels = labelsResult.reason.message;
     if (metadataResult.status === "fulfilled") {
       try { this.metadata = managementMetadataModel(metadataResult.value); }
       catch (error) { this.errors.metadata = error.message; }
@@ -178,7 +171,7 @@ export class UserManagementPage {
         user.rosterIssues.push("分析対象ポリシーを確認できません");
       }
     });
-    this.updateLabelCatalogStatus();
+    this.labelLoad = null;
     if (this.userRole && this.metadata && !this.metadata.roles.includes(this.userRole)) {
       this.userRole = "";
       this.navigate("management", { managementRole: "", managementPage: 1 }, { replace: true, render: false });
@@ -347,7 +340,7 @@ export class UserManagementPage {
         this.closeDrawer();
         this.render();
         const iap = iapResult?.();
-        if (iap || showAccessNotice) showIapDialog(this.root, {
+        if (this.metadata?.iapRosterSyncEnabled && (iap || showAccessNotice)) showIapDialog(this.root, {
           signal:this.signal, operation:iap, rosterMessage:successMessage, noticeOnly:!iap,
         });
         else this.toast(successMessage, "success");
@@ -371,7 +364,7 @@ export class UserManagementPage {
       <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span><span>停用 ${this.users.filter((row) => !row.isActive).length}名</span><span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span><span>要修正 ${this.users.filter((row) => row.rosterIssues.length).length}名</span>${this.users.some((row) => row.identityReview) ? `<span>本人確認待ち ${this.users.filter((row) => row.identityReview).length}名</span>` : ""}</div>
       <div class="subtabs" role="tablist" aria-label="管理対象">
         <button role="tab" aria-selected="${this.subtab === "users"}" data-subtab="users" class="${this.subtab === "users" ? "isActive" : ""}">ユーザー管理 <span>${this.users.length}</span></button>
-        <button role="tab" aria-selected="${this.subtab === "labels"}" data-subtab="labels" class="${this.subtab === "labels" ? "isActive" : ""}">ラベル管理 <span>${this.labels.length}</span></button>
+        <button role="tab" aria-selected="${this.subtab === "labels"}" data-subtab="labels" class="${this.subtab === "labels" ? "isActive" : ""}">ラベル管理</button>
       </div>
       <section class="panel" id="managementPanel"></section>`;
     body.querySelectorAll("[data-subtab]").forEach((button) => button.addEventListener("click", () => {
@@ -405,7 +398,7 @@ export class UserManagementPage {
       return;
     }
     panel.innerHTML = `
-      <div class="panelHead"><div><h3>登録ユーザー</h3></div><div class="iapManagementActions"><button id="openIapActivity" type="button" class="ghostButton">IAP 連携履歴</button><button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div></div>
+      <div class="panelHead"><div><h3>登録ユーザー</h3></div><div class="iapManagementActions">${this.metadata?.iapRosterSyncEnabled ? '<button id="openIapActivity" type="button" class="ghostButton">IAP 連携履歴</button>' : ""}<button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div></div>
       ${this.errors.metadata ? moduleMessage(`編集用の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}
       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
       <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
@@ -413,7 +406,7 @@ export class UserManagementPage {
         <button type="button" class="ghostButton" id="loadPersonDataStatus">本番の記録元と名簿を照合</button>
         <div id="personDataResult" role="status"></div></details>
       <div id="managementUserResults"></div>`;
-    panel.querySelector("#openIapActivity").onclick = () => showIapDialog(this.root, { signal:this.signal });
+    panel.querySelector("#openIapActivity")?.addEventListener("click", () => showIapDialog(this.root, { signal:this.signal }));
     panel.querySelector("#loadPersonDataStatus").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       const target = panel.querySelector("#personDataResult");
@@ -469,8 +462,6 @@ export class UserManagementPage {
   renderUserRows() {
     const target = this.root.querySelector("#managementUserResults");
     if (!target) return;
-    const labelMap = new Map(this.labels.map((row) => [row.labelId, row]));
-    const labelFor = (id) => labelMap.get(id) || { labelId: id, name: `未解決: ${id}`, color: "#5f6285" };
     const rows = this.filteredUsers();
     const sorters = {
       name_asc: (a, b) => compareJapaneseNames(a.name, b.name) || compareJapaneseNames(a.email, b.email),
@@ -485,9 +476,9 @@ export class UserManagementPage {
     }
     const scopeText = (row) => !row.scopePolicyVerified ? "対象判定未確認" : row.globalScopeEnabled ? "全体サマリー・ユーザー分析" : row.userMapScopeEnabled ? "ユーザー分析のみ" : "管理のみ";
     const issueText = (row) => row.rosterIssues.length ? `<small class="rowIssue">要修正: ${escapeHtml(row.rosterIssues.join(", "))}</small>` : "";
-    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(displayDepartment(row.department) || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td>${row.labelIds.length ? `<div class="chips">${chips(row.labelIds.map(labelFor))}</div>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
-    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(displayDepartment(row.department) || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div><div><dt>管理ラベル</dt><dd>${row.labelIds.length ? `<span class="chips">${chips(row.labelIds.map(labelFor))}</span>` : "なし"}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
-    target.innerHTML = page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="管理ユーザー一覧"><table><caption>Monitorに登録されたユーザー</caption><thead><tr><th>社員名 / メール</th><th>地域・勤務地</th><th>役割・部門</th><th>ラベル</th><th>分析範囲</th><th>状態</th><th>最終更新</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div></div><div class="mobileCards">${cards}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty");
+    const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(displayDepartment(row.department) || "未設定")}</small>${row.department === "MR(HCS)" ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
+    const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(displayDepartment(row.department) || "未設定")}</dd></div>${row.department === "MR(HCS)" ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");
+    target.innerHTML = page.total ? `<div class="desktopTable"><div class="tableScroll" tabindex="0" aria-label="管理ユーザー一覧"><table><caption>Monitorに登録されたユーザー</caption><thead><tr><th>社員名 / メール</th><th>地域・勤務地</th><th>役割・部門</th><th>分析範囲</th><th>状態</th><th>最終更新</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div></div><div class="mobileCards">${cards}</div>${paginationMarkup(page)}` : moduleMessage("条件に一致するユーザーはいません。", "empty");
     target.querySelectorAll("[data-edit-user]").forEach((button) => button.addEventListener("click", () => this.openUser(this.users.find((row) => row.managementRef === button.dataset.editUser))));
     bindPagination(target, page, (next) => this.updateUserCollection({ page: next }));
   }
@@ -586,7 +577,8 @@ export class UserManagementPage {
       } else if (!isNew && !active && user.isActive) {
         message = `保存すると、${user.email} の lcs-rag-app 個別権限を解除します。`;
       }
-      accessImpact.textContent = message;
+      accessImpact.textContent = message && !this.metadata.iapRosterSyncEnabled
+        ? "Monitor の名簿だけを更新します。lcs-rag-app の利用権限は変わりません。" : message;
       accessImpact.hidden = !message;
     };
     form.elements.email.addEventListener("input", updateAccessImpact);
@@ -893,8 +885,8 @@ export class UserManagementPage {
       <div class="drawerHead"><h3 id="deleteUserTitle">ユーザーを削除しますか？</h3><button id="closeDrawer" type="button" class="iconButton" aria-label="削除確認を閉じる">×</button></div>
       <form id="deleteUserForm" class="formGrid">
         <div class="deleteUserIdentity"><strong>${escapeHtml(user.name)}</strong><span>${escapeHtml(user.email)}</span></div>
-        <p id="deleteUserDescription" class="fieldNote">Monitor の名簿から削除し、このメールに直接付与された lcs-rag-app の IAP 利用権限を解除します。過去の会話・利用ログは保持します。</p>
-        <p class="fieldNote">グループや上位の設定による権限は引き続き適用されます。削除後にこの画面から再有効化することはできません。</p>
+        <p id="deleteUserDescription" class="fieldNote">${this.metadata.iapRosterSyncEnabled ? "Monitor の名簿から削除し、このメールに直接付与された lcs-rag-app の IAP 利用権限を解除します。" : "Monitor の名簿から削除します。lcs-rag-app の利用権限は変わりません。"}過去の会話・利用ログは保持します。</p>
+        <p class="fieldNote">${this.metadata.iapRosterSyncEnabled ? "グループや上位の設定による権限は引き続き適用されます。" : ""}削除後にこの画面から再有効化することはできません。</p>
         <p class="formError" id="deleteUserError" role="alert" ${notice ? "" : "hidden"}>${escapeHtml(notice)}</p>
         <div class="formActions"><button id="cancelDeleteUser" type="button" class="ghostButton">キャンセル</button><button id="confirmDeleteUser" type="submit" class="dangerButton">このユーザーを削除</button></div>
       </form></aside></div>`;
@@ -1049,8 +1041,16 @@ export class UserManagementPage {
     });
   }
 
-  renderLabels() {
+  async renderLabels() {
     const panel = this.root.querySelector("#managementPanel");
+    if (!this.labelLoad) {
+      panel.innerHTML = moduleMessage("読み込み中…", "loading");
+      this.labelLoad = getManagedLabels({ include_inactive: true }, { signal: this.signal })
+        .then(raw => this.applyLabelsReadback(managementLabelsModel(raw)))
+        .catch(error => { if (!isCancellation(error)) this.errors.labels = error.message; });
+    }
+    await this.labelLoad;
+    if (!this.isCurrent() || this.subtab !== "labels" || !panel.isConnected) return;
     if (this.errors.labels) {
       panel.innerHTML = `<div class="panelHead"><h3>管理ラベル</h3></div>${moduleMessage(this.errors.labels, "error")}`;
       return;

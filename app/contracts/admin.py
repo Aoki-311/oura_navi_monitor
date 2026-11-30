@@ -230,6 +230,7 @@ class ManagementMetadataResponse(BaseModel):
     areas: list[str]
     workplaces: list[str]
     branchAreas: dict[str, str] = Field(default_factory=dict)
+    iapRosterSyncEnabled: bool = False
     roles: list[ManagementRole]
     summaryRoles: list[str]
     departments: list[Department]

@@ -56,6 +56,11 @@ def employment_type(role: object, department: object) -> str:
     return "-"
 
 
+def display_employment(role: object, department: object) -> str:
+    category = employment_type(role, department)
+    return {"社員": "社員MR", "コントラクト": "コントラクトMR"}.get(category, category)
+
+
 class AnalysisScope(StrEnum):
     GLOBAL = "global"
     USER_MAP = "user_map"

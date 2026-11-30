@@ -165,6 +165,8 @@ export function timeRangeQuery(preset, asOf) {
 }
 
 export const getOverview = (params = {}, options = {}) => requestJson("GET", "/api/analytics/overview", { params, ...options });
+export const getActivity = (params = {}, options = {}) => requestJson("GET", "/api/analytics/activity", { params, ...options });
+export const getProducts = (params = {}, options = {}) => requestJson("GET", "/api/analytics/products", { params, ...options });
 export const getEnvironment = (params = {}, options = {}) => requestJson("GET", "/api/analytics/environment", { params, ...options });
 export const getUsageTrend = (params = {}, options = {}) => requestJson("GET", "/api/analytics/trend", { params, ...options });
 export const downloadNewsReport = (params, options = {}) => requestBlob("/api/news-usage/report.csv", { params, ...options });

@@ -1,6 +1,7 @@
 const { test, expect } = require("@playwright/test");
-const { installApiMocks, managedUsers } = require("./fixtures");
+const { installApiMocks, managedUsers, openManagedUser } = require("./fixtures");
 
+const syncEnabled = { managementMetadataOverride: { iapRosterSyncEnabled: true } };
 const user = managedUsers.users[0];
 const id = "a".repeat(32);
 const receipt = (state, outcome, grant = true) => ({id, state,
@@ -20,7 +21,7 @@ async function newUser(page, email) {
 }
 
 test("registered email keeps its existing profile and shows the actual conditional or direct IAP result", async ({page}) => {
-  await installApiMocks(page);
+  await installApiMocks(page, syncEnabled);
   let creates = 0;
   await page.route(/\/api\/admin\/users$/, route => {
     if (route.request().method() !== "POST") return route.fallback();
@@ -41,7 +42,7 @@ test("registered email keeps its existing profile and shows the actual condition
 
 test("a duplicate inactive registration stays inactive and never requests IAP",async({page})=>{
   const inactive = {...user,isActive:false,userMapScopeEnabled:false,globalScopeEnabled:false};
-  await installApiMocks(page,{managedUsersOverride:{users:[inactive]}});
+  await installApiMocks(page,{...syncEnabled, managedUsersOverride:{users:[inactive]}});
   let iapReads = 0;
   await page.route(/\/api\/admin\/iap-sync/,route=>{iapReads++;return route.abort();});
   await page.route(/\/api\/admin\/users$/,route=>route.request().method() === "POST"
@@ -56,7 +57,7 @@ test("a duplicate inactive registration stays inactive and never requests IAP",a
 test("an unconfirmed Job start can be retried and only verified direct access is shown as complete",async({page})=>{
   const pending = {...receipt("pending",null),message:"開始を確認できません。再試行できます。"};
   let current = pending, retries = 0;
-  await installApiMocks(page);
+  await installApiMocks(page, syncEnabled);
   await page.route(/\/api\/admin\/iap-sync(?:\?.*)?$/,route=>route.fulfill({json:{operations:[current]}}));
   await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+$/,route=>route.fulfill({json:current}));
   await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+\/retry$/,route=>{
@@ -83,7 +84,7 @@ test("an unconfirmed Job start can be retried and only verified direct access is
 test("an incomplete revoke receipt never reports that access was removed",async({page})=>{
   let complete = false;
   const failed = {...receipt("failed",null,false),message:"権限を確認できません。"};
-  await installApiMocks(page);
+  await installApiMocks(page, syncEnabled);
   await page.route(/\/api\/admin\/iap-sync(?:\?.*)?$/,route=>route.fulfill({json:{operations:[failed]}}));
   await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+$/,route=>route.fulfill({json:complete?receipt("done","already_absent",false):failed}));
   await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+\/retry$/,route=>{
@@ -98,4 +99,17 @@ test("an incomplete revoke receipt never reports that access was removed",async(
   await expect(page.locator("#iapSyncDialog")).toHaveAttribute("data-state","unverified");
   await page.locator("#iapSyncRefresh").click();
   await expect(page.locator("#iapSyncStatus")).toContainText("既に解除されています");
+});
+
+test("roster-only release displays the actual effect of grants and deletions", async ({page}) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard?page=management");
+  await expect(page.locator("#newUser")).toBeEnabled();
+  await expect(page.locator("#openIapActivity")).toHaveCount(0);
+  await page.locator("#newUser").click();
+  await expect(page.locator("#accessImpact")).toContainText("利用権限は変わりません");
+  await page.locator("#cancelUser").click();
+  await openManagedUser(page, user.managementRef);
+  await page.locator("#deleteUser").click();
+  await expect(page.locator("#deleteUserDescription")).toContainText("利用権限は変わりません");
 });

@@ -125,6 +125,7 @@ export function managementMetadataModel(payload) {
     areas: textList(payload.areas, "areas"),
     workplaces: textList(payload.workplaces, "workplaces"),
     branchAreas: payload.branchAreas || {},
+    iapRosterSyncEnabled: payload.iapRosterSyncEnabled === true,
     roles: EDITABLE_ROLES,
     summaryRoles: textList(payload.summaryRoles, "summaryRoles"),
     departments: [...new Set(textList(payload.departments, "departments").map(canonicalDepartment))],

@@ -218,6 +218,9 @@ def test_only_the_monitor_web_service_can_enqueue_production_access(monkeypatch)
     from app.settings import get_settings
     settings = get_settings()
     monkeypatch.delenv("FIRESTORE_EMULATOR_HOST", raising=False)
+    monkeypatch.setenv("K_SERVICE", "oura-navi-monitor")
+    assert iap_access.web_dispatcher(settings) is None
+    settings = settings.model_copy(update={"monitor_iap_roster_sync_enabled": True})
     monkeypatch.setenv("K_SERVICE", "other-service")
     assert iap_access.web_dispatcher(settings) is None
     monkeypatch.setenv("K_SERVICE", "oura-navi-monitor")

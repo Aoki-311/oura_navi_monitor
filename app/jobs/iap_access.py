@@ -45,7 +45,9 @@ def require_roster_source(settings):
 
 
 def web_dispatcher(settings):
-    if os.environ.get("K_SERVICE") != "oura-navi-monitor" or os.environ.get("FIRESTORE_EMULATOR_HOST"):
+    if (not settings.monitor_iap_roster_sync_enabled
+            or os.environ.get("K_SERVICE") != "oura-navi-monitor"
+            or os.environ.get("FIRESTORE_EMULATOR_HOST")):
         return None
     require_roster_source(settings)
     return wake_iap_job

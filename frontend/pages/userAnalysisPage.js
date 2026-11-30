@@ -505,7 +505,7 @@ export class UserAnalysisPage {
       this.setAnalyticsSnapshot({ ...envelope.scopeMetadata, exportNotice: envelope.contentDiagnostics.notice });
     } else {
       this.setAnalyticsSnapshot({ exportBlockedReason: envelope.contentDiagnostics.notice
-        ? `選択した利用者・比較対象またはラベルを確認できません。 ${envelope.contentDiagnostics.notice}`
+        ? `選択した利用者または比較対象を確認できません。 ${envelope.contentDiagnostics.notice}`
         : "公開版と対象期間の一致を確認できません。再読込してください。" });
     }
     renderFreshnessBanner(

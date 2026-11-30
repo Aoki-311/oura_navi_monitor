@@ -442,7 +442,7 @@ function invalidateExportContext({ clearSnapshot = true, resetIdempotency = true
   if (clearSnapshot) {
     userLogDialog.close();
     analyticsSnapshot = null;
-    exportStatus.textContent = "対象期間の名簿・分析ラベル・公開版を確認できるとCSVを作成できます。";
+    exportStatus.textContent = "対象期間の集計データを読み込むとCSVを作成できます。";
   }
   if (resetIdempotency) exportRetry = null;
   setExportIdle();

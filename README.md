@@ -34,8 +34,8 @@ DM/HCS/ブロック MR 合集，比例按合并后的分子、分母重算。本
 - `scripts/`：默认仅输出 plan；需要云端写入的脚本必须同时提供精确参数、
   受批准凭据和 `--apply`。
 - `deploy/`：唯一运行环境配置。Monitor Web 服务的候选创建由
-  `cloudbuild.yaml` 负责；日常更新按 `scripts/routine_release.py` 的阶段与验收合同
-  切换 reader。`scripts/promote_candidate.sh` 保留初次迁移用途及原有校验合同。
+  `cloudbuild.yaml` 负责。仅更新网页时，管理员可在 Cloud Run 切换流量后用原网址验收。
+  同时更新网页和后台 Job 时，按 `scripts/routine_release.py` 执行联合发布。
 
 LCS 上游的结构化事件实现位于相邻仓库：
 
@@ -139,7 +139,9 @@ Cloud Build 创建无流量候选 Web 版本。正式软件发布独立读回网
 用户管理区分有効、停用和删除。停用用户仍在默认名册中；删除确认后归档名册记录，
 保留身份约束、历史日志及删除审计，默认列表隐藏该用户。
 
-管理员通过用户管理页新增启用人员或重新启用人员时，Monitor 会登记该邮箱的 IAP 开通请求。停用或删除时，会登记撤销请求。更换邮箱时，先撤旧邮箱再处理新邮箱。目标是生产 `lcs-rag-app` 上的个人 `roles/iap.httpsResourceAccessor`。网页会显示每项处理结果，管理员也可以从「IAP 連携履歴」查看或重试。同一邮箱已有个人授权时保留原授权条件。群组和上级资源另行授予的访问权继续由原策略管理。
+网页默认只维护 Monitor 名册。专用 Job 和权限就绪后，在 Monitor 网页显式设置 `MONITOR_IAP_ROSTER_SYNC_ENABLED=true` 才开启联动。
+
+联动启用后，管理员通过用户管理页新增启用人员或重新启用人员时，Monitor 会登记该邮箱的 IAP 开通请求。停用或删除时，会登记撤销请求。更换邮箱时，先撤旧邮箱再处理新邮箱。目标是生产 `lcs-rag-app` 上的个人 `roles/iap.httpsResourceAccessor`。网页会显示每项处理结果，管理员也可以从「IAP 連携履歴」查看或重试。同一邮箱已有个人授权时保留原授权条件。群组和上级资源另行授予的访问权继续由原策略管理。
 
 首次上线时，专用 Cloud Run Job `oura-navi-monitor-iap` 应使用同版 Monitor 镜像，入口为 `python -m app.jobs.iap_access`，区域为 `us-central1`，运行账号为 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`。Job 需要读写 `lcs-user-data` 中的同步记录，以及读取、更新目标 IAP 服务策略。网页运行账号需要在这个 Job 上有 `run.jobs.run`。网页登记操作后按需启动 Job；普通问答、名单导入和小时统计沿用各自的流程。
 

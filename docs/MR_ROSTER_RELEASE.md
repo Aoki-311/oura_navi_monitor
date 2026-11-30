@@ -1,6 +1,14 @@
 # Monitor 日常更新与用户名单发布
 
-## 软件发布
+## 只更新 Monitor 网页
+
+1. 向 `main` 推送后，按现有 Cloud Build 流程审批。构建执行后端、浏览器及镜像检查，再把新版部署到生产 Monitor 服务的 `candidate` 标签，分配 0% 正式流量。
+2. 发布人读回构建结果、Git 提交、镜像摘要、运行账号和正式流量，把就绪的 revision 名称交给切流量的管理员。
+3. 管理员在 Cloud Run 的 `oura-navi-monitor` 服务选择「管理流量」，把 100% 分给该 revision 并保存。随后用平时的 Monitor 网址登录，确认总览、个人分析、管理页及 CSV 实际下载。也可以在切流量前用标签网址预览。
+
+这条流程只发布网页。现有统计定时任务照常运行，资料换版 Job 和人员 IAP 联动另行启用。
+
+## 网页与后台 Job 联合发布
 
 默认 CLI 入口是 `python scripts/routine_release.py plan` 和 `step`。发布 manifest 的协议为 `monitor.software-release.v1`。保留精确项目、区域、构建、镜像、候选 revision、上一版本、Web 和刷新 Job 身份、调度器、操作人及 DTS 依赖证明。另填 `ragJob=oura-navi-monitor-rag-versions`、`ragServiceAccount=oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`、`iapAudience`、`exportBucket`。软件发布清单只接收这一协议的字段。Excel、名单计数和同步操作属于下节的一次性入口。每步仍绑定上一步 checkpoint、精确确认、读回和恢复状态。
 

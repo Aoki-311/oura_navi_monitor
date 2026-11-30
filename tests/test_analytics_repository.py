@@ -124,6 +124,17 @@ def test_missing_published_run_id_never_falls_back_to_another_reader() -> None:
     assert client.calls == []
 
 
+def test_chart_can_restrict_events_to_published_people_without_requiring_their_historical_area():
+    client = _Client()
+    repository = AnalyticsRepository(Settings(monitor_analytics_start_at="2026-03-16T00:00:00Z"), client=client)
+    repository.overview_events(window=_window(), published_run_id="run-1", roster_ids=["moved", "local"])
+    sql, config, _ = client.calls[0]
+    parameters = {item.name: item for item in config.query_parameters}
+    assert "roster_id IN UNNEST(@roster_ids)" in sql
+    assert parameters["roster_ids"].values == ["moved", "local"]
+    assert parameters["area_key"].value == ""
+
+
 def test_user_log_query_scopes_facts_before_optional_message_reference_join():
     client = _Client()
     repository = AnalyticsRepository(Settings(monitor_analytics_start_at="2026-03-16T00:00:00Z"), client=client)

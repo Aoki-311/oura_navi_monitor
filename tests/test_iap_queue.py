@@ -163,6 +163,29 @@ def test_roster_archive_and_intent_fail_atomically(directory, monkeypatch):
     assert not list(directory.iap_queue.ops.stream())
 
 
+def test_disabled_sync_roster_create_email_change_and_delete_never_enqueue(directory):
+    from app.contracts.admin import UserCreate, UserDelete, UserPatch
+    from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+    from app.services.user_management import UserManagementService
+
+    service = UserManagementService(directory=directory)
+    assert not service.metadata()["iapRosterSyncEnabled"]
+    expected = {"expected_scope_policy_version": SCOPE_POLICY_VERSION}
+    actor = "admin@example.com"
+    create = UserCreate(name="氏名", email="old@example.com", area="首都圏A", workplace="東京",
+                        role="社員MR", department="DM専任", **expected)
+    created = service.create_user(create, actor=actor)
+    update = UserPatch(email="new@example.com", expected_updated_at=revision_text(created["updated_at"]), **expected)
+    updated = service.update_user(created["roster_id"], update, actor=actor)
+    delete = UserDelete(expected_updated_at=revision_text(updated["updated_at"]), **expected)
+    archived = service.delete_user(created["roster_id"], delete, actor=actor)
+    assert updated["email"] == "new@example.com" and archived["is_deleted"]
+    assert all(not record.get("iapSync") for record in (created, updated, archived))
+    assert directory.iap_queue.operations(open_only=False) == []
+    with pytest.raises(KeyError):
+        service.iap_operation("a" * 32, retry=True)
+
+
 def test_repeat_create_preserves_profile_rechecks_access_and_never_reactivates_archived_user(directory):
     from app.contracts.admin import UserCreate
     from app.domain.analysis_scopes import SCOPE_POLICY_VERSION

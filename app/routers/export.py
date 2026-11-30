@@ -21,7 +21,7 @@ from google.auth.exceptions import GoogleAuthError
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.domain.analysis_scopes import AnalysisScope, display_department
+from app.domain.analysis_scopes import AnalysisScope, display_department, display_employment
 from app.domain.user_log_columns import USER_LOG_COLUMNS
 from app.domain.message_modes import MODE_LABELS, UNKNOWN_MODE_LABEL
 from app.contracts.analytics import USER_SORT_PATTERN, DistributionRow, UserFilters, UserDetailResponse, UsersResponse
@@ -329,7 +329,8 @@ def _create_content(
             partial_days = "; ".join(partial_local_days(window.start_utc, end, window.timezone))
         rows = [
             [
-                item.role, display_department(item.department),
+                display_employment(item.role, item.department),
+                display_department(item.department),
                 item.area, item.workplace,
                 item.lastActiveAt,
                 item.activeDaysInPeriod, item.userMessageCountInPeriod,
@@ -347,7 +348,7 @@ def _create_content(
                 payload.windowStart,
                 payload.windowEnd,
                 payload.windowTimezone,
-                payload.cohort, item.employmentType, item.hireYear,
+                payload.cohort,
                 item.answerAttempts, item.unlinkedAttempts,
                 item.p95Latency.valueMs if item.p95Latency else None,
                 item.p95Latency.measuredCount if item.p95Latency else None,
@@ -361,11 +362,11 @@ def _create_content(
         return (
             _report_filename(f"monitor_summary_{request.cohort}", window, row_count=len(rows), data_through=through),
             _csv_text([
-                "役割", "部門", "エリア", "勤務地",
+                "雇用区分", "部門", "エリア", "勤務地",
                 "最終利用", "期間内利用日数", "期間内質問数", "回答成功率", "measurement_state",
                 "計測状態", "measurement_reason", "計測理由", "計測済み件数", "対象件数",
                 "活性度", "データ反映時点", "公開Run", "対象ポリシー",
-                "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR", "雇用区分", "入社年度",
+                "分析開始時刻", "分析終了時刻", "分析タイムゾーン", "対象MR",
                 "回答試行数", "質問との対応未確認", "P95応答時間（ミリ秒）", "応答時間の計測件数",
                 *(f"{section}・{label}" for section in ("初回質問", "回答試行")
                   for label in (*MODE_LABELS.values(), UNKNOWN_MODE_LABEL)),

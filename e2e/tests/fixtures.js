@@ -273,7 +273,7 @@ async function installApiMocks(page, {
       const userScope = url.pathname.startsWith("/api/news-usage/users/");
       return route.fulfill({ json: { ...newsUsage, cohort, scope: userScope ? "user_map" : "global", rosterId: userScope ? url.pathname.split("/").at(-1) : "", ...newsUsageOverride } });
     }
-    if (["/api/analytics/overview", "/api/analytics/environment", "/api/analytics/trend"].includes(url.pathname)) {
+    if (["/api/analytics/overview", "/api/analytics/environment", "/api/analytics/trend", "/api/analytics/activity", "/api/analytics/products"].includes(url.pathname)) {
       const preset = url.searchParams.get("preset") || "last_7d";
       const delay = Number(overviewDelayByPreset[preset] || 0);
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));

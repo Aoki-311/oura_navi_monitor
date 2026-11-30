@@ -288,6 +288,32 @@ def test_independent_usage_panels_share_overview_formulas_without_activity_query
     assert "deviceDistribution" not in trend
 
 
+def test_independent_product_and_activity_queries_match_their_overview_slice(monkeypatch):
+    from app.contracts.analytics import ActivityResponse, ProductsResponse
+
+    now = datetime.now(timezone.utc)
+    window = _window(now)
+    analytics = _Analytics([{
+        "roster_id": "field_1", "question_ts": now - timedelta(hours=1),
+        "question_date": now.date().isoformat(), "valid_question": True,
+    }])
+    pipeline = _Pipeline()
+    monkeypatch.setattr(pipeline, "data_through", lambda: now)
+    service = AnalyticsService(analytics=analytics, pipeline=pipeline, directory=_Directory(), settings=Settings())
+    expected = service.overview(window=window)
+    for handler, contract, unrelated_read in (
+        (service.products, ProductsResponse, "activity_history"),
+        (service.activity, ActivityResponse, "overview_events"),
+    ):
+        def forbidden(**_kwargs):
+            pytest.fail(f"{handler.__name__} read unrelated {unrelated_read}")
+
+        with monkeypatch.context() as m:
+            m.setattr(analytics, unrelated_read, forbidden)
+            payload = contract.model_validate(handler(window=window)).model_dump()
+        assert {key: expected[key] for key in payload} == payload
+
+
 def test_user_period_counts_come_from_selected_events_not_seven_day_metrics():
     now = datetime(2026, 11, 18, 2, tzinfo=timezone.utc)
     rows = [{"roster_id": "field_1", "valid_question": True,

@@ -1,5 +1,5 @@
 import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, questionAttempts } from "../components/userTableControls.js";
-import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
+import { getOverview, getOverviewUsers, getActivity, getProducts, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
   productsModel, regionsModel, taskModel, usageTrendModel,
@@ -135,12 +135,11 @@ export class OverviewPage {
     }
     this.setModuleScopeBusy(scopeChanged);
     const asOf = new Date().toISOString();
-    const overviewReads = new Map();
     try {
       const results = await Promise.allSettled([
         this.runSnapshotTransaction(context, snapshotRanges, asOf),
         ...separateModules.map((name) => this.refreshModule(name, ranges[name], {
-          deferCommit: true, areaKey: context.areaKey, cohort: context.cohort, asOf, overviewReads,
+          deferCommit: true, areaKey: context.areaKey, cohort: context.cohort, asOf,
         })),
       ]);
       if (!this.isCurrent() || sequence !== this.refreshSequence) return false;
@@ -334,7 +333,7 @@ export class OverviewPage {
 
   async refreshModule(name, selectedRange, {
     persist = false, deferCommit = false, areaKey = this.areaKey, cohort = this.cohort,
-    asOf = new Date().toISOString(), overviewReads,
+    asOf = new Date().toISOString(),
   } = {}) {
     if (!deferCommit && this.changingScope) return false;
     const request = this.startModuleRequest(name);
@@ -345,18 +344,9 @@ export class OverviewPage {
     try {
       const params = { ...requestDateRange(range, asOf), cohort, ...(areaKey ? { area_key: areaKey } : {}) };
       const apis = { environment: getEnvironment, usage: getUsageTrend, news: getNewsUsageOverview,
-        activity: getOverview, products: getOverview, map: getRegions };
+        activity: getActivity, products: getProducts, map: getRegions };
       if (name === "map") delete params.area_key;
-      const api = apis[name];
-      let response;
-      if (overviewReads && api === getOverview) {
-        // Activity and product overrides can refer to the same period. Share
-        // one published response without tying it to either panel's cancel.
-        const key = JSON.stringify(params);
-        if (!overviewReads.has(key)) overviewReads.set(key, api(params, { signal: this.signal }));
-        response = overviewReads.get(key);
-      } else response = api(params, { signal: request.controller.signal });
-      const raw = assertCohort(await response, cohort);
+      const raw = assertCohort(await apis[name](params, { signal: request.controller.signal }), cohort);
       if (!this.isCurrent() || this.moduleRequests.get(name) !== request) return false;
       if (name !== "news" && raw.scope !== "global") throw new Error("データを取得できませんでした。");
       let model;
@@ -1276,7 +1266,7 @@ export class OverviewPage {
       && model.contentDiagnostics.exportAvailable === true
     ) this.setAnalyticsSnapshot({ ...model.scopeMetadata, exportNotice: model.contentDiagnostics.notice });
     else this.setAnalyticsSnapshot({ exportBlockedReason: model.contentDiagnostics?.notice
-      ? `CSVを作成できません。対象名簿・ラベルの範囲を確認してください。 ${model.contentDiagnostics.notice}`
+      ? `CSVを作成できません。対象名簿の範囲を確認してください。 ${model.contentDiagnostics.notice}`
       : "公開版と対象期間の一致を確認できません。再読込してください。" });
     this.userRefreshError = "";
     this.userModel = model;

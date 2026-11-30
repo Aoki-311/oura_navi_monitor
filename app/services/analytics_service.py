@@ -1104,29 +1104,39 @@ class AnalyticsService:
             "issues": issues,
         }
 
-    def _usage_panel(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+    def _summary_panel_scope(self, window, area_key, cohort):
         publication = self._publication_snapshot()
-        freshness = self._freshness(publication)
-        scope_snapshot = self._roster_snapshot(AnalysisScope.GLOBAL, publication=publication)
-        roster_ids = {
-            str(row["roster_id"]) for row in scope_snapshot.rows
-            if summary_cohort_matches(row, cohort)
-            and (not area_key or str(row.get("area_key") or "") == area_key)
+        snapshot = self._roster_snapshot(AnalysisScope.GLOBAL, publication=publication)
+        roster = [row for row in snapshot.rows if summary_cohort_matches(row, cohort)
+                  and (not area_key or str(row.get("area_key") or "") == area_key)]
+        # The publication receipt covers the full roster, even on a filtered chart.
+        metadata = {
+            **self._scope_metadata(scope=AnalysisScope.GLOBAL, snapshot=snapshot, publication=publication, window=window),
+            "cohort": SummaryCohort(cohort).value,
+            "scopeUserCount": len(roster),
+            "freshness": self._freshness(publication),
         }
+        return publication, snapshot, roster, metadata
+
+    def _period_attempts(self, window, publication, roster):
+        roster_ids = {str(person["roster_id"]) for person in roster}
+        if not roster_ids:
+            return []
         events = [
             row for row in self._analytics.overview_events(
-                window=window, area_key=area_key,
+                window=window, roster_ids=sorted(roster_ids),
                 published_run_id=self._run_versioned_snapshot_id(publication),
             )
             if str(row.get("roster_id") or "") in roster_ids and bool(row.get("valid_question", True))
         ]
-        attempts = _attempt_rows(events)
+        return _attempt_rows(events)
+
+    def _usage_panel(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+        attempts = self._period_attempts(window, publication, roster)
         return {
-            **self._scope_metadata(scope=AnalysisScope.GLOBAL, snapshot=scope_snapshot, publication=publication, window=window),
-            "cohort": SummaryCohort(cohort).value,
-            "scopeUserCount": len(roster_ids),
-            "freshness": freshness,
-            **_usage_axes(_turns(attempts), attempts=attempts, window=window, data_through=_as_datetime(freshness.get("dataThrough"))),
+            **metadata,
+            **_usage_axes(_turns(attempts), attempts=attempts, window=window, data_through=_as_datetime(metadata["freshness"]["dataThrough"])),
             **_attempt_modes(attempts),
         }
 
@@ -1188,65 +1198,18 @@ class AnalyticsService:
         return rows
 
     def overview(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
-        publication = self._publication_snapshot()
-        freshness = self._freshness(publication)
-        data_through = _as_datetime(freshness.get("dataThrough"))
-        scope_snapshot = self._roster_snapshot(
-            AnalysisScope.GLOBAL,
-            publication=publication,
-        )
-        scope_roster = [item for item in scope_snapshot.rows if summary_cohort_matches(item, cohort)]
-        roster = [
-            item
-            for item in scope_roster
-            if not area_key or str(item.get("area_key") or "") == area_key
-        ]
-        roster_ids = {str(item["roster_id"]) for item in roster}
-        events = [
-            item for item in self._analytics.overview_events(
-                window=window,
-                area_key=area_key,
-                published_run_id=self._run_versioned_snapshot_id(publication),
-            )
-            if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True))
-        ]
-        attempts = _attempt_rows(events)
+        publication, scope_snapshot, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+        data_through = _as_datetime(metadata["freshness"]["dataThrough"])
+        attempts = self._period_attempts(window, publication, roster)
         events = _turns(attempts)
         active_ids = {str(item.get("roster_id") or "") for item in attempts}
         days_by_user: dict[str, set[str]] = defaultdict(set)
         for item in attempts:
             roster_id = str(item.get("roster_id") or "")
             days_by_user[roster_id].add(str(item.get("question_date") or ""))
-        business_days = _business_days(window)
-        activity_rows = self._activity_rows(roster, window, publication)
-        levels = {rid: row["activity"] for rid, row in activity_rows.items()}
-        activity_counter = Counter(levels.values())
-        by_area: dict[str, Counter[str]] = defaultdict(Counter)
-        by_role: dict[str, Counter[str]] = defaultdict(Counter)
-        roster_by_id = {str(item["roster_id"]): item for item in roster}
-        for roster_id, level in levels.items():
-            roster_user = roster_by_id[roster_id]
-            by_area[
-                display_area(str(roster_user.get("area_key") or ""))
-            ][level] += 1
-            by_role[str(roster_by_id[roster_id].get("role") or "-")][level] += 1
-
         return {
-            **self._scope_metadata(
-                scope=AnalysisScope.GLOBAL,
-                # A display filter must not change the publication identity.
-                # Otherwise overview/regions/users would reject one another
-                # after an area is selected even though they read one run.
-                snapshot=scope_snapshot,
-                publication=publication,
-                window=window,
-            ),
-            "contentDiagnostics": self._content_diagnostics(
-                roster=scope_snapshot
-            ),
-            "cohort": SummaryCohort(cohort).value,
-            "scopeUserCount": len(roster),
-            "freshness": freshness,
+            **metadata,
+            "contentDiagnostics": self._content_diagnostics(roster=scope_snapshot),
             "analyticsQuality": _analytics_quality(
                 events,
                 source_pipeline=self._source_pipeline_quality(publication),
@@ -1263,12 +1226,39 @@ class AnalyticsService:
             },
             **_usage_axes(events, attempts=attempts, window=window, data_through=data_through),
             **_attempt_modes(attempts),
+            **self._activity_distribution(roster, window, publication),
+            **_overview_products(attempts, events),
+        }
+
+    def products(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+        attempts = self._period_attempts(window, publication, roster)
+        return {**metadata, **_overview_products(attempts, _turns(attempts))}
+
+    def activity(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
+        publication, _, roster, metadata = self._summary_panel_scope(window, area_key, cohort)
+        return {**metadata, **self._activity_distribution(roster, window, publication)}
+
+    def _activity_distribution(self, roster, window, publication):
+        business_days = _business_days(window)
+        activity_rows = self._activity_rows(roster, window, publication)
+        levels = {rid: row["activity"] for rid, row in activity_rows.items()}
+        activity_counter = Counter(levels.values())
+        by_area: dict[str, Counter[str]] = defaultdict(Counter)
+        by_role: dict[str, Counter[str]] = defaultdict(Counter)
+        roster_by_id = {str(item["roster_id"]): item for item in roster}
+        for roster_id, level in levels.items():
+            roster_user = roster_by_id[roster_id]
+            by_area[
+                display_area(str(roster_user.get("area_key") or ""))
+            ][level] += 1
+            by_role[str(roster_by_id[roster_id].get("role") or "-")][level] += 1
+        return {
             "activityBusinessDays": business_days, "activityHeavyMinDays": (business_days + 1) // 2,
             "activityCoreMinDays": (business_days + 3) // 4, "activityUnclassified": activity_counter[None],
             "activityDistribution": self._stacked_activity("", activity_counter)["segments"],
             "activityByArea": [self._stacked_activity(label, values) for label, values in sorted(by_area.items())],
             "activityByRole": [self._stacked_activity(label, values) for label, values in sorted(by_role.items())],
-            **_overview_products(attempts, events),
         }
 
     @staticmethod
@@ -1294,7 +1284,7 @@ class AnalyticsService:
         roster_ids = {str(item["roster_id"]) for item in roster}
         events = [
             item for item in self._analytics.overview_events(
-                window=window,
+                window=window, roster_ids=sorted(roster_ids),
                 published_run_id=self._run_versioned_snapshot_id(publication),
             )
             if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True))
@@ -1303,8 +1293,9 @@ class AnalyticsService:
         for user in roster:
             by_area_users[str(user.get("area_key") or "")].append(user)
         events_by_area: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        area_by_user = {str(user["roster_id"]): str(user["area_key"]) for user in roster}
         for event in events:
-            events_by_area[str(event.get("area_key") or "")].append(event)
+            events_by_area[area_by_user[str(event["roster_id"])]].append(event)
         regions = []
         for area_key, users in sorted(by_area_users.items()):
             area_events = events_by_area.get(area_key, [])
@@ -1382,8 +1373,7 @@ class AnalyticsService:
         roster_ids = {str(item["roster_id"]) for item in roster}
         completion_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in self._analytics.overview_events(
-            window=window,
-            area_key=area_key,
+            window=window, roster_ids=sorted(roster_ids),
             published_run_id=self._run_versioned_snapshot_id(publication),
         ):
             if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True)):

@@ -201,9 +201,9 @@ test("the top calendar resets all summary modules, local overrides only affect t
   const modules = {
     environment: ["env_", "/api/analytics/environment"],
     usage: ["trend_", "/api/analytics/trend"],
-    activity: ["act_", "/api/analytics/overview"],
+    activity: ["act_", "/api/analytics/activity"],
     map: ["map_", "/api/analytics/regions"],
-    products: ["prod_", "/api/analytics/overview"],
+    products: ["prod_", "/api/analytics/products"],
     news: ["news_", "/api/news-usage/overview"],
   };
   const newsPanels = page.locator(".newsUsageDashboard [data-module-date]");
@@ -229,10 +229,12 @@ test("the top calendar resets all summary modules, local overrides only affect t
     await expect(page.locator(`#${name}-period [data-applied-range]`)).toHaveText("2026/08/05 — 2026/08/11");
   }
   await expect(page.locator("#deviceChart")).toBeVisible();
-  // 04 and 07 share the same override and published overview response.
-  const scopes = requests.slice(beforeReload).filter((row) => row.path === "/api/analytics/overview")
-    .map((row) => new URLSearchParams(row.search).get("start")).sort();
-  expect(scopes).toEqual(["2026-08-05T00:00:00+09:00", "2026-08-20T00:00:00+09:00"]);
+  // Restoring a local override reads just that chart at its saved dates.
+  for (const [path, start] of [["/api/analytics/overview", "2026-08-20"], [modules.activity[1], "2026-08-05"], [modules.products[1], "2026-08-05"]]) {
+    const periods = requests.slice(beforeReload).filter((row) => row.path === path)
+      .map((row) => new URLSearchParams(row.search).get("start"));
+    expect(periods).toEqual([start + "T00:00:00+09:00"]);
+  }
   const beforeMain = requests.length;
   await applyPreset(page.locator("#mainPeriod"), "today");
   await expect(page).toHaveURL(/preset=today/);
@@ -240,7 +242,8 @@ test("the top calendar resets all summary modules, local overrides only affect t
     await expect(page.locator(`#${name}-period [data-applied-range]`)).toHaveText("2026/09/06");
     expect(new URL(page.url()).searchParams.has(prefix + "preset")).toBe(false);
   }
-  const inheritedPaths = [...new Set([...Object.values(modules).map(([, path]) => path), "/api/analytics/overview/users"])].sort();
+  const inheritedPaths = ["/api/analytics/overview", "/api/analytics/overview/users",
+    modules.environment[1], modules.usage[1], modules.map[1], modules.news[1]].sort();
   const inherited = requests.slice(beforeMain);
   expect(inherited.map((row) => row.path).sort()).toEqual(inheritedPaths);
   expect(inherited.every((row) => new URLSearchParams(row.search).get("preset") === "today")).toBe(true);

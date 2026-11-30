@@ -118,8 +118,8 @@ def test_roster_regions_keep_okinawa_and_hcs_assignments_without_new_usage(
         for key, department, area, workplace in [
             ("dm_okinawa", "MR(DM)", "九州", "沖 縄"),
             ("hcs_okinawa", "MR(HCS)", "九州", "沖縄"),
-            ("hcs_niigata", "MR(HCS)", "関東A", "新 潟"),
-            ("dm_niigata", "MR(DM)", "関東A", "新 潟"),
+            ("hcs_niigata", "MR(HCS)", "北海道東北", "新 潟"),
+            ("dm_niigata", "MR(DM)", "北海道東北", "新 潟"),
         ]
     ]
     rows = [
@@ -365,7 +365,7 @@ def test_news_legacy_receipts_still_reject_unknown_or_corrupt_snapshots(corrupti
         _service(repository).dashboard(window=news_window(), now=NOW, cohort="hcs")
 
 
-@pytest.mark.parametrize("path", ["overview", "environment", "trend", "regions", "overview/users"])
+@pytest.mark.parametrize("path", ["overview", "environment", "trend", "activity", "products", "regions", "overview/users"])
 @pytest.mark.parametrize("cohort,population", [("hcs", 2), ("block", 0)])
 def test_analytics_routes_bind_and_validate_cohort(path, cohort, population):
     service, _ = chat_service()
@@ -477,10 +477,11 @@ def test_filter_and_sort_are_identical_in_summary_api_and_administrative_csv():
         reader = csv.DictReader(io.StringIO(download.text.lstrip("\ufeff")))
         assert {"roster_id", "利用者番号", "社員名", "メール", "分析ラベル"}.isdisjoint(reader.fieldnames)
         rows = list(reader)
-        assert [(row["役割"], row["エリア"], int(row["期間内質問数"])) for row in rows] == [
-            (row["role"], row["area"], row["userMessageCountInPeriod"]) for row in payload["users"]
+        assert {"役割", "入社年度"}.isdisjoint(reader.fieldnames)
+        assert [(row["エリア"], int(row["期間内質問数"])) for row in rows] == [
+            (row["area"], row["userMessageCountInPeriod"]) for row in payload["users"]
         ]
-        assert all(row["雇用区分"] == "社員" and row["入社年度"] == "" for row in rows)
+        assert all(row["雇用区分"] == "社員MR" for row in rows)
         assert all(number not in download.text for number in ids)
         assert "@example.com" not in download.text
         # Employees with equal sort values stay ordered by their public numbers.

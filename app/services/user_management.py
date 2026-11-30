@@ -329,6 +329,7 @@ class UserManagementService:
         return {
             "areas": list(CANONICAL_AREAS),
             "branchAreas": dict(BRANCH_AREAS),
+            "iapRosterSyncEnabled": self._iap_wake is not None,
             "workplaces": sorted(
                 set(BRANCH_AREAS) | {HEADQUARTERS_WORKPLACE} | {
                     display_workplace(normalize_roster_text(item.get("workplace", "")))

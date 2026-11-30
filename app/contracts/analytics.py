@@ -337,19 +337,26 @@ class TrendResponse(UsagePanelResponse):
     taskMeasurement: MeasurementCoverage
 
 
-class OverviewResponse(AnalyticsModel):
-    cohort: Literal["all", "dm", "hcs", "block"] = "all"
-    scope: Literal["global"]
-    scopePolicyVersion: str
-    rosterFingerprint: str
-    contentFingerprint: str
-    publishedRunId: str
-    windowStart: str
-    windowEnd: str
-    windowTimezone: str
+class ActivityResponse(UsagePanelResponse):
+    activityBusinessDays: int
+    activityHeavyMinDays: int
+    activityCoreMinDays: int
+    activityUnclassified: int = 0
+    activityDistribution: list[ActivitySegment]
+    activityByArea: list[ActivityStack]
+    activityByRole: list[ActivityStack]
+
+
+class ProductsResponse(UsagePanelResponse):
+    topProducts: list[CountRow]
+    productRanking: list[CountRow]
+    productBreakdown: ProductBreakdown
+    productTaskMatrix: list[ProductTaskCell]
+    productResolution: ProductResolution
+
+
+class OverviewResponse(ActivityResponse, ProductsResponse):
     contentDiagnostics: ContentDiagnostics
-    scopeUserCount: int
-    freshness: DataFreshness
     analyticsQuality: AnalyticsQuality
     kpis: Kpis
     hourlyQuestions: list[HourlyQuestion]
@@ -362,18 +369,6 @@ class OverviewResponse(AnalyticsModel):
     usageTrend: list[UsageTrendRow]
     requestTasks: list[DistributionRow]
     taskMeasurement: MeasurementCoverage
-    activityBusinessDays: int
-    activityHeavyMinDays: int
-    activityCoreMinDays: int
-    activityUnclassified: int = 0
-    activityDistribution: list[ActivitySegment]
-    activityByArea: list[ActivityStack]
-    activityByRole: list[ActivityStack]
-    topProducts: list[CountRow]
-    productRanking: list[CountRow]
-    productBreakdown: ProductBreakdown
-    productTaskMatrix: list[ProductTaskCell]
-    productResolution: ProductResolution
 
 
 class RegionsResponse(AnalyticsModel):

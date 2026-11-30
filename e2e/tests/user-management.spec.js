@@ -10,6 +10,8 @@ test("user management edits roster fields without label, employment or manual re
   await expect(page.locator('input[name="email"]')).toHaveAttribute("readonly", "");
   await expect(page.locator("#rosterNumber, #copyRosterNumber")).toHaveCount(0);
   await expect(page.locator("#managementPanel, .drawer").first()).not.toContainText("roster_1");
+  await expect(page.locator("#managementUserResults")).not.toContainText("ラベル");
+  expect(requests.filter(row => row.path === "/api/admin/labels")).toHaveLength(0);
   const roles = page.locator('select[name="role"] option');
   await expect(roles).toHaveText(["社員MR", "コントラクトMR", "本部メンバー"]);
   await expect(page.locator('select[name="role"]')).toHaveValue("社員MR");

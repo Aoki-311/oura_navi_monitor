@@ -181,10 +181,15 @@ class AnalyticsRepository:
         window: MetricsTimeWindow,
         published_run_id: str | None,
         area_key: str = "",
+        roster_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         events_source, contract_parameters = self._events_source(
             published_run_id
         )
+        # An employee's published area can change. Scoped charts select their
+        # employees by the current snapshot rather than historical event areas.
+        roster_filter = "AND roster_id IN UNNEST(@roster_ids)" if roster_ids is not None else ""
+        roster_parameters = [bigquery.ArrayQueryParameter("roster_ids", "STRING", roster_ids)] if roster_ids is not None else []
         sql = f"""
         SELECT *
         FROM {events_source}
@@ -193,6 +198,7 @@ class AnalyticsRepository:
           AND question_ts < @end_ts
           AND valid_question = TRUE
           AND (@area_key = '' OR area_key = @area_key)
+          {roster_filter}
         ORDER BY question_ts
         """
         return self._run(
@@ -201,6 +207,7 @@ class AnalyticsRepository:
                 bigquery.ScalarQueryParameter("start_ts", "TIMESTAMP", window.start_utc),
                 bigquery.ScalarQueryParameter("end_ts", "TIMESTAMP", window.end_utc),
                 bigquery.ScalarQueryParameter("area_key", "STRING", area_key),
+                *roster_parameters,
                 *contract_parameters,
                 *self._partition_parameters(window),
             ],
