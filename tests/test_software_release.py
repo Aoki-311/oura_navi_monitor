@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.settings import Settings
+from scripts import iap_web_release
 from scripts import routine_release as release
 from scripts import release_workloads as workloads
 from scripts.dry_run_monitor_sql import writer_dry_runs
@@ -298,6 +299,9 @@ class Provider:
 
 
 def setup_software_rehearsal(tmp_path, monkeypatch, *, existing, first):
+    iap_config = tmp_path / "iap-roster-sync.json"
+    iap_config.write_text(json.dumps({"enabled": False, "jobImage": None}))
+    monkeypatch.setattr(iap_web_release, "CONFIG", iap_config)
     m, live, _ = real_invariant_fixture(tmp_path, monkeypatch)
     for key in ("expectedRoster", "workbook", "workbookSha256"):
         m.pop(key)
@@ -336,6 +340,7 @@ def setup_software_rehearsal(tmp_path, monkeypatch, *, existing, first):
                "MONITOR_ALLOW_UNVERIFIED_LOCAL": "false", "MONITOR_ADMIN_ALLOWLIST": "admin@example.com",
                **release.news_usage_environment()}
     web_env[workloads.RAG_FENCE_ENV] = workloads.RAG_FENCE_VERSION
+    web_env.update(workloads.web_iap_environment())
     revision["spec"]["containers"][0]["env"] = [{"name": k, "value": v} for k, v in web_env.items()]
     observed_base = m["image"].split("@")[0] + "@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae"
     previous_refresh = m["image"].split("@")[0] + "@sha256:c42a1766d2525c62753dd146028e2f204ba830518f9adfd7d99de96b9b7d87e9"

@@ -22,6 +22,48 @@ def test_profile_only_updates_do_not_change_permissions():
                            "first@example.com": False, "one@example.com": False}
 
 
+def test_access_outage_blocks_changes_before_queue_and_allows_profile_edits(directory):
+    from app.contracts.admin import UserCreate, UserDelete, UserPatch
+    from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
+    from app.domain.management_errors import ManagementError
+    from app.services.user_management import UserManagementService
+
+    calls = []
+    available = True
+
+    def check_ready():
+        if not available:
+            raise RuntimeError("IAP 同期 Job の準備を確認できません。")
+
+    service = UserManagementService(directory=directory, iap_wake=lambda: calls.append("run"), iap_readiness=check_ready)
+    actor = "admin@example.com"
+    version = {"expected_scope_policy_version": SCOPE_POLICY_VERSION}
+    profile = UserCreate(name="担当者", email="one@example.com", area="首都圏A", workplace="東京",
+                         role="社員MR", department="DM専任", **version)
+    registered = service.create_user(profile, actor=actor)
+    op = registered["iapSync"]["id"]
+    member = registered["roster_id"]
+    available = False
+    revision = {"expected_updated_at": revision_text(registered["updated_at"]), **version}
+    for action in (
+        lambda: service.create_user(profile, actor=actor),
+        lambda: service.create_user(profile.model_copy(update={"email": "two@example.com"}), actor=actor),
+        lambda: service.update_user(member, UserPatch(is_active=False, **revision), actor=actor),
+        lambda: service.update_user(member, UserPatch(email="new@example.com", **revision), actor=actor),
+        lambda: service.delete_user(member, UserDelete(**revision), actor=actor),
+        lambda: service.iap_operation(op, retry=True),
+    ):
+        with pytest.raises(ManagementError) as blocked:
+            action()
+        assert blocked.value.code == "iap_job_unavailable"
+    assert directory.get_user(member)["updated_at"] == registered["updated_at"]
+    assert service.iap_operation(op)["state"] == "pending"
+    assert [row["id"] for row in service.iap_operations(open_only=False)] == [op]
+    assert directory.find_user_by_email("two@example.com") is None
+    saved = service.update_user(member, UserPatch(name="新しい表示名", **revision), actor=actor)
+    assert saved["name"] == "新しい表示名" and calls == ["run"]
+
+
 @pytest.fixture
 def directory():
     if not os.environ.get("FIRESTORE_EMULATOR_HOST", "").startswith("127.0.0.1:"):
@@ -191,7 +233,7 @@ def test_repeat_create_preserves_profile_rechecks_access_and_never_reactivates_a
     from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
     from app.services.user_management import UserManagementService
 
-    manager = UserManagementService(directory=directory, iap_wake=lambda: None)
+    manager = UserManagementService(directory=directory, iap_wake=lambda: None, iap_readiness=lambda: None)
     original = UserCreate(name="最初の氏名", email="one@example.com", area="首都圏A",
                           workplace="東京", role="社員MR", department="DM専任",
                           expected_scope_policy_version=SCOPE_POLICY_VERSION)

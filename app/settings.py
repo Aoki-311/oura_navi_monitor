@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     monitor_firestore_unique_claim_collection: str = Field(default="monitor_unique_claims")
     monitor_iap_audience: str = Field(default="")
     monitor_iap_roster_sync_enabled: bool = False
+    monitor_iap_job_image: str = ""
     monitor_admin_allowlist: str = Field(default="")
     monitor_allow_unverified_local: bool = Field(default=False)
     monitor_cors_allowed_origins: str = Field(default="")

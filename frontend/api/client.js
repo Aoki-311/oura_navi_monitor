@@ -31,6 +31,7 @@ function detailParts(detail) {
 function localizedError(status, detail) {
   const parsed = detailParts(detail);
   const byCode = {
+    iap_job_unavailable: "アクセス権限の連携設定を確認できないため、今回は変更していません。設定を確認してからもう一度お試しください。",
     user_not_found: "対象ユーザーが見つかりません。",
     user_deleted: "対象ユーザーは既に削除されています。最新の一覧を確認します。",
     update_conflict: "別の管理者が先に更新しました。最新の内容を読み直してください。",

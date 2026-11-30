@@ -38,6 +38,7 @@ from app.domain.roster_values import (
     HEADQUARTERS_WORKPLACE,
 )
 from app.domain.user_identity import available_roster_id
+from app.repositories.iap_queue import transitions
 
 
 class UserDirectory(Protocol):
@@ -127,9 +128,13 @@ class UserManagementService:
         directory: UserDirectory,
         audit_retention_days: int = 180,
         iap_wake: Callable[[], None] | None = None,
+        iap_readiness: Callable[[], None] | None = None,
     ) -> None:
+        if (iap_wake is None) != (iap_readiness is None):
+            raise ValueError("IAP dispatch and its readiness check must be configured together")
         self._directory = directory
         self._iap_wake = iap_wake
+        self._iap_readiness = iap_readiness
         self._audit_retention_days = max(1, int(audit_retention_days))
 
     def _change(
@@ -185,11 +190,19 @@ class UserManagementService:
                     "scope_after": scope(after),
                 }
             )
-        if self._iap_wake and target_type == "user" and action in {
-            "create", "update", "delete", "identity_email_merge", "identity_email_update"
-        }:
+        if self._iap_wake and target_type == "user" and (
+            action in {"identity_email_merge", "identity_email_update"}
+            or (action in {"create", "update", "delete"} and transitions(before, after, action))
+        ):
+            self._require_iap_ready()
             change["interactive_iap"] = True
         return change
+
+    def _require_iap_ready(self):
+        try:
+            self._iap_readiness()
+        except RuntimeError as exc:
+            raise ManagementError("iap_job_unavailable", str(exc)) from exc
 
     def _dispatch_access(self, stored):
         if stored.get("iapSync") and self._iap_wake:
@@ -206,7 +219,10 @@ class UserManagementService:
         if not self._iap_wake:
             raise KeyError("IAP の操作が見つかりません。")
         queue = self._directory.iap_queue
-        return queue.retry(op, self._iap_wake) if retry else queue.status(op)
+        if retry:
+            self._require_iap_ready()
+            return queue.retry(op, self._iap_wake)
+        return queue.status(op)
 
     def _validate_labels(self, label_ids: list[str]) -> list[str]:
         unique = list(dict.fromkeys(str(value or "").strip() for value in label_ids if str(value or "").strip()))
@@ -370,7 +386,10 @@ class UserManagementService:
             roster_id = row.get("_document_id") or row["roster_id"]
             audit = self._change(action="confirm_access", target_type="user", target_id=roster_id,
                                  actor=actor, before=row, after=row)
-            stored = self._directory.confirm_registered_access(roster_id, email, audit, request_active=payload.is_active)
+            request_active = payload.is_active and row.get("is_active") is True and not row.get("is_deleted")
+            if request_active:
+                self._require_iap_ready()
+            stored = self._directory.confirm_registered_access(roster_id, email, audit, request_active=request_active)
             return self._dispatch_access(stored)
 
         existing = self._directory.find_user_by_email(email)

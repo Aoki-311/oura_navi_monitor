@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 
+from fastapi import HTTPException
+
 from app.repositories.analytics_repository import AnalyticsRepository
 from app.repositories.conversation_history import ConversationHistoryRepository
 from app.repositories.export_jobs import ExportJobRepository
@@ -45,12 +47,17 @@ def get_export_job_repository() -> ExportJobRepository:
 
 @lru_cache(maxsize=1)
 def get_user_management_service() -> UserManagementService:
-    from app.jobs.iap_access import web_dispatcher
+    from app.jobs.iap_access import verify_iap_job_ready, web_dispatcher
     settings = get_settings()
+    try:
+        wake = web_dispatcher(settings)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail={"code": "iap_job_unavailable", "message": str(exc)}) from exc
     return UserManagementService(
         directory=get_user_directory_repository(),
         audit_retention_days=settings.monitor_admin_change_retention_days,
-        iap_wake=web_dispatcher(settings),
+        iap_wake=wake,
+        iap_readiness=verify_iap_job_ready if wake else None,
     )
 
 

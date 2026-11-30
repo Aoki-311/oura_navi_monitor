@@ -22,7 +22,7 @@ async function main() {
   const dialog = page.locator("#iapSyncDialog");
   const userForm = page.locator("#userForm");
 
-  async function create(email, name = "連携検証 "+email.split("@")[0]) {
+  async function fillNewUser(email, name = "連携検証 "+email.split("@")[0]) {
     await page.locator("#newUser").click();
     await userForm.locator("[name=name]").fill(name);
     await userForm.locator("[name=email]").fill(email);
@@ -31,9 +31,15 @@ async function main() {
     await userForm.locator("[name=workplace]").fill("新潟");
     await userForm.locator("[name=workplace]").press("Tab");
     await userForm.locator("[name=mr_experience]").fill("1年");
+  }
+  async function submitNewUser() {
     const result = page.waitForResponse(r=>new URL(r.url()).pathname==="/api/admin/users" && r.request().method()==="POST");
     await userForm.locator("[type=submit]").click();
-    const response = await result;
+    return result;
+  }
+  async function create(email, name) {
+    await fillNewUser(email, name);
+    const response = await submitNewUser();
     assert(response.ok(),await response.text());
     return response.json();
   }
@@ -55,10 +61,33 @@ async function main() {
     assert.equal((await ordinary.request.get("/api/admin/iap-sync")).status(),403);
     await ordinary.close();
     await page.goto("/dashboard?page=management",{waitUntil:"commit"});
-    await fs.writeFile(marker(".pause"),"wait for browser acknowledgement");
-    const added = await create("new@example.invalid");
-    await expect(dialog).toHaveAttribute("data-state",/pending|running/);
-    await fs.unlink(marker(".pause"));
+    const email = "new@example.invalid";
+    await fillNewUser(email);
+    verified.preflight = {};
+    for (const fault of ["job", "account", "database"]) {
+      await fs.writeFile(marker(".misconfigured"),fault);
+      const blocked = await submitNewUser();
+      assert.equal(blocked.status(),503);
+      assert.equal((await blocked.json()).detail.code,"iap_job_unavailable");
+      await expect(page.locator("#userFormError")).toContainText("今回は変更していません");
+      const users = await (await ctx.request.get("/api/admin/users")).json();
+      assert(!users.users.some(u=>u.email===email));
+      const all = await (await ctx.request.get("/api/admin/iap-sync?open_only=false")).json();
+      assert.deepEqual(all.operations,[]);
+      assert.deepEqual((await policy()).events,[]);
+      verified.preflight[fault] = {status:503, rosterSaved:false, queued:false};
+    }
+    await fs.unlink(marker(".misconfigured"));
+    await fs.writeFile(marker(".no-wake"),"simulate unavailable dispatch after commit");
+    const accepted = await submitNewUser();
+    assert.equal(accepted.status(),201);
+    const added = await accepted.json();
+    assert(added.iapSync.id);
+    await expect(dialog).toHaveAttribute("data-state","pending");
+    await expect(page.locator("#iapSyncStatus")).toContainText("開始を確認できません");
+    verified.dispatchPending = await dialog.innerText();
+    await fs.unlink(marker(".no-wake"));
+    await page.locator("#iapSyncRetry").click();
     let outcome = await state("done",added.iapSync.id);
     assert.equal(outcome.actions[0].outcome,"granted");
     verified.newGrant = await dialog.innerText();
@@ -88,6 +117,15 @@ async function main() {
     await page.locator("#cancelDeleteUser").click();
     assert.equal((await policy()).policy.etag,before.policy.etag);
     await deletePrompt("new@example.invalid");
+    await fs.writeFile(marker(".misconfigured"),"account");
+    const rejectedDelete = page.waitForResponse(r=>r.request().method()==="DELETE");
+    await page.locator("#confirmDeleteUser").click();
+    assert.equal((await rejectedDelete).status(),503);
+    await expect(page.locator("#deleteUserError")).toContainText("今回は変更していません");
+    await expect(page.locator("#confirmDeleteUser")).toBeEnabled();
+    const afterRejectedDelete = await (await ctx.request.get("/api/admin/users")).json();
+    assert(afterRejectedDelete.users.some(row=>row.email===email && row.isActive));
+    await fs.unlink(marker(".misconfigured"));
     const removed = page.waitForResponse(r=>r.request().method()==="DELETE" && new URL(r.url()).pathname.startsWith("/api/admin/users/"));
     await page.locator("#confirmDeleteUser").click();
     const removal = await removed;
@@ -130,7 +168,7 @@ async function main() {
       operations:verified, writeCount:3, unaffectedGroup:true, productionAccess:false},null,2));
   } finally {
     await browser.close();
-    for (const ext of [".pause",".deny"]) await fs.rm(marker(ext),{force:true});
+    for (const ext of [".pause",".deny",".misconfigured",".no-wake"]) await fs.rm(marker(ext),{force:true});
   }
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

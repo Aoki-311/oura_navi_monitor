@@ -9,6 +9,7 @@ venv/
 .env.local
 credentials/
 *.json
+!deploy/iap-roster-sync.json
 !app/contracts/news_usage_catalog.json
 !app/domain/production_rag/registry.json
 !tests/fixtures/lcs_e4e74d4_edit_and_retry.json

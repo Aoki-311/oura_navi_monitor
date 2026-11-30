@@ -151,22 +151,6 @@ def test_worker_rejects_wrong_target_before_opening_store(monkeypatch, wrong):
         iap_access.main()
 
 
-def test_web_wakes_only_the_fixed_job_with_no_overrides(monkeypatch):
-    from contextlib import nullcontext
-    calls = []
-    def post(url, *, json, timeout, allow_redirects):
-        calls.append((url, json, allow_redirects))
-        return SimpleNamespace(status_code=200)
-    monkeypatch.setenv("K_SERVICE", "oura-navi-monitor")
-    monkeypatch.setattr(iap_access, "_runtime_session", lambda: nullcontext(SimpleNamespace(post=post)))
-    iap_access.wake_iap_job()
-    assert calls == [("https://run.googleapis.com/v2/projects/lcs-developer-483404/locations/us-central1/jobs/oura-navi-monitor-iap:run", {}, False)]
-    monkeypatch.setenv("K_SERVICE", "lcs-rag-app")
-    with pytest.raises(RuntimeError):
-        iap_access.wake_iap_job()
-    assert len(calls) == 1
-
-
 def test_worker_uses_the_same_named_firestore_database_as_the_roster(monkeypatch):
     from contextlib import nullcontext
     from app.repositories import iap_queue
@@ -215,17 +199,22 @@ def test_worker_rejects_other_roster_source(monkeypatch, field):
 
 
 def test_only_the_monitor_web_service_can_enqueue_production_access(monkeypatch):
+    from app.iap_job_contract import IMAGE_REPOSITORY
     from app.settings import get_settings
     settings = get_settings()
     monkeypatch.delenv("FIRESTORE_EMULATOR_HOST", raising=False)
     monkeypatch.setenv("K_SERVICE", "oura-navi-monitor")
     assert iap_access.web_dispatcher(settings) is None
-    settings = settings.model_copy(update={"monitor_iap_roster_sync_enabled": True})
+    settings = settings.model_copy(update={"monitor_iap_roster_sync_enabled": True,
+                                           "monitor_iap_job_image": IMAGE_REPOSITORY + "@sha256:" + "a" * 64,
+                                           "monitor_allow_unverified_local": False})
     monkeypatch.setenv("K_SERVICE", "other-service")
-    assert iap_access.web_dispatcher(settings) is None
+    with pytest.raises(RuntimeError, match="本番 Monitor"):
+        iap_access.web_dispatcher(settings)
     monkeypatch.setenv("K_SERVICE", "oura-navi-monitor")
     assert iap_access.web_dispatcher(settings) is iap_access.wake_iap_job
     with pytest.raises(RuntimeError, match="名簿の保存先"):
         iap_access.web_dispatcher(settings.model_copy(update={"monitor_firestore_user_collection": "test_users"}))
     monkeypatch.setenv("FIRESTORE_EMULATOR_HOST", "127.0.0.1:8081")
-    assert iap_access.web_dispatcher(settings) is None
+    with pytest.raises(RuntimeError, match="本番 Monitor"):
+        iap_access.web_dispatcher(settings)

@@ -161,6 +161,10 @@ SCHEDULER_NAME="$(PYTHONPATH="${ROOT_DIR}" python3 -c 'from app.refresh_policy i
 JOB_TIMEOUT_MINUTES="$(PYTHONPATH="${ROOT_DIR}" python3 -c 'from app.refresh_policy import REFRESH_POLICY; print(REFRESH_POLICY.job_timeout_minutes)')"
 
 validate_fresh_candidate_receipts() {
+  printf '%s\n' "${REVISION_CURRENT}" | python3 "${ROOT_DIR}/scripts/iap_web_release.py" \
+    --migration-revision-stdin --project "${PROJECT_ID}" --region "${REGION}" \
+    --service "${SERVICE_NAME}" --service-account "${EXPECTED_SERVICE_ACCOUNT}" \
+    --credential-file "${CREDENTIAL_FILE}"
   env "${STATE_ENV[@]}" SERVICE_JSON="${SERVICE_CURRENT}" \
     REVISION_JSON="${REVISION_CURRENT}" \
     python3 "${ROOT_DIR}/scripts/promotion_receipt_state.py" freshness \

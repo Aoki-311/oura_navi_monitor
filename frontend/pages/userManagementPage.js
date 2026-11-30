@@ -528,7 +528,8 @@ export class UserManagementPage {
           duplicate_updated_at: duplicate.updatedAt }, { signal: this.signal });
       } catch (error) {
         if (isCancellation(error)) return;
-        if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.code !== "readback_conflict") {
+        if (error.code === "iap_job_unavailable" ||
+            (error.status >= 400 && error.status < 500 && error.status !== 408 && error.code !== "readback_conflict")) {
           lifecycle.setPhase("idle");
           button.disabled = false;
           this.toast(error.message, "error");
@@ -944,7 +945,7 @@ export class UserManagementPage {
         } else if (error?.code === "user_deleted") {
           committedOrUncertain = true;
           await verifyCommitted("対象ユーザーは既に削除されています。最新の一覧に更新しました。");
-        } else if (committedOrUncertain || error?.code === "readback_conflict" || error?.status >= 500 || error?.status === 408 || error instanceof TypeError || error instanceof SyntaxError) {
+        } else if (committedOrUncertain || error?.code === "readback_conflict" || (error?.status >= 500 && error?.code !== "iap_job_unavailable") || error?.status === 408 || error instanceof TypeError || error instanceof SyntaxError) {
           committedOrUncertain = true;
           await verifyCommitted();
         } else if (!isCancellation(error) && form.isConnected) {

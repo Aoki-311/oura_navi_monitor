@@ -60,6 +60,7 @@ def first_plan(tmp_path, monkeypatch):
     reads = []
     reader = object.__new__(CloudReader)
     reader.m = manifest
+    reader.credential = str(tmp_path / "offline-operator.json")
     reader.bq = OfflineBigQuery()
     cloud.verify_writer_contract = reader.verify_writer_contract
     reader.credentials = SimpleNamespace(service_account_email=manifest["actor"])

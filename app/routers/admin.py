@@ -208,6 +208,8 @@ def _translated(exc: Exception) -> HTTPException:
             detail={"code": "not_found", "message": "対象のデータが見つかりません。"},
         )
     if isinstance(exc, ManagementError):
+        if exc.code == "iap_job_unavailable":
+            return HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
         status_code = 409 if exc.code in {
             "verified_identity_conflict",
             "bound_email",
@@ -398,7 +400,7 @@ def retry_iap_operation(operation_id: str = Path(pattern=r"^[0-9a-f]{32}$"),
                         service: UserManagementService = Depends(get_user_management_service)):
     try:
         return service.iap_operation(operation_id, retry=True)
-    except KeyError as exc:
+    except (KeyError, ManagementError) as exc:
         raise _translated(exc) from exc
 
 

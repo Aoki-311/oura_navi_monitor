@@ -142,6 +142,9 @@ steps:
         }
         printf '%s\n' "$${current_runtime_service_account}" \
           > /workspace/monitor-predeploy-runtime-service-account.txt
+        bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build \
+          --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
+          --service="${_SERVICE_NAME}" --service-account="$${current_runtime_service_account}"
         gcloud run services describe "${_SERVICE_NAME}" \
           --project "${PROJECT_ID}" --region "${_REGION}" --format=json \
           > /workspace/monitor-predeploy-service.json
@@ -208,6 +211,9 @@ steps:
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --verify-revision "$${revision_json}" \
           --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
+        bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build \
+          --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
+          --service="${_SERVICE_NAME}" --service-account="${_RUNTIME_SERVICE_ACCOUNT}"
 
 substitutions:
   _MONITOR_IAP_AUDIENCE: ""

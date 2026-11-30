@@ -8,6 +8,15 @@
 
 这条流程只发布网页。现有统计定时任务照常运行，资料换版 Job 和人员 IAP 联动另行启用。
 
+## 单独发布人员 IAP Job
+
+网页把管理员对 `lcs-user-data/monitor_users` 的人员变更和相应待办一起保存。`oura-navi-monitor-iap` 在同一数据库读取 `monitor_lcs_iap_operations`，以 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com` 运行。把以下命令中的 `$MONITOR_IMAGE` 设为已批准的 Monitor 完整镜像 URI（含 `@sha256:` 摘要）。`$RELEASE_CREDENTIAL` 指向已选用的本地发布凭据。
+
+1. 在本地运行 `python scripts/release_iap_job.py plan --image "$MONITOR_IMAGE"`，检查将使用的 Job、镜像、运行账号、名单库和入口。
+2. 获准发布后运行 `python scripts/release_iap_job.py deploy --apply --image "$MONITOR_IMAGE" --credential-file "$RELEASE_CREDENTIAL"`。命令创建或更新专用 Job，等 Cloud Run 完成，再读回实际配置。重复发布相同配置只会读回。单独只读核对可运行 `python scripts/release_iap_job.py verify --image "$MONITOR_IMAGE" --credential-file "$RELEASE_CREDENTIAL"`。
+3. 网页开关在 `deploy/iap-roster-sync.json`。默认配置为 `{"enabled":false,"jobImage":null}`。准备启用时将 `enabled` 设为 `true`，`jobImage` 指向刚读回的完整镜像 URI，再走网页候选发布。网页只读检查 Job。开关联动后，在 0% 流量的候选页作人员变更也会提交真实待办。
+4. 已启用的网页会核对固定的 Job 摘要。只更新网页可以继续使用已验收的 Job 镜像。升级 Job 镜像时要同步更新网页的 `jobImage`。两者不匹配期间，相关人员授权操作会被拦住。确认真实权限和受控邮箱后，再进行线上联动验收。
+
 ## 网页与后台 Job 联合发布
 
 默认 CLI 入口是 `python scripts/routine_release.py plan` 和 `step`。发布 manifest 的协议为 `monitor.software-release.v1`。保留精确项目、区域、构建、镜像、候选 revision、上一版本、Web 和刷新 Job 身份、调度器、操作人及 DTS 依赖证明。另填 `ragJob=oura-navi-monitor-rag-versions`、`ragServiceAccount=oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`、`iapAudience`、`exportBucket`。软件发布清单只接收这一协议的字段。Excel、名单计数和同步操作属于下节的一次性入口。每步仍绑定上一步 checkpoint、精确确认、读回和恢复状态。
@@ -279,9 +288,11 @@ PYTHONPATH=. "$PY" scripts/import_monitor_users.py '<LATEST_WORKBOOK_XLSX>' \
 
 ## 5. 管理页面删除的含义
 
-停用用户继续出现在默认管理名单中；删除操作归档 Monitor 名单记录，保存删除时间、
-操作者、身份约束、历史日志和审计，默认列表不再显示。它不撤销 OurA-Navi 登录权限。
-本轮名单同步不删除真实用户，也不把现有 7 名停用用户视作待删除对象。
+停用用户继续出现在默认管理名单中。删除会归档员工档案，保留删除时间、操作者、
+历史日志和审计，默认列表隐藏已归档人员。网页 IAP 联动默认关闭，此时停用或删除
+只更新 Monitor。启用 `deploy/iap-roster-sync.json` 后，管理员在网页停用或删除员工
+还会提交一条后台操作，撤销该邮箱在生产 `lcs-rag-app` 上的直接 IAP 授权。
+管理员可在页面查看 Google 名单的核对结果。本次 Excel 名单同步保留现有停用人员。
 
 删除确认明确显示姓名和邮箱，以当前更新时间及范围策略版本防止覆盖并发修改。
 前端读回归档标记与默认列表，均一致后才显示成功；冲突先刷新状态，网络结果不明时

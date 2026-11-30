@@ -6,10 +6,12 @@ import re
 import subprocess
 
 if __package__:
+    from .iap_web_release import web_iap_environment, verify_source_template, verify_web_readback
     from .verify_candidate_service import _require_revision_identity
     from .validate_refresh_job import _container, _first, _timeout_seconds
     from .verify_service_access_contract import require_reconciled_ready
 else:
+    from iap_web_release import web_iap_environment, verify_source_template, verify_web_readback
     from verify_candidate_service import _require_revision_identity
     from validate_refresh_job import _container, _first, _timeout_seconds
     from verify_service_access_contract import require_reconciled_ready
@@ -69,7 +71,7 @@ def verify_previous_reader(gcloud, manifest):
         if labels.get("git-sha") != TRANSITION_READER_SHA or not matches_revision_image(
                 containers[0].get("image"), revision["status"].get("imageDigest"), TRANSITION_READER_IMAGE):
             raise ValueError("previous production reader does not match its reviewed Build and image")
-        verify_web_environment(revision, manifest)
+        verify_web_environment(revision, manifest, legacy_reader=True)
         env = containers[0].get("env", [])
         for key, expected in {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_BQ_DATASET": "oura_navi_monitor",
                               "MONITOR_FIRESTORE_DATABASE": "lcs-user-data", "MONITOR_SOURCE_SERVICE": "lcs-rag-app"}.items():
@@ -148,8 +150,10 @@ def has_rag_command_fence(revision):
     return [item.get("value") for item in env if item.get("name") == RAG_FENCE_ENV] == [RAG_FENCE_VERSION]
 
 
-def verify_web_environment(revision, manifest):
+def verify_web_environment(revision, manifest, *, legacy_reader=False):
     env = revision["spec"]["containers"][0].get("env") or []
+    if not legacy_reader:
+        verify_web_readback(env, web_iap_environment())
     if not has_rag_command_fence(revision):
         raise ValueError("Web runtime is missing the release command fence version")
     for key, value in {"MONITOR_IAP_AUDIENCE": manifest["iapAudience"],
@@ -210,8 +214,10 @@ def main():
         verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket})
     else:
         source = args.source.read_text().rstrip()
+        iap_roster = web_iap_environment()
+        verify_source_template(source, iap_roster)
         values = {"MONITOR_IAP_AUDIENCE": args.audience, "MONITOR_EXPORT_BUCKET": args.bucket,
-                  RAG_FENCE_ENV: RAG_FENCE_VERSION}
+                  RAG_FENCE_ENV: RAG_FENCE_VERSION, **iap_roster}
         if any(re.search(rf"^{name}:", source, flags=re.M) for name in values):
             raise ValueError("duplicate Web release configuration")
         args.output.write_text(source + "\n" + "".join(f"{key}: {json.dumps(value)}\n" for key, value in values.items()))
