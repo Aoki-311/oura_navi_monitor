@@ -6,6 +6,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from google.cloud import bigquery
+from google.api_core.exceptions import Forbidden, NotFound
+
+from app.domain.news_activity import ACTIVE_EVENT_NAMES
+from app.refresh_policy import REFRESH_POLICY
 
 from app.settings import Settings
 from app.time_window import MetricsTimeWindow
@@ -246,44 +250,112 @@ class AnalyticsRepository:
              bigquery.ScalarQueryParameter("end_ts", "TIMESTAMP", window.end_utc)],
         )
 
-    def activity_events(
-        self,
-        *,
-        end: datetime,
-        published_run_id: str | None,
-        area_key: str = "",
-    ) -> list[dict[str, Any]]:
-        events_source, contract_parameters = self._events_source(
-            published_run_id
-        )
+    def activity_history(self, *, window: MetricsTimeWindow, roster_ids: list[str],
+                         published_run_id: str, data_through: datetime | None) -> list[dict]:
+        """Aggregate history through each source's publication, independent of the selected dates."""
+        self._required_published_run_id(published_run_id)
+        if not roster_ids or data_through is None:
+            return []
+        news_enabled = self._settings.news_usage_configuration_status == "enabled"
+        args = (window, roster_ids, published_run_id, data_through)
+        if news_enabled:
+            try:
+                return self._activity_history(*args, with_news=True)
+            except (NotFound, Forbidden):
+                # An unavailable optional publication cannot prove non-use.
+                pass
+        return self._activity_history(*args, with_news=False)
+
+    def _activity_history(self, window, roster_ids, run, data_through, *, with_news):
+        news = ""
+        news_roster = ""
+        news_join = ""
+        news_coverage = "FALSE"
+        news_period_coverage = "FALSE"
+        if with_news:
+            news = f"""
+                UNION ALL
+                SELECT roster_id, occurred_at, TRUE, FALSE FROM {self._view('news_usage_published_events')}
+                WHERE roster_id IN UNNEST(@people) AND source_service = 'lcs-rag-app'
+                  AND usage_date_jst BETWEEN DATE(@news_start, 'Asia/Tokyo') AND DATE(publication_data_through, 'Asia/Tokyo')
+                  AND occurred_at >= @news_start AND occurred_at < publication_data_through
+                  AND (event_name IN UNNEST(@news_actions) OR (event_name = 'summary_view' AND trigger = 'manual'))
+            """
+            news_roster = f""", news_people AS (
+                SELECT r.roster_id, MAX(n.data_through) AS news_through
+                FROM {self._view('news_usage_publication_state')} n
+                JOIN {self._view('user_scope')} r ON r.snapshot_run_id = n.roster_snapshot_run_id
+                WHERE n.source_service = 'lcs-rag-app' AND n.status = 'succeeded'
+                  AND NULLIF(n.published_run_id, '') IS NOT NULL AND n.data_through IS NOT NULL
+                  AND r.is_active AND r.user_map_scope_enabled AND r.roster_id IN UNNEST(@people)
+                GROUP BY r.roster_id HAVING COUNT(*) = 1
+            )"""
+            news_join = "LEFT JOIN news_people n ON n.roster_id = p.roster_id"
+            news_coverage = "COALESCE(MAX(n.news_through) >= @history_required_through, FALSE)"
+            news_period_coverage = "COALESCE(MAX(n.news_through) >= @period_required_through, FALSE)"
         sql = f"""
-        SELECT roster_id, question_ts, question_date, area_key, area, role
-        FROM {events_source}
-        WHERE question_date BETWEEN @start_date AND @end_date
-          AND question_ts >= @start_ts
-          AND question_ts < @end_ts
-          AND valid_question = TRUE
-          AND (@area_key = '' OR area_key = @area_key)
+            WITH people AS (
+                SELECT roster_id FROM {self._view('user_scope')}
+                WHERE snapshot_run_id = @published_run_id AND roster_id IN UNNEST(@people)
+                GROUP BY roster_id HAVING COUNT(*) = 1
+            ){news_roster}, actions AS (
+                SELECT roster_id, question_ts AS used_at, TRUE AS counts_day, TRUE AS is_question
+                FROM {self._view('monitor_question_read_facts')}
+                WHERE question_date BETWEEN @history_start_date AND DATE(@through, 'Asia/Tokyo')
+                  AND question_ts >= @history_start AND question_ts < @through AND valid_question
+                  AND endpoint_class IN ('ask', 'ask_stream') AND NOT COALESCE(history_identity_pending, FALSE)
+                  AND roster_id IN UNNEST(@people)
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY COALESCE(space_id, 'unattributed'), user_id, roster_id, conversation_id,
+                                 COALESCE(NULLIF(request_id,''), event_id)
+                    ORDER BY question_ts, event_id
+                ) = 1
+                UNION ALL
+                SELECT roster_id, action_ts, TRUE, FALSE FROM {self._view('answer_action_events')}
+                WHERE action_date BETWEEN @history_start_date AND DATE(@through, 'Asia/Tokyo')
+                  AND action_ts >= @history_start AND action_ts < @through AND roster_id IN UNNEST(@people)
+                UNION ALL
+                SELECT roster_id, last_active_at, FALSE, FALSE FROM {self._view('conversation_events')}
+                WHERE updated_date BETWEEN DATE '0001-01-01' AND DATE(@through, 'Asia/Tokyo')
+                  AND last_active_at < @through AND roster_id IN UNNEST(@people)
+                  AND COALESCE(user_message_count,0) + COALESCE(assistant_message_count,0) > 0
+                {news}
+            )
+            , dated AS (
+                SELECT *, used_at >= @start_ts AND used_at < @end_ts AS in_period,
+                       DATE(used_at, 'Asia/Tokyo') AS jst_day,
+                       EXTRACT(DAYOFWEEK FROM DATE(used_at,'Asia/Tokyo')) BETWEEN 2 AND 6 AS weekday
+                FROM actions
+            )
+            SELECT p.roster_id, MAX(a.used_at) AS last_used_at, COUNT(a.used_at)>0 AS has_history,
+                COUNT(DISTINCT IF(a.is_question AND a.in_period AND a.weekday, a.jst_day, NULL)) AS business_question_days,
+                COUNTIF(a.is_question AND a.in_period AND a.weekday) AS business_question_count,
+                COUNTIF(a.is_question AND a.in_period AND NOT a.weekday) AS weekend_question_count,
+                COUNT(DISTINCT IF(a.counts_day AND a.in_period AND a.weekday, a.jst_day, NULL)) AS business_usage_days,
+                {news_coverage} AS news_covered, {news_period_coverage} AS news_period_covered
+            FROM people p LEFT JOIN dated a USING (roster_id) {news_join} GROUP BY p.roster_id
         """
-        window = MetricsTimeWindow(
-            start_utc=end - timedelta(days=14),
-            end_utc=end,
-            timezone=self._settings.monitor_timezone,
-            source="days",
-            preset="",
-            requested_days=14,
-            bucket_minutes=1440,
-        )
-        return self._run(
-            sql,
-            [
-                bigquery.ScalarQueryParameter("start_ts", "TIMESTAMP", window.start_utc),
-                bigquery.ScalarQueryParameter("end_ts", "TIMESTAMP", end),
-                bigquery.ScalarQueryParameter("area_key", "STRING", area_key),
-                *contract_parameters,
-                *self._partition_parameters(window),
-            ],
-        )
+        parameters = [
+            bigquery.ScalarQueryParameter("published_run_id", "STRING", run),
+            bigquery.ArrayQueryParameter("people", "STRING", sorted(set(roster_ids))),
+            bigquery.ScalarQueryParameter("history_start", "TIMESTAMP", datetime.fromisoformat(
+                self._settings.monitor_analytics_start_at.replace("Z", "+00:00"))),
+            bigquery.ScalarQueryParameter("history_start_date", "DATE", self._history_start_date()),
+            bigquery.ScalarQueryParameter("through", "TIMESTAMP", data_through),
+            bigquery.ScalarQueryParameter("start_ts", "TIMESTAMP", window.start_utc),
+            bigquery.ScalarQueryParameter("end_ts", "TIMESTAMP", window.end_utc),
+        ]
+        if with_news:
+            parameters.extend([
+                bigquery.ArrayQueryParameter("news_actions", "STRING", sorted(ACTIVE_EVENT_NAMES)),
+                bigquery.ScalarQueryParameter("period_required_through", "TIMESTAMP",
+                    window.end_utc - timedelta(minutes=REFRESH_POLICY.freshness_stale_after_minutes)),
+                bigquery.ScalarQueryParameter("history_required_through", "TIMESTAMP",
+                    max(window.end_utc, data_through) - timedelta(minutes=REFRESH_POLICY.freshness_stale_after_minutes)),
+            ])
+            parameters.append(bigquery.ScalarQueryParameter("news_start", "TIMESTAMP",
+                                                           datetime.fromisoformat(self._settings.monitor_news_usage_start_at.replace("Z", "+00:00"))))
+        return self._run(sql, parameters)
 
     def user_metrics(
         self,

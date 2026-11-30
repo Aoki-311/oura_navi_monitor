@@ -361,6 +361,10 @@ export function taskModel(payload) {
 export function activityModel(payload) {
   const issues = [];
   return {
+    businessDays: Number.isInteger(payload.activityBusinessDays) ? payload.activityBusinessDays : null,
+    heavyMin: payload.activityHeavyMinDays,
+    coreMin: payload.activityCoreMinDays,
+    unclassified: payload.activityUnclassified ?? 0,
     distribution: safePart(issues, "活性度分布", () => distributionRows(requiredArray(payload, "activityDistribution", "活性度分布"), "活性度分布")),
     byArea: safePart(issues, "地域別活性度", () => requiredArray(payload, "activityByArea", "地域別活性度")),
     byRole: safePart(issues, "役割別活性度", () => requiredArray(payload, "activityByRole", "役割別活性度")),

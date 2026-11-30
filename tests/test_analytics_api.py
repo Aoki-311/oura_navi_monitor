@@ -109,6 +109,7 @@ class FakeAnalyticsService:
             "usageTrend": [],
             "requestTasks": [],
             "taskMeasurement": _coverage(0, 64),
+            "activityBusinessDays": 5, "activityHeavyMinDays": 3, "activityCoreMinDays": 2,
             "activityDistribution": [],
             "activityByArea": [],
             "activityByRole": [],

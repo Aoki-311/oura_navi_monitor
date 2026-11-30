@@ -46,12 +46,10 @@ from app.time_window import MetricsTimeWindow, partial_local_days
 LOGGER = logging.getLogger(__name__)
 
 
-_ACTIVITY_ORDER = ("high", "middle", "low", "dormant")
+_ACTIVITY_ORDER = ("high", "middle", "low", "dormant", "unused")
 _ACTIVITY_LABELS = {
-    "high": "高アクティブ",
-    "middle": "中アクティブ",
-    "low": "低アクティブ",
-    "dormant": "休眠ユーザー",
+    "high": "ヘビーユーザー", "middle": "コアユーザー", "low": "ライトユーザー",
+    "dormant": "休眠ユーザー", "unused": "未利用ユーザー", None: "履歴未確認",
 }
 _REPRESENTATIVE_DELIVERY_PROFILES = {
     "complete_delivery_full",
@@ -200,7 +198,7 @@ def _usage_facets(row: dict[str, Any], timezone_name: str) -> dict[str, str]:
         "activeDays": str(row["activeDaysInPeriod"]),
         "questions": str(row["userMessageCountInPeriod"]),
         "successRate": str(int(rate * 1000 + 0.5)) if rate is not None else "-",
-        "activityLevel": row["activity"],
+        "activityLevel": row["activity"] or "-",
     }
 
 
@@ -408,27 +406,24 @@ def _return_rate(days_by_user: dict[str, set[str]], *, window: MetricsTimeWindow
     return _rate(sum(len(days) >= 2 for days in days_by_user.values()), active_users)
 
 
-def _activity_level(
-    question_times: list[datetime],
-    *,
-    end: datetime,
-    timezone_name: str,
-) -> str:
-    timezone_value = ZoneInfo(timezone_name)
-    end_date = (end - timedelta(microseconds=1)).astimezone(timezone_value).date()
-    active_dates = {
-        value.astimezone(timezone_value).date()
-        for value in question_times
-        if 0 <= (end_date - value.astimezone(timezone_value).date()).days <= 13
-    }
-    active_days = len(active_dates)
-    if active_days >= 6:
-        return "high"
-    if active_days >= 3:
-        return "middle"
-    if active_days >= 1:
+def _business_days(window: MetricsTimeWindow) -> int:
+    tokyo = ZoneInfo("Asia/Tokyo")
+    first = window.start_utc.astimezone(tokyo).date()
+    last = (window.end_utc - timedelta(microseconds=1)).astimezone(tokyo).date()
+    weeks, remainder = divmod(max(0, (last - first).days + 1), 7)
+    return weeks * 5 + sum((first.weekday() + offset) % 7 < 5 for offset in range(remainder))
+
+
+def _activity_level(question_days: int, business_days: int, has_history: bool | None) -> str | None:
+    if question_days:
+        if question_days >= (business_days + 1) // 2:
+            return "high"
+        if question_days >= (business_days + 3) // 4:
+            return "middle"
         return "low"
-    return "dormant"
+    if has_history is None:
+        return None
+    return "dormant" if has_history else "unused"
 
 
 def _classification_is_measured(item: dict[str, Any]) -> bool:
@@ -1057,6 +1052,38 @@ class AnalyticsService:
             payload.pop(field)
         return payload
 
+    def _activity_rows(self, roster, window, publication):
+        through = _as_datetime(publication.get("data_through"))
+        history = {item["roster_id"]: item for item in self._analytics.activity_history(
+            window=window, roster_ids=[person["roster_id"] for person in roster],
+            published_run_id=self._run_versioned_snapshot_id(publication), data_through=through,
+        )} if roster else {}
+        unchecked = [person for person in roster if not history.get(person["roster_id"], {}).get("has_history")]
+        live = self._directory.activity_chat_history(unchecked, through=through) if unchecked and through else {}
+        business_days = _business_days(window)
+        rows = {}
+        for person in roster:
+            rid = person["roster_id"]
+            facts = history.get(rid, {})
+            firestore_used, firestore_last = live.get(rid, (None, None))
+            last = facts.get("last_used_at") or firestore_last
+            chat_covered = bool(through and REFRESH_POLICY.fresh_until(through) >= window.end_utc and facts)
+            complete = chat_covered and facts.get("news_covered")
+            usage_covered = chat_covered and facts.get("news_period_covered", facts.get("news_covered"))
+            used = bool(facts.get("has_history") or firestore_used)
+            if not used and not (complete and firestore_used is False):
+                used = None
+            days = int(facts.get("business_question_days") or 0)
+            rows[rid] = {
+                "activity": _activity_level(days, business_days, used) if chat_covered else None,
+                "businessQuestionDays": days if chat_covered else None,
+                "businessQuestionCount": int(facts.get("business_question_count") or 0) if chat_covered else None,
+                "businessUsageDays": int(facts.get("business_usage_days") or 0) if usage_covered else None,
+                "weekendQuestionCount": int(facts.get("weekend_question_count") or 0) if chat_covered else None,
+                "activityLastUsedAt": last.isoformat() if isinstance(last, (datetime, date)) else last,
+            }
+        return rows
+
     def overview(self, *, window: MetricsTimeWindow, area_key: str = "", cohort: SummaryCohort = SummaryCohort.ALL) -> dict[str, Any]:
         publication = self._publication_snapshot()
         freshness = self._freshness(publication)
@@ -1080,24 +1107,10 @@ class AnalyticsService:
             )
             if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True))
         ]
-        activity_events = [
-            item for item in self._analytics.activity_events(
-                end=window.end_utc,
-                area_key=area_key,
-                published_run_id=self._run_versioned_snapshot_id(publication),
-            )
-            if str(item.get("roster_id") or "") in roster_ids
-        ]
         attempts = _attempt_rows(events)
         events = _turns(attempts)
         active_ids = {str(item.get("roster_id") or "") for item in attempts}
         days_by_user: dict[str, set[str]] = defaultdict(set)
-        times_by_user: dict[str, list[datetime]] = defaultdict(list)
-        for item in activity_events:
-            roster_id = str(item.get("roster_id") or "")
-            timestamp = _as_datetime(item.get("question_ts"))
-            if timestamp:
-                times_by_user[roster_id].append(timestamp)
         for item in attempts:
             roster_id = str(item.get("roster_id") or "")
             days_by_user[roster_id].add(str(item.get("question_date") or ""))
@@ -1122,14 +1135,9 @@ class AnalyticsService:
                     for task in item_tasks:
                         matrix[(product, task)] += 1
 
-        levels = {
-            str(user["roster_id"]): _activity_level(
-                times_by_user.get(str(user["roster_id"]), []),
-                end=window.end_utc,
-                timezone_name=window.timezone,
-            )
-            for user in roster
-        }
+        business_days = _business_days(window)
+        activity_rows = self._activity_rows(roster, window, publication)
+        levels = {rid: row["activity"] for rid, row in activity_rows.items()}
         activity_counter = Counter(levels.values())
         by_area: dict[str, Counter[str]] = defaultdict(Counter)
         by_role: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1173,10 +1181,9 @@ class AnalyticsService:
             },
             **_usage_axes(events, attempts=attempts, window=window, data_through=data_through),
             **_attempt_modes(attempts),
-            "activityDistribution": [
-                {"key": key, "label": _ACTIVITY_LABELS[key], "count": activity_counter.get(key, 0), "rate": _rate(activity_counter.get(key, 0), len(roster))}
-                for key in _ACTIVITY_ORDER
-            ],
+            "activityBusinessDays": business_days, "activityHeavyMinDays": (business_days + 1) // 2,
+            "activityCoreMinDays": (business_days + 3) // 4, "activityUnclassified": activity_counter[None],
+            "activityDistribution": self._stacked_activity("", activity_counter)["segments"],
             "activityByArea": [self._stacked_activity(label, values) for label, values in sorted(by_area.items())],
             "activityByRole": [self._stacked_activity(label, values) for label, values in sorted(by_role.items())],
             "topProducts": [{"label": key, "count": value} for key, value in products.most_common(10)],
@@ -1208,7 +1215,7 @@ class AnalyticsService:
 
     @staticmethod
     def _stacked_activity(label: str, values: Counter[str]) -> dict[str, Any]:
-        total = sum(values.values())
+        total = sum(values[key] for key in _ACTIVITY_ORDER)
         return {
             "label": label,
             "total": total,
@@ -1314,17 +1321,7 @@ class AnalyticsService:
                 published_run_id=self._run_versioned_snapshot_id(publication),
             )
         }
-        activity_times: dict[str, list[datetime]] = defaultdict(list)
         roster_ids = {str(item["roster_id"]) for item in roster}
-        for item in self._analytics.activity_events(
-            end=window.end_utc,
-            area_key=area_key,
-            published_run_id=self._run_versioned_snapshot_id(publication),
-        ):
-            roster_id = str(item.get("roster_id") or "")
-            timestamp = _as_datetime(item.get("question_ts"))
-            if roster_id in roster_ids and timestamp is not None:
-                activity_times[roster_id].append(timestamp)
         completion_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in self._analytics.overview_events(
             window=window,
@@ -1333,6 +1330,8 @@ class AnalyticsService:
         ):
             if str(item.get("roster_id") or "") in roster_ids and bool(item.get("valid_question", True)):
                 completion_by_user[str(item.get("roster_id") or "")].append(item)
+        attempts_by_user = {rid: _attempt_rows(items) for rid, items in completion_by_user.items()}
+        activity_rows = self._activity_rows(roster, window, publication)
         label_diagnostics = self._label_diagnostics(
             snapshot=scope_snapshot
         )
@@ -1349,17 +1348,14 @@ class AnalyticsService:
         for user in roster:
             facets = _filter_facets(user)
             metric = metrics.get(str(user["roster_id"]), {})
-            level = _activity_level(
-                activity_times.get(str(user["roster_id"]), []),
-                end=window.end_utc,
-                timezone_name=window.timezone,
-            )
+            person_activity = activity_rows[user["roster_id"]]
+            level = person_activity["activity"]
             if activity and activity != level:
                 continue
             number = analytics_person_number(user)
             if keyword and not matches_person_number(user, keyword):
                 continue
-            selected_events = _attempt_rows(completion_by_user.get(str(user["roster_id"]), []))
+            selected_events = attempts_by_user.get(str(user["roster_id"]), [])
             row = {
                 "rosterId": number,
                 "area": user["area"],
@@ -1383,7 +1379,7 @@ class AnalyticsService:
                 **_attempt_counts(selected_events),
                 "p95Latency": _complete_latency_measurement(selected_events),
                 "completeDelivery": _complete_delivery_measurement(selected_events),
-                "activity": level,
+                **person_activity,
                 "activityLabel": _ACTIVITY_LABELS[level],
             }
             facets.update(_usage_facets(row, window.timezone))
@@ -1412,7 +1408,7 @@ class AnalyticsService:
             if column == "success":
                 return row["completeDelivery"]["value"]
             if column == "activity":
-                return -_ACTIVITY_ORDER.index(row["activity"])
+                return -_ACTIVITY_ORDER.index(row["activity"]) if row["activity"] else None
             return row[columns[column]]
 
         measured = [row for row in rows if sort_value(row) not in (None, "")]
@@ -1504,7 +1500,7 @@ class AnalyticsService:
         usage_filtered = bool(_USAGE_FILTER_FIELDS.intersection(selected_filters))
         selection_window = selection_window or window
         matched_numbers = None
-        if usage_filtered:
+        if usage_filtered or activity:
             table = self._users_for_scope(scope=scope, cohort=cohort, q=q, area_key=area_key,
                                           activity=activity, filters=filters, window=selection_window)
             if table["publishedRunId"] != run:
@@ -1520,14 +1516,6 @@ class AnalyticsService:
             if any(values and facets[key] not in values for key, values in selected_filters.items() if key in facets):
                 continue
             selected[row["roster_id"]] = row
-        if activity and selected and matched_numbers is None:
-            times = defaultdict(list)
-            for item in self._analytics.activity_events(end=selection_window.end_utc, area_key=area_key, published_run_id=run):
-                at = _as_datetime(item.get("question_ts"))
-                if item.get("roster_id") in selected and at is not None:
-                    times[item["roster_id"]].append(at)
-            selected = {key: row for key, row in selected.items()
-                        if _activity_level(times[key], end=selection_window.end_utc, timezone_name=selection_window.timezone) == activity}
         if snapshot.isolated_count and not export_scope_confirmed(
             snapshot.export_scopes, roster_ids=selected, user=user, cohort=cohort, area_key=area_key, filters=selected_filters,
         ):

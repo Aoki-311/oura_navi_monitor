@@ -48,7 +48,7 @@ class _ExportSelection(BaseModel):
     q: str = Field(default="", pattern=ROSTER_SEARCH_PATTERN)
     cohort: Literal["all", "dm", "hcs", "block"] = "all"
     areaKey: str = Field(default="", max_length=80)
-    activity: str = Field(default="", pattern="^(|high|middle|low|dormant)$")
+    activity: str = Field(default="", pattern="^(|high|middle|low|dormant|unused)$")
     sort: str = Field(default="last_desc", pattern=USER_SORT_PATTERN)
     filters: UserFilters = Field(default_factory=UserFilters)
     expectedPublishedRunId: str = Field(min_length=1, max_length=160)

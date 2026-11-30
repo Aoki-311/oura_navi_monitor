@@ -173,43 +173,106 @@ test("clear resets only the draft and preset selections remain explicit before a
   await expect.poll(() => detailRequests(requests).length).toBe(before + 1);
 });
 
-test("the shared popover applies module dates independently and main changes preserve them", async ({ page }) => {
+test("a custom summary period prints its dates once and keeps the calendar controls accessible", async ({ page }) => {
+  await installApiMocks(page);
+  const dates = "preset=custom&start=2026-08-03&end=2026-08-05";
+  await page.goto("/dashboard?" + dates);
+  const controls = page.locator("#mainPeriod, [data-module-date] form");
+  await expect(controls).toHaveCount(7);
+  for (const control of await controls.all()) {
+    await expect(control.locator("[data-applied-range]")).toHaveText("2026/08/03 — 2026/08/05");
+    await expect(control.locator("[data-range-trigger-label]")).toHaveText("期間を変更");
+  }
+  const main = page.locator("#mainPeriod");
+  await main.locator("[data-range-trigger]").click();
+  await expect(main.locator("[data-range-selection]")).toContainText("2026/08/03");
+  await main.locator('[data-range-preset="today"]').click();
+  await main.locator("[data-range-apply]").click();
+  await expect(main.locator("[data-range-trigger-label]")).toHaveText("今日");
+  await page.goto("/dashboard?page=user&" + dates);
+  await expect(main.locator("[data-range-trigger-label]")).toHaveText("2026/08/03 — 2026/08/05");
+});
+
+test("the top calendar resets all summary modules, local overrides only affect their block", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto(`/dashboard?${initialQuery}`);
   await expect(page.locator("#deviceChart")).toBeVisible();
-  await expect(page.locator("#usageChart")).toHaveCount(1);
-  const before = requests.length;
-  const environment = page.locator("#environment-period");
-  await draftPeriod(environment, "2026-08-05", "2026-08-11");
-  await environment.locator("[data-range-apply]").click();
-  await expect(page).toHaveURL(/env_start=2026-08-05/);
-  await expect.poll(() => requests.slice(before).map((row) => row.path)).toEqual(["/api/analytics/environment"]);
-  const second = requests.length;
-  await applyPreset(page.locator("#usage-period"), "last_14d");
-  await expect(page).toHaveURL(/trend_preset=last_14d/);
-  await expect.poll(() => requests.slice(second).map((row) => row.path)).toEqual(["/api/analytics/trend"]);
-  const deviceCanvas = await page.locator("#deviceChart").elementHandle();
-  const usageCanvas = await page.locator("#usageChart").elementHandle();
+  const modules = {
+    environment: ["env_", "/api/analytics/environment"],
+    usage: ["trend_", "/api/analytics/trend"],
+    activity: ["act_", "/api/analytics/overview"],
+    map: ["map_", "/api/analytics/regions"],
+    products: ["prod_", "/api/analytics/overview"],
+    news: ["news_", "/api/news-usage/overview"],
+  };
+  const newsPanels = page.locator(".newsUsageDashboard [data-module-date]");
+  await expect(newsPanels).toHaveCount(1);
+  await expect(page.locator('[data-module="newsTrend"] #news-period')).toHaveCount(1);
+  for (const [name, [prefix, path]] of Object.entries(modules)) {
+    const before = requests.length;
+    const form = page.locator(`#${name}-period`);
+    await draftPeriod(form, "2026-08-05", "2026-08-11");
+    await form.locator("[data-range-apply]").click();
+    await expect(page).toHaveURL(new RegExp(prefix + "start=2026-08-05"));
+    const calls = requests.slice(before);
+    expect(calls.map((row) => row.path)).toEqual([path]);
+    const query = new URLSearchParams(calls[0].search);
+    expect(query.get("end")).toBe("2026-08-12T00:00:00+09:00");
+    await expect(form.locator("[data-applied-range]")).toHaveText("2026/08/05 — 2026/08/11");
+    await expect(page.locator("#mainPeriod [data-applied-range]")).toHaveText("2026/08/20 — 2026/08/23");
+  }
+
+  const beforeReload = requests.length;
+  await page.reload();
+  for (const name of Object.keys(modules)) {
+    await expect(page.locator(`#${name}-period [data-applied-range]`)).toHaveText("2026/08/05 — 2026/08/11");
+  }
+  await expect(page.locator("#deviceChart")).toBeVisible();
+  // 04 and 07 share the same override and published overview response.
+  const scopes = requests.slice(beforeReload).filter((row) => row.path === "/api/analytics/overview")
+    .map((row) => new URLSearchParams(row.search).get("start")).sort();
+  expect(scopes).toEqual(["2026-08-05T00:00:00+09:00", "2026-08-20T00:00:00+09:00"]);
   const beforeMain = requests.length;
   await applyPreset(page.locator("#mainPeriod"), "today");
   await expect(page).toHaveURL(/preset=today/);
-  await expect(page.locator("#pageRoot")).toHaveAttribute("aria-busy", "false");
-  expect(requests.slice(beforeMain).filter((row) => ["/api/analytics/environment", "/api/analytics/trend"].includes(row.path))).toHaveLength(0);
-  await expect(page.locator("#environment-period [data-applied-range]")).toHaveText("2026/08/05 — 2026/08/11");
-  await expect(page.locator("#usage-period [data-applied-range]")).toHaveText("2026/08/24 — 2026/09/06");
-  expect(await deviceCanvas.evaluate((node) => node.isConnected && document.querySelector("#deviceChart") === node)).toBe(true);
-  expect(await usageCanvas.evaluate((node) => node.isConnected && document.querySelector("#usageChart") === node)).toBe(true);
+  for (const [name, [prefix]] of Object.entries(modules)) {
+    await expect(page.locator(`#${name}-period [data-applied-range]`)).toHaveText("2026/09/06");
+    expect(new URL(page.url()).searchParams.has(prefix + "preset")).toBe(false);
+  }
+  const inheritedPaths = [...new Set([...Object.values(modules).map(([, path]) => path), "/api/analytics/overview/users"])].sort();
+  const inherited = requests.slice(beforeMain);
+  expect(inherited.map((row) => row.path).sort()).toEqual(inheritedPaths);
+  expect(inherited.every((row) => new URLSearchParams(row.search).get("preset") === "today")).toBe(true);
   const beforeRefresh = requests.length;
   await page.locator("#mainPeriod [data-range-refresh]").click();
-  await expect.poll(() => requests.slice(beforeRefresh).filter((row) => row.path === "/api/analytics/overview").length).toBe(1);
-  await expect(page.locator("#pageRoot")).toHaveAttribute("aria-busy", "false");
-  expect(requests.slice(beforeRefresh).filter((row) => ["/api/analytics/environment", "/api/analytics/trend"].includes(row.path))).toHaveLength(0);
-  expect(await deviceCanvas.evaluate((node) => node.isConnected && document.querySelector("#deviceChart") === node)).toBe(true);
-  expect(await usageCanvas.evaluate((node) => node.isConnected && document.querySelector("#usageChart") === node)).toBe(true);
-  await page.reload();
-  await expect(page.locator("#environment-period [data-applied-range]")).toHaveText("2026/08/05 — 2026/08/11");
-  await expect(page.locator("#usage-period [data-applied-range]")).toHaveText("2026/08/24 — 2026/09/06");
+  await expect.poll(() => requests.slice(beforeRefresh).map((row) => row.path).sort()).toEqual(inheritedPaths);
+});
+
+test("News keeps its applied period after a failed local request and clears stale charts on a global change", async ({ page }) => {
+  await installApiMocks(page);
+  let failNews = false;
+  await page.route(/\/api\/news-usage\/overview(?:\?.*)?$/, (route) =>
+    failNews ? route.fulfill({ status: 503, json: { detail: "fixture unavailable" } }) : route.fallback());
+  await page.goto(`/dashboard?${initialQuery}`);
+  const form = page.locator("#news-period");
+  await expect(page.locator("[data-news-export]")).toBeVisible();
+  failNews = true;
+  await applyPreset(form, "last_14d");
+  await expect(page.locator('[data-module="newsTrend"] [role="alert"]')).toContainText("表示中の内容を保持");
+  await expect(form.locator("[data-applied-range]")).toHaveText("2026/08/20 — 2026/08/23");
+  expect(new URL(page.url()).searchParams.has("news_preset")).toBe(false);
+  await expect(page.locator("[data-news-export]")).toBeEnabled();
+  await applyPreset(page.locator("#mainPeriod"), "today");
+  await expect(page).toHaveURL(/preset=today/);
+  await expect(form.locator("[data-applied-range]")).toHaveText("2026/09/06");
+  for (const name of ["newsTrend", "newsShare", "newsCategories", "societyCategories"]) {
+    await expect(page.locator(`[data-module="${name}"] [role="alert"]`)).toContainText("再読込");
+  }
+  await expect(page.locator(".newsUsageDashboard canvas, [data-news-export]")).toHaveCount(0);
+  failNews = false;
+  await form.locator("[data-range-refresh]").click();
+  await expect(page.locator("[data-news-export]")).toBeEnabled();
 });
 
 test("a completed environment update preserves the usage popup and its pending draft", async ({ page }) => {

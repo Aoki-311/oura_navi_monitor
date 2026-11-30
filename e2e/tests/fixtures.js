@@ -91,16 +91,17 @@ const overview = {
   usageTrend: [{ date: "2026-08-22", activeUsers: 18, questions: 49, isPartial: false }, { date: "2026-08-23", activeUsers: 20, questions: 62, isPartial: true }],
   requestTasks: [{ key: "fact_lookup", label: "情報確認", count: 32, rate: .52 }, { key: "comparison_selection", label: "比較・選定", count: 20, rate: .32 }, { key: "unclassified", label: "判定不能", count: 10, rate: .16 }],
   taskMeasurement: measurement(null, 62, 77),
-  activityDistribution: [{ key: "high", label: "高アクティブ", count: 10, rate: 10 / 69 }, { key: "middle", label: "中アクティブ", count: 14, rate: 14 / 69 }, { key: "low", label: "低アクティブ", count: 20, rate: 20 / 69 }, { key: "dormant", label: "休眠ユーザー", count: 25, rate: 25 / 69 }],
-  activityByArea: [{ label: "関西", total: 10, segments: [{ key: "high", label: "高アクティブ", count: 3, rate: .3 }, { key: "middle", label: "中アクティブ", count: 2, rate: .2 }, { key: "low", label: "低アクティブ", count: 2, rate: .2 }, { key: "dormant", label: "休眠ユーザー", count: 3, rate: .3 }] }],
-  activityByRole: [{ label: "本社MR", total: 10, segments: [{ key: "high", label: "高アクティブ", count: 3, rate: .3 }, { key: "middle", label: "中アクティブ", count: 2, rate: .2 }, { key: "low", label: "低アクティブ", count: 2, rate: .2 }, { key: "dormant", label: "休眠ユーザー", count: 3, rate: .3 }] }],
+  activityBusinessDays: 5, activityHeavyMinDays: 3, activityCoreMinDays: 2, activityUnclassified: 0,
+  activityDistribution: [{ key: "high", label: "ヘビーユーザー", count: 10, rate: 10 / 69 }, { key: "middle", label: "コアユーザー", count: 14, rate: 14 / 69 }, { key: "low", label: "ライトユーザー", count: 20, rate: 20 / 69 }, { key: "dormant", label: "休眠ユーザー", count: 21, rate: 21 / 69 }, { key: "unused", label: "未利用ユーザー", count: 4, rate: 4 / 69 }],
+  activityByArea: [{ label: "関西", total: 10, segments: [{ key: "high", label: "ヘビーユーザー", count: 3, rate: .3 }, { key: "middle", label: "コアユーザー", count: 2, rate: .2 }, { key: "low", label: "ライトユーザー", count: 2, rate: .2 }, { key: "dormant", label: "休眠ユーザー", count: 2, rate: .2 }, { key: "unused", label: "未利用ユーザー", count: 1, rate: .1 }] }],
+  activityByRole: [{ label: "本社MR", total: 10, segments: [{ key: "high", label: "ヘビーユーザー", count: 3, rate: .3 }, { key: "middle", label: "コアユーザー", count: 2, rate: .2 }, { key: "low", label: "ライトユーザー", count: 2, rate: .2 }, { key: "dormant", label: "休眠ユーザー", count: 2, rate: .2 }, { key: "unused", label: "未利用ユーザー", count: 1, rate: .1 }] }],
   topProducts: [{ label: "テルフュージョン", count: 28 }, { label: "ケモセーフ", count: 17 }],
   productTaskMatrix: [{ product: "テルフュージョン", task: "fact_lookup", taskLabel: "情報確認", count: 16 }, { product: "テルフュージョン", task: "comparison_selection", taskLabel: "比較・選定", count: 12 }],
   productResolution: { candidateCount: 45, resolvedCount: 45, unresolvedQuestions: 0, resolutionRate: 1, ...measurement(null, 45, 77) },
 };
 
 const users = { ...scopeMetadata("user_map"), contentDiagnostics: completeContentDiagnostics, scopeUserCount: 80, freshness, users: [
-  { rosterId: "roster_1", role: "本社MR", department: "MR(DM)", workplace: "大阪", area: "関西", areaKey: "関西", lastActiveAt: "2026-08-23T01:00:00Z", activeDays7: 4, userMessageCount7: 12, activeDaysInPeriod: 4, userMessageCountInPeriod: 12, completeDelivery: measurement(.92, 11, 12), activity: "high", activityLabel: "高アクティブ" },
+  { rosterId: "roster_1", role: "本社MR", department: "MR(DM)", workplace: "大阪", area: "関西", areaKey: "関西", lastActiveAt: "2026-08-23T01:00:00Z", activeDays7: 4, userMessageCount7: 12, activeDaysInPeriod: 4, userMessageCountInPeriod: 12, completeDelivery: measurement(.92, 11, 12), activity: "high", activityLabel: "ヘビーユーザー" },
   { rosterId: "roster_2", role: "コントラクトMR", department: "MR(DM)", workplace: "虎ノ門", area: "本社", areaKey: "本社・虎ノ門", lastActiveAt: "", activeDays7: 0, userMessageCount7: 0, activeDaysInPeriod: 0, userMessageCountInPeriod: 0, completeDelivery: measurement(null, 0, 0), activity: "dormant", activityLabel: "休眠ユーザー" },
 ] };
 const overviewUsers = { ...users, ...scopeMetadata("global"), scopeUserCount: 69 };
@@ -169,7 +170,7 @@ function makeAnalyticsUsers(count = 80) {
     userMessageCount7: index % 13,
     completeDelivery: measurement(index % 3 === 0 ? null : .9, index % 3 === 0 ? 0 : 9, 10),
     activity: ["high", "middle", "low", "dormant"][index % 4],
-    activityLabel: ["高アクティブ", "中アクティブ", "低アクティブ", "休眠ユーザー"][index % 4],
+    activityLabel: ["ヘビーユーザー", "コアユーザー", "ライトユーザー", "休眠ユーザー"][index % 4],
   }));
 }
 

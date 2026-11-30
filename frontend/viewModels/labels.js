@@ -9,17 +9,19 @@ export const PRESET_LABELS = Object.freeze({
 });
 
 export const ACTIVITY_LABELS = Object.freeze({
-  high: "高アクティブ",
-  middle: "中アクティブ",
-  low: "低アクティブ",
+  high: "ヘビーユーザー",
+  middle: "コアユーザー",
+  low: "ライトユーザー",
   dormant: "休眠ユーザー",
+  unused: "未利用ユーザー",
 });
 
 export const ACTIVITY_DEFINITIONS = Object.freeze({
-  high: "直近3日で有効な質問が3回以上",
-  middle: "高アクティブ以外で、直近7日の有効な質問が1〜2回",
-  low: "高・中以外で、直近14日に有効な質問が1回以上",
-  dormant: "直近14日に有効な質問が0回",
+  high: "営業日の50%以上で質問",
+  middle: "営業日の25%以上、50%未満で質問",
+  low: "営業日のうち1日以上、25%未満で質問",
+  dormant: "期間内の営業日に質問がなく、利用履歴がある",
+  unused: "確認できる全履歴に利用記録がない",
 });
 
 export const MODE_LABELS = Object.freeze({

@@ -5,6 +5,9 @@ class TestNumberDirectory:
     """In-memory counterpart to the durable registry, for tests with synthetic snapshots."""
     __test__ = False
 
+    def activity_chat_history(self, people, *, through):
+        return {p["roster_id"]: (False, None) for p in people}
+
     def ensure_analytics_numbers(self, keys):
         if not hasattr(self, "_test_numbers"):
             self._test_numbers = {}

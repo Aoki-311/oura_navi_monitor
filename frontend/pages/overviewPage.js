@@ -1,4 +1,4 @@
-import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { analyticsRosterId, validRosterInput, userTableToolbar, renderUserTable, questionAttempts } from "../components/userTableControls.js";
 import { getOverview, getOverviewUsers, getRegions, getEnvironment, getUsageTrend, getNewsUsageOverview, downloadNewsReport, isCancellation } from "../api/client.js";
 import {
   activityModel, environmentModel, freshnessModel, kpisModel, overviewEnvelope,
@@ -7,7 +7,7 @@ import {
 import { usersModel } from "../adapters/usersAdapter.js";
 import { newsUsageDashboardModel } from "../adapters/newsUsageDashboardAdapter.js";
 import { newsDashboardTrendChart, newsDashboardShareChart, newsCategoryRankingChart } from "../components/newsUsageCharts.js";
-import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, periodLabel } from "../components/dateRangeControl.js";
+import { renderDateRangeControl, bindDateRangeControl, jstDate, normalizeDateRange, requestDateRange, overviewDateFields } from "../components/dateRangeControl.js";
 import {
   barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, stackedChart, usageTrendChart,
 } from "../components/charts.js";
@@ -21,8 +21,31 @@ import {
   displayRate,
 } from "../viewModels/formatters.js";
 
+import { ACTIVITY_LABELS, ACTIVITY_DEFINITIONS } from "../viewModels/labels.js";
+
 const COHORT_LABELS = Object.freeze({ all: "全体", dm: "DM", hcs: "HCS", block: "ブロック" });
 const OVERVIEW_MODULES = ["kpis", "activity", "products"];
+const DATE_MODULES = Object.keys(overviewDateFields);
+const SNAPSHOT_MODULES = ["activity", "products", "map"];
+
+function activityThresholdText({ businessDays, heavyMin, coreMin }) {
+  if (businessDays == null) return "";
+  if (businessDays === 0) return "この期間に営業日はありません。";
+  const heavy = `営業日 ${businessDays}日 · ヘビー ${heavyMin}日以上`;
+  if (coreMin === heavyMin) return `${heavy} · ヘビーを優先するため、コアに該当する日数はありません。`;
+  const coreMax = heavyMin - 1;
+  const coreRange = coreMin === coreMax ? `${coreMin}日` : `${coreMin}日～${coreMax}日`;
+  return `${heavy} · コア ${coreRange}`;
+}
+
+function moduleRangesFrom(state) {
+  return Object.fromEntries(DATE_MODULES.map((name) =>
+    [name, normalizeDateRange(state[overviewDateFields[name][0]] || state)]));
+}
+
+function sameRange(a, b) {
+  return a.preset === b.preset && a.start === b.start && a.end === b.end;
+}
 const MAX_SNAPSHOT_ATTEMPTS = 3;
 const MAX_COMMITTED_ANCHOR_AGE_MS = 4 * 60 * 1000;
 
@@ -43,10 +66,7 @@ export class OverviewPage {
     this.preset = state.preset;
     this.start = state.start || "";
     this.end = state.end || "";
-    this.moduleRanges = {
-      environment: normalizeDateRange(state.environmentRange || state),
-      usage: normalizeDateRange(state.trendRange || state),
-    };
+    this.moduleRanges = moduleRangesFrom(state);
     this.moduleRequests = new Map();
     this.moduleModels = new Map();
     this.moduleErrors = new Map();
@@ -96,42 +116,80 @@ export class OverviewPage {
   }
 
   async refresh(state) {
-    const previous = JSON.stringify(this.moduleRanges);
-    if (state.environmentRange) this.moduleRanges.environment = normalizeDateRange(state.environmentRange);
-    if (state.trendRange) this.moduleRanges.usage = normalizeDateRange(state.trendRange);
-    const rangesChanged = previous !== JSON.stringify(this.moduleRanges);
-    return this.refreshAll(this.contextFromState(state), { rangesChanged });
+    return this.refreshAll(this.contextFromState(state), moduleRangesFrom(state));
   }
 
-  async refreshAll(context, { rangesChanged = false } = {}) {
+  async refreshAll(context, ranges = this.moduleRanges) {
     const sequence = ++this.refreshSequence;
-    const independent = !this.hasCommittedBody || context.areaKey !== this.areaKey || context.cohort !== this.cohort || rangesChanged;
-    const modules = independent ? ["environment", "usage", "news"] : ["news"];
-    const results = await Promise.allSettled([
-      this.runSnapshotTransaction(context),
-      ...modules.map((name) => this.refreshModule(name, name === "news" ? context : this.moduleRanges[name], { deferCommit: true, areaKey: context.areaKey, cohort: context.cohort })),
-    ]);
-    if (!this.isCurrent() || sequence !== this.refreshSequence) return false;
-    const canCommitAuxiliary = results[0].status === "fulfilled" && (results[0].value || !this.hasCommittedBody);
-    const refreshedModules = [];
-    if (canCommitAuxiliary) {
-      modules.forEach((name, index) => {
-        const outcome = results[index + 1];
-        if (outcome.status !== "fulfilled" || !outcome.value) return;
-        if (this.moduleRequests.get(name) !== outcome.value.request) return;
-        if (outcome.value.model) {
-          this.moduleModels.set(name, outcome.value.model);
-          this.moduleErrors.delete(name);
-        } else if (outcome.value.error) this.moduleErrors.set(name, outcome.value.error);
-        refreshedModules.push(name);
-      });
+    const scopeChanged = context.areaKey !== this.areaKey || context.cohort !== this.cohort;
+    const snapshotRanges = new Map();
+    const separateModules = [];
+    const main = normalizeDateRange(context);
+    for (const name of DATE_MODULES) {
+      if (SNAPSHOT_MODULES.includes(name) && sameRange(ranges[name], main)) {
+        // These panels are covered by the core snapshot at the inherited dates.
+        // Its token stops an older snapshot replacing a later local selection.
+        snapshotRanges.set(name, this.startModuleRequest(name));
+      } else separateModules.push(name);
     }
-    if (canCommitAuxiliary) {
-      refreshedModules.forEach((name) => this.renderAuxiliaryModule(name));
-      if (rangesChanged) this.installModuleDateControls();
+    this.setModuleScopeBusy(scopeChanged);
+    const asOf = new Date().toISOString();
+    const overviewReads = new Map();
+    try {
+      const results = await Promise.allSettled([
+        this.runSnapshotTransaction(context, snapshotRanges, asOf),
+        ...separateModules.map((name) => this.refreshModule(name, ranges[name], {
+          deferCommit: true, areaKey: context.areaKey, cohort: context.cohort, asOf, overviewReads,
+        })),
+      ]);
+      if (!this.isCurrent() || sequence !== this.refreshSequence) return false;
+      const [core, ...outcomes] = results;
+      if (core.status === "rejected") throw core.reason;
+      if (core.value || !this.hasCommittedBody) {
+        separateModules.forEach((name, index) => {
+          const outcome = outcomes[index];
+          if (outcome.status !== "fulfilled" || !outcome.value) return;
+          const { request, range, model, error } = outcome.value;
+          if (this.moduleRequests.get(name) !== request) return;
+          if (error) {
+            // Never relabel a previous scope or period's chart with new dates.
+            if (scopeChanged || !sameRange(range, this.moduleRanges[name])) this.moduleModels.delete(name);
+            this.moduleErrors.set(name, this.moduleModels.has(name) ? error : "データを取得できませんでした。再読込してください。");
+          } else {
+            this.moduleModels.set(name, model);
+            this.moduleErrors.delete(name);
+          }
+          this.commitModuleRange(name, range);
+          this.renderAuxiliaryModule(name);
+        });
+      }
+      return core.value;
+    } finally {
+      if (sequence === this.refreshSequence) this.setModuleScopeBusy(false);
     }
-    if (results[0].status === "rejected") throw results[0].reason;
-    return results[0].value;
+  }
+
+  setModuleScopeBusy(busy) {
+    this.changingScope = busy;
+    for (const host of this.root.querySelectorAll("[data-module-date]")) host.inert = busy;
+  }
+
+  startModuleRequest(name) {
+    const previous = this.moduleRequests.get(name);
+    previous?.controller.abort();
+    if (previous?.pending) {
+      // A main snapshot may supersede this fetch without issuing another
+      // panel request. Its own failure must not leave the old panel busy.
+      for (const part of this.moduleNames(name)) setBusy(this.root.querySelector(`[data-module="${part}"]`), false);
+    }
+    const request = { controller: new AbortController(), pending: false };
+    this.moduleRequests.set(name, request);
+    return request;
+  }
+
+  commitModuleRange(name, range) {
+    this.moduleRanges[name] = range;
+    this.moduleDateControls.get(name)?.setAppliedRange(range);
   }
 
   contextFromState(state) {
@@ -175,8 +233,6 @@ export class OverviewPage {
     this.sort = context.sort;
     this.filters = context.filters || {};
     this.page = context.page;
-    const period = this.root.querySelector("[data-overview-period]");
-    if (period) period.textContent = `${periodLabel(this.currentContext())}の利用実態を、採用から個人まで順に確認できます。`;
     const search = this.root.querySelector("#overviewUserSearch");
     if (search) search.value = this.query;
   }
@@ -196,11 +252,11 @@ export class OverviewPage {
     }, { replace: true, render: false });
   }
 
-  async runSnapshotTransaction(context) {
+  async runSnapshotTransaction(context, snapshotRanges, asOf) {
     setBusy(this.root, true);
     const transactionGeneration = this.snapshotTransactionGeneration + 1;
     try {
-      return await this.loadSnapshotTransaction(context);
+      return await this.loadSnapshotTransaction(context, snapshotRanges, asOf);
     } finally {
       if (this.isCurrent() && transactionGeneration === this.snapshotTransactionGeneration) {
         setBusy(this.root, false);
@@ -211,7 +267,7 @@ export class OverviewPage {
   shell() {
     return `
       <div class="pageHeading overviewHeading">
-        <div><p class="eyebrow">利用状況・定着・ニーズ</p><h2>全体サマリー</h2><p data-overview-period>${escapeHtml(periodLabel(this.currentContext()))}の利用実態を、採用から個人まで順に確認できます。</p></div>
+        <h2>全体サマリー</h2>
         <div class="scopeSummary"><div class="cohortTabs" role="tablist" aria-label="全体サマリーの対象">${Object.entries(COHORT_LABELS).map(([key, label]) => `<button type="button" role="tab" data-cohort="${key}" aria-selected="${key === this.cohort}" tabindex="${key === this.cohort ? 0 : -1}" aria-controls="overviewSummaryPanels">${label}${key === this.cohort ? ' <span data-summary-total aria-live="polite">読込中</span>' : ""}</button>`).join("")}</div><span data-summary-selection hidden></span><div id="areaChip"></div></div>
       </div>
       <div id="overviewSummaryPanels" role="tabpanel" aria-label="${COHORT_LABELS[this.cohort]}の全体サマリー">
@@ -219,14 +275,14 @@ export class OverviewPage {
       <div class="freshnessBanner" data-publication-freshness role="status" hidden></div>
       <p data-publication-status role="status" hidden></p>
       <section class="panel priorityPanel" data-module="kpis"><div class="panelHead"><div><p class="sectionIndex">01</p><h3>主要KPI</h3></div><small>${COHORT_LABELS[this.cohort]}</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
-      <section class="panel" data-module="environment"><div class="panelHead"><div><p class="sectionIndex">02</p><h3>利用環境・モード</h3></div></div><div class="moduleDateControls" data-module-date="environment">${renderDateRangeControl("environment-period", this.moduleRanges.environment, { compact: true })}</div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
-      <section class="twoGrid insightGrid"><article class="panel" data-module="usage"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>利用推移</h3></div></div><div class="moduleDateControls" data-module-date="usage">${renderDateRangeControl("usage-period", this.moduleRanges.usage, { compact: true })}</div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="tasks"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>質問種類</h3></div><small>利用推移と同じ期間</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
-      <section class="panel" data-module="activity"><div class="panelHead"><div><p class="sectionIndex">04</p><h3>活性度分布 <details class="activityHelp"><summary aria-label="活性度の定義">?</summary><div class="activityHelpContent"><strong>直近14日の質問した日数</strong><p>選択期間の最終日までの14日間を対象に、質問した日を1日ずつ数えます。</p><dl><div><dt>高アクティブ</dt><dd>6日以上</dd></div><div><dt>中アクティブ</dt><dd>3〜5日</dd></div><div><dt>低アクティブ</dt><dd>1〜2日</dd></div><div><dt>休眠ユーザー</dt><dd>0日</dd></div></dl></div></details></h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
-      <section class="panel" data-module="users"><div class="panelHead"><div><p class="sectionIndex">05</p><h3>ユーザー一覧</h3></div><small>選択期間内の利用状況</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
-      <section class="twoGrid mapGrid"><article class="panel" data-module="map"><div class="panelHead"><div><p class="sectionIndex">06</p><h3>日本利用マップ</h3></div><small>色の濃さ: 利用率</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="ranking"><div class="panelHead"><h3>地域ランキング</h3><small>利用率順</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
-      <section class="panel" data-module="products"><div class="panelHead"><div><p class="sectionIndex">07</p><h3>製品ニーズ</h3></div><small>製品 Top 10 × 質問種類</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <section class="panel" data-module="environment"><div class="panelHead"><div><p class="sectionIndex">02</p><h3>利用環境・モード</h3></div></div><div class="moduleDateControls" data-module-date="environment"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <section class="twoGrid insightGrid"><article class="panel" data-module="usage"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>利用推移</h3></div></div><div class="moduleDateControls" data-module-date="usage"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="tasks"><div class="panelHead"><div><p class="sectionIndex">03</p><h3>質問種類</h3></div><small>利用推移と同じ期間</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
+      <section class="panel" data-module="activity"><div class="panelHead"><div><p class="sectionIndex">04</p><h3>活性度分布 <details class="activityHelp"><summary aria-label="活性度の定義">?</summary><div class="activityHelpContent"><strong>営業日の質問日数で判定</strong><p>日本時間の月〜金を数え、祝日も含めます。同じ日に何度質問しても1日です。基準日数は切り上げ、重なる場合は上位を優先します。</p><dl>${Object.entries(ACTIVITY_LABELS).map(([key, label]) => `<div><dt>${label}</dt><dd>${ACTIVITY_DEFINITIONS[key]}</dd></div>`).join("")}</dl></div></details></h3></div></div><div class="moduleDateControls" data-module-date="activity"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <section class="panel" data-module="users"><div class="panelHead"><div><p class="sectionIndex">05</p><h3>ユーザー一覧</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
+      <section class="twoGrid mapGrid"><article class="panel" data-module="map"><div class="panelHead"><div><p class="sectionIndex">06</p><h3>日本利用マップ</h3></div><small>色の濃さ: 利用率</small></div><div class="moduleDateControls" data-module-date="map"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article><article class="panel" data-module="ranking"><div class="panelHead"><h3>地域ランキング</h3><small>利用率順</small></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article></section>
+      <section class="panel" data-module="products"><div class="panelHead"><div><p class="sectionIndex">07</p><h3>製品ニーズ</h3></div><small>製品 Top 10 × 質問種類</small></div><div class="moduleDateControls" data-module-date="products"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></section>
       <section class="twoGrid newsUsageDashboard" aria-label="ニュース・学会の利用状況">
-        <article class="panel" data-module="newsTrend"><div class="panelHead"><div><p class="sectionIndex">08</p><h3>ニュース・学会 利用推移</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
+        <article class="panel" data-module="newsTrend"><div class="panelHead"><div><p class="sectionIndex">08</p><h3>ニュース・学会 利用推移</h3></div></div><div class="moduleDateControls" data-module-date="news"></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="newsShare"><div class="panelHead"><div><p class="sectionIndex">09</p><h3>ニュース・学会 クリック割合</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="newsCategories"><div class="panelHead"><div><p class="sectionIndex">10</p><h3>ニュース分類ランキング</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
         <article class="panel" data-module="societyCategories"><div class="panelHead"><div><p class="sectionIndex">11</p><h3>学会カテゴリランキング</h3></div></div><div data-module-body>${moduleMessage("読み込み中…", "loading")}</div></article>
@@ -254,12 +310,13 @@ export class OverviewPage {
 
   body(name) { return this.root.querySelector(`[data-module="${name}"] [data-module-body]`); }
 
-  installModuleDateControls(names = ["environment", "usage"]) {
+  installModuleDateControls(names = DATE_MODULES) {
     for (const name of names) {
       this.moduleDateControls.get(name)?.destroy();
       const host = this.root.querySelector(`[data-module-date="${name}"]`);
       if (!host) continue;
-      host.innerHTML = renderDateRangeControl(`${name}-period`, this.moduleRanges[name], { compact: true });
+      const label = name === "news" ? "ニュース・学会の共通期間（08–11）" : "集計期間";
+      host.innerHTML = renderDateRangeControl(`${name}-period`, this.moduleRanges[name], { compact: true, label, shortCustom: true });
       this.moduleDateControls.set(name, bindDateRangeControl(host, {
         range: this.moduleRanges[name], signal: this.signal,
         onApply: (range) => this.refreshModule(name, range, { persist: true }),
@@ -270,25 +327,52 @@ export class OverviewPage {
 
   moduleNames(name) {
     if (name === "news") return ["newsTrend", "newsShare", "newsCategories", "societyCategories"];
+    if (name === "map") return ["map", "ranking"];
     return name === "usage" ? ["usage", "tasks"] : [name];
   }
 
-  async refreshModule(name, selectedRange, { persist = false, deferCommit = false, areaKey = this.areaKey, cohort = this.cohort } = {}) {
-    this.moduleRequests.get(name)?.controller.abort();
-    const request = { controller: new AbortController(), pending: true };
-    this.moduleRequests.set(name, request);
+  async refreshModule(name, selectedRange, {
+    persist = false, deferCommit = false, areaKey = this.areaKey, cohort = this.cohort,
+    asOf = new Date().toISOString(), overviewReads,
+  } = {}) {
+    if (!deferCommit && this.changingScope) return false;
+    const request = this.startModuleRequest(name);
+    request.pending = true;
     const range = normalizeDateRange(selectedRange);
     const panelBusy = (busy) => this.moduleNames(name).forEach((part) => setBusy(this.root.querySelector(`[data-module="${part}"]`), busy));
     panelBusy(true);
     try {
-      const params = { ...requestDateRange(range, new Date().toISOString()), cohort, ...(areaKey ? { area_key: areaKey } : {}) };
-      const api = name === "environment" ? getEnvironment : name === "usage" ? getUsageTrend : getNewsUsageOverview;
-      const raw = assertCohort(await api(params, { signal: request.controller.signal }), cohort);
+      const params = { ...requestDateRange(range, asOf), cohort, ...(areaKey ? { area_key: areaKey } : {}) };
+      const apis = { environment: getEnvironment, usage: getUsageTrend, news: getNewsUsageOverview,
+        activity: getOverview, products: getOverview, map: getRegions };
+      if (name === "map") delete params.area_key;
+      const api = apis[name];
+      let response;
+      if (overviewReads && api === getOverview) {
+        // Activity and product overrides can refer to the same period. Share
+        // one published response without tying it to either panel's cancel.
+        const key = JSON.stringify(params);
+        if (!overviewReads.has(key)) overviewReads.set(key, api(params, { signal: this.signal }));
+        response = overviewReads.get(key);
+      } else response = api(params, { signal: request.controller.signal });
+      const raw = assertCohort(await response, cohort);
       if (!this.isCurrent() || this.moduleRequests.get(name) !== request) return false;
       if (name !== "news" && raw.scope !== "global") throw new Error("データを取得できませんでした。");
-      const model = name === "environment" ? environmentModel(raw)
-        : name === "usage" ? { usage: usageTrendModel(raw), tasks: taskModel(raw) }
-        : { ...newsUsageDashboardModel(raw), areaKey, cohort };
+      let model;
+      switch (name) {
+        case "environment": model = environmentModel(raw); break;
+        case "usage": model = { usage: usageTrendModel(raw), tasks: taskModel(raw) }; break;
+        case "activity": model = activityModel(raw); break;
+        case "products": model = productsModel(raw); break;
+        case "map": {
+          model = regionsModel(raw);
+          model.mapStage = await this.buildMapStage(model.regions, areaKey, request.controller.signal);
+          if (model.mapStage.error) throw model.mapStage.error;
+          break;
+        }
+        case "news": model = { ...newsUsageDashboardModel(raw), areaKey, cohort }; break;
+      }
+      if (!this.isCurrent() || this.moduleRequests.get(name) !== request) return false;
       if (name !== "news") {
         try { model.freshness = freshnessModel(raw.freshness); }
         catch { model.freshness = null; }
@@ -297,20 +381,17 @@ export class OverviewPage {
       this.moduleModels.set(name, model);
       this.moduleErrors.delete(name);
       if (persist) {
-        this.moduleRanges[name] = range;
-        this.navigate("overview", {
-          [name === "environment" ? "environmentRange" : "trendRange"]: range,
-        }, { replace: true, render: false });
+        this.commitModuleRange(name, range);
+        this.navigate("overview", { [overviewDateFields[name][0]]: range }, { replace: true, render: false });
       }
       this.renderAuxiliaryModule(name);
-      if (persist) this.installModuleDateControls([name]);
       return true;
     } catch (error) {
       if (isCancellation(error) || !this.isCurrent() || this.moduleRequests.get(name) !== request) return false;
       const message = this.moduleModels.has(name)
         ? "更新できませんでした。表示中の内容を保持しています。"
         : "データを取得できませんでした。再読込してください。";
-      if (deferCommit) return { error: message, request };
+      if (deferCommit) return { error: message, range, request };
       this.moduleErrors.set(name, message);
       this.renderAuxiliaryModule(name);
       return false;
@@ -321,7 +402,7 @@ export class OverviewPage {
   }
 
   renderAuxiliaryModules() {
-    for (const name of ["environment", "usage", "news"]) this.renderAuxiliaryModule(name);
+    for (const name of DATE_MODULES) this.renderAuxiliaryModule(name);
   }
 
   renderModuleFreshness(name) {
@@ -363,6 +444,9 @@ export class OverviewPage {
       try {
         if (name === "environment") this.renderEnvironment(model);
         else if (name === "usage") { this.renderUsage(model.usage); this.renderTasks(model.tasks); }
+        else if (name === "activity") this.renderActivity(model);
+        else if (name === "products") this.renderProducts(model);
+        else if (name === "map") this.renderRegionCharts(model, model.mapStage);
         else this.renderNewsDashboard(model);
       } catch (_error) {
         for (const part of this.moduleNames(name)) this.fail(part, new Error("グラフを表示できませんでした。再読込してください。"));
@@ -625,19 +709,28 @@ export class OverviewPage {
     ]);
   }
 
-  async prepareMapStage(results, acceptedIndices, context) {
+  usesMainPeriod(name, range, snapshotRanges) {
+    if (snapshotRanges) return snapshotRanges.has(name) && this.moduleRequests.get(name) === snapshotRanges.get(name);
+    return sameRange(this.moduleRanges[name], range);
+  }
+
+  async prepareMapStage(results, acceptedIndices, context, snapshotRanges) {
     const regionsResult = results[1];
-    if (regionsResult.status !== "fulfilled" || !acceptedIndices.has(1)) {
+    if (regionsResult.status !== "fulfilled" || !acceptedIndices.has(1) || !this.usesMainPeriod("map", normalizeDateRange(context), snapshotRanges)) {
       return { container: null, legend: null, error: null };
     }
+    return this.buildMapStage(regionsResult.value.regions, context.areaKey, this.signal);
+  }
+
+  async buildMapStage(regions, areaKey, signal) {
     try {
       const container = document.createElement("div");
       container.id = "japanMap";
       container.className = "mapCanvas";
-      await renderJapanMap(container, regionsResult.value.regions, {
-        selectedAreaKey: context.areaKey,
+      await renderJapanMap(container, regions, {
+        selectedAreaKey: areaKey,
         onSelect: (key) => this.setArea(key === this.areaKey ? "" : key),
-        signal: this.signal,
+        signal,
       });
       const legend = document.createElement("div");
       legend.className = "mapLegend";
@@ -649,11 +742,10 @@ export class OverviewPage {
     }
   }
 
-  async loadSnapshotTransaction(context = this.currentContext()) {
+  async loadSnapshotTransaction(context = this.currentContext(), snapshotRanges, asOf = new Date().toISOString()) {
     const transactionGeneration = ++this.snapshotTransactionGeneration;
     const operationGeneration = ++this.operationGeneration;
     this.setAnalyticsSnapshot(null);
-    const asOf = new Date().toISOString();
     let lastResults = null;
     for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt += 1) {
       const results = await this.fetchSnapshotSet(context, asOf);
@@ -685,7 +777,7 @@ export class OverviewPage {
         this.setAnalyticsSnapshot(null);
         return false;
       }
-      const mapStage = await this.prepareMapStage(results, decision.acceptedIndices, context);
+      const mapStage = await this.prepareMapStage(results, decision.acceptedIndices, context, snapshotRanges);
       if (
         !this.isCurrent()
         || transactionGeneration !== this.snapshotTransactionGeneration
@@ -714,7 +806,7 @@ export class OverviewPage {
           commitDecision,
           context,
           asOf,
-          mapStage,
+          mapStage, snapshotRanges,
         );
         if (!committed) return false;
         this.snapshotKey = decision.snapshotKey;
@@ -742,7 +834,7 @@ export class OverviewPage {
       return false;
     }
     const decision = this.boundedSnapshotDecision(lastResults);
-    const mapStage = await this.prepareMapStage(lastResults, decision.acceptedIndices, context);
+    const mapStage = await this.prepareMapStage(lastResults, decision.acceptedIndices, context, snapshotRanges);
     if (
       !this.isCurrent()
       || transactionGeneration !== this.snapshotTransactionGeneration
@@ -756,7 +848,7 @@ export class OverviewPage {
         { ...decision, mismatchError: error },
         context,
         asOf,
-        mapStage,
+        mapStage, snapshotRanges,
       );
       if (!committed) return false;
       this.snapshotKey = decision.snapshotKey;
@@ -781,12 +873,14 @@ export class OverviewPage {
     receiptGeneration,
     snapshotKey,
     mismatchError = null,
-  }, context, asOf, mapStage = { container: null, legend: null, error: null }) {
+  }, context, asOf, mapStage, snapshotRanges) {
     if (
       !this.isCurrent()
       || transactionGeneration !== this.snapshotTransactionGeneration
       || operationGeneration !== this.operationGeneration
     ) return false;
+    const mainRange = normalizeDateRange(context);
+    const fromSnapshot = SNAPSHOT_MODULES.filter((name) => this.usesMainPeriod(name, mainRange, snapshotRanges));
     const liveRoot = this.root;
     const stageRoot = document.createElement("div");
     const previousContext = this.currentContext();
@@ -823,15 +917,9 @@ export class OverviewPage {
       const freshness = publication?.freshness;
       const source = publication?.analyticsQuality?.sourcePipeline;
       const notes = [];
-      if (freshness?.publishedAt && Number.isFinite(Date.parse(freshness.publishedAt))) {
-        notes.push(`前回の集計完了：${displayDateTime(freshness.publishedAt)}（日本時間）。`);
-      }
-      if (freshness?.dataThrough && Number.isFinite(Date.parse(freshness.dataThrough))) {
+      if (freshness?.state === "stale" && Number.isFinite(Date.parse(freshness.dataThrough))) {
         notes.push(`集計対象は ${displayDateTime(freshness.dataThrough)}（日本時間）まで。`);
-      } else {
-        notes.push("集計の対象時刻を確認できません。");
       }
-      if (source?.state === "blocked") notes.push("最新の更新が失敗したため、前回の集計を表示しています。");
       if (source?.quarantinedEventCount > 0) notes.push(`取込時に除外されたイベントは ${source.quarantinedEventCount}件です。`);
       if (source?.unattributedQuestionCount > 0) {
         notes.push(`今回の集計でBUを確認できず、初回質問数に含めていない質問が${source.unattributedQuestionCount}件あります。`);
@@ -841,20 +929,20 @@ export class OverviewPage {
       const missing = ["全体指標", "地域", "ユーザー一覧"].filter((_, index) => !acceptedIndices.has(index));
       if (missing.length) notes.push(`未取得の項目：${missing.join("、")}。`);
       publicationStatus.textContent = [...new Set(notes)].join(" ");
-      publicationStatus.hidden = false;
+      publicationStatus.hidden = !notes.length;
       const resultError = (result, index) => (
         result.status === "fulfilled" && !acceptedIndices.has(index)
           ? mismatchError
           : result.reason
       );
       if (overviewResult.status === "fulfilled" && acceptedIndices.has(0)) {
-        this.renderOverviewPayload(overviewResult.value);
+        this.renderOverviewPayload(overviewResult.value, fromSnapshot);
       } else if (!isCancellation(resultError(overviewResult, 0))) {
         const error = resultError(overviewResult, 0);
         OVERVIEW_MODULES.forEach((name) => this.fail(name, error));
       }
       if (regionsResult.status === "fulfilled" && acceptedIndices.has(1)) {
-        this.renderRegionsModel(regionsResult.value, mapStage);
+        this.renderRegionsModel(regionsResult.value, mapStage, fromSnapshot.includes("map"));
       } else if (!isCancellation(resultError(regionsResult, 1))) {
         const error = resultError(regionsResult, 1);
         this.fail("map", error);
@@ -886,10 +974,11 @@ export class OverviewPage {
       this.root = liveRoot;
       this.setAnalyticsSnapshot = publishSnapshot;
       this.staging = false;
-      const auxiliaryPanels = ["environment", "usage", "news"]
+      const auxiliaryPanels = DATE_MODULES.filter((name) => !fromSnapshot.includes(name))
         .flatMap((name) => this.moduleNames(name))
         .map((name) => ({ name, panel: liveRoot.querySelector(`[data-module="${name}"]`) }))
         .filter(({ panel }) => panel);
+      const dateHosts = fromSnapshot.map((name) => liveRoot.querySelector(`[data-module-date="${name}"]`));
       const previouslyCommittedCanvases = [...liveRoot.querySelectorAll("canvas")]
         .filter((canvas) => !auxiliaryPanels.some(({ panel }) => panel.contains(canvas)));
       const restorePopovers = [...this.moduleDateControls.values()]
@@ -902,8 +991,20 @@ export class OverviewPage {
       for (const { name, panel } of auxiliaryPanels) {
         liveRoot.querySelector(`[data-module="${name}"]`).replaceWith(panel);
       }
-      this.renderModuleFreshness("environment");
-      this.renderModuleFreshness("usage");
+      for (const host of dateHosts) {
+        if (host) liveRoot.querySelector(`[data-module-date="${host.dataset.moduleDate}"]`).replaceWith(host);
+      }
+      for (const name of fromSnapshot) {
+        const model = name === "map" ? regionsResult.value : overviewResult.value?.models?.[name]?.value;
+        this.moduleErrors.delete(name);
+        if (model && acceptedIndices.has(name === "map" ? 1 : 0)) {
+          this.moduleModels.set(name, { ...model, freshness, ...(name === "map" ? { mapStage } : {}) });
+        } else this.moduleModels.delete(name);
+        this.commitModuleRange(name, mainRange);
+      }
+      for (const name of DATE_MODULES) {
+        if (name !== "news") this.renderModuleFreshness(name);
+      }
       restorePopovers.forEach((restore) => restore?.());
       // replaceChildren is the atomic DOM commit point. Only after it succeeds
       // may the prior chart instances be released.
@@ -942,7 +1043,7 @@ export class OverviewPage {
     }
   }
 
-  renderOverviewPayload({ envelope, models }) {
+  renderOverviewPayload({ envelope, models }, fromSnapshot) {
     const selection = this.root.querySelector("[data-summary-selection]");
     if (this.areaKey) {
       selection.hidden = false;
@@ -962,8 +1063,8 @@ export class OverviewPage {
       this.renderPart(name, () => commit(result.value));
     };
     renderModel("kpis", models.kpis, (model) => this.renderKpis(model));
-    renderModel("activity", models.activity, (model) => this.renderActivity(model));
-    renderModel("products", models.products, (model) => this.renderProducts(model));
+    if (fromSnapshot.includes("activity")) renderModel("activity", models.activity, (model) => this.renderActivity(model));
+    if (fromSnapshot.includes("products")) renderModel("products", models.products, (model) => this.renderProducts(model));
     if (!this.staging) this.renderAuxiliaryModules();
   }
 
@@ -993,10 +1094,10 @@ export class OverviewPage {
     const hourly = Array.isArray(model.hourlyQuestions)
       ? '<div class="chartBox compactChart"><canvas id="hourChart"></canvas></div>'
       : moduleMessage("時間帯別質問を確認できません。", "error");
-    body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}${modeCoverage(model.modeMeasurement, model.modeDistribution)}${model.attemptModeMeasurement ? `<h4>回答試行モード</h4>${modeCoverage(model.attemptModeMeasurement, model.attemptModes, "試行")}` : ""}</article></div>`;
+    body.innerHTML = `<div class="threeGrid"><article class="subPanel"><h4>時間帯別質問</h4>${hourly}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.deviceDistribution, "deviceChart", "デバイス")}</article><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modeDistribution, "modeChart", "利用モード")}</article></div>`;
     if (body.querySelector("#hourChart")) barChart(body.querySelector("#hourChart"), model.hourlyQuestions, { label: "質問数", summary: "時間帯別の質問数" });
     if (body.querySelector("#deviceChart")) deviceChart(body.querySelector("#deviceChart"), model.deviceDistribution, "デバイス別の利用構成");
-    if (body.querySelector("#modeChart")) modeChart(body.querySelector("#modeChart"), model.modeDistribution);
+    if (body.querySelector("#modeChart")) modeChart(body.querySelector("#modeChart"), model.modeDistribution, { showShare: true });
   }
 
   renderUsage(model) {
@@ -1018,8 +1119,14 @@ export class OverviewPage {
   renderActivity(model) {
     const body = this.body("activity");
     const chartBox = (rows, id, label, className = "") => Array.isArray(rows) ? `<div class="chartBox ${className}"><canvas id="${id}"></canvas></div>` : moduleMessage(`${label}を確認できません。`, "error");
-    body.innerHTML = `<div class="activityGrid"><article><h4>全体構成</h4>${chartBox(model.distribution, "activityChart", "全体構成", "donut")}</article><article><h4>地域別構成</h4>${chartBox(model.byArea, "areaActivityChart", "地域別構成")}</article><article><h4>役割別構成</h4>${chartBox(model.byRole, "roleActivityChart", "役割別構成")}</article></div>`;
-    if (body.querySelector("#activityChart")) doughnutChart(body.querySelector("#activityChart"), model.distribution, { summary: "全体の活性度構成" });
+    const thresholds = activityThresholdText(model);
+    const coverage = model.unclassified > 0
+      ? moduleMessage(`履歴を確認できない${displayCount(model.unclassified)}人は、5区分の集計から除外しています。`, "warning") : "";
+    const totals = (model.distribution || []).map((row) =>
+      `<tr><th scope="row"><i class="activitySwatch ${escapeHtml(row.key)}" aria-hidden="true"></i>${escapeHtml(row.label)}</th><td>${displayCount(row.count)}人</td><td>${displayRate(row.rate)}</td></tr>`
+    ).join("");
+    body.innerHTML = `${coverage}<p class="activityThresholds">${thresholds}</p><div class="activityGrid"><article><h4>全体構成</h4>${chartBox(model.distribution, "activityChart", "全体構成", "donut")}${totals ? `<table class="activityCounts" aria-label="活性度別の人数と構成比"><thead><tr><th scope="col">活性度</th><th scope="col">人数</th><th scope="col">構成比</th></tr></thead><tbody>${totals}</tbody></table>` : ""}</article><article><h4>地域別構成</h4>${chartBox(model.byArea, "areaActivityChart", "地域別構成")}</article><article><h4>役割別構成</h4>${chartBox(model.byRole, "roleActivityChart", "役割別構成")}</article></div>`;
+    if (body.querySelector("#activityChart")) doughnutChart(body.querySelector("#activityChart"), model.distribution, { summary: "全体の活性度構成", shareUnit: "人", showLegend: false });
     if (body.querySelector("#areaActivityChart")) stackedChart(body.querySelector("#areaActivityChart"), model.byArea, { summary: "地域別の活性度構成" });
     if (body.querySelector("#roleActivityChart")) stackedChart(body.querySelector("#roleActivityChart"), model.byRole, { summary: "役割別の活性度構成" });
   }
@@ -1035,16 +1142,20 @@ export class OverviewPage {
     if (body.querySelector("#productMatrix")) renderProductMatrix(body.querySelector("#productMatrix"), model.matrix);
   }
 
-  renderRegionsModel(model, mapStage) {
+  renderRegionsModel(model, mapStage, renderCharts) {
     this.root.querySelector("[data-summary-total]").textContent = model.scopeUserCount == null
       ? "人数を確認できません"
       : `${model.scopeUserCount}名`;
+    this.renderAreaChip(model.regions);
+    if (renderCharts) this.renderRegionCharts(model, mapStage);
+  }
+
+  renderRegionCharts(model, mapStage) {
     this.renderRanking(model.regions, model.issues, model.contentDiagnostics?.notice || "");
     if (mapStage.error) this.fail("map", mapStage.error);
     else if (mapStage.container && mapStage.legend) {
       this.body("map").replaceChildren(mapStage.container, mapStage.legend);
     }
-    this.renderAreaChip(model.regions);
   }
 
   renderRanking(rows, issues = [], diagnosticsNotice = "") {

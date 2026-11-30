@@ -11,7 +11,7 @@ from app.jobs.project_firestore import FirestoreProjector
 from app.services.analytics_service import (
     AnalyticsService as _ProductionAnalyticsService,
     AnalyticsSnapshotConflictError,
-    _activity_level,
+    _activity_level, _business_days,
     _published_hour_axis,
 )
 from app.settings import Settings
@@ -136,8 +136,20 @@ class _Analytics:
     def overview_events(self, **_kwargs):
         return list(self.rows)
 
-    def activity_events(self, **_kwargs):
-        return list(self.rows)
+    def activity_history(self, *, window, roster_ids, data_through, **kwargs):
+        from zoneinfo import ZoneInfo
+        from app.services.analytics_service import _attempt_rows, _as_datetime
+        records = []
+        for rid in roster_ids:
+            attempts = _attempt_rows([r for r in self.rows if r.get("roster_id") == rid and r.get("valid_question", True)])
+            times = [dt for r in attempts if (dt := _as_datetime(r.get("question_ts"))) and data_through and dt < data_through]
+            days = [stamp.astimezone(ZoneInfo("Asia/Tokyo")).date() for stamp in times if window.start_utc <= stamp < window.end_utc]
+            weekdays = [day for day in days if day.weekday() < 5]
+            records.append({"roster_id":rid, "business_question_days":len(set(weekdays)),
+                            "business_question_count":len(weekdays), "weekend_question_count":len(days)-len(weekdays),
+                            "business_usage_days":len(set(weekdays)), "has_history":bool(times),
+                            "last_used_at":max(times,default=None), "news_covered":True})
+        return records
 
     def user_metrics(self, *, window, **_kwargs):
         self.metric_windows.append(window)
@@ -193,7 +205,7 @@ class _ContractRecordingAnalytics(_Analytics):
         self.query_run_ids.append(kwargs.get("published_run_id"))
         return []
 
-    def activity_events(self, **kwargs):
+    def activity_history(self, **kwargs):
         self.query_run_ids.append(kwargs.get("published_run_id"))
         return []
 
@@ -265,7 +277,7 @@ def test_independent_usage_panels_share_overview_formulas_without_activity_query
     def unexpected_activity(**kwargs):
         raise AssertionError("independent usage panel must not reload activity")
 
-    analytics.activity_events = unexpected_activity
+    analytics.activity_history = unexpected_activity
     environment = service.environment(window=_window(now))
     trend = service.trend(window=_window(now))
     for key in ("hourlyQuestions", "deviceDistribution", "modeDistribution"):
@@ -1319,59 +1331,105 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
     }
 
 
-def test_activity_level_uses_distinct_japan_active_days_not_question_volume() -> None:
-    period_end = datetime(2026, 8, 24, 15, 0, tzinfo=timezone.utc)
-    same_day_questions = [
-        datetime(2026, 8, 24, 1, 0, tzinfo=timezone.utc),
-        datetime(2026, 8, 24, 2, 0, tzinfo=timezone.utc),
-        datetime(2026, 8, 24, 3, 0, tzinfo=timezone.utc),
-    ]
+@pytest.mark.parametrize(("question_days", "business_days", "history", "expected"), [
+    (11, 22, True, "high"), (10, 22, True, "middle"), (6, 22, True, "middle"),
+    (5, 22, True, "low"), (1, 22, True, "low"), (0, 22, True, "dormant"),
+    (0, 22, False, "unused"), (0, 22, None, None),
+    (1, 2, True, "high"), (1, 1, True, "high"), (0, 0, True, "dormant"),
+    (0, 0, False, "unused"),
+])
+def test_activity_level_boundaries(question_days, business_days, history, expected):
+    assert _activity_level(question_days, business_days, history) == expected
 
-    assert _activity_level(
-        same_day_questions,
-        end=period_end,
-        timezone_name="Asia/Tokyo",
-    ) == "low"
 
-    six_active_days = [
-        period_end - timedelta(days=offset, hours=1)
-        for offset in range(6)
-    ]
-    assert _activity_level(
-        six_active_days,
-        end=period_end,
-        timezone_name="Asia/Tokyo",
-    ) == "high"
+def test_activity_business_days_use_jst_weekdays_including_holidays():
+    from dataclasses import replace
+    october = replace(_window(datetime.now(timezone.utc)),
+                      start_utc=datetime.fromisoformat("2026-09-30T15:00:00+00:00"),
+                      end_utc=datetime.fromisoformat("2026-10-31T15:00:00+00:00"))
+    assert _business_days(october) == 22
+    assert _business_days(replace(october,start_utc=datetime.fromisoformat("2026-10-30T15:00:00+00:00"))) == 0
 
 
 @pytest.mark.parametrize(
-    ("active_day_offsets", "expected"),
+    "days, history, news_covered, firestore, stale, expected, usage_days",
     [
-        ([], "dormant"),
-        ([0], "low"),
-        ([0, 1], "low"),
-        ([0, 1, 2], "middle"),
-        ([0, 1, 2, 3, 4], "middle"),
-        ([0, 1, 2, 3, 4, 5], "high"),
-        ([13], "low"),
-        ([14], "dormant"),
+        (3, True, False, None, False, "high", None),
+        (0, False, False, False, False, None, None),
+        (0, False, True, None, False, None, 0),
+        (0, False, True, True, False, "dormant", 0),
+        (0, False, True, False, False, "unused", 0),
+        (0, False, True, False, True, None, None),
     ],
 )
-def test_activity_level_covers_all_four_segments_and_the_fourteen_day_boundary(
-    active_day_offsets: list[int],
-    expected: str,
-) -> None:
-    period_end = datetime(2026, 8, 24, 15, 0, tzinfo=timezone.utc)
-    questions = [
-        period_end - timedelta(days=offset, hours=1)
-        for offset in active_day_offsets
-    ]
+def test_activity_classification_requires_published_coverage_and_verified_history(
+    days, history, news_covered, firestore, stale, expected, usage_days,
+):
+    now = datetime.now(timezone.utc)
+    window = _window(now)
+    directory = _Directory()
+    analytics = _Analytics([])
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+    facts = {
+        "roster_id": "field_1", "business_question_days": days, "business_question_count": days + 1 if days else 0,
+        "business_usage_days": days, "weekend_question_count": 0, "last_used_at": None,
+        "has_history": history, "news_covered": news_covered,
+    }
+    read_people = []
+    analytics.activity_history = lambda **kw: [facts]
 
-    assert _activity_level(
-        questions,
-        end=period_end,
-        timezone_name="Asia/Tokyo",
-    ) == expected
+    def chat_lookup(people, *, through):
+        read_people.extend(p["roster_id"] for p in people)
+        return {"field_1": (firestore, None)}
+
+    directory.activity_chat_history = chat_lookup
+    cutoff = now - timedelta(days=2) if stale else now
+    record = service._activity_rows(directory.users[:1], window, {
+        **service._publication_snapshot(), "data_through": cutoff,
+    })["field_1"]
+    assert read_people == ([] if history else ["field_1"])
+    assert record["activity"] == expected
+    assert record["businessUsageDays"] == usage_days
+    assert record["activityLastUsedAt"] is None
+
+
+def test_historical_period_can_count_usage_days_without_proving_all_time_nonuse():
+    now = datetime.now(timezone.utc)
+    analytics = _Analytics([])
+    directory = _Directory()
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+    analytics.activity_history = lambda **kw: [{
+        "roster_id": "field_1", "has_history": False, "news_covered": False,
+        "news_period_covered": True, "business_usage_days": 0,
+    }]
+    record = service._activity_rows(directory.users[:1], _window(now - timedelta(days=30)),
+                                    service._publication_snapshot())["field_1"]
+    assert record["activity"] is None
+    assert record["businessUsageDays"] == 0
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_all_activity_percentages_use_only_classified_people(measured):
+    directory = _Directory()
+    directory.users.append({
+        **directory.users[0], "roster_id": "field_2", "name": "別利用者", "email": "field2@example.com",
+    })
+    analytics = _Analytics([])
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+    analytics.activity_history = lambda **kw: [
+        {"roster_id": rid, "has_history": measured and rid == "field_1", "news_covered": False}
+        for rid in kw["roster_ids"]
+    ]
+    response = service.overview(window=_window(datetime.now(timezone.utc)))
+    assert response["scopeUserCount"] == 2
+    assert response["activityUnclassified"] == (1 if measured else 2)
+    grouped = response["activityByArea"] + response["activityByRole"]
+    assert all(row["total"] == int(measured) for row in grouped)
+    for segments in [response["activityDistribution"], *(row["segments"] for row in grouped)]:
+        assert sum(item["count"] for item in segments) == int(measured)
+        for item in segments:
+            expected = (1 if item["key"] == "dormant" else 0) if measured else None
+            assert item["rate"] == expected
 
 
 def test_current_mode_denominator_excludes_standard_missing_and_invalid_modes():

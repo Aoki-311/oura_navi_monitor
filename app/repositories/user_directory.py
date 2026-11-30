@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import hashlib
 from functools import cached_property
+from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
 from secrets import token_bytes
 import unicodedata
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-from google.api_core.exceptions import AlreadyExists
+from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.domain.identity_reconciliation import email_attribution_since, history_emails, reconcile_identities
-from app.domain.production_chat import confirmed_source_settings, production_roots, read_verified_root, source_profile
+from app.domain.production_chat import accepts_child, matches_chat_source, confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
 from app.repositories.person_numbers import PersonNumberRegistry
+from app.repositories.read_cache import PublishedReadCache
 from app.settings import Settings
 
 
@@ -508,8 +511,71 @@ class UserDirectoryRepository:
             expected_updated_at=expected_updated_at,
         )
 
+    @cached_property
+    def _chat_history_reads(self):
+        return PublishedReadCache(max_entries=512)
+
+    def activity_chat_history(self, people, *, through):
+        """Verify a missing published footprint, using identity and timestamps only."""
+        # Share the root lookup and individual results between overview, user
+        # lists and different cohorts at the same published watermark.
+        epoch = int(monotonic() // 300)
+        verified, states, profile = self._chat_history_reads.read(("roots", epoch), self.connection_roots)
+        collections = production_roots(self._settings)
+        sources_ready = all(states.get(space) == "ready" for space in collections)
+
+        def read(person):
+            subject, email = person.get("user_id"), person["email"].strip().casefold()
+            candidates = [root for root in verified if (subject and root.subject == subject) or root.email == email]
+            spaces = {root.space for root in candidates}
+            if len(spaces) != len(candidates) or any(
+                    not subject or root.subject != subject or not email or root.email != email
+                    for root in candidates):
+                return None, None
+            used, latest, undated = False, None, False
+            try:
+                for root in candidates:
+                    uid = self._client.collection(collections[root.space]).document(root.key)
+                    chats = uid.collection("conversations").select(["space_id", "spaceId"]).stream()
+                    for chat in chats:
+                        if not matches_chat_source(chat.to_dict() or {}, root.space):
+                            continue
+                        fields = ["role", "timestamp", "updatedAt", "space_id", "spaceId"]
+                        for message in chat.reference.collection("messages").select(fields).stream():
+                            payload = message.to_dict() or {}
+                            if payload.get("role") not in {"user", "assistant"} or not accepts_child(payload, root.space):
+                                continue
+                            stamp = payload.get("timestamp") or payload.get("updatedAt")
+                            try:
+                                stamp = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                            except (TypeError, ValueError):
+                                undated = True
+                                continue
+                            if stamp.tzinfo is None:
+                                undated = True
+                            elif stamp < through:
+                                used, latest = True, max(latest, stamp) if latest else stamp
+            except GoogleAPICallError:
+                return (True, latest) if used or undated else (None, None)
+            if used:
+                return True, latest
+            if undated:
+                # A verified message proves use even when an old writer omitted
+                # its timestamp. It supplies neither a date nor a period count.
+                return True, None
+            if not sources_ready:
+                return None, None
+            return False, None
+
+        def cached_read(person):
+            key = ("person", epoch, through, profile, person["roster_id"], person.get("user_id"), person["email"])
+            return person["roster_id"], self._chat_history_reads.read(key, lambda: read(person))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(pool.map(cached_read, people))
+
     def connection_roots(self):
-        """Read the production root identity index on explicit admin request only."""
+        """Read the production root identity index without message bodies."""
         from google.api_core.exceptions import GoogleAPICallError
 
         verified, states = [], {"lcs": "source_pending", "misw": "source_pending"}

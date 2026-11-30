@@ -1,5 +1,5 @@
 import { escapeHtml, moduleMessage } from "./dom.js";
-import { currentModeRows } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, currentModeRows } from "../viewModels/labels.js";
 
 const instances = new Map();
 
@@ -11,7 +11,7 @@ const palette = Object.freeze({
 
 const centerTotalPlugin = {
   id: "ouraCenterTotal",
-  afterDraw(chartInstance) {
+  afterDatasetsDraw(chartInstance) {
     const { ctx, chartArea } = chartInstance;
     if (!chartArea) return;
     const total = chartInstance.data.datasets[0]?.data.reduce((sum, value) => sum + Number(value || 0), 0) || 0;
@@ -100,7 +100,7 @@ export function barChart(canvas, rows, { label = "件数", horizontal = false, c
   }, { summary, headers: ["項目", label], rows: rows.map((row) => [row.label, row.count]) });
 }
 
-export function modeChart(canvas, rows) {
+export function modeChart(canvas, rows, { showShare = false } = {}) {
   const current = currentModeRows(rows);
   if (!current.some((row) => row.count > 0)) {
     return showChartMessage(canvas, "社内モード・社外モードに該当する質問はありません。");
@@ -109,6 +109,7 @@ export function modeChart(canvas, rows) {
   return doughnutChart(canvas, current, {
     summary: "初回質問の社内モード・社外モードの構成",
     colors: current.map((row) => colors[row.key]),
+    shareUnit: showShare ? "件" : "",
   });
 }
 
@@ -120,17 +121,30 @@ export function deviceChart(canvas, rows, summary) {
 export function doughnutChart(canvas, rows, {
   summary = "構成比の円グラフ",
   colors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet, palette.cyan],
+  shareUnit = "", showLegend = true,
 } = {}) {
   if (noRows(canvas, rows) || rows.every((row) => Number(row.count) === 0)) return showChartMessage(canvas, "この期間のデータはありません。");
+  const total = rows.reduce((sum, row) => sum + row.count, 0);
+  const percent = (count) => new Intl.NumberFormat("ja-JP", {
+    style: "percent", maximumFractionDigits: 1,
+  }).format(count / total);
+  const plugins = { ...baseOptions.plugins, legend: { ...baseOptions.plugins.legend, display: showLegend } };
+  if (shareUnit) {
+    plugins.tooltip = { ...plugins.tooltip, callbacks: {
+      title: () => "",
+      label: ({ raw, label }) => `${label}　${Number(raw).toLocaleString("ja-JP")}${shareUnit}（${percent(raw)}）`,
+    } };
+  }
   return chart(canvas, {
     type: "doughnut",
     data: {
       labels: rows.map((row) => row.label),
       datasets: [{ data: rows.map((row) => row.count), backgroundColor: colors, borderWidth: 0 }],
     },
-    options: { responsive: true, maintainAspectRatio: false, cutout: "70%", plugins: baseOptions.plugins, animation: baseOptions.animation },
+    options: { responsive: true, maintainAspectRatio: false, cutout: "70%", plugins, animation: baseOptions.animation },
     plugins: [centerTotalPlugin],
-  }, { summary, headers: ["項目", "件数"], rows: rows.map((row) => [row.label, row.count]) });
+  }, { summary, headers: shareUnit ? ["項目", shareUnit === "人" ? "人数" : "件数", "構成比"] : ["項目", "件数"],
+    rows: rows.map((row) => shareUnit ? [row.label, row.count, percent(row.count)] : [row.label, row.count]) });
 }
 
 // Chart labels also supply tooltip titles. The visible caption remains readable
@@ -205,9 +219,9 @@ export function newsUsageTrendChart(canvas, rows) {
 
 export function stackedChart(canvas, rows, { summary = "活性度構成の100パーセント積み上げ棒グラフ" } = {}) {
   if (noRows(canvas, rows)) return null;
-  const keys = ["high", "middle", "low", "dormant"];
-  const labels = { high: "高アクティブ", middle: "中アクティブ", low: "低アクティブ", dormant: "休眠ユーザー" };
-  const colors = [palette.green, palette.blue, palette.amber, palette.slate];
+  const keys = Object.keys(ACTIVITY_LABELS);
+  const labels = ACTIVITY_LABELS;
+  const colors = [palette.green, palette.blue, palette.amber, palette.slate, palette.violet];
   const tableRows = [];
   const datasets = keys.map((key, index) => ({
     label: labels[key],

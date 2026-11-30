@@ -104,8 +104,8 @@ def test_missing_published_run_id_never_falls_back_to_another_reader() -> None:
         lambda: repository.overview_events(
             window=_window(), published_run_id=None
         ),
-        lambda: repository.activity_events(
-            end=_window().end_utc, published_run_id=None
+        lambda: repository.activity_history(
+            window=_window(), roster_ids=[], data_through=None, published_run_id=None
         ),
         lambda: repository.user_detail_events(
             roster_id="roster_1",
@@ -141,3 +141,47 @@ def test_user_log_query_scopes_facts_before_optional_message_reference_join():
     assert repository.user_log_events(window=_window(), roster_ids=[], published_run_id="published",
                                       include_message_ids=True) == []
     assert len(client.calls) == 2
+
+
+def test_activity_query_scopes_request_days_and_actual_news_operations_to_each_publication():
+    from app.domain.news_activity import ACTIVE_EVENT_NAMES
+
+    client = _Client()
+    repository = AnalyticsRepository(Settings(
+        monitor_analytics_start_at="2026-03-16T00:00:00+09:00",
+        monitor_news_usage_source_service="lcs-rag-app",
+        monitor_news_usage_start_at="2026-03-16T00:00:00+09:00",
+    ), client=client)
+    repository.activity_history(window=_window(), roster_ids=["b", "a", "a"],
+                                published_run_id="published", data_through=_window().end_utc)
+    sql, config, _ = client.calls[0]
+    params = {item.name: item for item in config.query_parameters}
+    assert params["people"].values == ["a", "b"]
+    assert set(params["news_actions"].values) == ACTIVE_EVENT_NAMES
+    assert "question_date BETWEEN @history_start_date" in sql
+    assert "snapshot_run_id = @published_run_id" in sql
+    assert "QUALIFY ROW_NUMBER()" in sql and "history_identity_pending" in sql
+    assert "event_name = 'summary_view' AND trigger = 'manual'" in sql
+    assert "r.snapshot_run_id = n.roster_snapshot_run_id" in sql
+    assert "HAVING COUNT(*) = 1" in sql
+    assert "user_message_count" in sql and "assistant_message_count" in sql
+    assert "business_question_days" in sql and "weekend_question_count" in sql
+    assert "COALESCE(space_id, 'unattributed')" in sql
+
+
+def test_activity_query_does_not_assume_nonuse_when_the_news_publication_cannot_be_read():
+    from google.api_core.exceptions import Forbidden
+
+    repository = AnalyticsRepository(Settings(
+        monitor_analytics_start_at="2026-03-16T00:00:00+09:00",
+        monitor_news_usage_source_service="lcs-rag-app",
+        monitor_news_usage_start_at="2026-03-16T00:00:00+09:00",
+    ), client=_Client())
+    def run(sql, params):
+        if "news_usage_published_events" in sql:
+            raise Forbidden("News read unavailable")
+        assert "FALSE AS news_covered" in sql
+        return [{"roster_id": "a", "news_covered": False}]
+    repository._run = run
+    assert repository.activity_history(window=_window(), roster_ids=["a"], published_run_id="published",
+                                       data_through=_window().end_utc) == [{"roster_id": "a", "news_covered": False}]

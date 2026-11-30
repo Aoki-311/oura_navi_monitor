@@ -2,7 +2,7 @@ import { analyticsMetadataModel, coverageModel, measurementModel, scopeMetadataM
 import { canonicalDepartment, displayDepartment, isSummaryUser } from "../contracts/analysisScopes.js";
 import { contentDiagnosticsModel as parseContentDiagnostics } from "./contentDiagnosticsAdapter.js";
 
-const ACTIVITY_KEYS = new Set(["high", "middle", "low", "dormant"]);
+import { ACTIVITY_LABELS } from "../viewModels/labels.js";
 
 function requiredText(value, key) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${key}を確認できません。`);
@@ -60,7 +60,7 @@ export function usersModel(payload, expectedScope = "user_map") {
     }
     try {
       const rowIssues = [];
-      const activity = ACTIVITY_KEYS.has(row?.activity) ? row.activity : null;
+      const activity = Object.hasOwn(ACTIVITY_LABELS, row?.activity) ? row.activity : null;
       if (!activity) rowIssues.push("活性度は未計測です。");
       const activeDays7 = Number.isInteger(row?.activeDays7) && row.activeDays7 >= 0 ? row.activeDays7 : null;
       const userMessageCount7 = Number.isInteger(row?.userMessageCount7) && row.userMessageCount7 >= 0 ? row.userMessageCount7 : null;
@@ -98,7 +98,12 @@ export function usersModel(payload, expectedScope = "user_map") {
         userMessageCountInPeriod: requiredNumber(row?.userMessageCountInPeriod, "期間内質問数", { integer: true }),
         completeDelivery,
         activity,
-        activityLabel: activity ? requiredText(row?.activityLabel, "活性度ラベル") : "未測定",
+        activityLabel: activity ? ACTIVITY_LABELS[activity] : (row?.activityLabel === "履歴未確認" ? "履歴未確認" : "未測定"),
+        businessQuestionDays: row.businessQuestionDays,
+        businessQuestionCount: row.businessQuestionCount,
+        businessUsageDays: row.businessUsageDays,
+        weekendQuestionCount: row.weekendQuestionCount,
+        activityLastUsedAt: row.activityLastUsedAt,
         issues: rowIssues,
       };
       issues.push(...rowIssues.map((message) => `${item.rosterId}: ${message}`));

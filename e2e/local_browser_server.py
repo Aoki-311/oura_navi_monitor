@@ -77,8 +77,6 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
         def overview_events(self, *, window, **kwargs):
             return [row for row in self.rows if window.start_utc <= row["question_ts"] < window.end_utc]
 
-        def activity_events(self, *, end, **kwargs):
-            return [row for row in self.rows if end - timedelta(days=14) <= row["question_ts"] < end]
         def user_detail_events(self, *, roster_id, **kwargs):
             return [row for row in self.overview_events(**kwargs) if row["roster_id"] == roster_id]
 

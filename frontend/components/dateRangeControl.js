@@ -18,6 +18,21 @@ function shiftDate(value, days) {
   return new Date(Date.parse(`${value}T00:00:00Z`) + days * 86400_000).toISOString().slice(0, 10);
 }
 
+// URL prefixes for independently adjustable sections of the summary.
+export const overviewDateFields = Object.freeze({
+  environment: ["environmentRange", "env_"],
+  usage: ["trendRange", "trend_"],
+  activity: ["activityRange", "act_"],
+  map: ["mapRange", "map_"],
+  products: ["productsRange", "prod_"],
+  news: ["newsRange", "news_"],
+});
+
+export function overviewRouteDates(rangeFor) {
+  return Object.fromEntries(Object.entries(overviewDateFields).map(([name, [field, prefix]]) =>
+    [field, rangeFor(name, field, prefix)]));
+}
+
 export function normalizeDateRange(value = {}, asOf) {
   const range = typeof value === "string" ? { preset: value } : value || {};
   const preset = Object.hasOwn(PRESETS, range.preset) || ["custom", "last_60d", "all"].includes(range.preset) ? range.preset : "last_7d";
@@ -44,13 +59,18 @@ export function periodLabel(range) {
   return value.start === value.end ? label(value.start) : `${label(value.start)} — ${label(value.end)}`;
 }
 
-export function renderDateRangeControl(id, range, { compact = false, label = "集計期間", refresh = true } = {}) {
+function rangeButtonText(value, shortCustom) {
+  if (shortCustom && value.preset === "custom") return "期間を変更";
+  return PRESETS[value.preset]?.[0] || periodLabel(value);
+}
+
+export function renderDateRangeControl(id, range, { compact = false, label = "集計期間", refresh = true, shortCustom = false } = {}) {
   const value = normalizeDateRange(range);
   const calendarIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 2v6m10-6v6M3 11h18"/></svg>';
   const popupId = `${id}-popup`;
-  return `<form id="${escapeHtml(id)}" class="dateRangeControl ${compact ? "isCompact" : ""}" data-date-range>
+  return `<form id="${escapeHtml(id)}" class="dateRangeControl ${compact ? "isCompact" : ""}" data-date-range${shortCustom ? " data-short-custom" : ""}>
     <div class="dateRangeApplied"><small>${escapeHtml(label)}</small><strong data-applied-range>${escapeHtml(periodLabel(value))}</strong></div>
-    <div class="dateRangeEditor"><button type="button" class="dateRangeTrigger" data-range-trigger popovertarget="${escapeHtml(popupId)}" aria-controls="${escapeHtml(popupId)}" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}を選択">${calendarIcon}<span data-range-trigger-label>${escapeHtml(PRESETS[value.preset]?.[0] || periodLabel(value))}</span><span class="dateRangeChevron" aria-hidden="true">⌄</span></button>${refresh ? `<button type="button" class="iconButton dateRangeRefresh" data-range-refresh aria-label="再読込" title="表示中の期間を再読込">${refreshIcon}</button>` : ""}</div>
+    <div class="dateRangeEditor"><button type="button" class="dateRangeTrigger" data-range-trigger popovertarget="${escapeHtml(popupId)}" aria-controls="${escapeHtml(popupId)}" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}を選択">${calendarIcon}<span data-range-trigger-label>${escapeHtml(rangeButtonText(value, shortCustom))}</span><span class="dateRangeChevron" aria-hidden="true">⌄</span></button>${refresh ? `<button type="button" class="iconButton dateRangeRefresh" data-range-refresh aria-label="再読込" title="表示中の期間を再読込">${refreshIcon}</button>` : ""}</div>
     <input type="hidden" name="start" value="${escapeHtml(value.start)}"><input type="hidden" name="end" value="${escapeHtml(value.end)}">
     <div id="${escapeHtml(popupId)}" class="dateRangePopup" data-range-popup popover="auto" role="dialog" aria-label="${escapeHtml(label)}を選択">
       <div class="dateRangePopupHead"><span>${escapeHtml(label)}を選択</span><div class="dateRangePresets" role="group" aria-label="期間の候補">${Object.entries(PRESETS).map(([key, [text]]) => `<button type="button" data-range-preset="${key}" aria-pressed="${value.preset === key}">${text}</button>`).join("")}</div></div>
@@ -275,7 +295,7 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
       if (next.preset === applied.preset && next.start === applied.start && next.end === applied.end) return;
       applied = next;
       form.querySelector("[data-applied-range]").textContent = periodLabel(applied);
-      trigger.querySelector("[data-range-trigger-label]").textContent = PRESETS[applied.preset]?.[0] || periodLabel(applied);
+      trigger.querySelector("[data-range-trigger-label]").textContent = rangeButtonText(applied, form.hasAttribute("data-short-custom"));
       if (popup.matches(":popover-open")) updateDraft();
       else reset();
     },

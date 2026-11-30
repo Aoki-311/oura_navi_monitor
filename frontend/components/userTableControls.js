@@ -1,5 +1,5 @@
 import { escapeHtml } from "./dom.js";
-import { currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
 import { compareNullable } from "./collection.js";
 import { displayCount, displayMeasuredRate, displayDateTime } from "../viewModels/formatters.js";
 import { canonicalDepartment } from "../contracts/analysisScopes.js";
@@ -15,7 +15,7 @@ const userColumns = {
   success: ["回答成功率", "successRate"],
   activity: ["活性度", "activityLevel"],
 };
-const activityLabels = {high: "高アクティブ", middle: "中アクティブ", low: "低アクティブ", dormant: "休眠"};
+const activityLabels = ACTIVITY_LABELS;
 const MAX_FILTER_VALUES = 100;
 const filterFields = Object.values(userColumns).map(([, field]) => field).filter((field) => field !== "rosterId");
 const filterIcon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 3h12l-4.7 5.4v4.1l-2.6 1V8.4Z" stroke-linejoin="round"/></svg>';
@@ -100,7 +100,7 @@ function compareUserColumn(left, right, direction) {
 export function chooserRows(users, filters, query, sort) {
   const [key, direction] = sort.split("_");
   const sortValue = (row) => {
-    if (key === "activity") return ["dormant", "low", "middle", "high"].indexOf(row.activity);
+    if (key === "activity") return ["unused", "dormant", "low", "middle", "high"].indexOf(row.activity);
     if (key === "success") return row.completeDelivery?.value;
     if (key === "days") return row.activeDaysInPeriod;
     if (key === "messages") return row.userMessageCountInPeriod;
@@ -145,6 +145,20 @@ function columnHeading(key, label, field, sort, filtered) {
     </div></th>`;
 }
 
+function activityCell(row, chooser) {
+  const badge = `<span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span>`;
+  if (chooser || !Number.isInteger(row.businessQuestionDays)) return badge;
+  const facts = [
+    ["営業日の質問日数", displayCount(row.businessQuestionDays) + "日"],
+    ["営業日の質問数", displayCount(row.businessQuestionCount) + "件"],
+    ["営業日の利用日数", row.businessUsageDays == null ? "未確認" : displayCount(row.businessUsageDays) + "日"],
+    ["確認済みの最終利用", displayDateTime(row.activityLastUsedAt)],
+    ["土日の質問数", displayCount(row.weekendQuestionCount) + "件"],
+  ];
+  return `<details class="activityFacts"><summary>${badge}</summary><dl>${facts.map(([label, value]) =>
+    `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}</dl></details>`;
+}
+
 function tableRow(row, range, chooser) {
   const link = detailLink(row, range, chooser);
   const employment = employmentLabel(row.employmentType, row.role, row.department);
@@ -157,7 +171,7 @@ function tableRow(row, range, chooser) {
     <td class="gridNumber">${displayCount(row.activeDaysInPeriod)}</td>
     <td class="gridNumber">${displayCount(row.userMessageCountInPeriod)}</td>
     <td class="gridNumber">${escapeHtml(displayMeasuredRate(row.completeDelivery))}</td>
-    <td><span class="activityBadge ${escapeHtml(row.activity || "unknown")}">${escapeHtml(row.activityLabel)}</span></td>
+    <td>${activityCell(row, chooser)}</td>
     ${chooser ? "" : `<td>${link}</td>`}
   </tr>`;
 }

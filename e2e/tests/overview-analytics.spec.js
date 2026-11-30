@@ -373,6 +373,23 @@ test("a failed staged map refresh keeps the committed SVG and disables CSV", asy
   await expect(page.locator("#exportButton")).toBeDisabled();
 });
 
+test("activity threshold text only lists core days that can actually occur", async ({ page }) => {
+  const figures = {};
+  await installApiMocks(page, { overviewOverride: figures });
+  const examples = [
+    [0, 0, 0, "この期間に営業日はありません。"],
+    [1, 1, 1, "営業日 1日 · ヘビー 1日以上 · ヘビーを優先するため、コアに該当する日数はありません。"],
+    [2, 1, 1, "営業日 2日 · ヘビー 1日以上 · ヘビーを優先するため、コアに該当する日数はありません。"],
+    [3, 2, 1, "営業日 3日 · ヘビー 2日以上 · コア 1日"],
+    [22, 11, 6, "営業日 22日 · ヘビー 11日以上 · コア 6日～10日"],
+  ];
+  for (const [days, heavy, core, label] of examples) {
+    Object.assign(figures, { activityBusinessDays: days, activityHeavyMinDays: heavy, activityCoreMinDays: core });
+    await page.goto("/dashboard");
+    await expect(page.locator(".activityThresholds")).toHaveText(label);
+  }
+});
+
 test("a chart library failure preserves numerical tables and export", async ({ page }) => {
   await installApiMocks(page);
   await page.goto("/dashboard");
@@ -381,8 +398,8 @@ test("a chart library failure preserves numerical tables and export", async ({ p
   await page.locator("#mainPeriod [data-range-refresh]").click();
   const fallback = page.locator('[data-module="activity"] .chartFallback table').first();
   await expect(fallback).toBeVisible();
-  await expect(fallback).toContainText("件数");
-  await expect(page.locator("#usageChart")).toBeVisible();
+  await expect(fallback.locator("thead")).toContainText("人数");
+  await expect(page.locator('[data-module="usage"] .chartFallback table')).toBeVisible();
   await page.locator("#usage-period [data-range-refresh]").click();
   const usageFallback = page.locator('[data-module="usage"] .chartFallback table');
   await expect(usageFallback).toBeVisible();
@@ -1193,7 +1210,7 @@ test("stale freshness metadata never hides otherwise available data", async ({ p
   await expect(page.locator("[data-publication-freshness]")).toBeVisible();
   await expect(page.locator("[data-publication-freshness]")).toContainText("更新が遅れています");
   await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:00");
-  await expect(page.locator("[data-publication-status]")).toContainText("2026/08/20 09:05");
+  await expect(page.locator("[data-publication-status]")).not.toContainText("前回の集計完了");
   await expect(page.locator("#kpis .kpiCard")).toHaveCount(6);
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
   await expect(page.locator("#regionRanking")).toContainText("関西");
@@ -1213,13 +1230,20 @@ test("a displayed publication warns when its server freshness deadline passes", 
   await expect(page.locator("#overviewUsers")).toContainText("roster_1");
 });
 
-test("independently dated usage panels keep their own expiry when the main snapshot advances", async ({ page }) => {
+test("module freshness follows its endpoint after a top-level period change", async ({ page }) => {
   await page.clock.install({ time: new Date("2026-08-23T01:00:00Z") });
   const first = { state: "fresh", dataThrough: "2026-08-22T23:03:00Z", freshUntil: "2026-08-23T01:03:00Z" };
   const later = { state: "fresh", dataThrough: "2026-08-22T23:10:00Z", freshUntil: "2026-08-23T01:10:00Z" };
   const requests = [];
   await installApiMocks(page, { overviewOverride: { freshness: first },
     overviewByPreset: { last_14d: { freshness: later } }, requests });
+  // The independent endpoint may still serve an older publication even after
+  // every panel has applied the top calendar's date range.
+  await page.route(/\/api\/analytics\/(?:environment|trend)(?:\?.*)?$/, async (route) => {
+    if (new URL(route.request().url()).searchParams.get("preset") !== "last_14d") return route.fallback();
+    requests.push({ path: new URL(route.request().url()).pathname });
+    return route.fulfill({ json: { ...overview, freshness: first } });
+  });
   await page.goto("/dashboard");
   await expect(page.locator("#usageChart")).toBeVisible();
   await expect(page.locator("[data-module-freshness]")).toHaveCount(0);
@@ -1227,7 +1251,7 @@ test("independently dated usage panels keep their own expiry when the main snaps
   const initial = trendRequests();
   await applyPeriod(page, "last_14d");
   await expect(page.locator('[data-module-freshness="usage"]')).toBeAttached();
-  expect(trendRequests()).toBe(initial);
+  expect(trendRequests()).toBe(initial + 1);
   await page.clock.fastForward(181_000);
   await expect(page.locator("[data-publication-freshness]")).toBeHidden();
   await expect(page.locator('[data-module-freshness="environment"]')).toBeVisible();

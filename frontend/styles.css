@@ -945,3 +945,22 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 }
 
 .gridFilterNumber { display: grid; gap: 5px; }
+
+.activityThresholds { margin: 6px 0 14px; color: var(--text-soft); font-size: 14px; }
+.activityThresholds:empty { display: none; }
+.activityCounts { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.activityCounts th, .activityCounts td { padding: 5px 7px; text-align: end; font-size: 14px; }
+.activityCounts th:first-child { text-align: start; }
+.activityCounts tbody th { font-weight: 500; }
+.activityFacts summary { cursor: pointer; }
+.activityFacts dl { font-size: 13px; margin: 8px 0; }
+.activityFacts dl div { display: flex; justify-content: space-between; gap: 10px; }
+.activityFacts dd { margin: 0; }
+.activityBadge.unused { color: #c9c1f3; background: rgba(139, 123, 232, .15); }
+
+.activitySwatch { display: inline-block; width: .65em; height: .65em; margin-inline-end: .5em; border-radius: 50%; }
+.activitySwatch.high { background: #2db77c; }
+.activitySwatch.middle { background: #4f7cff; }
+.activitySwatch.low { background: #d99b3d; }
+.activitySwatch.dormant { background: #64748b; }
+.activitySwatch.unused { background: #8b7be8; }

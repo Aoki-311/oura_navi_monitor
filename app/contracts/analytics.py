@@ -129,7 +129,7 @@ class UsageTrendRow(AnalyticsModel):
 
 
 class ActivitySegment(AnalyticsModel):
-    key: Literal["high", "middle", "low", "dormant"]
+    key: Literal["high", "middle", "low", "dormant", "unused"]
     label: str
     count: int
     rate: float | None
@@ -217,7 +217,12 @@ class UserRow(AttemptCounts):
     activeDaysInPeriod: int = Field(ge=0)
     userMessageCountInPeriod: int = Field(ge=0)
     completeDelivery: RateMeasurement
-    activity: Literal["high", "middle", "low", "dormant"] | None
+    activity: Literal["high", "middle", "low", "dormant", "unused"] | None
+    businessQuestionDays: int | None = None
+    businessQuestionCount: int | None = None
+    businessUsageDays: int | None = None
+    weekendQuestionCount: int | None = None
+    activityLastUsedAt: str | None = None
     activityLabel: str
 
 
@@ -330,6 +335,10 @@ class OverviewResponse(AnalyticsModel):
     usageTrend: list[UsageTrendRow]
     requestTasks: list[DistributionRow]
     taskMeasurement: MeasurementCoverage
+    activityBusinessDays: int
+    activityHeavyMinDays: int
+    activityCoreMinDays: int
+    activityUnclassified: int = 0
     activityDistribution: list[ActivitySegment]
     activityByArea: list[ActivityStack]
     activityByRole: list[ActivityStack]

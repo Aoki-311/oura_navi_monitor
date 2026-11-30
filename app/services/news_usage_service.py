@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.domain.news_activity import ACTIVE_EVENT_NAMES
+
 import csv
 import io
 import json
@@ -42,15 +44,6 @@ EVENT_NAMES = frozenset(
     }
 )
 CHANNELS = frozenset({"news", "society"})
-ACTIVE_EVENT_NAMES = frozenset(
-    {
-        "tab_view",
-        "filter_change",
-        "detail_view",
-        "outbound_click",
-        "export_started",
-    }
-)
 MAX_POPULAR_ARTICLES = 100
 
 

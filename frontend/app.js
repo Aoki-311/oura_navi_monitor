@@ -3,7 +3,7 @@ import { createExportJob, deleteExportJob, isCancellation } from "./api/client.j
 import { exportJobModel } from "./adapters/exportAdapter.js";
 import { destroyAllCharts } from "./components/charts.js";
 import { OverviewPage } from "./pages/overviewPage.js";
-import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeControl } from "./components/dateRangeControl.js";
+import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeControl, overviewDateFields, overviewRouteDates } from "./components/dateRangeControl.js";
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
@@ -22,7 +22,7 @@ let exportExpiryTimer = 0;
 const toastElement = document.querySelector("#toast");
 const validPresets = new Set(["today", "last_7d", "last_14d", "last_30d", "last_60d", "all", "custom"]);
 const validCohorts = new Set(["all", "dm", "hcs", "block"]);
-const validActivities = new Set(["", "high", "middle", "low", "dormant"]);
+const validActivities = new Set(["", "high", "middle", "low", "dormant", "unused"]);
 const validManagementStatuses = new Set(["all", "active", "inactive"]);
 
 const validManagementSorts = new Set(["name_asc", "updated_desc", "area_asc"]);
@@ -101,8 +101,7 @@ function stateFromUrl() {
     roster: page === "user" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
     area: page === "overview" ? (params.get("area") || "") : "",
     ...mainRange,
-    environmentRange: readRange("env_", mainRange),
-    trendRange: readRange("trend_", mainRange),
+    ...overviewRouteDates((_name, _field, prefix) => readRange(prefix, mainRange)),
     overviewQuery: historyQuery(params, "overview_q"),
     overviewActivity: validActivities.has(params.get("overview_activity") || "") ? (params.get("overview_activity") || "") : "",
     overviewSort: userSort(params.get("overview_sort"), "last_desc"),
@@ -138,8 +137,7 @@ function dashboardUrl(state) {
     }
   };
   writeRange("", state, { preset: "last_7d" });
-  writeRange("env_", state.environmentRange, state);
-  writeRange("trend_", state.trendRange, state);
+  for (const [field, prefix] of Object.values(overviewDateFields)) writeRange(prefix, state[field], state);
   const optional = {
     overview_q: linkableRoster(state.overviewQuery) ? state.overviewQuery : "",
     overview_filters: Object.keys(state.overviewFilters || {}).length ? JSON.stringify(state.overviewFilters) : "",
@@ -237,8 +235,7 @@ function navigate(page, values = {}, options = {}) {
     preset: values.preset ?? current.preset,
     start: values.start ?? current.start,
     end: values.end ?? current.end,
-    environmentRange: values.environmentRange ?? current.environmentRange,
-    trendRange: values.trendRange ?? current.trendRange,
+    ...overviewRouteDates((_name, field) => values[field] ?? current[field]),
     roster: page === "user" ? (values.roster ?? (current.page === "user" ? current.roster : "")) : "",
     area: values.area ?? ((page === current.page && page === "overview") ? current.area : ""),
     overviewQuery: values.overviewQuery ?? current.overviewQuery,
@@ -354,12 +351,13 @@ function renderDateRange(state) {
     dateRangeHost.replaceChildren();
     return;
   }
-  dateRangeHost.innerHTML = renderDateRangeControl("mainPeriod", state);
+  dateRangeHost.innerHTML = renderDateRangeControl("mainPeriod", state, { shortCustom: state.page === "overview" });
   mainDateControl = bindDateRangeControl(dateRangeHost, {
     range: state,
     onApply: (range) => {
       const current = stateFromUrl();
-      navigate(current.page, { ...range, roster: current.roster, area: current.area, overviewPage: 1, userPage: 1 }, { replace: true });
+      const resetModules = current.page === "overview" ? overviewRouteDates(() => range) : {};
+      navigate(current.page, { ...range, ...resetModules, roster: current.roster, area: current.area, overviewPage: 1, userPage: 1 }, { replace: true });
     },
     onRefresh: () => { if (canLeaveCurrentPage()) void render({ forceAnalyticsRefresh: true }); },
   });
@@ -494,8 +492,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       const context = activePage.instance.currentContext();
       const committedState = {
         ...navigation.state,
-        environmentRange: { ...activePage.instance.moduleRanges.environment },
-        trendRange: { ...activePage.instance.moduleRanges.usage },
+        ...overviewRouteDates((name) => activePage.instance.moduleRanges[name]),
         preset: context.preset,
         area: context.areaKey,
         cohort: context.cohort,
