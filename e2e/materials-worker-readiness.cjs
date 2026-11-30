@@ -2,6 +2,7 @@
 const fs = require("node:fs/promises");
 const assert = require("node:assert/strict");
 const {chromium, expect} = require("playwright/test");
+const {api, replacement, uploadForm} = require("./materials-browser-helpers.cjs");
 
 async function main() {
   const [project, output] = process.argv.slice(2);
@@ -15,36 +16,34 @@ async function main() {
 
   const documents = "http://" + emulator + "/v1/projects/" + project + "/databases/(default)/documents/";
   const library = "lcs-common-knowledge_1779621304899";
-  const manifest = "gs://lcs_rag_source/manifests/";
-  const form = {
-    old_id: "local-annual-2025", new_id: "local-annual-2026",
-    old_manifest: manifest + "local-annual-2025.jsonl", new_manifest: manifest + "local-annual-2026.jsonl",
-  };
   const browser = await chromium.launch({executablePath: process.env.MONITOR_CHROMIUM_EXECUTABLE});
   try {
     const page = await browser.newPage({
       baseURL: "http://127.0.0.1:" + port,
       extraHTTPHeaders: {"x-monitor-admin-email": "admin@example.invalid"},
     });
-    await page.goto("/dashboard/materials");
-    await page.locator("[name=library]").selectOption(library);
-    for (const [key, value] of Object.entries(form)) {
-      await page.locator("[name=" + key + "]").fill(value);
-    }
+    page.setDefaultTimeout(90000);
+    await page.goto("/dashboard/materials", {waitUntil:"commit"});
     const results = [];
     for (const control of ["missing", "reconciling", "failed", "other-image", "cannot-run", "ready"]) {
       await fs.writeFile(stateFile, control);
-      const expected = page.waitForResponse(response =>
-        response.url().endsWith("/preview") && response.request().method() === "POST");
-      await page.locator("#preview").click();
-      const response = await expected;
-      assert.equal(response.status(), control === "ready" ? 202 : 409);
+      await page.reload({waitUntil:"commit"});
+      await page.locator("[name=library]").selectOption(library);
+      let response;
       if (control === "ready") {
-        await expect(page.locator("#register")).toBeEnabled({timeout: 90000});
+        await uploadForm(page);
+        const sent = page.waitForResponse(r=>new URL(r.url()).pathname===api+"/preview");
+        await page.locator("#preview").click();
+        response = await sent;
+        await expect(page.locator("#register")).toBeEnabled({timeout:90000});
       } else {
-        await expect(page.locator("#notice")).toContainText("資料管理 Job");
-        await expect(page.locator("#preview")).toBeEnabled();
+        await expect(page.locator("#preview")).not.toBeVisible();
+        const blockedUpload = await page.request.post(api+"/"+library+"/documents/local-annual-2025/upload",{
+          params:{filename:"new.pdf",version:"a".repeat(64)}, data:Buffer.from("%PDF-1.4")});
+        assert.equal(blockedUpload.status(),409);
+        response = await page.request.post(api+"/preview",{data:replacement(),headers:{"x-command-key":"unready-preview-"+control}});
       }
+      assert.equal(response.status(), control === "ready" ? 202 : 409);
       const rows = await fetch(documents + "monitor_rag_commands");
       assert.equal(rows.status, 200);
       const commands = (await rows.json()).documents || [];
@@ -57,7 +56,7 @@ async function main() {
       body: JSON.stringify({fields: {enabled: {booleanValue: false}}}),
     });
     assert.equal(close.status, 200);
-    await page.reload();
+    await page.reload({waitUntil:"commit"});
     await page.locator("[name=library]").selectOption(library);
     await expect(page.locator("#libraryTarget")).toContainText("受付は停止中");
     await expect(page.locator("#preview")).toBeDisabled();

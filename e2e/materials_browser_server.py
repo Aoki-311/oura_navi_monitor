@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from threading import RLock
 from urllib.parse import quote, unquote, urlsplit
 
 import google_crc32c
 import requests
 import uvicorn
+from fastapi.responses import JSONResponse
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
@@ -24,6 +26,8 @@ from app.repositories.rag_versions import VersionJournal, VertexLibrary
 from app.routers.rag_versions import service as materials_service
 from app.services.rag_commands import Commands
 from app.services.rag_versions import VersionService
+from app.routers.rag_versions import upload_service
+from app.services.rag_uploads import MaterialUploads
 from app.settings import Settings, get_settings
 from e2e.local_iap import install_local_iap
 
@@ -63,9 +67,12 @@ def response(status, body, url):
 
 class LocalServices:
     """Never forwards HTTP. Unexpected hosts, resources or mutations fail the acceptance run."""
-    def __init__(self, registry_ref, ledger, *, restore_case=False):
+    def __init__(self, registry_ref, ledger, *, restore_case=False, uninterrupted=False):
         self.ledger = ledger
+        self.lock = RLock()
+        self.uploaded_ids = set()
         self.restore_case = restore_case
+        self.uninterrupted = uninterrupted
         self.objects = {}
         self.docs = {}
         self.ops = {}
@@ -75,7 +82,7 @@ class LocalServices:
         self.docs[OLD] = deepcopy(self.source[OLD])
         if restore_case:
             self.docs[OTHER_OLD] = deepcopy(self.source[OTHER_OLD])
-        self.docs["keep-other-id"] = {"id": "keep-other-id"}
+        self.docs["keep-other-id"] = synthetic_document("keep-other-id", registry_ref)
         for doc_id, row in self.source.items():
             self.objects[row["content"]["uri"]] = ("Synthetic PDF for " + doc_id).encode()
             self.objects[PREFIX + "manifests/" + doc_id + ".jsonl"] = (json.dumps(row) + "\n").encode()
@@ -91,8 +98,12 @@ class LocalServices:
 
     def save(self):
         result = {"events": self.events, "indexIds": sorted(self.docs),
-                  "newMatchesManifest": self.docs.get(NEW) == self.source[NEW],
-                  "operations": list(self.ops)}
+                  "uploaded": {i: {"title": self.source[i]["structData"]["title"],
+                                   "uri": self.source[i]["content"]["uri"],
+                                   "url": self.source[i]["structData"]["url"],
+                                   "matchesIndex": self.docs.get(i) == self.source[i],
+                                   "sha256": hashlib.sha256(self.objects[self.source[i]["content"]["uri"]]).hexdigest()}
+                               for i in self.uploaded_ids}, "operations": list(self.ops)}
         tmp = self.ledger.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, indent=2))
         tmp.replace(self.ledger)
@@ -103,7 +114,11 @@ class LocalServices:
     def post(self, url, **options):
         return self.request("POST", url, **options)
 
-    def request(self, method, url, params=None, json=None, **_):
+    def request(self, method, url, **options):
+        with self.lock:
+            return self._request(method, url, **options)
+
+    def _request(self, method, url, params=None, json=None, **options):
         parts = urlsplit(url)
         if parts.hostname == "us-central1-run.googleapis.com":
             assert method == "GET"
@@ -125,17 +140,22 @@ class LocalServices:
             return response(200, {"metadata": metadata, "status": {"imageDigest": image}, "spec": {
                 "containers": [{"env": [{"name": k, "value": v} for k, v in env.items()]}]}}, url)
         if parts.hostname == "storage.googleapis.com":
-            return self.storage(method, url, parts.path, params or {})
+            return self.storage(method, url, parts.path, params or {}, options.get("data"))
         assert parts.hostname == "discoveryengine.googleapis.com", (method, url)
         path = parts.path.split("/v1/", 1)[1].replace("/branches/0/", "/branches/default_branch/")
         branch = LIB.resource + "/branches/default_branch"
         base = branch + "/documents"
+        for lib in LIBRARIES.values():
+            list_path = lib.resource + "/branches/default_branch/documents"
+            if method == "GET" and path == list_path:
+                visible = list(self.docs.values()) if lib == LIB else []
+                return response(200, {"documents": [deepcopy(row) for row in visible]}, url)
         if path.startswith(base + "/"):
             doc_id = path[len(base) + 1:]
             if method == "GET":
                 return response(200 if doc_id in self.docs else 404, self.docs.get(doc_id, {}), url)
             assert method == "DELETE" and (doc_id == OLD or self.restore_case and (
-                doc_id == OTHER_OLD or doc_id == NEW and self.docs.get(OLD) == self.source[OLD])), (method, path)
+                doc_id == OTHER_OLD or (doc_id == NEW or doc_id in self.uploaded_ids) and self.docs.get(OLD) == self.source[OLD])), (method, path)
             self.events.append({"method": "delete", "id": doc_id})
             self.docs.pop(doc_id, None)
             self.save()
@@ -144,7 +164,7 @@ class LocalServices:
             assert method == "POST" and json["reconciliationMode"] == "INCREMENTAL"
             docs = json["inlineSource"]["documents"]
             doc_id = docs[0]["id"]
-            assert docs == [self.source[doc_id]] and (doc_id == NEW or self.restore_case and doc_id in {OLD, OTHER_NEW})
+            assert docs == [self.source[doc_id]] and (doc_id == NEW or doc_id in self.uploaded_ids or self.restore_case and doc_id in {OLD, OTHER_NEW})
             name = branch + "/operations/local-" + str(len(self.ops) + 1)
             self.ops[name] = {"name": name, "done": False}
             self.events.append({"method": "import", "id": doc_id, "name": name})
@@ -153,13 +173,14 @@ class LocalServices:
         if path == branch + "/operations" and method == "GET":
             return response(200, {"operations": list(self.ops.values())}, url)
         if method == "GET" and path in self.ops:
-            if path.endswith("local-1"):
+            if path.endswith("local-1") and not self.uninterrupted:
                 if not self.ledger.with_suffix(".release").exists():
                     return response(200, self.ops[path], url)
                 if not self.ops[path].get("done"):
-                    self.events.append({"method": "failed-operation", "id": NEW})
+                    imported_id = next(e["id"] for e in self.events if e.get("name") == path)
+                    self.events.append({"method": "failed-operation", "id": imported_id})
                     if self.restore_case:
-                        self.docs[NEW] = deepcopy(self.source[NEW])
+                        self.docs[imported_id] = deepcopy(self.source[imported_id])
                 # HTTP succeeded, but the single document failed in the background job.
                 self.ops[path].update(done=True, metadata={"failureCount": "1"},
                                       response={"errorSamples": [{"code": 13, "message": "synthetic import failure"}]})
@@ -181,7 +202,27 @@ class LocalServices:
             return response(200, {"results": rows}, url)
         raise AssertionError((method, path))
 
-    def storage(self, method, url, path, params):
+    def storage(self, method, url, path, params, data):
+        if path == "/upload/storage/v1/b/lcs_rag_source/o":
+            assert method == "POST" and params["uploadType"] == "media" and str(params["ifGenerationMatch"]) == "0"
+            key = PREFIX + params["name"]
+            if key in self.objects:
+                return response(412, {}, url)
+            body = data.read() if hasattr(data, "read") else bytes(data)
+            self.objects[key] = body
+            if key.endswith(".jsonl"):
+                row = json.loads(body)
+                if row["id"] not in self.source:
+                    self.uploaded_ids.add(row["id"])
+                    self.source[row["id"]] = row
+                    if self.restore_case:
+                        # A distinct ID that attempts to reuse the held original.
+                        shared = deepcopy(row)
+                        shared["id"] = OTHER_NEW
+                        shared["structData"]["source_ownership"]["provenance"].update(source_id=OTHER_NEW, doc_id=OTHER_NEW)
+                        self.objects[PREFIX + "manifests/shared-original.jsonl"] = json.dumps(shared).encode()
+            self.save()
+            return response(200, {"name": params["name"]}, url)
         base = "/storage/v1/b/lcs_rag_source/o/"
         assert path.startswith(base)
         encoded = path[len(base):]
@@ -209,11 +250,19 @@ def main():
         raise ValueError("This fixture requires a loopback emulator")
     settings = Settings(_env_file=None, monitor_admin_allowlist="admin@example.invalid", monitor_allow_unverified_local=True)
     install_local_iap(app, settings)
+
+    @app.middleware("http")
+    async def fixture_api_scope(request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith("/api/admin/rag-versions"):
+            return JSONResponse(status_code=503, content={"detail": "Outside the local materials fixture"})
+        return await call_next(request)
     client = firestore.Client(project=f"demo-monitor-materials-{os.getpid()}", credentials=AnonymousCredentials())
     journal = VersionJournal(db=client)
     registry_ref = production_registry().snapshot.model_dump(mode="json")
     restore_case = os.environ.get("MONITOR_FIXTURE_RESTORE") == "1"
-    fake = LocalServices(registry_ref, Path(os.environ["MONITOR_FIXTURE_LEDGER"]), restore_case=restore_case)
+    fake = LocalServices(registry_ref, Path(os.environ["MONITOR_FIXTURE_LEDGER"]), restore_case=restore_case,
+                         uninterrupted=os.environ.get("MONITOR_FIXTURE_SUCCESS") == "1")
 
     class FixtureLibrary(VertexLibrary):
         http = fake
@@ -233,7 +282,8 @@ def main():
         journal.intake(library).set({"enabled": True})
     commands = Commands(journal=journal, wake=lambda: executor.submit(commands.drain, svc=worker),
                         require_ready=require_ready)
-    app.dependency_overrides.update({get_settings: lambda: settings, materials_service: lambda: commands})
+    app.dependency_overrides.update({get_settings: lambda: settings, materials_service: lambda: commands,
+                                     upload_service: lambda: MaterialUploads(gateway=FixtureLibrary)})
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("MONITOR_LOCAL_PORT", "18739")))
 
 

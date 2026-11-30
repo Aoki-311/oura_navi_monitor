@@ -1,7 +1,8 @@
 """Narrow Google adapters for single-document replacement in production stores."""
+from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
-from hashlib import sha256
+from hashlib import md5, sha256
 import json
 import re
 from urllib.parse import quote
@@ -107,8 +108,47 @@ class VertexLibrary:
 
     def document(self, doc_id):
         record = self._api("GET", self.docs + "/" + doc_id)
-        if record is None:
-            return None
+        return self._document_record(record, doc_id) if record is not None else None
+
+    def list_documents(self, token):
+        params = {"pageSize": 50}
+        if token:
+            params["pageToken"] = token
+        result = self._api("GET", self.docs, params=params)
+        if result is None:
+            raise VersionConflict("対象ライブラリの資料一覧を取得できません")
+        records = []
+        for item in result.get("documents", []):
+            tail = self._scoped_tail(item.get("name")) if item.get("name") else []
+            doc_id = item.get("id") or (tail[1] if len(tail) == 2 and tail[0] == "documents" else "")
+            if not doc_id:
+                raise VersionConflict("資料一覧の文書 ID を確認できません")
+            records.append(self._document_record(item, doc_id, for_listing=True))
+        return records, result.get("nextPageToken", "")
+
+    def put_immutable(self, uri, data, mime):
+        name = self.library.object_name(uri)
+        url = f"https://storage.googleapis.com/upload/storage/v1/b/{self.library.bucket}/o"
+        with self.http.post(url, params={"name": name, "uploadType": "media", "ifGenerationMatch": "0"},
+                            data=data, headers={"Content-Type": mime,
+                                                "Content-MD5": b64encode(md5(data, usedforsecurity=False).digest()).decode()},
+                            timeout=(8, 90)) as response:
+            if response.status_code != 412:
+                response.raise_for_status()
+                return
+        # No unconditional overwrite: an interrupted attempt may reuse exactly
+        # the bytes it previously staged, pinned to the observed GCS generation.
+        existing = self.asset(uri)
+        if int(existing["size"]) == len(data):
+            checksum = sha256()
+            with self._blob(uri, alt="media", generation=existing["generation"], stream=True) as source:
+                for chunk in source.iter_content(chunk_size=1024 * 1024):
+                    checksum.update(chunk)
+            if checksum.digest() == sha256(data).digest():
+                return
+        raise VersionConflict("同じ保存先に異なる内容があります。新しい版名のファイルを選んでください")
+
+    def _document_record(self, record, doc_id, *, for_listing=False):
         if record.get("name"):
             if self._scoped_tail(record["name"]) != ["documents", doc_id]:
                 raise VersionConflict("索引が別の資料を返しました")
@@ -120,10 +160,12 @@ class VertexLibrary:
             # Never substitute generated derivedStructData for the stored manifest.
             try:
                 metadata = json.loads(record["jsonData"])
+                if not isinstance(metadata, dict) or "structData" in record:
+                    raise ValueError("ambiguous or invalid structData")
             except (ValueError, TypeError) as exc:
+                if for_listing:
+                    return {"id": doc_id}
                 raise VersionConflict("索引の jsonData を照合できません") from exc
-            if not isinstance(metadata, dict) or "structData" in record:
-                raise VersionConflict("索引のメタデータ形式が不正です")
             record["structData"] = metadata
         return record
 
@@ -291,6 +333,14 @@ class VersionJournal:
     def intake(self, library):
         return self.db.collection("monitor_rag_intake").document(library)
 
+    def require_upload_open(self, library):
+        owner = MONITOR_RELEASE_OWNER
+        lock = self.db.collection(owner["releaseLockCollection"]).document(service_lock_document_id(owner)).get().to_dict()
+        if lock is not None and validated_tombstone_disposition(lock, expected_owner=owner) != "aborted_pre":
+            raise VersionConflict("Monitor のリリース中です。完了後に再試行してください")
+        if (self.intake(library).get().to_dict() or {}).get("enabled") is not True:
+            raise VersionConflict("このライブラリは新しい資料操作の受付を停止しています。")
+
     def open_libraries(self):
         return [row.id for row in self.db.collection("monitor_rag_intake").stream()
                 if row.id in LIBRARIES and (row.to_dict() or {}).get("enabled") is True]
@@ -335,6 +385,8 @@ class VersionJournal:
                 req = job["request"]
                 tx.set(paused, {"id": job_id, "runId": run_id, "revision": job["revision"], "library": library,
                                 "oldId": req["old_id"], "newId": req["new_id"], "resumeStage": stage,
+                                "oldFilename": job["old"]["row"]["content"]["uri"].rsplit("/", 1)[-1],
+                                "newFilename": job["new"]["row"]["content"]["uri"].rsplit("/", 1)[-1],
                                 "diagnostic": job.get("diagnostic"), "operation": job.get("operation")})
             else:
                 if stage != "parked" or job.get("resumeStage") not in PARKABLE:
@@ -381,7 +433,7 @@ class VersionJournal:
             if lock is not None and validated_tombstone_disposition(lock, expected_owner=owner) != "aborted_pre":
                 raise VersionConflict("Monitor のリリース中は新しい資料操作を登録できません。完了後に再試行してください")
             body = record["body"]
-            library = body["request"]["library"] if record["kind"] == "register" else body["library"]
+            library = body["request"]["library"] if record["kind"] in {"register", "replace"} else body["library"]
             if library not in LIBRARIES:
                 raise VersionConflict("対象外のライブラリです")
             root = self.libraries.document(library)
@@ -397,7 +449,7 @@ class VersionJournal:
                 if (prior.get("id"), prior.get("runId")) != (body["digest"], body["runId"]):
                     raise VersionConflict("このライブラリは登録済みの換版のみ再開できます。")
             fields = dict(record)
-            if record["kind"] == "register":
+            if record["kind"] in {"register", "replace"}:
                 current = (root.get(transaction=tx).to_dict() or {}).get("job")
                 fields["registrationBaseline"] = current["runId"] if current else ""
                 if current and current["stage"] not in FREE_SLOT:
@@ -418,8 +470,8 @@ class VersionJournal:
             receipt = {}
             if command is not None:
                 receipt = command.get(transaction=tx).to_dict() or {}
-                if (receipt.get("kind"), receipt.get("actor"), receipt.get("body")) != (
-                    "register", actor, {"request": request, "digest": expected}
+                if receipt.get("kind") not in {"register", "replace"} or (receipt.get("actor"), receipt.get("body")) != (
+                    actor, {"request": request, "digest": expected}
                 ):
                     raise VersionConflict("登録コマンドと換版内容が一致しません")
                 bound = receipt.get("registrationRunId")

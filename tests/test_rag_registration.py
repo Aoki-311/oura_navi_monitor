@@ -67,7 +67,7 @@ def test_release_freeze_preserves_existing_receipts_and_blocks_every_new_command
     assert commands.enqueue("register", payload, "operator", "already-accepted") == first
     with pytest.raises(VersionConflict, match="異なる入力"):
         commands.enqueue("register", {**payload, "digest": "0" * 64}, "operator", "already-accepted")
-    for kind, body in (("register", payload), ("preview", REQ.model_dump()), ("advance", {"library": LIB.id})):
+    for kind, body in (("register", payload), ("replace", payload), ("preview", REQ.model_dump()), ("advance", {"library": LIB.id})):
         with pytest.raises(VersionConflict, match="リリース中"):
             commands.enqueue(kind, body, "operator", "new-" + kind)
         assert commands.docs.document(digest(["operator", "new-" + kind])[:32]).get().to_dict() is None
@@ -292,3 +292,55 @@ def test_delayed_first_execution_never_reopens_or_adopts_a_later_generation(jour
     commands.run(superseded, svc)
     assert commands.status(superseded.id, actor)["state"] == "error"
     assert journal.current(LIB.id)["runId"] == newer
+
+def test_confirm_once_persists_failure_and_retries_only_import(journal):
+    cloud = Cloud()
+    cloud.result = "failed"
+    service = VersionService(journal, lambda _: cloud)
+    commands = Commands(journal, wake=lambda: None, require_ready=lambda: None)
+    plan = service.preview(REQ)["id"]
+    body = {"request": REQ.model_dump(), "digest": plan}
+    def run(kind, payload, key):
+        command_id = commands.enqueue(kind, payload, "operator", key)["commandId"]
+        commands.run(commands.docs.document(command_id), service)
+        return commands.status(command_id, "operator")["result"]
+
+    failed = run("replace", body, "first-confirmation")
+    assert failed["stage"] == "import_failed"
+    assert failed["filenames"] == {"old": "old.pdf", "new": "new.pdf"}
+    assert journal.current(LIB.id)["diagnostic"] == {"category": "review"}
+    assert cloud.deleted == ["old"] and cloud.submitted == ["new"]
+    assert run("replace", body, "first-confirmation") == failed
+
+    cloud.result = "done"
+    action = {"library": LIB.id, "digest": plan, "runId": failed["runId"], "action": "continue",
+              "stage": failed["stage"], "revision": failed["revision"]}
+    done = run("advance", action, "retry-confirmation")
+    assert done["stage"] == "completed" and done["runId"] == failed["runId"]
+    assert cloud.deleted == ["old"] and cloud.submitted == ["new", "new"]
+    assert set(cloud.docs) == {"new"}
+    assert run("advance", action, "retry-confirmation") == done
+
+
+def test_uninterrupted_confirmation_and_worker_reclaim_share_one_run(journal, monkeypatch):
+    from app.services import rag_commands
+    cloud = Cloud()
+    service = VersionService(journal, lambda _: cloud)
+    commands = Commands(journal, wake=lambda: None, require_ready=lambda: None)
+    payload = {"request": REQ.model_dump(), "digest": service.preview(REQ)["id"]}
+    receipt = commands.enqueue("replace", payload, "operator", "confirm")
+    ref = commands.docs.document(receipt["commandId"])
+    monkeypatch.setattr(rag_commands, "DRIVE_SECONDS", 0)
+    commands.run(ref, service)
+    assert ref.get().to_dict()["cursor"]["stage"] == "deleting"
+    assert journal.current(LIB.id)["validatedPlan"] == payload["digest"] and cloud.deleted == []
+    commands.run(ref, service)
+    assert cloud.deleted == ["old"] and ref.get().to_dict()["cursor"]["stage"] == "deleted"
+
+    # Simulate termination after registering the next revision and before finishing
+    # its command. The original receipt can be reclaimed without the browser.
+    ref.update({"state": "running", "leaseUntil": datetime.now(timezone.utc) - timedelta(minutes=1)})
+    monkeypatch.setattr(rag_commands, "DRIVE_SECONDS", 120)
+    commands.run(ref, service)
+    assert commands.status(ref.id, "operator")["result"]["stage"] == "completed"
+    assert cloud.deleted == ["old"] and cloud.submitted == ["new"]

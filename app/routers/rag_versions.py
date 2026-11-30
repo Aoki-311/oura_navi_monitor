@@ -1,7 +1,9 @@
 from functools import lru_cache
+from io import BytesIO
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
@@ -9,6 +11,7 @@ from requests import RequestException
 
 from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict
 from app.services.rag_commands import Commands, UnknownCommand
+from app.services.rag_uploads import DOCUMENT_ID, MAX_UPLOAD_BYTES, MaterialUploads, uploaded_filename
 from app.services.rag_versions import public
 from app.security.auth import AdminIdentity, require_admin
 
@@ -43,7 +46,7 @@ class Confirm(BaseModel):
 class Action(BaseModel):
     runId: str = Field(pattern="^[a-f0-9]{32}$")
     digest: str = Field(pattern="^[a-f0-9]{64}$")
-    action: Literal["next", "restore", "cancel", "park", "recall"]
+    action: Literal["next", "continue", "restore", "cancel", "park", "recall"]
     stage: str = Field(min_length=1, max_length=32)
     revision: int | None = Field(default=None, ge=0, strict=True)
 
@@ -61,6 +64,11 @@ def preview(req: Replacement, admin: AdminIdentity = Depends(require_admin), key
 @router.post("/register", status_code=202)
 def register(body: Confirm, admin: AdminIdentity = Depends(require_admin), key=Depends(command_key), svc=Depends(service)):
     return checked(svc.enqueue, "register", body.model_dump(), admin.email, key)
+
+
+@router.post("/start", status_code=202)
+def start(body: Confirm, admin: AdminIdentity = Depends(require_admin), key=Depends(command_key), svc=Depends(service)):
+    return checked(svc.enqueue, "replace", body.model_dump(), admin.email, key)
 
 
 @router.get("/commands/by-key/{key}")
@@ -97,3 +105,44 @@ def advance(library: str, body: Action, admin: AdminIdentity = Depends(require_a
     if body.revision is None:
         raise HTTPException(409, "画面の段階番号がありません。資料管理ページを再読込してから操作してください")
     return checked(svc.enqueue, "advance", {"library": library, **body.model_dump()}, admin.email, key)
+
+def upload_service():
+    return MaterialUploads()
+
+
+def upload_target(library: str):
+    if library not in LIBRARIES:
+        raise HTTPException(404, "対象外のライブラリです")
+    return LIBRARIES[library]
+
+
+@router.get("/{library}/documents")
+def documents(page_token: str = Query(default="", max_length=4096),
+              target=Depends(upload_target), uploads=Depends(upload_service)):
+    return checked(uploads.list, target, page_token)
+
+
+@router.post("/{library}/documents/{old_id}/upload")
+async def upload(request: Request, old_id: str = Path(pattern=DOCUMENT_ID),
+                 filename: str = Query(min_length=1, max_length=255),
+                 version: str = Query(pattern=r"^[a-f0-9]{64}$"),
+                 target=Depends(upload_target), uploads=Depends(upload_service), svc=Depends(service)):
+    if request.headers.get("content-type", "").lower() != "application/octet-stream":
+        raise HTTPException(415, "ファイルを選択し直してください")
+    checked(uploaded_filename, filename)
+    too_large = HTTPException(413, "30 MiB 以下のファイルを選択してください")
+    length = request.headers.get("content-length")
+    if length and (len(length) > 12 or not length.isdecimal() or int(length) > MAX_UPLOAD_BYTES):
+        raise too_large
+    with BytesIO() as buffer:
+        async for chunk in request.stream():
+            if buffer.tell() + len(chunk) > MAX_UPLOAD_BYTES:
+                raise too_large
+            buffer.write(chunk)
+        data = buffer.getvalue()
+
+    def prepare():
+        svc.require_ready()
+        svc.journal.require_upload_open(target.id)
+        return uploads.prepare(target, old_id, version, filename, data)
+    return await run_in_threadpool(checked, prepare)

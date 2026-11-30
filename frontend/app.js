@@ -6,6 +6,7 @@ import { OverviewPage } from "./pages/overviewPage.js";
 import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeControl, overviewDateFields, overviewRouteDates } from "./components/dateRangeControl.js";
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
+import { MaterialsPage } from "./rag-versions.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
 import { bindUserLogDialog } from "./components/userLogExport.js";
 
@@ -82,7 +83,7 @@ if (!Number.isInteger(window.history.state?.[HISTORY_INDEX_KEY])) {
 
 function stateFromUrl() {
   const params = new URLSearchParams(window.location.search);
-  const page = ["overview", "user", "management"].includes(params.get("page")) ? params.get("page") : "overview";
+  const page = ["overview", "user", "management", "materials"].includes(params.get("page")) ? params.get("page") : "overview";
   const asOf = new Date().toISOString();
   const readRange = (prefix, fallback) => {
     const keys = ["preset", "start", "end"].map((key) => prefix + key);
@@ -121,6 +122,7 @@ function stateFromUrl() {
 }
 
 function dashboardUrl(state) {
+  if (state.page === "materials") return "/dashboard?page=materials";
   const params = new URLSearchParams();
   if (state.page !== "overview") params.set("page", state.page);
   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
@@ -334,11 +336,11 @@ function registerLeaveGuard(ownerSignal, getState) {
 }
 
 function pageTitle(page) {
-  return { overview: "全体サマリー", user: "ユーザー分析", management: "ユーザー管理" }[page];
+  return { overview: "全体サマリー", user: "ユーザー分析", management: "ユーザー管理", materials: "資料管理" }[page];
 }
 
 function renderDateRange(state) {
-  dateRangeHost.hidden = state.page === "management";
+  dateRangeHost.hidden = ["management", "materials"].includes(state.page);
   document.querySelector("#managementRefreshButton").hidden = state.page !== "management";
   if (mainDateControl && mainDateControlPage === state.page) {
     mainDateControl.setAppliedRange(state);
@@ -464,7 +466,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     button.classList.toggle("isActive", active);
     if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
   });
-  const showPeriod = state.page !== "management";
+  const showPeriod = ["overview", "user"].includes(state.page);
   exportButton.hidden = !showPeriod || (state.page === "user" && !state.roster);
   document.querySelector("#exportControls").hidden = exportButton.hidden;
   exportButton.textContent = state.page === "user" ? "個人分析CSV" : "総覧のユーザー一覧CSV";
@@ -616,7 +618,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     ? new OverviewPage(root, shared)
     : state.page === "user"
       ? new UserAnalysisPage(root, { ...shared, rosterId: state.roster })
-      : new UserManagementPage(root, shared);
+      : state.page === "materials" ? new MaterialsPage(root, shared) : new UserManagementPage(root, shared);
   activePage = { name: state.page, preset: state.preset, analyticsAsOf, instance, controller, isCurrent };
   try {
     await instance.load();

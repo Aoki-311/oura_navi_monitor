@@ -2,6 +2,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const crypto = require("node:crypto");
+const {api, library, oldId, filename, samplePdf, replacement, uploadForm, command} = require("./materials-browser-helpers.cjs");
 const { chromium, expect: baseExpect } = require("playwright/test");
 // Registration and receipt lookup traverse the real HTTP and Firestore stack.
 const expect = baseExpect.configure({timeout: 90000});
@@ -9,10 +11,6 @@ const expect = baseExpect.configure({timeout: 90000});
 const out = path.resolve(process.argv[2]);
 const ledgerFile = process.argv[3];
 const baseURL = "http://127.0.0.1:" + (process.env.MONITOR_LOCAL_PORT || "18739");
-const api = "/api/admin/rag-versions";
-const library = "lcs-common-knowledge_1779621304899";
-const oldId = "local-annual-2025", newId = "local-annual-2026";
-const root = "gs://lcs_rag_source/manifests/";
 const readLedger = async () => JSON.parse(await fs.readFile(ledgerFile, "utf8"));
 const restoreCase = process.env.MONITOR_FIXTURE_RESTORE === "1";
 
@@ -25,7 +23,10 @@ async function main() {
     page.setDefaultTimeout(90000);
     page.on("dialog", dialog => dialog.accept());
     page.on("pageerror", e => errors.push(e.message));
-    await page.goto("/dashboard/materials");
+    await page.goto("/dashboard/materials", {waitUntil:"commit"});
+    await expect(page).toHaveURL(/dashboard\?page=materials$/);
+    await expect(page.locator("button[data-page]").last()).toHaveAttribute("data-page","materials");
+    await expect(page.locator("button[data-page]")).toHaveCount(4);
     await expect(page.locator("[name=library] option")).toHaveCount(4);
     return {context, page};
   }
@@ -44,50 +45,76 @@ async function main() {
     const first = await open();
     const {page} = first;
     const stores = await page.locator("[name=library] option").evaluateAll(nodes => nodes.map(n => n.value));
-    assert(stores.includes(library) && stores.every(s => s.startsWith("lcs-")));
-    const excluded = await first.context.request.get(api + "/misw-product-base_1795660923957");
-    assert.equal(excluded.status(), 404);
-    await page.locator("[name=library]").selectOption(library);
-    await expect(page.locator("#preview")).toBeEnabled();
-    for (const [key, value] of Object.entries({
-      old_id:oldId, new_id:newId, old_manifest:root + oldId + ".jsonl", new_manifest:root + "wrong-owner.jsonl",
-    })) await page.locator("[name=" + key + "]").fill(value);
+    assert.deepEqual(stores, ["lcs-product-base_1791122993584","lcs-product-knowledge_1779621185614",
+      library,"lcs-competitor_1779621411205"]);
+    const client = first.context.request;
+    const excluded = api + "/misw-product-base_1795660923957";
+    for (const response of [await client.get(excluded), await client.get(excluded+"/documents"),
+      await client.post(excluded+"/documents/"+oldId+"/upload?filename=x.pdf&version="+"a".repeat(64),{data:samplePdf()})]) {
+      assert.equal(response.status(),404);
+    }
+    const invalid = await command(client,"/preview",replacement(oldId,"local-annual-2026","wrong-owner"),
+      "invalid-owner-manifest-01");
+    assert.equal(invalid.state,"error");
+    const badOwner = invalid.detail;
+    const uninterrupted = process.env.MONITOR_FIXTURE_SUCCESS === "1";
+    const edition = uninterrupted ? {name:"取扱いガイド_2026.txt",mimeType:"text/plain",buffer:Buffer.from("新版の本文です。\n")} :
+      {name:filename,mimeType:"application/pdf",buffer:samplePdf()};
+    await uploadForm(page, edition);
+    assert.equal(await page.locator("[name=old_id], [name=new_id], [name=old_manifest], [name=new_manifest]").count(),0);
+    await page.screenshot({fullPage:true, path:path.join(out,"select-and-upload.png")});
+    const draftResponse = page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/upload"));
     await page.locator("#preview").click();
-    await expect(page.locator("#notice")).not.toHaveText("");
-    await expect(page.locator("#preview")).toBeEnabled();
-    await expect(page.locator("#register")).toBeDisabled();
-    const badOwner = await page.locator("#notice").innerText();
-    assert(!(await readLedger()).events.some(e => ["delete","import"].includes(e.method)));
-    await page.locator("[name=new_manifest]").fill(root + newId + ".jsonl");
-    await page.locator("#preview").click();
+    const response = await draftResponse;
+    assert(response.ok(), await response.text());
+    const draft = await response.json(), newId = draft.request.new_id;
+    assert.notEqual(newId, oldId);
+    assert.notEqual(draft.request.old_manifest, draft.request.new_manifest);
+    if (uninterrupted) assert.equal(draft.filename,edition.name);
+    else assert.notEqual(draft.filename,filename);
     await expect(page.locator("#register")).toBeEnabled();
+    assert(!(await readLedger()).events.some(e=>["delete","import"].includes(e.method)));
+    await page.screenshot({fullPage:true, path:path.join(out,"review-before-start.png")});
     await page.locator("#register").click();
-    await stage(page, "prepared");
-    const runId = await page.locator("#currentRunId").inputValue();
-    await next(page, "deleting");
-    const actionBody = page.waitForRequest(req => req.method() === "POST" && new URL(req.url()).pathname === api + "/" + library);
-    await page.locator("#next").click();
-    const duplicateDelete = (await actionBody).postDataJSON();
+    if (uninterrupted) {
+      await stage(page, "completed");
+      const final = await readLedger();
+      assert.deepEqual(final.indexIds, ["keep-other-id", newId].sort());
+      assert.deepEqual(final.events.filter(e=>e.method==="delete").map(e=>e.id),[oldId]);
+      assert.deepEqual(final.events.filter(e=>e.method==="import").map(e=>e.id),[newId]);
+      assert.equal(final.uploaded[newId].matchesIndex,true);
+      assert.equal(final.uploaded[newId].sha256,crypto.createHash("sha256").update(edition.buffer).digest("hex"));
+      assert.equal(final.uploaded[newId].url,draft.source_url);
+      assert.deepEqual(errors,[]);
+      await page.screenshot({fullPage:true,path:path.join(out,"replacement-complete.png")});
+      await fs.writeFile(path.join(out,"browser-uninterrupted.json"),JSON.stringify({stores,final,
+        firstAttempt:true,chromium:browser.version(),cloudOperations:false},null,2));
+      return;
+    }
     await expect.poll(async () => (await readLedger()).events.filter(e => e.method === "import").length).toBe(1);
+    const active = await (await client.get(api+"/"+library)).json();
+    const runId = active.runId;
+    const duplicateDelete = {runId,digest:active.id,stage:"deleting",revision:1,action:"next"};
+    stages.push(active.stage);
     await first.context.close();
     // Fail the first LRO while there is no open page. The worker must record it itself.
     await fs.writeFile(ledgerFile.replace(/\.[^./]+$/, ".release"), "release");
     await expect.poll(async () => (await readLedger()).events.some(e => e.method === "failed-operation")).toBeTruthy();
     const halfway = await readLedger();
     assert.deepEqual(halfway.indexIds, restoreCase
-      ? ["keep-other-id", newId, "local-second-2025"]
+      ? ["keep-other-id", newId, "local-second-2025"].sort()
       : ["keep-other-id"]);
     assert.equal(halfway.events.filter(e => e.method === "delete").length, 1);
 
     const second = await open();
     const resumed = second.page;
     await stage(resumed, "import_failed");
-    await resumed.screenshot({path:path.join(out, "after-import-failure.png")});
+    await resumed.screenshot({fullPage:true, path:path.join(out, "after-import-failure.png")});
     assert.equal(await resumed.locator("[name=library]").inputValue(), library);
-    assert.equal(await resumed.locator("#currentRunId").inputValue(), runId);
+    assert.equal((await (await second.context.request.get(api+"/"+library)).json()).runId, runId);
     await expect(resumed.locator("#next")).toContainText("再試行");
     await expect(resumed.locator("#details")).toContainText("一時的なサービス障害");
-    await expect(resumed.locator("#details")).toContainText("失敗件数（報告値） 1");
+    assert.equal((await (await second.context.request.get(api+"/"+library)).json()).diagnostic.failureCount, 1);
     await expect(resumed.locator("#details")).not.toContainText("synthetic import failure");
     // An old tab's deletion action delivered later must not delete a second time.
     const repeated = await second.context.request.post(api + "/" + library, {
@@ -113,45 +140,43 @@ async function main() {
       await resumed.locator("#park").click();
       await stage(resumed, "parked");
       await expect(resumed.locator("#parkedRuns button")).toBeEnabled();
-      async function prepareOther(oldDoc, newManifest) {
-        const fields = {old_id:oldDoc, new_id:"local-second-2026", old_manifest:root+oldDoc+".jsonl",
-          new_manifest:root+newManifest+".jsonl"};
-        for (const [key,value] of Object.entries(fields)) await resumed.locator("[name="+key+"]").fill(value);
-        await resumed.locator("#preview").click();
-        await expect(resumed.locator("#register")).toBeEnabled();
-        await resumed.locator("#register").click();
+      async function prepareOther(oldDoc,newManifest) {
+        const req = replacement(oldDoc,"local-second-2026",newManifest);
+        if (oldDoc === newId) req.old_manifest = draft.request.new_manifest;
+        const preview = await command(second.context.request,"/preview",req,crypto.randomUUID());
+        assert.equal(preview.state,"done",JSON.stringify(preview));
+        return command(second.context.request,"/register",{request:req,digest:preview.result.id},crypto.randomUUID());
       }
-      // The active slot is free, but neither the exact held document nor its
-      // underlying original may be reused in a different replacement.
       for (const [oldDoc, manifest] of [[newId,"local-second-2026"], ["local-second-2025","shared-original"]]) {
-        await prepareOther(oldDoc, manifest);
-        await expect(resumed.locator("#notice")).toContainText("保留中の換版");
-        await stage(resumed, "parked");
+        const rejected = await prepareOther(oldDoc,manifest);
+        assert.equal(rejected.state,"error");
+        assert.match(rejected.detail,/保留中の換版/);
         assert.deepEqual((await readLedger()).indexIds, beforeRetry.indexIds);
       }
-      await prepareOther("local-second-2025","local-second-2026");
+      const other = await prepareOther("local-second-2025","local-second-2026");
+      assert.equal(other.state,"done",JSON.stringify(other));
+      const nextRunId = other.result.runId;
+      assert.notEqual(nextRunId,runId);
+      await resumed.reload({waitUntil:"commit"});
       await stage(resumed, "prepared");
-      const nextRunId = await resumed.locator("#currentRunId").inputValue();
-      assert.notEqual(nextRunId, runId);
       await expect(resumed.locator("#parkedRuns button")).toBeDisabled();
-      await next(resumed, "deleting");
       await next(resumed, "completed");
       const whileParked = await readLedger();
       const heldList = await (await second.context.request.get(api + "/activity")).json();
       assert(heldList.parked.some(item => item.runId === runId));
-      assert.deepEqual(whileParked.indexIds, ["keep-other-id", newId, "local-second-2026"]);
+      assert.deepEqual(whileParked.indexIds, ["keep-other-id", newId, "local-second-2026"].sort());
       await second.context.close();
       const third = await open();
       await expect(third.page.locator("#parkedRuns button")).toBeEnabled();
       await third.page.locator("#parkedRuns button").click();
       await stage(third.page, "restore_failed");
-      assert.equal(await third.page.locator("#currentRunId").inputValue(), runId);
+      assert.equal((await (await third.context.request.get(api+"/"+library)).json()).runId, runId);
       await next(third.page, "restored");
       const restored = await readLedger();
       assert.deepEqual(restored.indexIds, ["keep-other-id", oldId, "local-second-2026"]);
       assert.deepEqual(restored.events.filter(e => e.method === "delete").map(e => e.id), [oldId, "local-second-2025", newId]);
       assert.deepEqual(restored.events.filter(e => e.method === "import").map(e => e.id), [newId,oldId,"local-second-2026",oldId]);
-      await third.page.screenshot({path:path.join(out,"old-version-restored.png")});
+      await third.page.screenshot({fullPage:true, path:path.join(out,"old-version-restored.png")});
       assert.deepEqual(errors, []);
       await fs.writeFile(path.join(out,"browser-restore.json"), JSON.stringify({chromium:browser.version(),
         stores, stages, runId, nextRunId, saved, beforeRetry, heldList, whileParked, restored,
@@ -161,19 +186,22 @@ async function main() {
     }
     await next(resumed, "completed");
     const final = await readLedger();
-    assert.deepEqual(final.indexIds, ["keep-other-id",newId]);
-    assert(final.newMatchesManifest);
+    assert.deepEqual(final.indexIds, ["keep-other-id",newId].sort());
+    assert.equal(final.uploaded[newId].matchesIndex,true);
+    assert.equal(final.uploaded[newId].sha256,crypto.createHash("sha256").update(samplePdf()).digest("hex"));
+    assert.equal(final.uploaded[newId].url, draft.source_url);
+    assert.equal(new URL(draft.source_url).hostname,"365terumo.sharepoint.com");
     const readerChecks = final.events.filter(e => e.method === "reader");
     assert(readerChecks.length >= 2 && readerChecks.every(e => e.beforeDelete));
     assert.deepEqual(final.events.filter(e => e.method === "delete").map(e => e.id), [oldId]);
     assert.deepEqual(final.events.filter(e => e.method === "import").map(e => e.id), [newId,newId]);
     assert(final.events.some(e => e.method === "search" && e.id === newId && e.page === 2));
     assert.deepEqual(errors, []);
-    await resumed.screenshot({path:path.join(out,"replacement-complete.png")});
+    await resumed.screenshot({fullPage:true, path:path.join(out,"replacement-complete.png")});
     await fs.writeFile(path.join(out,"browser-replacement.json"), JSON.stringify({
       chromium:browser.version(), stores, rejectedOwnership:badOwner, stages, runId,
       afterFailure:halfway, afterRetry:final, duplicateCommand:ack.state,
-      freshBrowserSession:true, failedWhileBrowserClosed:true, cloudOperations:false,
+      generatedDocument:newId,generatedFilename:draft.filename,uploadedBytes:samplePdf().length,freshBrowserSession:true, failedWhileBrowserClosed:true, cloudOperations:false,
     },null,2)+"\n");
     console.log("Verified four stores, ownership rejection, a failed import and fresh-browser recovery with one exact deletion.");
   } finally { await browser.close(); }

@@ -1,25 +1,36 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
-from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict, VersionPending, digest, ownership_status
+from app.domain.rag_versions import (
+    LIBRARIES, SHAREPOINT_HOST, Replacement, VersionConflict, VersionPending,
+    digest, ownership_status, replacement_metadata_supported,
+)
 from app.repositories.rag_versions import COMPLETE, FREE_SLOT, VertexLibrary
 
 
 def matches(document, row):
-    return bool(document and all(document.get(key) == row[key] for key in ("id", "content", "structData")))
+    return bool(document and replacement_metadata_supported(document)
+                and all(document.get(key) == row[key] for key in ("id", "content", "structData")))
 
 
 def public(job):
     if not job:
         return None
     result = {key: job[key] for key in ("id", "runId", "request", "stage", "operation", "diagnostic",
-                                        "lastCompletedStep", "restoreObservation") if key in job}
+                                        "failureReason", "lastCompletedStep", "restoreObservation") if key in job}
     result["revision"] = job.get("revision", 0)
     result["ownership"] = {}
+    result["filenames"] = {}
     # Old Monitor jobs were registered without an ownership check. Keep their
     # state visible for cancellation/recovery even if the stored envelope is bad.
     for which in ("old", "new"):
+        try:
+            uri = job[which]["row"]["content"]["uri"]
+            result["filenames"][which] = uri.rsplit("/", 1)[-1]
+        except (KeyError, TypeError, AttributeError):
+            pass
         try:
             status = ownership_status(job[which]["row"])
         except (KeyError, TypeError, AttributeError, VersionConflict):
@@ -27,6 +38,13 @@ def public(job):
         if which == "new" and status in {"legacy_registry", "legacy_missing"}:
             status = "unverified"
         result["ownership"][which] = status
+    try:
+        url = job["new"]["row"]["structData"]["url"]
+        link = urlsplit(url)
+        if link.scheme == "https" and link.netloc.lower() == SHAREPOINT_HOST:
+            result["sourceUrl"] = url
+    except (KeyError, TypeError, AttributeError, ValueError):
+        pass
     return result
 
 
@@ -94,10 +112,15 @@ class VersionService:
             if before != expected_stage or revision != job.get("revision", 0):
                 return
             job.pop("diagnostic", None)
+            job.pop("failureReason", None)
             try:
                 self._step(job, action, renew)
             except Exception as exc:
                 job["diagnostic"] = exception_diagnostic(exc)
+                if isinstance(exc, VersionConflict):
+                    # Domain checks use operator-safe messages. Provider responses
+                    # can contain file contents and must stay out of this receipt.
+                    job["failureReason"] = str(exc)
                 raise
             if job["stage"] != before:
                 job["revision"] = job.get("revision", 0) + 1

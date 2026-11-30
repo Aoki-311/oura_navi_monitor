@@ -1,4 +1,4 @@
-"""Only the dedicated job talks to Search. The web service queues admin actions."""
+"""The web service queues replacement commands. Only the dedicated job changes the search index."""
 from datetime import datetime, timedelta, timezone
 import logging
 import time
@@ -39,28 +39,40 @@ ROLLBACK = {"restore_start", "restoring", "verify_old", "remove_new", "await_old
 
 def run_work(svc, item):
     kind, original, actor = item["kind"], item["body"], item["actor"]
-    if kind == "register":
+    if kind in {"register", "replace"}:
         result = svc.register(Replacement.model_validate(original["request"]), original["digest"], actor,
                               command_id=item["commandId"], token=item["claimToken"],
                               allow_new=item.get("registrationProtocol") == 1)
-        return {"state": "done", "result": result}
-    if kind != "advance" or original["action"] in {"cancel", "park", "recall"} or (
-        original["action"] == "next" and original["stage"] == "prepared"
-    ):
-        return {"state": "done", "result": execute(svc, kind, original, actor)}
+        if kind == "register" or result["stage"] not in FORWARD | {"prepared", "deleting"}:
+            return {"state": "done", "result": result}
+        # Always bind to the original operator confirmation at revision zero.
+        # A reclaimed worker may have committed a step before losing its lease.
+        original = {"library": original["request"]["library"], "digest": result["id"], "runId": result["runId"],
+                    "action": "next", "stage": "prepared", "revision": 0}
+        cursor = {**original, "stage": result["stage"], "revision": result["revision"]}
+    else:
+        if kind != "advance" or original["action"] in {"cancel", "park", "recall"} or (
+            original["action"] == "next" and original["stage"] == "prepared"
+        ):
+            return {"state": "done", "result": execute(svc, kind, original, actor)}
+        if type(original.get("revision")) is not int or original["revision"] < 0:
+            raise VersionConflict("以前の操作は段階番号を確認できません。登録済みの換版を再読込してください")
+        if item.get("state") == "queued" and "cursor" not in item:
+            current = svc.journal.current(original["library"])
+            if current and (current["id"], current["runId"]) == (original["digest"], original["runId"]):
+                stale_stage = original["stage"] != current["stage"]
+                stale_revision = original["revision"] != current.get("revision", 0)
+                if stale_stage or stale_revision:
+                    return {"state": "done", "result": public(current)}
+        cursor = item.get("cursor") or original
 
-    if type(original.get("revision")) is not int or original["revision"] < 0:
-        raise VersionConflict("以前の操作は段階番号を確認できません。登録済みの換版を再読込してください")
-    if item.get("state") == "queued" and "cursor" not in item:
-        current = svc.journal.current(original["library"])
-        if current and (current["id"], current["runId"]) == (original["digest"], original["runId"]):
-            stale_stage = original["stage"] != current["stage"]
-            stale_revision = original["revision"] != current.get("revision", 0)
-            if stale_stage or stale_revision:
-                return {"state": "done", "result": public(current)}
     restoring = original["action"] == "restore" or original["stage"] in ROLLBACK | {"restore_failed"}
     allowed = ROLLBACK if restoring else FORWARD
-    cursor = item.get("cursor") or original
+    if kind == "replace" or original["action"] == "continue":
+        if original["stage"] not in FORWARD | {"prepared", "deleting", "import_failed"}:
+            raise VersionConflict("この段階では新版の処理を再開できません")
+        allowed = FORWARD | {"prepared", "deleting"}
+        cursor = {**cursor, "action": "next"}
     deadline = time.monotonic() + DRIVE_SECONDS
     stop_at = item.get("monitorUntil") or (datetime.now(timezone.utc) + MAX_MONITORING)
     while True:
@@ -126,15 +138,21 @@ class Commands:
             if item.get("actor") != actor:
                 continue
             kind, body = item.get("kind"), item.get("body")
-            if kind not in {"preview", "register", "advance"} or not isinstance(body, dict):
+            if kind not in {"preview", "register", "replace", "advance"} or not isinstance(body, dict):
                 continue
-            request = body.get("request") if kind == "register" else body
+            request = body.get("request") if kind in {"register", "replace"} else body
             if not isinstance(request, dict):
                 continue
             library = request.get("library")
             if isinstance(library, str) and library in LIBRARIES:
                 commands.append({"library": library, "commandId": doc.id, "kind": kind})
-        return {"runs": runs, "commands": commands, "parked": parked, "openLibraries": self.journal.open_libraries()}
+        result = {"runs": runs, "commands": commands, "parked": parked,
+                  "openLibraries": self.journal.open_libraries(), "workerReady": True}
+        try:
+            self.require_ready()
+        except VersionConflict as exc:
+            result.update(workerReady=False, workerMessage=str(exc))
+        return result
 
     def enqueue(self, kind, body, actor, key):
         ref = self.docs.document(digest([actor, key])[:32])
@@ -206,7 +224,7 @@ class Commands:
             item.setdefault("monitorUntil", now + MAX_MONITORING)
             update = {"state": "running", "token": token, "leaseUntil": now + timedelta(minutes=12),
                       "monitorUntil": item["monitorUntil"], "wakeDiagnostic": firestore.DELETE_FIELD}
-            if item["kind"] == "register":
+            if item["kind"] in {"register", "replace"}:
                 if item["state"] == "queued":
                     update["registrationProtocol"] = item["registrationProtocol"] = 1
                 item["commandId"] = ref.id

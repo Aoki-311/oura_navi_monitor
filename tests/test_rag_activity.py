@@ -15,6 +15,7 @@ def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
     items = [
         command("advance", owner, "running", "advance", {"library": libraries[1]}),
         command("register", owner, "queued", "register", {"request": {"library": libraries[0]}}),
+        command("replace", owner, "running", "replace", {"request": {"library": libraries[2]}}),
         command("closed", owner, "done", "advance", {"library": libraries[0]}),
         command("someone-else", other, "queued", "advance", {"library": libraries[0]}),
         command("retired", owner, "queued", "advance", {"library": "retired-library"}),
@@ -28,14 +29,22 @@ def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
     stages = {libraries[0]: {"stage": "completed"}, libraries[1]: {"stage": "import_failed"}}
     docs = SimpleNamespace(where=where)
     journal = SimpleNamespace(db=SimpleNamespace(collection=lambda _: docs), current=stages.get, parked=lambda _: [], open_libraries=lambda: libraries[:1])
-    svc = Commands(journal=journal)
+    svc = Commands(journal=journal, require_ready=lambda: None)
     assert svc.activity(owner) == {
-        "runs": [{"library": libraries[1], "stage": "import_failed"}],
+        "workerReady": True, "runs": [{"library": libraries[1], "stage": "import_failed"}],
         "openLibraries": libraries[:1], "parked": [], "commands": [
             {"library": libraries[1], "commandId": "advance", "kind": "advance"},
             {"library": libraries[0], "commandId": "register", "kind": "register"},
+            {"library": libraries[2], "commandId": "replace", "kind": "replace"},
         ],
     }
+    from app.domain.rag_versions import VersionConflict
+    def missing():
+        raise VersionConflict("資料管理 Job の準備中です")
+    svc.require_ready = missing
+    unavailable = svc.activity(owner)
+    assert not unavailable["workerReady"] and unavailable["workerMessage"] == "資料管理 Job の準備中です"
+    assert unavailable["runs"]  # Existing work stays visible while the worker is down.
 
 
 def test_status_is_read_only_and_resuming_never_wakes_an_active_worker():

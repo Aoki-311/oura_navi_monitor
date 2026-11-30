@@ -1,6 +1,25 @@
-.versionPage { max-width: 48rem; margin: auto; padding: 2rem 1rem; }
-.versionPage label { display: grid; gap: .3rem; margin-bottom: 1rem; }
-.versionPage fieldset, .versionPage section { margin: 1rem 0; padding: 1rem; border: 1px solid #8896a3; border-radius: .4rem; }
-.versionPage input, .versionPage select { padding: .6rem; width: 100%; min-width: 0; }
-.versionPage button { margin: .3rem; padding: .5rem; }
-.versionPage #details { white-space: pre-line; overflow-wrap: anywhere; }
+.materialsGrid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr); align-items: start; gap: 18px; }
+.materialsPage .panel { margin: 0; padding: clamp(18px, 2vw, 28px); }
+.materialsPage .panelHead { margin-bottom: 20px; }
+.materialsPage .panelHead h3 { font-size: 18px; }
+.materialsPage label { display: grid; gap: 7px; color: var(--text-soft); font-size: 14px; font-weight: 650; }
+.materialsPage label + label { margin-top: 16px; }
+.materialsPage input, .materialsPage select { width: 100%; min-width: 0; max-width: 100%; font-size: 15px; }
+.materialsPage fieldset { border: 0; min-width: 0; padding: 0; margin: 16px 0 0; }
+.materialsPage .materialHint, .materialsPage small { color: var(--muted); line-height: 1.6; font-size: 13px; }
+.materialsPage .materialHint { margin: 6px 0 0; }
+.materialsPage .materialHint:empty, .materialsPage #notice:empty { display: none; }
+.materialsPage input[type=file] { padding: 12px; border-style: dashed; cursor: pointer; }
+.materialsPage input::file-selector-button { padding: 6px 10px; margin-right: 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
+.materialsPage .materialActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.materialsPage #parkedSection { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.materialsPage h4 { margin: 0 0 8px; font-size: 16px; }
+.materialsPage #details, .materialsPage #comparison, .materialsPage #notice { margin: 8px 0; line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; }
+.materialsPage #notice { color: var(--muted); }
+.materialsPage #notice[data-error=true] { color: #ffd9df; }
+.materialsPage .progressTrack { display: flex; gap: 4px; list-style: none; padding: 0; margin: 18px 0; }
+.materialsPage .progressTrack li { flex: 1; padding-top: 8px; border-top: 3px solid var(--line-strong); color: var(--muted); font-size: 13px; }
+.materialsPage .progressTrack li.done { border-color: #389e96; color: var(--text-soft); }
+.materialsPage .progressTrack li[aria-current=step] { border-color: #869bff; color: var(--text); font-weight: 700; }
+.materialsPage #parkedRuns { padding-left: 20px; }
+@media (max-width: 850px) { .materialsGrid { grid-template-columns: minmax(0, 1fr); } }

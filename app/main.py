@@ -106,6 +106,6 @@ def dashboard(_admin: AdminIdentity = Depends(require_admin)) -> HTMLResponse:
     return HTMLResponse("<h1>dashboard files not found</h1>", status_code=500)
 
 
-@app.get("/dashboard/materials", response_class=HTMLResponse)
-def material_versions(_admin: AdminIdentity = Depends(require_admin)) -> HTMLResponse:
-    return HTMLResponse((frontend_dir / "rag-versions.html").read_text(encoding="utf-8"))
+@app.get("/dashboard/materials", response_class=RedirectResponse)
+def material_versions(_admin: AdminIdentity = Depends(require_admin)) -> RedirectResponse:
+    return RedirectResponse("/dashboard?page=materials", status_code=303)

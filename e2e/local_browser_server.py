@@ -20,7 +20,7 @@ from app.repositories.export_jobs import ExportJobRepository
 from app.repositories.news_usage_repository import NewsUsageRepository
 from app.repositories.user_directory import UserDirectoryRepository
 from app.routers.news_usage import get_news_usage_service
-from app.routers.rag_versions import service as get_materials_service
+from app.routers.rag_versions import service as get_materials_service, upload_service
 from app.services.news_usage_service import NewsUsageService
 from app.services.user_management import UserManagementService
 from app.settings import Settings, get_settings
@@ -104,7 +104,7 @@ def local_app(*, replay=False, presentation="", history_fixture=None):
         get_settings: lambda: settings, get_user_directory_repository: lambda: directory,
         get_analytics_repository: lambda: facts, get_analytics_service: lambda: analytics, get_conversation_history_repository: lambda: history_repository,
         get_export_job_repository: lambda: exports, get_user_management_service: lambda: management,
-        get_news_usage_service: lambda: news, get_materials_service: offline_materials,
+        get_news_usage_service: lambda: news, get_materials_service: offline_materials, upload_service: offline_materials,
     })
     return app
 

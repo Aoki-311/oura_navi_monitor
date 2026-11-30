@@ -32,6 +32,13 @@ class VersionPending(VersionConflict):
     """A transient operation or lease is still in progress."""
 
 
+def replacement_metadata_supported(document):
+    # The three-field replacement manifest cannot carry document ACLs,
+    # hierarchical parents, or a non-default indexing schema.
+    return ("aclInfo" not in document and not document.get("parentDocumentId")
+            and document.get("schemaId") in (None, "", "default_schema"))
+
+
 def ownership_status(row):
     """Public status of a validated manifest row; historic bindings are not current."""
     envelope = row["structData"].get("source_ownership")

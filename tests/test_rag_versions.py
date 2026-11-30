@@ -148,6 +148,17 @@ def test_source_change_and_conflicting_ids_stop_before_delete(flow):
     assert cloud.deleted == []
 
 
+@pytest.mark.parametrize("restriction", [{"aclInfo": {}}, {"parentDocumentId": "parent"}, {"schemaId": "custom"}])
+def test_restrictions_added_after_selection_prevent_live_deletion(flow, restriction):
+    _, cloud, journal = flow
+    assert step(flow) == "deleting"
+    cloud.docs["old"].update(restriction)
+    with pytest.raises(VersionConflict):
+        step(flow)
+    assert not cloud.deleted and journal.job["stage"] == "deleting"
+    assert journal.job["failureReason"]
+
+
 def test_changed_live_reader_blocks_delete_but_not_recovery_after_delete(flow, monkeypatch):
     _, cloud, journal = flow
     verify = cloud.verify_reader
