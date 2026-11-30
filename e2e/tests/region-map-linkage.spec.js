@@ -34,7 +34,9 @@ async function prefecturePoint(page, prefecture) {
         for (let y = top; y <= bottom; y += 2) {
           for (let x = left; x <= right; x += 2) {
             if (interior(x, y) && interior(x - margin, y) && interior(x + margin, y)
-                && interior(x, y - margin) && interior(x, y + margin)) return { x, y };
+                && interior(x, y - margin) && interior(x, y + margin)) {
+              return { x, y, position: { x: x - bounds.left, y: y - bounds.top } };
+            }
           }
         }
       }
@@ -52,7 +54,8 @@ async function prefecturePoint(page, prefecture) {
 
 async function clickPrefecture(page, prefecture) {
   const point = await prefecturePoint(page, prefecture);
-  await page.mouse.click(point.x, point.y);
+  // Keep the click on this shape if the refreshed summary moves the map.
+  await prefecture.click({ position: point.position });
 }
 
 for (const cohort of ["all", "dm", "hcs"]) {
