@@ -1,7 +1,8 @@
 const { chooseReport, reportOption } = require("../export-menu.cjs");
 const { expect } = require("@playwright/test");
 const { nativeExportTest: test } = require("./export-download-server");
-const { readFile } = require("node:fs/promises");
+const { readFile, readdir } = require("node:fs/promises");
+const path = require("node:path");
 const { detail, installApiMocks, overviewUsers } = require("./fixtures");
 const { applyPreset } = require("./date-range-helpers");
 
@@ -615,22 +616,35 @@ test("an invalid export response cannot start a download or show false success",
   await expect(page.locator("#exportStatus")).not.toContainText("ダウンロードを開始");
 });
 
-async function downloadNewCsv(page, jobId) {
-  const [download] = await Promise.all([page.waitForEvent("download"), chooseReport(page, "overview_users")]);
-  expect(await download.failure()).toBeNull();
-  expect(download.suggestedFilename()).toBe(`monitor-${jobId}.csv`);
-  expect(await downloadText(download)).toContain(`idempotency_key\n"${jobId}",`);
+async function expectSavedCsv(page, jobId, dir) {
+  const filename = `monitor-${jobId}.csv`;
+  const expected = page.attachmentServer.sentAttachments.get(filename);
+  expect(expected).toContain(`idempotency_key\n"${jobId}",`);
+  await expect.poll(async () => {
+    try {
+      return await readFile(path.join(dir, filename));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  }, { message: `Chromium must save the complete ${filename}` }).toEqual(Buffer.from(expected, "utf8"));
+}
+
+async function downloadNewCsv(page, jobId, dir) {
+  await chooseReport(page, "overview_users");
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+  await expectSavedCsv(page, jobId, dir);
   const retry = page.locator("#exportDownload");
   await expect(retry).toBeVisible();
   await expect(retry).toHaveAttribute("href", `/api/export/jobs/${jobId}/download`);
 }
 
-async function openTimedExport(page, time) {
+async function openTimedExport(page, time, dir) {
   let now = Date.parse(time);
   await page.clock.install({ time: new Date(now) });
   await installApiMocks(page, { exportNow: () => now });
   await page.goto("/dashboard?preset=today");
-  await downloadNewCsv(page, "job_1");
+  await downloadNewCsv(page, "job_1", dir);
   return {
     oldUrl: await page.locator("#exportDownload").getAttribute("href"),
     advanceMinutes: async (minutes) => {
@@ -641,8 +655,8 @@ async function openTimedExport(page, time) {
   };
 }
 
-test("same-day expiry removes the old CSV link and a new file downloads", async ({ page }) => {
-  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T12:18:00+09:00");
+test("same-day expiry removes the old CSV link and a new file downloads", async ({ page, nativeDownloadDir }) => {
+  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T12:18:00+09:00", nativeDownloadDir);
   await advanceMinutes(59);
   await expect(page.locator("#exportDownload")).toBeVisible();
   await advanceMinutes(2);
@@ -650,11 +664,12 @@ test("same-day expiry removes the old CSV link and a new file downloads", async 
   await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
   await expect(page.locator("#exportStatus")).toContainText("期限が切れました");
   expect((await page.request.get(oldUrl)).status()).toBe(410);
-  await downloadNewCsv(page, "job_2");
+  await downloadNewCsv(page, "job_2", nativeDownloadDir);
+  expect((await page.request.get(oldUrl)).status()).toBe(410);
 });
 
-test("Tokyo midnight removes yesterday's CSV link and a new file downloads", async ({ page }) => {
-  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T23:55:00+09:00");
+test("Tokyo midnight removes yesterday's CSV link and a new file downloads", async ({ page, nativeDownloadDir }) => {
+  const { oldUrl, advanceMinutes } = await openTimedExport(page, "2026-08-23T23:55:00+09:00", nativeDownloadDir);
   const period = page.locator("#mainPeriod [data-applied-range]");
   await expect(period).toHaveText("2026/08/23");
   // A relative report expires at Tokyo midnight even inside its first hour.
@@ -663,7 +678,7 @@ test("Tokyo midnight removes yesterday's CSV link and a new file downloads", asy
   await expect(page.locator("#exportDownload")).toBeHidden();
   await expect(page.locator("#exportDownload")).not.toHaveAttribute("href");
   expect((await page.request.get(oldUrl)).status()).toBe(410);
-  await downloadNewCsv(page, "job_2");
+  await downloadNewCsv(page, "job_2", nativeDownloadDir);
   expect((await page.request.get(oldUrl)).status()).toBe(410);
   await expect(page.locator("#exportDownload")).toBeVisible();
 });
@@ -725,4 +740,115 @@ test("each tab waits for its own download and reports an unconfirmed response on
   await expect(page.locator("#exportDownload")).toBeVisible();
   await held.abort().catch(() => {});
   await second.close();
+});
+
+async function fillTransportSlots(page, count) {
+  await page.evaluate(count => {
+    for (let index = 0; index < count; index++) {
+      const frame = document.createElement("iframe");
+      frame.hidden = true;
+      frame.dataset.csvTransport = "";
+      document.body.append(frame);
+    }
+  }, count);
+}
+
+test("a pending browser handoff survives a second native download when this tab's targets are occupied", async ({ page, nativeDownloadDir }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard");
+  await fillTransportSlots(page, 15);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*/api/export/jobs/job_1/download?transfer=*", requestStage: "Response" }] });
+    const paused = new Promise(resolve => cdp.once("Fetch.requestPaused", resolve));
+    await chooseReport(page, "overview_users");
+    const first = await paused;
+    await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "success");
+    expect(await readdir(nativeDownloadDir)).toEqual([]);
+    // Chromium has received the cookie but has not yet handed off the attachment.
+    await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
+    await chooseReport(page, "overview_users");
+    const link = page.locator("#exportDownload");
+    await expect(link).toHaveText("ダウンロードする");
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).not.toHaveAttribute("download");
+    await link.click();
+    await expectSavedCsv(page, "job_2", nativeDownloadDir);
+    await expect(link).toHaveAttribute("href", "/api/export/jobs/job_2/download");
+    await cdp.send("Fetch.continueResponse", { requestId: first.requestId });
+    await expectSavedCsv(page, "job_1", nativeDownloadDir);
+    await expect(page.locator("iframe[data-csv-transport]")).toHaveCount(16);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test("a sign-in response for the separate download link leaves the dashboard open and saves no CSV", async ({ page, context, nativeDownloadDir }) => {
+  await page.clock.install();
+  await installApiMocks(page);
+  page.attachmentServer.download = () => ({ status: 200, omitReceipt: true, html: "<h1>Sign in</h1>" });
+  await page.goto("/dashboard");
+  await fillTransportSlots(page, 16);
+  await chooseReport(page, "overview_users");
+  const opened = context.waitForEvent("page");
+  await page.locator("#exportDownload").click();
+  const signIn = await opened;
+  await expect(signIn.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await expect(page).toHaveURL(/\/dashboard(?:\?|$)/);
+  await page.clock.fastForward(121000);
+  await expect(page.locator("#exportStatus")).toContainText("開始を確認できませんでした");
+  expect(await readdir(nativeDownloadDir)).toEqual([]);
+});
+
+test("an authorization error releases its native target without saving a CSV", async ({ page, nativeDownloadDir }) => {
+  await installApiMocks(page);
+  page.attachmentServer.download = () => ({ status: 403 });
+  await page.goto("/dashboard");
+  await chooseReport(page, "overview_users");
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "error");
+  await expect(page.locator("#exportStatus")).toContainText("ダウンロードする権限を確認できません");
+  await expect(page.locator("#exportDownload")).toBeHidden();
+  await expect(page.locator("iframe[data-csv-transport]")).toHaveCount(0);
+  expect(await readdir(nativeDownloadDir)).toEqual([]);
+});
+
+test("dismissed download progress stays closed and the completed result can be reopened", async ({ page, nativeDownloadDir }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard");
+  let hold;
+  const held = new Promise(resolve => { hold = resolve; });
+  await page.route(/job_1\/download\?transfer=/, route => hold(route));
+  await chooseReport(page, "overview_users");
+  const transfer = await held;
+  const feedback = page.locator("#exportFeedback");
+  await expect(feedback).toBeVisible();
+  await page.locator("#exportDismiss").click();
+  await transfer.continue();
+  await expect(feedback).toHaveAttribute("data-type", "success");
+  await expect(feedback).toBeHidden();
+  await expectSavedCsv(page, "job_1", nativeDownloadDir);
+  await page.locator("#exportMenuButton").click();
+  await page.locator("#exportLastResult").click();
+  await expect(feedback).toBeVisible();
+  await expect(page.locator("#exportStatus")).toContainText("ダウンロードを開始しました");
+});
+
+test("an older slow transfer cannot overwrite the latest download error", async ({ page, nativeDownloadDir }) => {
+  await installApiMocks(page);
+  const normal = page.attachmentServer.download;
+  page.attachmentServer.download = pathname => pathname.includes("/job_2/") ? { status: 403 } : normal(pathname);
+  let hold;
+  const held = new Promise(resolve => { hold = resolve; });
+  await page.route(/job_1\/download\?transfer=/, route => hold(route));
+  await page.goto("/dashboard");
+  await chooseReport(page, "overview_users");
+  const first = await held;
+  await page.locator("#overviewUserSearch").fill("roster_11111111111111111111");
+  await chooseReport(page, "overview_users");
+  await expect(page.locator("#exportStatus")).toContainText("ダウンロードする権限を確認できません");
+  await first.continue();
+  await expect.poll(() => page.attachmentServer.sentAttachments.size).toBe(1);
+  await expectSavedCsv(page, "job_1", nativeDownloadDir);
+  await expect(page.locator("#exportFeedback")).toHaveAttribute("data-type", "error");
+  await expect(page.locator("#exportStatus")).toContainText("ダウンロードする権限を確認できません");
 });

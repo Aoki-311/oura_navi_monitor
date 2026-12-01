@@ -854,23 +854,48 @@ exportMenu.addEventListener("click", (event) => {
   }
 });
 
-function nativeDownloadStatus(url, signal) {
+// A response cookie can reach this page before Chromium has accepted the
+// attachment. Completed attachments have no DOM event. Keep their navigation
+// targets alive and use an ordinary link when this tab has enough targets.
+const MAX_CSV_TARGETS = 16;
+const CSV_TARGET = "iframe[data-csv-transport]";
+
+function csvTargetPoolFull() {
+  return document.querySelectorAll(CSV_TARGET).length >= MAX_CSV_TARGETS;
+}
+
+function prepareDirectCsvLink() {
+  exportDownload.removeAttribute("download");
+  exportDownload.target = "_blank";
+  exportDownload.rel = "noopener";
+  exportDownload.textContent = "ダウンロードする";
+}
+
+function nativeDownloadStatus(url, signal, directLink = null) {
   // Keep the file on the browser's download stream. Only the response status
   // crosses back into the dashboard; each tab and each retry has its own token.
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   const name = "monitor_csv_" + token;
-  const frame = document.createElement("iframe");
-  frame.hidden = true;
-  frame.title = "CSVダウンロード";
+  const frame = directLink ? null : document.createElement("iframe");
   const target = new URL(url);
+  target.searchParams.delete("transfer");
+  const canonicalPath = target.pathname + target.search + target.hash;
   target.searchParams.set("transfer", token);
   return new Promise(resolve => {
     const receipt = () => Number(document.cookie.split("; ").find(value => value.startsWith(name + "="))?.split("=")[1]) || 0;
-    const done = status => {
+    let settled = false;
+    const releaseFrame = () => {
+      if (frame) {
+        frame.onload = null;
+        frame.remove();
+      }
+    };
+    const done = (status, documentLoaded = false) => {
+      if (documentLoaded || status >= 400) releaseFrame();
+      if (settled) return;
+      settled = true;
       window.clearInterval(poll);
       window.clearTimeout(timeout);
-      frame.onload = null;
-      frame.remove();
       signal.removeEventListener("abort", cancel);
       document.cookie = name + "=; Path=/dashboard; Max-Age=0; SameSite=Strict";
       resolve(status);
@@ -882,11 +907,26 @@ function nativeDownloadStatus(url, signal) {
     }, 100);
     const timeout = window.setTimeout(() => done(-1), 120000);
     signal.addEventListener("abort", cancel, { once: true });
+    if (directLink) {
+      // The trusted link click will perform the navigation after its event
+      // listeners return. Its Content-Disposition controls whether a file is saved.
+      directLink.href = target.href;
+      // Restore the copyable URL after the link's default action. Another
+      // report or a newer click owns its own URL and must be left alone.
+      window.setTimeout(() => {
+        if (directLink.getAttribute("href") === target.href) directLink.setAttribute("href", canonicalPath);
+      }, 0);
+      return;
+    }
+    frame.hidden = true;
+    frame.title = "CSVダウンロード";
+    frame.dataset.csvTransport = "";
     frame.onload = () => {
       // Attachments don't replace the frame document. An error page from IAP
       // or a proxy does, even when the request didn't reach Monitor.
       try { if (frame.contentWindow.location.href === "about:blank") return; } catch { /* cross-origin error or sign-in */ }
-      done(receipt());
+      const status = receipt();
+      done(status >= 400 ? status : 0, true);
     };
     frame.src = target.href;
     document.body.append(frame);
@@ -896,33 +936,45 @@ function nativeDownloadStatus(url, signal) {
 exportDownload.addEventListener("click", async event => {
   const kind = exportDownload.dataset.kind;
   if (!kind || kind === "news") return;
-  event.preventDefault();
+  if (exportDownload.target !== "_blank" && csvTargetPoolFull()) prepareDirectCsvLink();
+  const directLink = exportDownload.target === "_blank" ? exportDownload : null;
+  if (!directLink) event.preventDefault();
   nativeTransfer?.abort();
   const controller = new AbortController();
   nativeTransfer = controller;
   setExportStatus("CSVを取得しています。", kind);
-  const status = await nativeDownloadStatus(exportDownload.href, controller.signal);
+  const status = await nativeDownloadStatus(exportDownload.href, controller.signal, directLink);
   if (controller.signal.aborted) return;
   nativeTransfer = null;
+  if (directLink) directLink.textContent = "もう一度ダウンロード";
+  const finish = (message, type) => setExportStatus(message, kind, type, null, !exportFeedback.hidden);
   if (status === 200) {
-    setExportStatus(downloadStartedMessage(kind, exportDownload.dataset.empty === "true"), kind, "success");
+    finish(downloadStartedMessage(kind, exportDownload.dataset.empty === "true"), "success");
   } else if (status === -1) {
-    setExportStatus("ダウンロードの開始を確認できませんでした。ブラウザのダウンロード履歴を確認し、見当たらない場合はもう一度お試しください。", kind, "error");
+    finish("ダウンロードの開始を確認できませんでした。ブラウザのダウンロード履歴を確認し、見当たらない場合はもう一度お試しください。", "error");
   } else if (status === 404 || status === 410) {
     clearDownload();
-    setExportStatus("このダウンロードリンクは使えません。「CSV出力」からもう一度作成してください。", kind, "error");
+    finish("このダウンロードリンクは使えません。「CSV出力」からもう一度作成してください。", "error");
   } else if (status === 401 || status === 403) {
     clearDownload();
-    setExportStatus("ダウンロードする権限を確認できませんでした。ログインし直してお試しください。", kind, "error");
+    finish("ダウンロードする権限を確認できませんでした。ログインし直してお試しください。", "error");
   } else {
-    setExportStatus("CSVをダウンロードできませんでした。少し時間をおいて「もう一度ダウンロード」を押してください。", kind, "error");
+    finish("CSVをダウンロードできませんでした。少し時間をおいて「もう一度ダウンロード」を押してください。", "error");
   }
 });
 
 function offerDownload(kind, url, filename, expiresAt, empty = false) {
   clearDownload();
   exportDownload.href = url;
-  exportDownload.download = filename;
+  const direct = kind !== "news" && csvTargetPoolFull();
+  if (direct) {
+    prepareDirectCsvLink();
+  } else {
+    exportDownload.download = filename;
+    exportDownload.removeAttribute("target");
+    exportDownload.removeAttribute("rel");
+    exportDownload.textContent = "もう一度ダウンロード";
+  }
   exportDownload.dataset.kind = kind;
   exportDownload.dataset.empty = String(empty);
   exportDownload.hidden = false;
@@ -931,7 +983,11 @@ function offerDownload(kind, url, filename, expiresAt, empty = false) {
     exportRetry = null;
     setExportStatus("リンクの期限が切れました。もう一度「CSV出力」からダウンロードしてください。", kind, "info", null, !exportFeedback.hidden);
   }, Math.max(0, expiresAt - Date.now()));
-  exportDownload.click();
+  if (direct) {
+    setExportStatus("CSVの準備ができました。「ダウンロードする」を押してください。", kind);
+  } else {
+    exportDownload.click();
+  }
 }
 
 async function startReport(kind, selection = {}) {
