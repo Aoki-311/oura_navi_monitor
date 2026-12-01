@@ -177,6 +177,7 @@ export const getOverviewUsers = (params = {}, options = {}) => requestJson("GET"
 export const getUsers = (params = {}, options = {}) => requestJson("GET", "/api/analytics/users", { params, ...options });
 export const getRegions = (params = {}, options = {}) => requestJson("GET", "/api/analytics/regions", { params, ...options });
 export const getUserDetail = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/analytics/users/${encodeURIComponent(rosterId)}`, { params, ...options });
+export const getUserComparisons = (rosterId, params = {}, options = {}) => requestJson("GET", `/api/analytics/users/${encodeURIComponent(rosterId)}/comparisons`, { params, timeoutMs: LONG_REPORT_TIMEOUT_MS, ...options });
 export const getUserConversations = (params = {}, options = {}) => requestJson("GET", "/api/trace/conversations", { params, ...options });
 export const getTraceMessages = (params = {}, options = {}) => requestJson("GET", "/api/trace/messages", { params, ...options });
 export const createExportJob = (body = {}, options = {}) => requestJson("POST", "/api/export/jobs", { body, timeoutMs: 150000, ...options });

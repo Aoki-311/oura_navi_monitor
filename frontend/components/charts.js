@@ -122,9 +122,9 @@ export function modeChart(canvas, rows, { showShare = false } = {}) {
   });
 }
 
-export function deviceChart(canvas, rows, summary) {
+export function deviceChart(canvas, rows, summary, { showShare = false } = {}) {
   const colors = { desktop: palette.blue, mobile: palette.green, tablet: palette.amber };
-  return doughnutChart(canvas, rows, { summary, colors: rows.map((row) => colors[row.key] || palette.slate) });
+  return doughnutChart(canvas, rows, { summary, colors: rows.map((row) => colors[row.key] || palette.slate), shareUnit: showShare ? "件" : "" });
 }
 
 export function doughnutChart(canvas, rows, {

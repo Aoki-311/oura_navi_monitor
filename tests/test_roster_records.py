@@ -238,3 +238,21 @@ def test_known_branch_alias_owns_an_otherwise_consistent_legacy_region():
         record = read_canonical_roster({**_valid_row(), "workplace": office})
         assert record.value["area"] == record.value["area_key"] == area
         assert record.analytics_eligible
+
+
+def test_explicitly_unassigned_workbook_location_keeps_membership_without_assigning_a_region():
+    from app.domain.roster_values import UNASSIGNED_LOCATION
+    from app.services.user_management import area_key_for
+
+    for department, role, in_summary in (
+        ("MR(ブロック)", "社員MR", True),
+        ("HCS本社", "本部メンバー", False),
+    ):
+        key = area_key_for(area=UNASSIGNED_LOCATION, workplace=UNASSIGNED_LOCATION, department=department)
+        row = {**_valid_row(), "department": department, "role": role,
+               "area": UNASSIGNED_LOCATION, "workplace": UNASSIGNED_LOCATION, "area_key": key}
+        record = read_canonical_roster(row)
+        assert record.issues == ()
+        assert record.evaluation.membership.global_enabled == in_summary
+        for update in ({"workplace": "大阪"}, {"area": "関西"}, {"area_key": "関西"}):
+            assert not read_canonical_roster({**row, **update}).analytics_eligible

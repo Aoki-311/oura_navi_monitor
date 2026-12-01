@@ -146,14 +146,11 @@ class PipelineRepository:
         # re-reads the pointer and latest-run diagnostics even after a failure.
         return self._reads.read("publication", self._publication_snapshot, retain=False)
 
-    def _publication_snapshot(self) -> dict[str, Any]:
-        """Return stable publication state plus independently available diagnostics.
+    def published_scope(self) -> dict[str, Any]:
+        """Read the publication and roster receipt without unrelated diagnostics."""
+        return self._reads.read("published-scope", self._read_pointer, retain=False)
 
-        The published watermark is the authority that bounds visible facts. Optional
-        quality tables must never be able to make that stable state unreadable during
-        an additive schema rollout or a temporary diagnostics-provider failure.
-        """
-
+    def _read_pointer(self) -> dict[str, Any]:
         snapshot: dict[str, Any] = {
             "publication_state_available": True,
             "publication_state_error_code": "",
@@ -216,6 +213,12 @@ class PipelineRepository:
         if publication_rows:
             snapshot.update(self._values(publication_rows[0]))
 
+        return snapshot
+
+    def _publication_snapshot(self) -> dict[str, Any]:
+        snapshot = self.published_scope()
+        if snapshot.get("publication_state_available") is False:
+            return snapshot
         published_run_id = str(snapshot.get("published_run_id") or "")
         published_updated_at = snapshot.get("updated_at")
         try:

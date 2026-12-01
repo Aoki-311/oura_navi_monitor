@@ -587,7 +587,7 @@ export class UserManagementPage {
     const updateDepartmentFields = () => {
       const department = form.elements.department.value;
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
-      const locations = isMr ? Object.keys(this.metadata.branchAreas) : this.metadata.workplaces;
+      const locations = isMr ? [...Object.keys(this.metadata.branchAreas), "未設定"] : this.metadata.workplaces;
       form.querySelector("#workplaceOptions").replaceChildren(...locations.map((value) => new Option(value)));
       if (!teamInput.disabled) teamDraft = teamInput.value;
       if (!experienceInput.disabled) experienceDraft = experienceInput.value;
@@ -610,6 +610,7 @@ export class UserManagementPage {
       const { department, area, workplace } = form.elements;
       const office = normalizeManagementText(workplace.value).replace(/\s/g, "").replace(/支店$/, "");
       const field = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department.value);
+      if (area.value === "未設定" || office === "未設定") return area.value === office ? "" : "エリア・勤務地（両方とも未設定）";
       if (area.value === "本社" && !field) return office === "虎ノ門" ? "" : "本社の勤務地（虎ノ門）";
       if (!field) return "";
       const expected = this.metadata.branchAreas[office];

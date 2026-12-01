@@ -1744,3 +1744,47 @@ def test_log_export_uses_the_table_period_for_metric_filters_and_the_chosen_date
     assert service.user_log_rows(window=log, selection_window=log, scope=AnalysisScope.GLOBAL,
                                  filters=filters, columns=["questionAt"])["rows"] == []
     assert len(calls) == 1
+
+
+def test_personal_core_scopes_reads_and_peer_receipt_rejoins_existing_export():
+    from app.contracts.analytics import UserCoreResponse, UserComparisonResponse
+    now = datetime.now(timezone.utc)
+    directory = _Directory()
+    teammate = {**directory.users[0], "roster_id": "colleague", "email": "p2@example.com", "name": "同僚"}
+    directory.users.append(teammate)
+    class ReadRecorder(_Analytics):
+        def __init__(self):
+            super().__init__([{"roster_id": "field_1", "question_ts": now - timedelta(hours=1),
+                              "question_date": now.date().isoformat(), "valid_question": True,
+                              "product_measurement_state": "measured", "primary_product_name": "製品A"}])
+            self.populations = []
+
+        def overview_events(self, **kwargs):
+            self.populations.append(set(kwargs["roster_ids"]))
+            return super().overview_events(**kwargs)
+
+    source = ReadRecorder()
+    svc = AnalyticsService(analytics=source, pipeline=_Pipeline(), directory=directory, settings=Settings())
+    window = _window(now)
+    core = UserCoreResponse.model_validate(svc.user_detail("field_1", window=window, defer_comparisons=True))
+    assert core.comparisonsDeferred and source.populations == [{"field_1"}]
+    assert core.productResolution.primaryProductQuestionCount == 1
+    runs = {"expected_run": core.publishedRunId, "expected_news_run": core.newsPublishedRunId}
+    peer = UserComparisonResponse.model_validate(svc.user_comparisons("field_1", window=window, **runs))
+    assert source.populations[-1] == {"field_1", "colleague"}
+    complete = svc.user_detail("field_1", window=window)
+    assert peer.comparisons.model_dump() == complete["comparisons"]
+    assert peer.personalUsageFingerprint == core.usageFingerprint
+    assert peer.usageFingerprint == complete["usageFingerprint"]
+    for key in runs:
+        with pytest.raises(AnalyticsSnapshotConflictError):
+            svc.user_comparisons("field_1", window=window, **{**runs, key: "other-publication"})
+    with pytest.raises(KeyError):
+        svc.user_comparisons("absent", window=window, **runs)
+
+
+def test_unknown_area_never_forms_a_comparison_group():
+    missing = {"roster_id": "a", "area": "未設定", "role": "社員MR"}
+    others = [{**missing, "roster_id": "b"}, {**missing, "roster_id": "c"}]
+    assert all(not _ProductionAnalyticsService._same_peer_group(missing, row, "area") for row in others)
+    assert all(_ProductionAnalyticsService._same_peer_group(missing, row, "role") for row in others)

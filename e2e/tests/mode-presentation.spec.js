@@ -23,13 +23,8 @@ for (const { name, values, missing } of cases) {
     for (const [url, selector] of [["/dashboard", "modeChart"], ["/dashboard?page=user&roster=roster_1", "personalModes"]]) {
       await page.goto(url);
       const panel = page.locator("article").filter({ has: page.getByRole("heading", { name: "初回質問モード", exact: true }) }).last();
-      if (selector === "modeChart") {
-        await expect(panel.getByText("回答試行モード")).toHaveCount(0);
-        await expect(panel.locator(".measurementNote")).toHaveCount(0);
-      } else {
-        await expect(panel).toContainText(`モード判定不可 ${missing}件`);
-        await expect(panel).toContainText(`旧・標準 ${values.standard || 0}件`);
-      }
+      await expect(panel.getByText("回答試行モード")).toHaveCount(0);
+      await expect(panel.locator(".measurementNote")).toHaveCount(0);
       await expect(panel).not.toContainText("Web検索モード");
       const canvas = page.locator("#" + selector);
       if (!values.internal && !values.websearch) {
@@ -48,23 +43,21 @@ for (const { name, values, missing } of cases) {
         {text: "社内モード", fillStyle: "#2db77c", count: values.internal || 0},
         {text: "社外モード", fillStyle: "#4f7cff", count: values.websearch || 0},
       ]);
-      if (selector === "modeChart") {
-        const index = values.websearch ? 1 : 0;
-        await canvas.scrollIntoViewIfNeeded();
-        const point = await canvas.evaluate((element, i) => {
-          const chart = window.Chart.getChart(element);
-          const center = chart.getDatasetMeta(0).data[i].getCenterPoint(true);
-          const bounds = element.getBoundingClientRect();
-          return { x: bounds.left + center.x, y: bounds.top + center.y };
-        }, index);
-        await page.mouse.move(point.x, point.y);
-        const count = index ? values.websearch : values.internal;
-        const share = new Intl.NumberFormat("ja-JP", { style: "percent", maximumFractionDigits: 1 })
-          .format(count / ((values.internal || 0) + (values.websearch || 0)));
-        await expect.poll(() => canvas.evaluate((el) =>
-          window.Chart.getChart(el).tooltip.body?.flatMap((row) => row.lines).join("")))
-          .toContain(`${count}件（${share}）`);
-      }
+      const index = values.websearch ? 1 : 0;
+      await canvas.scrollIntoViewIfNeeded();
+      const point = await canvas.evaluate((element, i) => {
+        const chart = window.Chart.getChart(element);
+        const center = chart.getDatasetMeta(0).data[i].getCenterPoint(true);
+        const bounds = element.getBoundingClientRect();
+        return { x: bounds.left + center.x, y: bounds.top + center.y };
+      }, index);
+      await page.mouse.move(point.x, point.y);
+      const count = index ? values.websearch : values.internal;
+      const share = new Intl.NumberFormat("ja-JP", { style: "percent", maximumFractionDigits: 1 })
+        .format(count / ((values.internal || 0) + (values.websearch || 0)));
+      await expect.poll(() => canvas.evaluate((el) =>
+        window.Chart.getChart(el).tooltip.body?.flatMap((row) => row.lines).join("")))
+        .toContain(`${count}件（${share}）`);
       const table = canvas.locator("..").locator(".chartDataTable");
       await expect(table.locator("tbody tr").first()).toContainText("社内モード");
       await expect(table.locator("tbody tr").last()).toContainText("社外モード");
@@ -82,6 +75,11 @@ test("conversation mode labels retain the reason when history is incomplete", as
     ["unknown", "missing", "モード判定不可（判定根拠なし）"],
     ["unknown", "invalid", "モード判定不可（記録値が不正）"],
   ];
+  await page.route("**/api/trace/conversations?**", route => route.fulfill({
+    json: { status: "ready", page: { nextCursor: "" }, conversations:
+      [["a", ["internal", "websearch"]], ["b", ["websearch"]], ["c", []]].map(([id, modes]) =>
+        ({ conversationId: id, modes, title: id, messageCount: 1, spaceId: "unattributed" })) },
+  }));
   await page.route("**/api/trace/messages?**", route => route.fulfill({
     json: { status: "ready", page: { nextCursor: "" },
       messages: examples.map(([mode, modeStatus], i) => ({
@@ -90,7 +88,20 @@ test("conversation mode labels retain the reason when history is incomplete", as
   }));
   await page.goto("/dashboard?page=user&roster=roster_1");
   await page.locator("[data-open-conversations]").click();
-  await page.locator(".conversationItem").first().click();
-  const labels = page.locator("#messageList .messageBubble header small");
-  await expect(labels).toHaveText(examples.map(([, , label]) => label));
+  const items = page.locator(".conversationItem");
+  await expect(items.nth(0).locator(".conversationMode")).toHaveText(["社内モード", "社外モード"]);
+  await expect(items.nth(1).locator(".conversationMode")).toHaveText(["社外モード"]);
+  await expect(items.nth(2).locator(".conversationMode")).toHaveCount(0);
+  await expect(page.getByText("所属不明", { exact: false })).toHaveCount(0);
+  await items.first().click();
+  const authors = page.locator("#messageList .messageBubble header .messageAuthor");
+  await expect(authors).toHaveCount(examples.length);
+  for (let index = 0; index < examples.length; index += 1) {
+    const badge = authors.nth(index).locator(".conversationMode");
+    await expect(badge).toHaveText(examples[index][2].split("（")[0]);
+    if (examples[index][2].includes("（")) await expect(badge).toHaveAttribute("aria-label", examples[index][2]);
+    const sameSize = await authors.nth(index).evaluate(el =>
+      getComputedStyle(el.querySelector("strong")).fontSize === getComputedStyle(el.querySelector(".conversationMode")).fontSize);
+    expect(sameSize).toBe(true);
+  }
 });

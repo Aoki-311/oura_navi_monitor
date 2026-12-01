@@ -291,3 +291,47 @@ def test_export_matches_each_request_to_its_visible_messages_and_observes_tombst
     for cid in (".", "not/a/document", "expired"):
         assert repository.log_texts(chat_user_id="source", conversation_id=cid, columns=["questionText"],
                                     events=[{"request_id": "first"}]) == [{}]
+
+
+def test_session_modes_only_use_visible_questions_from_the_selected_branch_and_source():
+    dump = json.loads((Path(__file__).parent / "fixtures/lcs_e4e74d4_edit_and_retry.json").read_text())
+    cid = dump["conversation"]["id"]
+    messages = [(cid, row["id"], {**row, "modeAtSend": "websearch"}) for row in dump["messages"]]
+    # The only currently visible input has no direct mode; recover its original accepted receipt.
+    _, current_id, current = next(row for row in messages if row[1] == dump["lcs_visible_ids"][0])
+    current.update(modeAtSend="", requestId="q-edited", attemptId="original")
+    receipt = {"userMessageId": current_id, "turnId": current["turnId"], "conversationId": cid,
+               "requestId": "q-edited", "attemptId": "original", "mode": "internal"}
+    groups = {
+        "messages": messages + [
+            ("legacy", str(i), {"role": "user", "timestamp": i, "modeAtSend": "internal"}) for i in range(101)
+        ] + [
+            ("legacy", "last", {"role": "user", "timestamp": 101, "modeAtSend": "websearch"}),
+            ("unknown", "u", {"role": "user", "timestamp": 101, "modeAtSend": "standard"}),
+            ("unknown", "tombstoned", {"role": "user", "timestamp": 101, "modeAtSend": "internal"}),
+            ("unknown", "wrong-space", {"role": "user", "timestamp": 101, "spaceId": "misw", "modeAtSend": "internal"}),
+            ("unknown", "no-time", {"role": "user", "modeAtSend": "internal"}),
+            ("unknown", "bot-only", {"role": "assistant", "timestamp": 101, "modeAtSend": "internal"}),
+        ],
+        "turns": [(cid, tid, data) for tid, data in dump["turns"].items()],
+        "message_tombstones": [("unknown", "tombstoned", {})],
+        "message_attempts": [(cid, "original", receipt),
+                             (cid, "retry", {**receipt, "mode": "websearch", "attemptId": "retry"}),
+                             (cid, "another-space", {**receipt, "mode": "websearch", "spaceId": "misw"})],
+    }
+    repo = _repository([])
+    repo._space = "lcs"
+    projected = []
+
+    def metadata(_, ids, group, fields, _tx):
+        projected.append(group)
+        assert "content" not in fields
+        return [(session, mid, {k: v for k, v in data.items() if k in fields})
+                for session, mid, data in groups[group] if session in ids]
+
+    repo._child_headers = metadata
+    result = repo._page_modes(None, [cid, "legacy", "unknown"], {cid}, None)
+    assert result == {cid: ["internal"], "legacy": ["internal", "websearch"], "unknown": []}
+    assert len(projected) == 4
+    groups["message_attempts"].append((cid, "conflicting", {**receipt, "mode": "websearch"}))
+    assert repo._page_modes(None, [cid], {cid}, None)[cid] == []

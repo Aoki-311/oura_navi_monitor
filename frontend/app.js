@@ -440,7 +440,7 @@ function reportAvailable(kind, state = stateFromUrl()) {
   if (!analyticsSnapshot?.publishedRunId) return false;
   if (state.page === "overview" && analyticsSnapshot.scope === "global") return kind === "overview_users" || kind === "user_logs";
   return state.page === "user" && state.roster && analyticsSnapshot.scope === "user_map"
-    && (kind === "user_detail" || kind === "user_logs");
+    && ((kind === "user_detail" && !analyticsSnapshot.peerExportIssue) || kind === "user_logs");
 }
 
 function displayedPeriod(snapshot) {
@@ -461,7 +461,7 @@ function updateExportControls() {
   const hints = {
     user_logs: reportAvailable("user_logs", state) ? (overview ? "絞り込み中のユーザー" : userScope) + "のログ。期間と列を選択できます。" : choosingUser ? chooseUser : pending,
     overview_users: overview ? (range ? `全列をダウンロード · ${range}` : pending) : "全体サマリーで出力できます。",
-    user_detail: reportAvailable("user_detail", state) ? `${userScope}の全列 · ${range}` : state.page === "user" && state.roster ? pending : chooseUser,
+    user_detail: reportAvailable("user_detail", state) ? `${userScope}の全列 · ${range}` : state.page === "user" && state.roster ? analyticsSnapshot?.peerExportIssue || pending : chooseUser,
     news: reportAvailable("news", state) ? `08–11 の全列 · ${displayedPeriod(newsSnapshot)}`
       : overview ? "News・学会の集計を確認後に出力できます。" : "全体サマリーで出力できます。",
   };
@@ -1034,7 +1034,7 @@ async function startReport(kind, selection = {}) {
       expectedContentFingerprint: snapshot.contentFingerprint,
       ...(snapshot.usageFingerprint && (kind !== "user_logs" || (state.page === "overview" &&
         (state.overviewActivity || ["activeDays", "lastDate", "activityLevel", "questions", "successRate"].some(key => state.overviewFilters?.[key]?.length))))
-        ? { expectedUsageFingerprint: snapshot.usageFingerprint } : {}),
+        ? { expectedUsageFingerprint: kind === "user_detail" ? snapshot.peerUsageFingerprint || snapshot.usageFingerprint : snapshot.usageFingerprint } : {}),
       expectedScopePolicyVersion: snapshot.scopePolicyVersion,
       idempotencyKey: transaction.idempotencyKey,
     }, { signal: controller.signal }));

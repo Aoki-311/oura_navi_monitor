@@ -18,7 +18,7 @@ from app.contracts.admin import ManagementRole, RosterEntry, UserCreate, UserPat
 from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, membership_for
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
-from app.domain.roster_values import BRANCH_AREAS, branch_key
+from app.domain.roster_values import BRANCH_AREAS, UNASSIGNED_LOCATION, branch_key
 from app.domain.user_identity import available_roster_id, roster_id_for_email
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService, area_key_for, normalize_roster_text
@@ -130,7 +130,9 @@ def load_roster_plan(
             area = normalize_roster_text(row["エリア"])
             workplace = normalize_roster_text(row["勤務地"])
             key = branch_key(workplace)
-            if key == "虎ノ門" and area in {"東京", "本社"}:
+            if not area and not workplace:
+                area = workplace = UNASSIGNED_LOCATION
+            elif key == "虎ノ門" and area in {"東京", "本社"}:
                 if area != "本社":
                     normalized_headquarters_rows.append(row_number)
                 area, workplace = "本社", "虎ノ門"
@@ -367,6 +369,9 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
             key: planned[key] for key in _SOURCE_FIELDS
             if current.get(key, "" if key == "team" else None) != planned[key]
         }
+        # Excel uses typographic spaces in branch names such as 新　潟.
+        if "workplace" in changes and branch_key(current.get("workplace")) == branch_key(planned["workplace"]):
+            changes.pop("workplace")
         if planned.get("hire_year") is not None and current.get("hire_year") != planned["hire_year"]:
             changes["hire_year"] = planned["hire_year"]
         if current.get("area_key") != planned["area_key"]:

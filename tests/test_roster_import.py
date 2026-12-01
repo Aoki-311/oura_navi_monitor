@@ -541,3 +541,21 @@ def test_sync_can_reuse_a_corrected_email_with_a_different_stable_id(roster_work
     assert directory.get_user(original["roster_id"])["email"] == "corrected@example.com"
     assert directory.get_user(proposed["roster_id"])["email"] == original["email"]
     assert not importer._sync_diff(plan, directory.list_users())["creates"]
+
+
+def test_import_preserves_missing_location_and_skips_equivalent_branch_spellings(roster_workbook: Path):
+    from openpyxl import load_workbook
+    from app.domain.roster_values import UNASSIGNED_LOCATION
+
+    source = load_workbook(roster_workbook)
+    source.active.append([None, None, "担当", "block@example.com", "社員MR", None, "MR（ブロック）"])
+    source.save(roster_workbook)
+    source.close()
+    plan = load_roster_plan(roster_workbook)
+    row = next(user for user in plan.users if user["email"] == "block@example.com")
+    assert (row["area"], row["workplace"], row["area_key"]) == (UNASSIGNED_LOCATION,) * 3
+    assert plan.scope_counts["global"] == 2
+    existing = [dict(user) for user in plan.users]
+    sapporo = next(user for user in existing if user["workplace"] == "札幌")
+    sapporo["workplace"] = "札　幌"
+    assert importer._sync_diff(plan, existing)["updates"] == []

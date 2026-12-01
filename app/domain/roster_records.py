@@ -15,6 +15,7 @@ from app.domain.roster_values import (
     HEADQUARTERS_AREA,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
+    UNASSIGNED_LOCATION,
 )
 
 
@@ -118,14 +119,18 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
     # Historical rows can carry an obsolete, internally consistent reporting
     # region. A known branch owns its business jurisdiction in the workbook.
     if (workplace in BRANCH_AREAS and source["area"] in CANONICAL_AREAS
-            and source["area"] != HEADQUARTERS_AREA and source["area_key"] == source["area"]):
+            and source["area"] not in (HEADQUARTERS_AREA, UNASSIGNED_LOCATION) and source["area_key"] == source["area"]):
         source["area"] = source["area_key"] = BRANCH_AREAS[workplace]
 
     # A non-empty location is not necessarily a valid reporting location.
     # Keep the original values as the management repair surface, but never let
     # an unsupported or internally inconsistent location enter analytics or
     # USER_MAP projection.
-    if source["area"] and source["area"] not in CANONICAL_AREAS:
+    if UNASSIGNED_LOCATION in (source["area"], workplace):
+        # An explicitly unassigned location does not remove a person from the roster.
+        if (source["area"], workplace, source["area_key"]) != (UNASSIGNED_LOCATION,) * 3:
+            issues.append("invalid_area_key")
+    elif source["area"] and source["area"] not in CANONICAL_AREAS:
         issues.append("invalid_area")
     elif source["area"]:
         expected_area_key = source["area"]

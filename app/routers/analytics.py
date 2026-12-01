@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import ValidationError
 
-from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, ActivityResponse, ProductsResponse, EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserDetailResponse, UsersResponse
+from app.contracts.analytics import USER_SORT_PATTERN, UserFilters, ActivityResponse, ProductsResponse, EnvironmentResponse, TrendResponse, OverviewResponse, RegionsResponse, UserComparisonResponse, UserCoreResponse, UserDetailResponse, UsersResponse
 from app.domain.analysis_scopes import SummaryCohort
 from app.dependencies import get_analytics_service
 from app.domain.user_identity import ROSTER_SEARCH_PATTERN
@@ -226,9 +226,10 @@ def overview_users(
         raise _snapshot_conflict(exc) from exc
 
 
-@router.get("/users/{roster_id}", response_model=UserDetailResponse)
+@router.get("/users/{roster_id}", response_model=UserDetailResponse | UserCoreResponse)
 def user_detail(
     roster_id: str,
+    defer_comparisons: bool = Query(default=False),
     days: int = Query(default=30, ge=1, le=365),
     preset: str = Query(default=""),
     start: str = Query(default=""),
@@ -240,7 +241,30 @@ def user_detail(
 ) -> dict:
     window = analytics_window(settings=settings, days=days, preset=preset, start=start, end=end, as_of=as_of)
     try:
-        return service.user_detail(roster_id, window=window)
+        return service.user_detail(roster_id, window=window, defer_comparisons=defer_comparisons)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="user not found") from exc
+    except AnalyticsSnapshotConflictError as exc:
+        raise _snapshot_conflict(exc) from exc
+
+@router.get("/users/{roster_id}/comparisons", response_model=UserComparisonResponse)
+def user_comparisons(
+    roster_id: str,
+    published_run: str = Query(min_length=1, max_length=200),
+    news_published_run: str = Query(default="", max_length=200),
+    days: int = Query(default=30, ge=1, le=365),
+    preset: str = Query(default=""),
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    as_of: str = Query(default="", max_length=80),
+    _admin: AdminIdentity = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> dict:
+    window = analytics_window(settings=settings, days=days, preset=preset, start=start, end=end, as_of=as_of)
+    try:
+        return service.user_comparisons(roster_id, window=window, expected_run=published_run,
+                                        expected_news_run=news_published_run)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="user not found") from exc
     except AnalyticsSnapshotConflictError as exc:

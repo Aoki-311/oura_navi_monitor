@@ -7,9 +7,9 @@ test("user detail keeps profile, demand portrait and conversation-message double
   await installApiMocks(page, { requests });
   await page.goto("/dashboard?page=user&roster=roster_1");
   await expect(page.locator("main")).toContainText("個人利用サマリー");
-  await expect(page.locator("main")).toContainText("同じ地域 · 関西");
+  await expect(page.locator("main")).toContainText("同じエリアの利用者との比較");
   await expect(page.locator("main")).toContainText("ユーザーニーズ傾向");
-  await expect(page.locator("main")).toContainText("情報確認");
+  await expect(page.locator("main")).toContainText("製品情報・仕様");
   expect(requests.filter(row => row.path.startsWith("/api/trace/"))).toHaveLength(0);
   await page.locator("[data-open-conversations]").click();
   await expect(page.locator(".conversationItem").first()).toBeVisible();
@@ -18,7 +18,11 @@ test("user detail keeps profile, demand portrait and conversation-message double
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");
   await expect(page.locator(".conversationJourney .conversationList")).toBeVisible();
   await expect(page.locator(".conversationJourney .messageList")).toBeVisible();
-  await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率 84.0%（対象10名のうち計測8名）");
+  const peers = page.getByRole("table", { name: "同じエリアの利用者との比較" });
+  await expect(peers.getByRole("row", { name: /回答成功率/ }).getByRole("cell")).toHaveText(["90.0%", "84.0%", "8人"]);
+  await expect(peers.getByRole("row", { name: /質問数/ }).getByRole("cell")).toHaveText(["20件", "8.2件", "10人"]);
+  await expect(page.locator(".benchmarkScope").first()).toHaveText("関西 · 本人を除く10人");
+  await expect(page.locator('[data-module="needs"]').getByRole("heading", { name: "質問種類", exact: true })).toHaveCount(0);
   await expect(page.locator('[data-module="summary"]')).not.toContainText("8 / 10件を計測");
 });
 
@@ -41,7 +45,7 @@ for (const diagnosticCase of [
     await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
     await expect(page.locator('[data-module="profile"]')).toContainText(diagnosticCase.message);
     await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
-    await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+    await expect(page.locator('[data-module="needs"]')).toContainText("製品情報・仕様");
     await expect(reportOption(page, "user_detail")).toBeDisabled();
   });
 }
@@ -66,9 +70,58 @@ test("historical mode and device gaps are explained without fake unknown charts"
   await expect(needs).toContainText("モード");
   await expect(needs).toContainText("デバイス");
   await expect(needs.locator(".needsSecondary .moduleMessage")).toHaveCount(2);
-  await expect(needs.locator(".needsSecondary")).toContainText("この期間の利用モードは確認できません");
+  await expect(needs.locator(".needsSecondary")).toContainText("過去の質問には利用モードが記録されていません");
   await expect(needs.locator("#personalModes")).toHaveCount(0);
   await expect(needs.locator("#personalDevices")).toHaveCount(0);
+});
+
+test("personal product state distinguishes no first questions, missing history and unidentified main products", async ({ page }) => {
+  const scenarios = [
+    { measurementState: "no_usage", measuredCount: 0, totalCount: 0, measurementReason: "no_usage", text: "この期間の初回質問はありません。" },
+    { measurementState: "not_measured", measuredCount: 0, totalCount: 5, measurementReason: "historical_unavailable", text: "この期間の過去の質問には主製品が記録されていません。" },
+    { measurementState: "measured", measuredCount: 5, totalCount: 5, measurementReason: "complete", text: "主製品を特定できた質問はありません。" },
+    { measurementState: "measured", measuredCount: 2, totalCount: 2, measurementReason: "complete", unresolvedQuestions: 2, text: "製品の候補はありましたが、主製品の名前を特定できませんでした。" },
+  ];
+  for (const { text, ...coverage } of scenarios) {
+    await installApiMocks(page, { detailOverride: { products: [], productResolution: { ...coverage, primaryProductQuestionCount: 0 } } });
+    await page.goto("/dashboard?page=user&roster=roster_1");
+    const panel = page.locator("article").filter({ has: page.getByRole("heading", { name: "よく聞く製品（主製品別）" }) }).last();
+    await expect(panel).toContainText(text);
+    await expect(panel.locator("canvas")).toHaveCount(0);
+  }
+});
+
+test("personal needs keep measured categories and product coverage independent of retired task and attempt fields", async ({ page }) => {
+  await installApiMocks(page, { detailOverride: {
+    productResolution: { ...detail.productResolution, primaryProductQuestionCount: 12 },
+    tasks: null, taskMeasurement: null, attemptModes: "old", attemptModeMeasurement: {},
+  } });
+  await page.goto("/dashboard?page=user&roster=roster_1");
+  const needs = page.locator('[data-module="needs"]');
+  await expect(needs).toContainText("初回質問20件のうち、主製品を特定できた12件");
+  await expect(needs).toContainText("初回質問20件のうち、テーマの記録がある12件");
+  await expect(needs.getByRole("heading", { name: "質問種類" })).toHaveCount(0);
+  await expect(needs.getByRole("heading", { name: "回答試行モード" })).toHaveCount(0);
+});
+
+test("personal device slices show a real hover count and percentage among recorded devices", async ({ page }) => {
+  await installApiMocks(page, { detailOverride: {
+    devices: [
+      { key: "desktop", label: "PC", count: 12, rate: 0.6 },
+      { key: "mobile", label: "モバイル", count: 4, rate: 0.2 },
+    ],
+  } });
+  await page.goto("/dashboard?page=user&roster=roster_1");
+  const canvas = page.locator("#personalDevices");
+  await canvas.scrollIntoViewIfNeeded();
+  const point = await canvas.evaluate(el => {
+    const center = window.Chart.getChart(el).getDatasetMeta(0).data[0].getCenterPoint(true);
+    const bounds = el.getBoundingClientRect();
+    return { x: bounds.left + center.x, y: bounds.top + center.y };
+  });
+  await page.mouse.move(point.x, point.y);
+  await expect.poll(() => canvas.evaluate(el => window.Chart.getChart(el).tooltip.body?.flatMap(row => row.lines))).toEqual(["PC　12件（75%）"]);
+  await expect(canvas.locator("..").getByText("75%")).toHaveCount(1);
 });
 
 test("malformed detail metadata never erases a valid personal analysis transaction", async ({ page }) => {
@@ -83,7 +136,7 @@ test("malformed detail metadata never erases a valid personal analysis transacti
   await expect(page.locator("[data-freshness-banner]")).toContainText("更新情報を確認できません");
   await expect(page.locator('[data-module="profile"]')).toContainText("roster_1");
   await expect(page.locator('[data-module="summary"]')).toContainText("回答成功率");
-  await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+  await expect(page.locator('[data-module="needs"]')).toContainText("製品情報・仕様");
   await page.locator("[data-open-conversations]").click();
   await expect(page.locator("#conversationList")).toContainText("製品情報の確認");
 });
@@ -106,7 +159,7 @@ test("missing legacy P95 and one broken need axis do not erase personal summary 
   await expect(page.locator('[data-module="summary"]')).toContainText("P95応答時間");
   await expect(page.locator('[data-module="summary"]')).toContainText("計測情報なし");
   await expect(page.locator('[data-module="needs"]')).toContainText("テルフュージョン");
-  await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+  await expect(page.locator('[data-module="needs"]')).toContainText("製品情報・仕様");
   await expect(page.locator('[data-module="needs"]')).toContainText("デバイス");
   await expect(page.locator('[data-module="needs"]')).not.toContainText("モード分析の計測範囲");
   await expect(reportOption(page, "user_detail")).toBeDisabled();
@@ -128,7 +181,7 @@ test("missing profile metadata and one malformed trend row keep the valid person
   await expect(page.locator('[data-module="profile"]')).toContainText("未取得");
   await expect(page.locator('[data-module="trend"] #personalTrend')).toHaveCount(1);
   await expect(page.locator('[data-module="trend"]')).not.toContainText("2行目");
-  await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+  await expect(page.locator('[data-module="needs"]')).toContainText("製品情報・仕様");
 });
 
 test("one chart runtime failure on first render keeps every sibling body", async ({ page }) => {
@@ -149,7 +202,7 @@ test("one chart runtime failure on first render keeps every sibling body", async
   await expect(page.locator('[data-module="trend"] #personalTrend')).toHaveCount(1);
   await expect(page.locator('[data-module="needs"]')).toContainText("数値を表で表示");
   await expect(page.locator('[data-module="needs"]')).toContainText("質問テーマ");
-  await expect(page.locator('[data-module="needs"]')).toContainText("情報確認");
+  await expect(page.locator('[data-module="needs"]')).toContainText("製品情報・仕様");
   await expect(page.locator('[data-module="needs"] #personalCategories')).toHaveCount(1);
   await expect(reportOption(page, "user_detail")).toBeEnabled();
 });
@@ -628,3 +681,34 @@ test("an older identity-bearing response cannot display names or add a managemen
   await expect(page.locator("main")).not.toContainText(/管理専用|private-marker/);
   await expect(page.locator("#editInManagement")).toHaveCount(0);
 });
+
+for (const stale of [false, true]) {
+  test(`personal KPIs render before the ${stale ? "stale" : "matching"} peer comparison finishes`, async ({ page }) => {
+    let release;
+    const hold = new Promise((resolve) => { release = resolve; });
+    const number = detail.profile.rosterId;
+    const core = { ...detail, comparisons: undefined, comparisonsDeferred: true, usageFingerprint: "c".repeat(64), newsPublishedRunId: "news1" };
+    await installApiMocks(page, { detailOverride: core });
+    const observed = page.waitForRequest((req) => req.url().includes(`/users/${number}/comparisons?`));
+    await page.route(`**/api/analytics/users/${number}/comparisons?*`, async (route) => {
+      await hold;
+      await route.fulfill({ json: { ...core, rosterId: number, comparisons: detail.comparisons,
+        personalUsageFingerprint: core.usageFingerprint, usageFingerprint: "d".repeat(64),
+        newsPublishedRunId: stale ? "later-news" : "news1" } });
+    });
+    await page.goto(`/dashboard?page=user&roster=${number}`);
+    const request = await observed;
+    expect(new URL(request.url()).searchParams.get("published_run")).toBe(core.publishedRunId);
+    expect(new URL(request.url()).searchParams.get("news_published_run")).toBe("news1");
+    await expect(page.locator(".kpiGrid.personal")).toContainText("回答成功率");
+    await expect(page.locator(".benchmarkGrid table")).toHaveCount(0);
+    await page.locator("#exportMenuButton").click();
+    await expect(reportOption(page, "user_logs")).toBeEnabled();
+    await expect(reportOption(page, "user_detail")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    release();
+    if (stale) await expect(page.locator(".benchmarkGrid")).toContainText("比較データを取得できませんでした");
+    else await expect(page.locator(".benchmarkGrid table").first()).toBeVisible();
+    await expect(page.locator(".kpiGrid.personal")).toContainText("期間内質問数");
+  });
+}

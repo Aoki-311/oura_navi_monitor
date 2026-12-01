@@ -36,6 +36,7 @@ from app.domain.roster_values import (
     HEADQUARTERS_AREA,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
+    UNASSIGNED_LOCATION,
 )
 from app.domain.user_identity import available_roster_id
 from app.iap_warm_dispatch import WarmIapDispatcher
@@ -118,6 +119,10 @@ def canonical_area(value: str) -> str:
 def area_key_for(*, area: str, workplace: str, department: object) -> str:
     normalized_area = canonical_area(area)
     normalized_workplace = normalize_roster_text(workplace)
+    if UNASSIGNED_LOCATION in (normalized_area, normalized_workplace):
+        if normalized_area == normalized_workplace:
+            return UNASSIGNED_LOCATION
+        raise ManagementError("invalid_roster_value", "エリアと勤務地は両方を指定するか、両方を未設定にしてください。")
     if normalized_area == HEADQUARTERS_AREA:
         if field_department(department):
             raise ManagementError("unknown_branch", "現場MRの勤務地は管理対象の支店から選択してください")
@@ -366,7 +371,7 @@ class UserManagementService:
             "branchAreas": dict(BRANCH_AREAS),
             "iapRosterSyncEnabled": self._iap_wake is not None,
             "workplaces": sorted(
-                set(BRANCH_AREAS) | {HEADQUARTERS_WORKPLACE} | {
+                set(BRANCH_AREAS) | {HEADQUARTERS_WORKPLACE, UNASSIGNED_LOCATION} | {
                     display_workplace(normalize_roster_text(item.get("workplace", "")))
                     for item in users
                     if normalize_roster_text(item.get("workplace", ""))

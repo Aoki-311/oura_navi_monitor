@@ -299,6 +299,7 @@ class ConversationSourceWarning(AnalyticsModel):
 
 
 class ConversationRow(AnalyticsModel):
+    modes: list[Literal["internal", "websearch"]] = Field(default_factory=list)
     spaceId: Literal["lcs", "misw", "unattributed"] = "unattributed"
     conversationId: str
     title: str
@@ -409,7 +410,11 @@ class UsersResponse(AnalyticsModel):
     users: list[UserRow]
 
 
-class UserDetailResponse(AnalyticsModel):
+class PersonalProductResolution(ProductResolution):
+    primaryProductQuestionCount: int | None = Field(default=None, ge=0)
+
+
+class UserDetailBase(AnalyticsModel):
     usageFingerprint: str = ""
     scope: Literal["user_map"]
     scopePolicyVersion: str
@@ -425,10 +430,9 @@ class UserDetailResponse(AnalyticsModel):
     analyticsQuality: AnalyticsQuality
     profile: UserProfile
     summary: UserSummary
-    comparisons: UserComparisons
     trend: list[UserTrendRow]
     products: list[CountRow]
-    productResolution: ProductResolution
+    productResolution: PersonalProductResolution
     tasks: list[DistributionRow]
     taskMeasurement: MeasurementCoverage
     questionCategories: list[DistributionRow]
@@ -439,6 +443,30 @@ class UserDetailResponse(AnalyticsModel):
     modeMeasurement: MeasurementCoverage
     devices: list[DistributionRow]
     deviceMeasurement: MeasurementCoverage
+
+
+class UserDetailResponse(UserDetailBase):
+    comparisons: UserComparisons
+
+
+class UserCoreResponse(UserDetailBase):
+    comparisonsDeferred: Literal[True]
+
+
+class UserComparisonResponse(AnalyticsModel):
+    scope: Literal["user_map"]
+    scopePolicyVersion: str
+    rosterFingerprint: str
+    contentFingerprint: str
+    publishedRunId: str
+    newsPublishedRunId: str
+    windowStart: str
+    windowEnd: str
+    windowTimezone: str
+    rosterId: str
+    personalUsageFingerprint: str
+    usageFingerprint: str
+    comparisons: UserComparisons
 
 
 class ConversationPage(AnalyticsModel):

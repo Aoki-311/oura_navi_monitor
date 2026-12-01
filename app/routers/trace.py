@@ -62,7 +62,8 @@ def trace_conversations(
     if status != "ready":
         return {"conversations": [], "page": {"nextCursor": ""}, "status": status}
     try:
-        result = conversations.conversation_page(chat_user_id=chat_user_id, limit=limit, cursor=cursor)
+        result = conversations.conversation_page(chat_user_id=chat_user_id, limit=limit, cursor=cursor,
+                                                 include_modes=view == "analysis")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if view != "analysis":

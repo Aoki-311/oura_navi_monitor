@@ -82,8 +82,8 @@ test("personal News cards expose visits, domestic-overseas and society breakdown
   await expect(page.locator('[data-module="summary"]')).not.toContainText("18/20件");
   const personalKpis = page.locator('[data-module="summary"] .kpiGrid.personal');
   await expect(personalKpis).not.toContainText(/\d+\s*\/\s*\d+\s*(?:件|名)?を?計測|部分記録|一部計測/);
-  await expect(page.locator(".benchmarkGrid")).toContainText("回答成功率 84.0%（対象10名のうち計測8名）");
-  await expect(page.locator("[data-module=needs]")).toContainText("社内・社外の割合の分母");
+  await expect(page.getByRole("table", { name: "同じエリアの利用者との比較" }).getByRole("row", { name: /回答成功率/ })).toContainText("84.0%");
+  await expect(page.locator("[data-module=needs] .needsSecondary .measurementNote")).toHaveCount(0);
   await page.locator("[data-open-conversations]").click();
   await page.locator(".conversationItem").first().click();
   await expect(page.locator(".messageList")).toContainText("製品の仕様を教えてください");

@@ -4,7 +4,7 @@ import hashlib
 import math
 import json
 import logging
-from functools import wraps
+from functools import partial, wraps
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -82,16 +82,18 @@ def _publication_versions(publication: dict[str, Any]) -> tuple[str, str]:
     return str(publication.get("published_run_id") or ""), str(publication.get("news_published_run_id") or "")
 
 
-def _consistent_publication(read):
+def _consistent_publication(read=None, *, diagnostics=True):
     """Read one committed generation, retrying once if a publisher commits mid-read.
 
     The production refresh and replay publishers commit facts and their new run
     ID atomically, even for a replay that keeps the same watermark.
     """
+    if read is None:
+        return partial(_consistent_publication, diagnostics=diagnostics)
     @wraps(read)
     def checked(self, *args, **kwargs):
         for _ in range(2):
-            publication = self._publication_snapshot()
+            publication = self._publication_snapshot(diagnostics=diagnostics)
             opened = _publication_versions(publication)
             try:
                 result = read(self, *args, publication=publication, **kwargs)
@@ -702,8 +704,10 @@ class AnalyticsService:
         self._directory = directory
         self._settings = settings
 
-    def _publication_snapshot(self) -> dict[str, Any]:
-        snapshot_reader = getattr(self._pipeline, "publication_snapshot", None)
+    def _publication_snapshot(self, *, diagnostics=True) -> dict[str, Any]:
+        snapshot_reader = getattr(self._pipeline, "published_scope", None) if not diagnostics else None
+        if not callable(snapshot_reader):
+            snapshot_reader = getattr(self._pipeline, "publication_snapshot", None)
         if callable(snapshot_reader):
             snapshot = snapshot_reader()
             return dict(snapshot) if isinstance(snapshot, dict) else {}
@@ -1534,7 +1538,7 @@ class AnalyticsService:
             "users": rows,
         }
 
-    @_consistent_publication
+    @_consistent_publication(diagnostics=False)
     def overview_users(
         self,
         *,
@@ -1558,7 +1562,7 @@ class AnalyticsService:
             window=window,
         )
 
-    @_consistent_publication
+    @_consistent_publication(diagnostics=False)
     def users(
         self,
         *,
@@ -1710,40 +1714,79 @@ class AnalyticsService:
                 for (_, output), bodies in zip(pairs, texts, strict=True):
                     output.update(bodies)
 
-    @_consistent_publication
-    def user_detail(self, roster_id: str, *, publication, window: MetricsTimeWindow, export_receipt: bool = False) -> dict[str, Any]:
-        freshness = self._freshness(publication)
-        data_through = _as_datetime(freshness.get("dataThrough"))
-        peer_snapshot = self._roster_snapshot(
-            AnalysisScope.USER_MAP,
-            publication=publication,
-        )
-        peer_roster = peer_snapshot.rows
-        attach_person_numbers(peer_roster, self._directory)
-        user = next(
-            (
-                item
-                for item in peer_roster
-                if matches_person_number(item, roster_id)
-            ),
-            None,
-        )
+    def _personal_roster(self, number, publication):
+        snapshot = self._roster_snapshot(AnalysisScope.USER_MAP, publication=publication)
+        attach_person_numbers(snapshot.rows, self._directory)
+        user = next((row for row in snapshot.rows if matches_person_number(row, number)), None)
         if user is None:
             raise KeyError("user not found")
-        # CSV checks its original request against the selected row. Old saved
-        # links can still request that receipt; the file omits the number.
+        return user, snapshot
+
+    @staticmethod
+    def _same_peer_group(user, row, field):
+        value = user[field]
+        if field == "area" and str(value or "").strip() in ("", "-", "未設定"):
+            return False
+        return row[field] == value
+
+    def _comparison_population(self, roster, user):
+        return [row for row in roster if row["roster_id"] == user["roster_id"]
+                or self._same_peer_group(user, row, "area") or self._same_peer_group(user, row, "role")]
+
+    def _personal_metrics(self, population, window, publication):
+        ids = {str(row["roster_id"]) for row in population}
+        grouped = defaultdict(list)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                self._analytics.overview_events, window=window, roster_ids=sorted(ids),
+                published_run_id=self._run_versioned_snapshot_id(publication),
+            )
+            usage = self._activity_rows(population, window, publication)
+            for item in pending.result():
+                person = str(item.get("roster_id") or "")
+                if person in ids and bool(item.get("valid_question", True)):
+                    grouped[person].append(item)
+        return grouped, usage
+
+    @staticmethod
+    def _personal_usage_fingerprint(usage):
+        return _usage_fingerprint(
+            (rid, row["activityLastUsedAt"], row["businessUsageDays"], row["activity"])
+            for rid, row in usage.items()
+        )
+
+    def _personal_comparisons(self, user, population, events, usage):
+        return {field: self._peer_comparison(user=user, roster=population, events=events, usage=usage, field=field)
+                for field in ("area", "role")}
+
+    @_consistent_publication(diagnostics=False)
+    def user_comparisons(self, roster_id, *, publication, window, expected_run, expected_news_run):
+        if _publication_versions(publication) != (expected_run, expected_news_run):
+            raise AnalyticsSnapshotConflictError("The displayed publication has changed")
+        user, snapshot = self._personal_roster(roster_id, publication)
+        population = self._comparison_population(snapshot.rows, user)
+        events, usage = self._personal_metrics(population, window, publication)
+        return {
+            **self._scope_metadata(scope=AnalysisScope.USER_MAP, snapshot=snapshot,
+                                   publication=publication, window=window),
+            "rosterId": analytics_person_number(user),
+            "personalUsageFingerprint": self._personal_usage_fingerprint({user["roster_id"]: usage[user["roster_id"]]}),
+            "usageFingerprint": self._personal_usage_fingerprint(usage),
+            "comparisons": self._personal_comparisons(user, population, events, usage),
+        }
+
+    @_consistent_publication
+    def user_detail(self, roster_id: str, *, publication, window: MetricsTimeWindow,
+                    export_receipt: bool = False, defer_comparisons: bool = False) -> dict[str, Any]:
+        freshness = self._freshness(publication)
+        data_through = _as_datetime(freshness.get("dataThrough"))
+        user, peer_snapshot = self._personal_roster(roster_id, publication)
+        # Exports and older clients keep the full peer population and original receipt.
         number = roster_id if export_receipt else analytics_person_number(user)
         roster_id = str(user["roster_id"])
-        compared = [row for row in peer_roster if row["area"] == user["area"] or row["role"] == user["role"]]
-        compared_ids = {str(row["roster_id"]) for row in compared}
-        peer_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for item in self._analytics.overview_events(
-            window=window, roster_ids=sorted(compared_ids),
-            published_run_id=self._run_versioned_snapshot_id(publication),
-        ):
-            person = str(item.get("roster_id") or "")
-            if person in compared_ids and bool(item.get("valid_question", True)):
-                peer_events[person].append(item)
+        compared = self._comparison_population(peer_snapshot.rows, user)
+        population = [user] if defer_comparisons else compared
+        peer_events, person_usage = self._personal_metrics(population, window, publication)
         events = peer_events[roster_id]
         label_diagnostics = self._label_diagnostics(
             snapshot=peer_snapshot
@@ -1753,10 +1796,7 @@ class AnalyticsService:
             labels=label_diagnostics,
         )
         if peer_snapshot.isolated_count:
-            comparison_ids = (
-                row["roster_id"] for row in peer_roster
-                if row["area"] == user["area"] or row["role"] == user["role"]
-            )
+            comparison_ids = [row["roster_id"] for row in compared]
             content_diagnostics["exportScopeConfirmed"] = export_scope_confirmed(
                 peer_snapshot.export_scopes, roster_ids=comparison_ids, user=user,
             )
@@ -1810,17 +1850,12 @@ class AnalyticsService:
         ]
         modes = Counter(measured_modes)
         devices = Counter(measured_devices)
-        person_usage = self._activity_rows(compared, window, publication)
         usage = person_usage[roster_id]
         active_days = usage["businessUsageDays"]
         weekday_questions = sum(
             stamp.astimezone(ZoneInfo("Asia/Tokyo")).weekday() < 5
             for item in events if (stamp := _as_datetime(item.get("question_ts"))) is not None
         )
-        comparisons = {
-            "area": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="area"),
-            "role": self._peer_comparison(user=user, roster=peer_roster, events=peer_events, usage=person_usage, field="role"),
-        }
         partial_days = _partial_published_days(
             window,
             data_through=data_through,
@@ -1838,10 +1873,7 @@ class AnalyticsService:
                 events,
                 source_pipeline=self._source_pipeline_quality(publication),
             ),
-            "usageFingerprint": _usage_fingerprint(
-                (rid, value["activityLastUsedAt"], value["businessUsageDays"], value["activity"])
-                for rid, value in person_usage.items()
-            ),
+            "usageFingerprint": self._personal_usage_fingerprint(person_usage),
             "profile": {
                 "rosterId": number,
                 "area": user["area"],
@@ -1861,7 +1893,9 @@ class AnalyticsService:
                 "completeDelivery": _complete_delivery_measurement(attempts),
                 "p95Latency": _complete_latency_measurement(attempts),
             },
-            "comparisons": comparisons,
+            **({"comparisonsDeferred": True} if defer_comparisons else {
+                "comparisons": self._personal_comparisons(user, population, peer_events, person_usage),
+            }),
             "trend": [
                 {
                     "date": day,
@@ -1880,6 +1914,7 @@ class AnalyticsService:
             ],
             "products": [{"label": key, "count": value} for key, value in products.most_common(10)],
             "productResolution": {
+                "primaryProductQuestionCount": sum(products.values()),
                 "candidateCount": product_candidate_count,
                 "resolvedCount": product_resolved_count,
                 "unresolvedQuestions": product_unresolved_questions,
@@ -1949,7 +1984,7 @@ class AnalyticsService:
             item
             for item in roster
             if str(item.get("roster_id") or "") != selected_roster_id
-            and str(item.get(field) or "-") == label
+            and AnalyticsService._same_peer_group(user, item, field)
         ]
         questions = [len(_turns(_attempt_rows(events.get(str(item["roster_id"]), [])))) for item in peers]
         active_days = [usage[item["roster_id"]]["businessUsageDays"] for item in peers]

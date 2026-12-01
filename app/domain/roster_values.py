@@ -4,6 +4,9 @@ import unicodedata
 from typing import Final
 
 
+UNASSIGNED_LOCATION: Final[str] = "未設定"
+
+
 # Reporting regions from the operations workbook's branch jurisdiction sheet.
 CANONICAL_AREAS: Final[tuple[str, ...]] = (
     "北海道東北",
@@ -16,6 +19,7 @@ CANONICAL_AREAS: Final[tuple[str, ...]] = (
     "中四国",
     "九州",
     "本社",
+    UNASSIGNED_LOCATION,
 )
 HEADQUARTERS_AREA: Final[str] = "本社"
 HEADQUARTERS_WORKPLACE: Final[str] = "虎ノ門"

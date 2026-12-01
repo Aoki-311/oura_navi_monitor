@@ -289,6 +289,8 @@ export function userNeedsModel(payload) {
   const productResolution = safe("製品判定範囲", () => ({
     ...requiredObject(payload, "productResolution", "製品判定範囲"),
     ...coverageModel(payload.productResolution, "製品判定範囲"),
+    primaryProductQuestionCount: payload.productResolution.primaryProductQuestionCount == null ? null
+      : requiredNumber(payload.productResolution.primaryProductQuestionCount, "主製品を特定できた初回質問数", { integer: true }),
   }));
   return {
     products: safe("製品分析", () => requiredArray(payload, "products", "製品分析").flatMap((row, index) => {
@@ -303,13 +305,9 @@ export function userNeedsModel(payload) {
       }
     })),
     productResolution,
-    tasks: safe("質問種類", () => tolerantDistribution(payload, "tasks", "質問種類", issues)),
-    taskMeasurement: safe("質問種類の計測範囲", () => coverageModel(payload.taskMeasurement, "質問種類の計測範囲")),
     questionCategories: safe("質問テーマ", () => tolerantDistribution(payload, "questionCategories", "質問テーマ", issues)),
     questionCategoryMeasurement: safe("質問テーマの計測範囲", () => coverageModel(payload.questionCategoryMeasurement, "質問テーマの計測範囲")),
     modes: safe("モード分析", () => tolerantDistribution(payload, "modes", "モード分析", issues)),
-    attemptModes: payload.attemptModes && safe("回答試行モード", () => tolerantDistribution(payload, "attemptModes", "回答試行モード", issues)),
-    attemptModeMeasurement: payload.attemptModeMeasurement && safe("試行の計測範囲", () => coverageModel(payload.attemptModeMeasurement, "試行の計測範囲")),
     modeMeasurement: safe("モード分析の計測範囲", () => coverageModel(payload.modeMeasurement, "モード分析の計測範囲")),
     devices: safe("デバイス分析", () => tolerantDistribution(payload, "devices", "デバイス分析", issues)),
     deviceMeasurement: safe("デバイス分析の計測範囲", () => coverageModel(payload.deviceMeasurement, "デバイス分析の計測範囲")),
@@ -326,6 +324,7 @@ export function conversationsModel(payload) {
         conversationId: requiredText(row?.conversationId, "会話ID"),
         title: optionalText(row?.title),
         spaceId: optionalText(row?.spaceId) || "unattributed",
+        modes: ["internal", "websearch"].filter((key) => Array.isArray(row?.modes) && row.modes.includes(key)),
         messageCount: row?.messageCount == null ? null : requiredNumber(row.messageCount, "メッセージ数", { integer: true }),
         updatedAt: optionalText(row?.updatedAt),
         updatedAtJst: optionalText(row?.updatedAtJst),

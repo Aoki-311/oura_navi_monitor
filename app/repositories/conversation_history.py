@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import copy
 import hashlib
 import json
@@ -10,7 +10,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from google.cloud import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+from google.cloud.firestore_v1.base_query import And, FieldFilter, Or
+from google.cloud.firestore_v1.query import CollectionGroup
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 
 from app.settings import Settings
@@ -105,7 +106,15 @@ class ConversationHistoryRepository:
         status, root = resolve_root(self._root(), user, alternate=len(self._roots) > 1)
         return status, root.id if root else ""
 
-    def conversation_page(self, *, chat_user_id: str, limit: int, cursor: str = "") -> dict:
+    def conversation_page(self, *, chat_user_id: str, limit: int, cursor: str = "", include_modes: bool = False) -> dict:
+        if include_modes:
+            # The parent list, selected turns, tombstones and mode receipts must describe one snapshot.
+            return firestore.transactional(self._conversation_page)(
+                self._client.transaction(read_only=True), chat_user_id, limit, cursor, include_modes=True,
+            )
+        return self._conversation_page(None, chat_user_id, limit, cursor, include_modes=False)
+
+    def _conversation_page(self, transaction, chat_user_id, limit, cursor, *, include_modes):
         size = max(1, min(int(limit), 500))
         collection = self._root().document(chat_user_id).collection("conversations")
         query = (collection.order_by("updatedAt", direction=firestore.Query.DESCENDING)
@@ -126,9 +135,14 @@ class ConversationHistoryRepository:
                 raise ValueError("invalid conversation cursor") from exc
 
         rows = []
+        branched = set()
         warnings = Counter()
 
         def result(next_cursor: str, status: str) -> dict:
+            if include_modes and rows:
+                modes = self._page_modes(collection, [row["conversationId"] for row in rows], branched, transaction)
+                for row in rows:
+                    row["modes"] = modes[row["conversationId"]]
             return {"conversations": rows, "page": {"nextCursor": next_cursor}, "status": status,
                     "sourceWarnings": [{"code": code, "count": count} for code, count in sorted(warnings.items())]}
 
@@ -137,7 +151,8 @@ class ConversationHistoryRepository:
         scan_query = query
         batch_size = max(50, size + 1)
         while True:
-            documents = list(scan_query.limit(batch_size).stream())
+            read_options = {"transaction": transaction} if include_modes else {}
+            documents = list(scan_query.limit(batch_size).stream(**read_options))
             for document in documents:
                 scanned += 1
                 payload = document.to_dict() or {}
@@ -152,6 +167,8 @@ class ConversationHistoryRepository:
                     return result(next_cursor, "ready")
                 if count is None:
                     warnings["invalid_message_count"] += 1
+                if payload.get("attemptContractVersion") == 1:
+                    branched.add(document.id)
                 updated = payload.get("updatedAt")
                 rows.append({"conversationId": document.id, "title": str(payload.get("title") or ""),
                              "messageCount": count, "updatedAt": str(updated or ""),
@@ -168,6 +185,67 @@ class ConversationHistoryRepository:
             scan_query = query.start_after(documents[-1])
         status = "ready" if rows or cursor or scanned else "never_used"
         return result("", status)
+
+    def _child_headers(self, collection, ids, child, fields, transaction):
+        """Read only metadata from this owner's selected conversations, in batches."""
+        owner = collection.parent
+        for offset in range(0, len(ids), 30):
+            batch = [collection.document(cid) for cid in ids[offset:offset + 30]]
+            paths = {ref.path for ref in batch}
+            # Firestore orders references by path segments. These bounds enclose the
+            # child collection within each exact conversation, even for prefix-related IDs.
+            bounds = [And([FieldFilter("__name__", ">", ref),
+                           FieldFilter("__name__", "<", ref.collection(child + "~").document("end"))])
+                      for ref in batch]
+            query = CollectionGroup(owner.collection(child)).select(fields).where(filter=Or(bounds))
+            for doc in query.stream(transaction=transaction):
+                parent = doc.reference.parent.parent
+                if parent.path in paths:
+                    yield parent.id, doc.id, doc.to_dict() or {}
+
+    def _page_modes(self, collection, ids, branched, transaction):
+        """Known modes of the visible user questions; never fetch chat text for badges."""
+        space = self._space
+        deleted = {(cid, mid) for cid, mid, _ in self._child_headers(
+            collection, ids, "message_tombstones", [], transaction)}
+        headers = defaultdict(list)
+        fields = ["role", "timestamp", "turnId", "status", "parentTurnId", "spaceId", "space_id",
+                  "modeAtSend", "requestId", "attemptId"]
+        for cid, mid, data in self._child_headers(collection, ids, "messages", fields, transaction):
+            if ((cid, mid) not in deleted and accepts_child(data, space)
+                    and data.get("role") in ("user", "assistant")
+                    and (cid in branched or "timestamp" in data)):
+                headers[cid].append({**data, "id": mid})
+
+        turns = defaultdict(dict)
+        fields = ["acceptedAssistantMessageId", "acceptedUserMessageId", "acceptedVersion", "latestUserMessageId",
+                  "parentAnchor", "sequence", "spaceId", "space_id"]
+        for cid, tid, data in self._child_headers(collection, sorted(branched), "turns", fields, transaction):
+            turns[cid][tid] = data if accepts_child(data, space) else {}
+        questions = {}
+        for cid in ids:
+            rows = headers[cid]
+            try:
+                visible = set(selected_message_ids(rows, turns[cid])) if cid in branched else None
+            except (TypeError, AttributeError, ValueError):
+                # Inconsistent turn metadata cannot establish a visible mode for this conversation.
+                visible = set()
+            questions[cid] = [row for row in rows if row["role"] == "user"
+                              and (visible is None or row["id"] in visible)]
+
+        receipts = defaultdict(list)
+        needed = [cid for cid, rows in questions.items() if any(q.get("turnId") for q in rows)]
+        fields = ["mode", "userMessageId", "turnId", "conversationId", "attemptId", "requestId",
+                  "requestAcceptedAt", "preAdmission", "spaceId", "space_id"]
+        for cid, _, data in self._child_headers(collection, needed, "message_attempts", fields, transaction):
+            if accepts_child(data, space):
+                receipts[cid, data.get("userMessageId")].append(data)
+        result = {}
+        for cid, rows in questions.items():
+            modes = {resolve_message_mode(row, conversation_id=cid, attempts=receipts[cid, row["id"]]).value
+                     for row in rows}
+            result[cid] = [mode for mode in ("internal", "websearch") if mode in modes]
+        return result
 
     def list_messages(
         self,

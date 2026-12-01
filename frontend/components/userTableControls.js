@@ -1,5 +1,5 @@
 import { escapeHtml } from "./dom.js";
-import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP, currentModeRows, MODE_LABELS } from "../viewModels/labels.js";
+import { ACTIVITY_LABELS, ACTIVITY_DATA_GAP } from "../viewModels/labels.js";
 import { compareNullable } from "./collection.js";
 import { displayCount, displayMeasuredRate, displayDateTime } from "../viewModels/formatters.js";
 import { canonicalDepartment } from "../contracts/analysisScopes.js";
@@ -282,13 +282,4 @@ export function renderUserTable(host, {
 export function questionAttempts(metrics) {
   if (!Number.isInteger(metrics?.answerAttempts)) return "";
   return `<p data-question-attempts>初回質問 ${Number(metrics.questions)}件 ／ 回答試行 ${Number(metrics.answerAttempts)}件（質問との対応未確認 ${Number(metrics.unlinkedAttempts)}件）</p>`;
-}
-
-export function modeCoverage(measurement, rows, unit = "質問") {
-  if (!measurement || !Array.isArray(rows)) return "";
-  const known = currentModeRows(rows);
-  const denominator = known.reduce((total, row) => total + row.count, 0);
-  const counts = known.map((row) => `${row.label} ${row.count}件（${denominator ? (row.count * 100 / denominator).toFixed(1) + "%" : "－"}）`).join(" / ");
-  const legacy = rows.find((row) => row.key === "standard")?.count || 0;
-  return `<p class="measurementNote">${escapeHtml(counts)}　社内・社外の割合の分母 ${denominator}件 / ${MODE_LABELS.standard} ${legacy}件 / ${MODE_LABELS.unknown} ${measurement.totalCount - measurement.measuredCount}件（${unit}全${measurement.totalCount}件）</p>`;
 }

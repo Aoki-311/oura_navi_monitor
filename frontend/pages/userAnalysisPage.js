@@ -1,12 +1,13 @@
-import { validRosterInput, chooserRows, userTableToolbar, renderUserTable, employmentLabel, modeCoverage, questionAttempts } from "../components/userTableControls.js";
+import { validRosterInput, chooserRows, userTableToolbar, renderUserTable, employmentLabel, questionAttempts } from "../components/userTableControls.js";
 import {
-  getTraceMessages, getUserConversations, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
+  getTraceMessages, getUserConversations, getUserComparisons, getUserDetail, getUsers, getNewsUsageUser, isCancellation,
   timeRangeQuery,
 } from "../api/client.js";
 import {
   conversationsModel, messageModel, userComparisonsModel, userDetailEnvelope,
   userNeedsModel, userProfileModel, userSummaryModel, userTrendModel, usersModel,
 } from "../adapters/usersAdapter.js";
+import { scopeMetadataModel } from "../adapters/overviewAdapter.js";
 import { barChart, destroyChartCanvases, destroyChartsInRoot, deviceChart, doughnutChart, modeChart, trendChart } from "../components/charts.js";
 import { bindPagination, bindResponsiveCollection, paginate, paginationMarkup } from "../components/collection.js";
 import { escapeHtml, moduleMessage, setBusy } from "../components/dom.js";
@@ -345,6 +346,10 @@ export class UserAnalysisPage {
         openHistory.addEventListener("click", () => this.loadConversations(), { once: true });
         openHistory.disabled = false;
       }
+      this.comparisonRequest?.abort();
+      if (committedRosterId && detailResult?.value?.envelope.comparisonsDeferred === true) {
+        void this.loadComparisons(detailResult.value, committedRosterId, nextRange, nextAsOf, generation);
+      }
       if (committedRosterId) void this.loadNewsUsage(committedRosterId, nextRange, nextAsOf);
       return true;
     } catch (error) {
@@ -484,7 +489,7 @@ export class UserAnalysisPage {
       profile: capturedModel(() => userProfileModel(raw)),
       summary: capturedModel(() => ({
         summary: userSummaryModel(raw),
-        comparisons: userComparisonsModel(raw),
+        comparisons: raw.comparisonsDeferred === true ? null : userComparisonsModel(raw),
       })),
       trend: capturedModel(() => userTrendModel(raw)),
       needs: capturedModel(() => userNeedsModel(raw)),
@@ -494,7 +499,7 @@ export class UserAnalysisPage {
   async fetchDetailPayload(rosterId = this.rosterId, asOf = this.analysisAsOf, preset = { preset: this.preset, start: this.start, end: this.end }) {
     const raw = await getUserDetail(
       rosterId,
-      timeRangeQuery(preset, asOf),
+      { ...timeRangeQuery(preset, asOf), defer_comparisons: true },
       { signal: this.signal },
     );
     return this.prepareDetailPayload(raw);
@@ -502,7 +507,10 @@ export class UserAnalysisPage {
 
   commitDetailPayload(payload, { strictRender = false } = {}) {
     const { envelope } = payload;
-    if (envelope.scopeMetadata.available && envelope.contentDiagnostics.exportAvailable) {
+    if (envelope.comparisonsDeferred === true && envelope.scopeMetadata.available && envelope.contentDiagnostics.exportAvailable) {
+      this.setAnalyticsSnapshot({ ...envelope.scopeMetadata, peerExportIssue: "比較データを確認しています。",
+        exportNotice: envelope.contentDiagnostics.notice });
+    } else if (envelope.scopeMetadata.available && envelope.contentDiagnostics.exportAvailable) {
       this.setAnalyticsSnapshot({ ...envelope.scopeMetadata, exportNotice: envelope.contentDiagnostics.notice });
     } else {
       this.setAnalyticsSnapshot({ exportBlockedReason: envelope.contentDiagnostics.notice
@@ -545,6 +553,53 @@ export class UserAnalysisPage {
       }
       DETAIL_MODULES.forEach((name) => this.fail(name, error));
       renderFreshnessBanner(this.root.querySelector("[data-freshness-banner]"), null, null, [error?.message || "個人分析を取得できません。"]) ;
+    }
+  }
+
+  async loadComparisons(payload, rosterId, range, asOf, generation) {
+    const { envelope } = payload;
+    const summary = payload.summary?.value?.summary;
+    const core = envelope.scopeMetadata;
+    const panel = this.body("summary")?.querySelector(".benchmarkGrid");
+    if (!panel || !summary) return;
+    const controller = new AbortController();
+    this.comparisonRequest = controller;
+    const cancel = () => controller.abort();
+    this.signal.addEventListener("abort", cancel, { once: true });
+    const current = () => this.isCurrent() && !controller.signal.aborted
+      && this.rosterId === rosterId && panel.isConnected;
+    try {
+      if (!core.available) throw new Error("比較元の集計を確認できません。");
+      const raw = await getUserComparisons(rosterId, {
+        ...timeRangeQuery(range, asOf), published_run: core.publishedRunId,
+        news_published_run: core.newsPublishedRunId || "",
+      }, { signal: controller.signal });
+      if (!current()) return;
+      const receipt = scopeMetadataModel(raw, "user_map");
+      if (!receipt.available || receipt.snapshotKey !== core.snapshotKey
+          || raw.rosterId !== payload.profile?.value?.rosterId
+          || !core.usageFingerprint || raw.personalUsageFingerprint !== core.usageFingerprint
+          || !receipt.usageFingerprint) {
+        throw new Error("集計の更新を検知しました。");
+      }
+      const comparisons = userComparisonsModel(raw);
+      if (comparisons.issues.length) throw new Error("比較データを確認できません。");
+      this.renderComparisons(summary, comparisons);
+      if (generation === this.operationGeneration && envelope.contentDiagnostics.exportAvailable) {
+        this.setAnalyticsSnapshot({ ...core, peerUsageFingerprint: receipt.usageFingerprint,
+          exportNotice: envelope.contentDiagnostics.notice });
+      }
+    } catch (error) {
+      if (current() && !isCancellation(error)) {
+        this.renderComparisons(summary, { area: null, role: null, issues: ["比較データを取得できませんでした。"] });
+        if (generation === this.operationGeneration && envelope.contentDiagnostics.exportAvailable) {
+          this.setAnalyticsSnapshot({ ...core, peerExportIssue: "比較データを確認できません。ページを再読み込みしてください。",
+            exportNotice: envelope.contentDiagnostics.notice });
+        }
+      }
+    } finally {
+      this.signal.removeEventListener("abort", cancel);
+      if (this.comparisonRequest === controller) this.comparisonRequest = null;
     }
   }
 
@@ -597,21 +652,52 @@ export class UserAnalysisPage {
     body.closest(".panel").classList.add("profilePanel");
   }
 
-  renderSummary(summary, comparisons) {
-    const difference = (value, average, unit) => value == null || average == null ? "" : `<em class="comparisonDelta ${value >= average ? "positive" : "negative"}">${value >= average ? "+" : ""}${(value - average).toFixed(1)}${unit}</em>`;
-    const benchmark = (row, label) => !row
-      ? `<article class="benchmark insufficient"><span>${escapeHtml(label)}</span><strong>比較情報を確認できません</strong></article>`
-      : row.peerCount < 2
-        ? `<article class="benchmark insufficient"><span>${label} · ${escapeHtml(row.label)}</span><strong>比較対象不足</strong><small>有効な比較対象 ${displayCount(row.peerCount)}名</small></article>`
-        : `<article class="benchmark"><span>${label} · ${escapeHtml(row.label)} ${displayCount(row.peerCount)}名平均</span><div><strong>${row.averageQuestions == null ? "-" : Number(row.averageQuestions).toFixed(1)}件</strong>${difference(summary.questions, row.averageQuestions, "件")}</div><small>利用日 ${row.averageActiveDays == null ? "-" : Number(row.averageActiveDays).toFixed(1)}日 ${difference(summary.activeDays, row.averageActiveDays, "日")} / 回答成功率 ${displayMeasuredRate(row.averageCompleteDelivery)}（対象${displayCount(row.peerCount)}名のうち計測${displayCount(row.averageCompleteDelivery.measuredCount)}名）</small></article>`;
-    const body = this.body("summary");
-    const completeCard = summary.completeDelivery
-      ? `<article class="kpiCard measurementCard ${escapeHtml(summary.completeDelivery.measurementState)}"><span>回答成功率</span><strong class="${summary.completeDelivery.measurementState === "not_measured" ? "textValue" : ""}">${displayMeasuredRate(summary.completeDelivery)}</strong></article>`
-      : '<article class="kpiCard"><span>回答成功率</span><strong class="textValue">計測情報なし</strong></article>';
-    const latencyCard = summary.p95Latency
-      ? `<article class="kpiCard measurementCard ${escapeHtml(summary.p95Latency.measurementState)}"><span>P95応答時間</span><strong>${displayMeasuredDuration(summary.p95Latency)}</strong></article>`
-      : '<article class="kpiCard"><span>P95応答時間</span><strong class="textValue">計測情報なし</strong></article>';
-    body.innerHTML = `${questionAttempts(summary)}<div class="kpiGrid personal"><article class="kpiCard"><span>最終利用（全期間）</span><strong class="smallValue">${displayDateTime(summary.lastActiveAt)}</strong></article><article class="kpiCard"><span>期間内利用日数</span><strong>${displayCount(summary.activeDays)}</strong><small>日</small></article><article class="kpiCard"><span>期間内質問数</span><strong>${displayCount(summary.questions)}</strong><small>件</small></article><article class="kpiCard"><span>1日平均質問</span><strong>${summary.questionsPerActiveDay == null ? "-" : Number(summary.questionsPerActiveDay).toFixed(1)}</strong><small>件</small></article>${completeCard}${latencyCard}</div><div class="benchmarkGrid">${benchmark(comparisons.area, "同じ地域")}${benchmark(comparisons.role, "同じ役割")}</div>`;
+  renderSummary(summary, comparisons = null) {
+    const metric = (label, value, unit = "", textStyle = "") => `<article class="kpiCard">
+      <span>${label}</span><div><strong class="${textStyle}">${escapeHtml(value)}</strong>${unit && value !== "-" ? `<small>${unit}</small>` : ""}</div></article>`;
+    const rate = summary.completeDelivery;
+    const latency = summary.p95Latency;
+    const cards = [
+      metric("最終利用（全期間）", displayDateTime(summary.lastActiveAt), "", "dateValue"),
+      metric("期間内利用日数（平日）", displayCount(summary.activeDays), "日"),
+      metric("期間内質問数", displayCount(summary.questions), "件"),
+      metric("利用した平日1日あたりの質問数", summary.questionsPerActiveDay == null ? "-" : summary.questionsPerActiveDay.toFixed(1), "件"),
+      metric("回答成功率", rate ? displayMeasuredRate(rate) : "計測情報なし", "", rate?.value == null ? "textValue" : ""),
+      metric("P95応答時間", latency ? displayMeasuredDuration(latency) : "計測情報なし", "", latency?.valueMs == null ? "textValue" : ""),
+    ];
+    this.body("summary").innerHTML = `${questionAttempts(summary)}<div class="kpiGrid personal">${cards.join("")}</div><div class="benchmarkGrid" aria-live="polite"></div>`;
+    this.renderComparisons(summary, comparisons);
+  }
+
+  renderComparisons(summary, comparisons) {
+    const grid = this.body("summary")?.querySelector(".benchmarkGrid");
+    if (!grid) return;
+    if (!comparisons) {
+      grid.innerHTML = moduleMessage("比較データを読み込んでいます…", "loading");
+      return;
+    }
+    const format = (number, unit, decimals = 0) => number == null ? "—" : `${number.toLocaleString("ja-JP", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}${unit}`;
+    const benchmark = (row, field) => {
+      const title = `同じ${field}の利用者との比較`;
+      const heading = `<h4>${title}</h4>`;
+      if (!row) return `<article class="benchmark">${heading}${moduleMessage("比較データを取得できませんでした。", "error")}</article>`;
+      if (["", "-", "未設定"].includes(row.label.trim())) {
+        return `<article class="benchmark">${heading}<p>${field}が未設定のため、比較できません。</p></article>`;
+      }
+      const subtitle = `<p class="benchmarkScope">${escapeHtml(row.label)} · 本人を除く${displayCount(row.peerCount)}人</p>`;
+      if (row.peerCount < 2) return `<article class="benchmark">${heading}${subtitle}<p>比較対象が2人未満のため、平均は表示しません。</p></article>`;
+      const records = [
+        ["質問数", format(summary.questions, "件"), format(row.averageQuestions, "件", 1), row.averageQuestions == null ? null : row.peerCount],
+        ["利用日数（平日）", format(summary.activeDays, "日"), format(row.averageActiveDays, "日", 1), row.averageActiveDays == null ? null : row.peerCount],
+        ["回答成功率", displayMeasuredRate(summary.completeDelivery), displayMeasuredRate(row.averageCompleteDelivery), row.averageCompleteDelivery.measuredCount],
+      ];
+      const rows = records.map(([label, own, average, count]) =>
+        `<tr><th scope="row">${label}</th><td>${escapeHtml(own)}</td><td>${escapeHtml(average)}</td><td>${format(count, "人")}</td></tr>`).join("");
+      return `<article class="benchmark">${heading}${subtitle}<table aria-label="${title}">
+        <thead><tr><th scope="col">指標</th><th scope="col">本人</th><th scope="col">グループ平均</th><th scope="col">集計人数</th></tr></thead>
+        <tbody>${rows}</tbody></table></article>`;
+    };
+    grid.innerHTML = benchmark(comparisons.area, "エリア") + benchmark(comparisons.role, "役割");
   }
 
   renderChart(canvas, create, { strictRender = false } = {}) {
@@ -641,24 +727,46 @@ export class UserAnalysisPage {
   }
 
   renderNeeds(model, { strictRender = false } = {}) {
-    const body = this.body("needs");
-    const dataContent = (measurement, rows, content, label) => {
-      if (measurement?.measurementState === "not_measured") return moduleMessage(`この期間の${label}は確認できません。`, "not_measured");
-      if (!Array.isArray(rows)) return moduleMessage(`${label}を確認できません。`, "error");
-      if (!rows.length || measurement?.measurementState === "no_usage") return moduleMessage(`この期間の${label}はありません。`, "empty");
-      return content;
+    const panel = (title, content) => `<article class="subPanel"><h4>${title}</h4>${content}</article>`;
+    const canvasBox = (id, compact = false) => `<div class="chartBox${compact ? " compactChart" : ""}"><canvas id="${id}"></canvas></div>`;
+    const distribution = (rows, coverage, id, label, { compact = false, emptyMessage = "" } = {}) => {
+      if (!Array.isArray(rows)) return moduleMessage(`${label}を取得できませんでした。`, "error");
+      if (coverage?.measurementState === "no_usage") return moduleMessage("この期間の初回質問はありません。", "empty");
+      if (coverage?.measurementState === "not_measured") {
+        const message = coverage.measurementReason === "historical_unavailable"
+          ? `この期間の過去の質問には${label}が記録されていません。`
+          : `この期間の${label}は確認できません。`;
+        return moduleMessage(message, "not_measured");
+      }
+      if (rows.some((row) => row.count > 0)) return canvasBox(id, compact);
+      if (!coverage) return moduleMessage(`${label}の記録を確認できません。`, "error");
+      return moduleMessage(emptyMessage || `この期間の${label}は確認できません。`, "empty");
     };
-    const dimension = (measurement, rows, canvasId, label) => dataContent(measurement, rows, `<div class="chartBox compactChart"><canvas id="${canvasId}"></canvas></div>`, label);
-    const products = dataContent(model.productResolution, model.products, '<div class="chartBox"><canvas id="personalProducts"></canvas></div>', "製品情報");
-    const categories = dataContent(model.questionCategoryMeasurement, model.questionCategories, '<div class="chartBox"><canvas id="personalCategories"></canvas></div>', "質問テーマ");
-    const taskRows = Array.isArray(model.tasks) ? model.tasks.map((row) => `<span>${escapeHtml(row.label)} <b>${displayCount(row.count)}</b></span>`).join("") : "";
-    const tasks = dataContent(model.taskMeasurement, model.tasks, `<div class="taskList">${taskRows}</div>`, "質問種類");
-    body.innerHTML = `<div class="needsPrimary"><article class="subPanel"><h4>よく聞く製品</h4>${products}</article><article class="subPanel"><h4>質問テーマ</h4>${categories}</article></div><article class="taskPanel"><h4>質問種類</h4>${tasks}</article><div class="needsSecondary"><article class="subPanel"><h4>初回質問モード</h4>${dimension(model.modeMeasurement, model.modes, "personalModes", "利用モード")}${modeCoverage(model.modeMeasurement, model.modes)}${model.attemptModeMeasurement ? `<h4>回答試行モード</h4>${modeCoverage(model.attemptModeMeasurement, model.attemptModes, "試行")}` : ""}</article><article class="subPanel"><h4>デバイス</h4>${dimension(model.deviceMeasurement, model.devices, "personalDevices", "デバイス")}</article></div>`;
+    const resolution = model.productResolution;
+    let products = distribution(model.products, resolution, "personalProducts", "主製品", {
+      emptyMessage: resolution?.unresolvedQuestions > 0
+        ? "製品の候補はありましたが、主製品の名前を特定できませんでした。"
+        : "製品情報が記録された初回質問の中に、主製品を特定できた質問はありません。",
+    });
+    const primaryCount = resolution?.primaryProductQuestionCount;
+    if (primaryCount != null && primaryCount > 0 && primaryCount < resolution.totalCount && model.products?.length) {
+      products += `<p class="needsCoverage">初回質問${displayCount(resolution.totalCount)}件のうち、主製品を特定できた${displayCount(primaryCount)}件を集計しています。</p>`;
+    }
+    const categoryMeasurement = model.questionCategoryMeasurement;
+    let categories = distribution(model.questionCategories, categoryMeasurement, "personalCategories", "質問テーマ");
+    if (categoryMeasurement?.measurementState === "partial" && model.questionCategories?.length) {
+      categories += `<p class="needsCoverage">初回質問${displayCount(categoryMeasurement.totalCount)}件のうち、テーマの記録がある${displayCount(categoryMeasurement.measuredCount)}件を集計しています。</p>`;
+    }
+    const modes = distribution(model.modes, model.modeMeasurement, "personalModes", "利用モード", { compact: true });
+    const devices = distribution(model.devices, model.deviceMeasurement, "personalDevices", "デバイス", { compact: true });
+    const body = this.body("needs");
+    body.innerHTML = `<div class="needsPrimary">${panel("よく聞く製品（主製品別）", products)}${panel("質問テーマ", categories)}</div>
+      <div class="needsSecondary">${panel("初回質問モード", modes)}${panel("デバイス", devices)}</div>`;
     const charts = [
-      ["#personalProducts", (canvas) => barChart(canvas, model.products || [], { horizontal: true, label: "質問数", color: "#7f88ff", summary: "よく質問する製品" })],
-      ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories || [], { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の質問数" })],
-      ["#personalModes", (canvas) => modeChart(canvas, model.modes)],
-      ["#personalDevices", (canvas) => deviceChart(canvas, model.devices || [], "利用デバイスの構成")],
+      ["#personalProducts", (canvas) => barChart(canvas, model.products, { horizontal: true, label: "質問数", color: "#7f88ff", summary: "初回質問の主製品（上位10製品）" })],
+      ["#personalCategories", (canvas) => barChart(canvas, model.questionCategories, { horizontal: true, label: "質問数", color: "#2fd5c4", summary: "質問テーマ別の初回質問数" })],
+      ["#personalModes", (canvas) => modeChart(canvas, model.modes, { showShare: true })],
+      ["#personalDevices", (canvas) => deviceChart(canvas, model.devices, "初回質問のデバイス構成", { showShare: true })],
     ];
     charts.forEach(([selector, create]) => {
       const canvas = body.querySelector(selector);
@@ -736,8 +844,9 @@ export class UserAnalysisPage {
         const button = document.createElement("button");
         button.className = "conversationItem";
         button.dataset.conversation = row.conversationId;
-        const attribution = { lcs: "LCS", misw: "MisW", unattributed: "所属不明" }[row.spaceId] || "所属不明";
-        button.innerHTML = `<span>${escapeHtml(row.title || "無題の会話")}</span><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${row.messageCount == null ? "件数未確認" : displayCount(row.messageCount) + "件"} · ${attribution}</small>`;
+        const badges = row.modes.map((mode) =>
+          `<span class="conversationMode" data-mode="${mode}">${MODE_LABELS[mode]}</span>`).join("");
+        button.innerHTML = `<span class="conversationInfo"><strong>${escapeHtml(row.title || "無題の会話")}</strong><small>${escapeHtml(row.updatedAtJst || row.updatedAt || "-")} · ${row.messageCount == null ? "件数未確認" : displayCount(row.messageCount) + "件"}</small></span><span class="conversationModes">${badges}</span>`;
         list.append(button);
         button.addEventListener("click", () => {
           list.querySelector(".isSelected")?.classList.remove("isSelected");
@@ -802,13 +911,13 @@ export class UserAnalysisPage {
         const label = known ? MODE_LABELS[row.mode] : MODE_LABELS.unknown;
         const source = known ? (row.modeStatus === "recovered" ? "履歴から復元" : "")
           : (Object.hasOwn(unknownReasons, row.modeStatus) ? unknownReasons[row.modeStatus] : unknownReasons.missing);
-        return `<small>${label}${source ? `（${source}）` : ""}</small>`;
+        return `<span class="conversationMode" data-mode="${known ? row.mode : "unknown"}"${source ? ` title="${source}" aria-label="${label}（${source}）"` : ""}>${label}</span>`;
       };
       const statusLabels = {
         cancelled: "キャンセル", canceled: "キャンセル", failed: "失敗", error: "失敗",
         interrupted: "中断", streaming: "生成中", pending: "待機中",
       };
-      const html = model.messages.map((row) => `<article class="messageBubble ${escapeHtml(row.role)}"><header><strong>${escapeHtml(row.roleLabel || row.role)}</strong>${messageMode(row)}${statusLabels[row.status] ? `<small>${statusLabels[row.status]}</small>` : ""}<time>${escapeHtml(row.timestampJst || "-")}</time></header><p>${escapeHtml(row.content || "-")}</p></article>`).join("") || moduleMessage("メッセージはありません。");
+      const html = model.messages.map((row) => `<article class="messageBubble ${escapeHtml(row.role)}"><header><span class="messageAuthor"><strong>${escapeHtml(row.roleLabel || row.role)}</strong>${messageMode(row)}${statusLabels[row.status] ? `<small>${statusLabels[row.status]}</small>` : ""}</span><time>${escapeHtml(row.timestampJst || "-")}</time></header><p>${escapeHtml(row.content || "-")}</p></article>`).join("") || moduleMessage("メッセージはありません。");
       if (append) target.querySelector("#loadMoreMessages")?.remove();
       if (append) target.insertAdjacentHTML("beforeend", html); else target.innerHTML = html;
       this.messageCursor = model.nextCursor;

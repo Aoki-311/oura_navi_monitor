@@ -249,14 +249,14 @@ small { display: block; color: var(--muted); }
   font-size: 10px;
 }
 .sectionIndex { margin: 0 0 4px; color: #7183a1; font-size: 9px; font-weight: 850; letter-spacing: .14em; }
-.subPanel, .taskPanel {
+.subPanel {
   min-width: 0;
   padding: 15px;
   border: 1px solid rgba(148, 163, 184, .13);
   border-radius: 13px;
   background: rgba(21, 36, 59, .58);
 }
-.subPanel h4, .taskPanel h4 { margin: 0 0 10px; font-size: 13px; }
+.subPanel h4 { margin: 0 0 10px; font-size: 13px; }
 
 .twoGrid, .threeGrid, .fourGrid, .activityGrid, .benchmarkGrid, .needsPrimary, .needsSecondary {
   display: grid;
@@ -268,7 +268,6 @@ small { display: block; color: var(--muted); }
 .activityGrid { grid-template-columns: minmax(220px, .7fr) repeat(2, minmax(0, 1fr)); align-items: center; }
 .benchmarkGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 14px; }
 .needsSecondary { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 16px; }
-.taskPanel { margin-top: 16px; }
 .chartBox { position: relative; height: 250px; }
 .chartBox.primaryChart { height: 285px; }
 .chartBox.compactChart { height: 220px; }
@@ -278,7 +277,6 @@ small { display: block; color: var(--muted); }
 .mapGrid { grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr); }
 
 .kpiGrid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
-.kpiGrid.personal { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .kpiCard {
   position: relative;
   min-height: 126px;
@@ -322,14 +320,24 @@ small { display: block; color: var(--muted); }
 .measurementBadge.no_usage { color: #b7c2d4; background: rgba(100, 116, 139, .13); }
 .measurementNote { margin: 12px 2px 0; color: var(--muted); font-size: 11px; line-height: 1.65; }
 
-.benchmark { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: rgba(7, 16, 29, .34); }
-.benchmark span, .benchmark strong { display: block; }
-.benchmark span { color: var(--muted); font-size: 11px; }
-.benchmark strong { margin: 6px 0; font-size: 20px; }
-.benchmark.insufficient strong { color: var(--muted); font-size: 14px; }
-.comparisonDelta { margin-left: 8px; font-size: 11px; font-style: normal; }
-.comparisonDelta.positive { color: #79d8ac; }
-.comparisonDelta.negative { color: #efa4ae; }
+.benchmark {
+  min-width: 0;
+  padding: clamp(14px, 1.5vw, 22px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(7, 16, 29, .34);
+}
+.benchmark h4 { margin: 0; font-size: 16px; }
+.benchmarkScope { margin: 6px 0 12px; color: var(--text-soft); font-size: 14px; }
+.benchmark table { font-size: 14px; white-space: normal; font-variant-numeric: tabular-nums; }
+.benchmark th, .benchmark td { position: static; padding: 9px 5px; line-height: 1.4; }
+.benchmark thead th { background: transparent; color: var(--muted); font-size: 13px; }
+.benchmark tbody th { background: transparent; color: var(--text); font-size: 14px; font-weight: 500; }
+.benchmark :is(th, td):not(:first-child) { text-align: right; }
+.benchmark tbody td:nth-child(2) { font-weight: 700; }
+.benchmark tbody tr:last-child > * { border-bottom: 0; }
+.benchmarkGrid > .moduleMessage { grid-column: 1 / -1; }
+.needsCoverage { margin: 8px 0 0; font-size: 13px; color: var(--text-soft); }
 
 .collectionToolbar, .managementFilters {
   display: flex;
@@ -598,8 +606,6 @@ td small { margin-top: 3px; }
   text-overflow: ellipsis;
 }
 .profileFacts small { margin-bottom: 4px; font-size: 9px; }
-.taskList { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.taskList > span { padding: 6px 9px; border: 1px solid var(--line); border-radius: 9px; background: rgba(7, 16, 29, .3); }
 
 .conversationJourney {
   display: grid;
@@ -611,13 +617,27 @@ td small { margin-top: 3px; }
 }
 .conversationList { max-height: 650px; padding: 9px; overflow: auto; border-right: 1px solid var(--line); background: rgba(7, 16, 29, .3); }
 .conversationItem, .userChoice { display: grid; width: 100%; text-align: left; }
-.conversationItem { gap: 5px; margin-bottom: 7px; padding: 11px; }
+.conversationList { container-type: inline-size; container-name: conversation-list; }
+.conversationItem { grid-template-columns: minmax(0, 1fr) 5.3rem; align-items: center; gap: 8px; margin-bottom: 7px; padding: 11px; }
+.conversationInfo { display: grid; min-width: 0; gap: 5px; }
+.conversationInfo strong, .conversationInfo small { overflow-wrap: anywhere; }
+.conversationInfo small { color: var(--muted); }
+.conversationModes { display: flex; min-height: 2.9rem; flex-direction: column; align-items: flex-end; justify-content: center; gap: 3px; }
+.conversationMode { display: inline-flex; align-items: center; white-space: nowrap; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font-weight: 600; font-size: 12px; line-height: 1.45; }
+.conversationMode[data-mode="internal"] { color: #81e5bd; background: rgba(31, 145, 103, .15); border-color: rgba(69, 176, 133, .4); }
+.conversationMode[data-mode="websearch"] { color: #bbd1ff; background: rgba(75, 119, 215, .18); border-color: rgba(109, 147, 233, .45); }
+@container conversation-list (min-width: 385px) {
+  .conversationItem { grid-template-columns: minmax(0, 1fr) 10.5rem; }
+  .conversationModes { flex-direction: row; justify-content: flex-end; align-items: center; gap: 4px; }
+}
 .conversationItem.isSelected { border-color: rgba(36, 184, 174, .7); background: rgba(36, 184, 174, .08); box-shadow: inset 3px 0 0 #24b8ae; }
 .messageList { display: flex; max-height: 650px; flex-direction: column; gap: 10px; padding: 16px; overflow: auto; }
 .messageBubble { max-width: 88%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: rgba(25, 40, 64, .68); }
 .messageBubble.user { align-self: flex-end; border-color: rgba(79, 124, 255, .32); background: rgba(79, 124, 255, .12); }
-.messageBubble header { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; }
-.messageBubble time { color: var(--muted); }
+.messageBubble header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
+.messageAuthor { display: inline-flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.messageAuthor .conversationMode { font-size: inherit; }
+.messageBubble time { margin-inline-start: auto; color: var(--muted); font-size: 11px; }
 .messageBubble p { margin: 8px 0 0; white-space: pre-wrap; line-height: 1.7; font-size: 13px; }
 
 .chooserPanel { max-width: 920px; margin-inline: auto; }
@@ -909,9 +929,24 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
   .loadingSpinner,.skeletonLines i,.isLoading::before,.moduleMessage[data-state="loading"] { animation-duration: 3s; }
   .dateRangePopup:popover-open { animation: none; }
 }
-.kpiGrid.personal { grid-template-columns: repeat(6,minmax(0,1fr)); }
-.kpiGrid.personal .smallValue { font-size: 23px; line-height: 1.35; }
-@media (max-width:1100px) { .kpiGrid.personal { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+.kpiGrid.personal { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.kpiGrid.personal .kpiCard {
+  display: flex;
+  min-width: 0;
+  min-height: 106px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: clamp(16px, 1.4vw, 22px);
+}
+.kpiGrid.personal .kpiCard::after { content: none; }
+.kpiGrid.personal .kpiCard > span { min-height: 0; color: var(--text-soft); font-size: 14px; line-height: 1.45; }
+.kpiGrid.personal .kpiCard > div { flex-wrap: wrap; gap: 4px; }
+.kpiGrid.personal strong { font-size: clamp(26px, 2.3vw, 34px); line-height: 1.2; font-variant-numeric: tabular-nums; }
+.kpiGrid.personal strong.dateValue { font-size: clamp(21px, 1.65vw, 25px); }
+.kpiGrid.personal strong.textValue { font-size: 18px; }
+.kpiGrid.personal small { font-size: 14px; }
+@media (max-width: 940px) { .benchmarkGrid { grid-template-columns: 1fr; } }
 @media (max-width:680px) {
   .headerTools { grid-column: 2; grid-row: 1; }
   .userAnalysisHeading { flex-direction: row; align-items: center; gap: 8px; }
@@ -919,7 +954,8 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
   .userAnalysisHeading button { font-size: 10px; padding: 7px 9px; }
   .profileFacts,.kpiGrid.personal { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .kpiGrid.personal .kpiCard { padding: 14px; }
-  .kpiGrid.personal .smallValue { font-size: 19px; }
+  .kpiGrid.personal { gap: 8px; }
+  .kpiGrid.personal strong.dateValue { font-size: 19px; }
 }
 
 .userFacets {display:flex; flex-wrap:wrap; align-items:flex-end; gap:.8rem; margin:.7rem 0 1rem;}
