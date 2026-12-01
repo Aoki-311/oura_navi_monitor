@@ -98,6 +98,8 @@ def deploy(request, image):
         if exc.code != 404:
             raise
         parent = JOB_RESOURCE.rsplit("/", 1)[0]
+        # Cloud Run takes the new Job's name only from the jobId query parameter.
+        del spec["name"]
         operation = request("POST", parent + "?jobId=" + JOB_NAME, spec)
     else:
         if current.get("reconciling") or current.get("deleteTime"):

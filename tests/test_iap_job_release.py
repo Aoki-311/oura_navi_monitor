@@ -65,7 +65,7 @@ def test_new_job_reconciles_and_reads_actual_template(monkeypatch):
             raise HTTPError("cloud", 404, "not found", {}, None)
         if method == "POST":
             assert path == JOB_RESOURCE.rsplit("/", 1)[0] + "?jobId=" + JOB_NAME
-            assert payload == release.job_spec(IMAGE)
+            assert payload == {"template": release.job_spec(IMAGE)["template"]}
             return {"name": OP}
         if path == OP:
             return {"name": OP, "done": True}
@@ -92,6 +92,7 @@ def test_update_preserves_admission_policy_and_etag_without_starting_work():
         if len(calls) == 1:
             return current
         if method == "PATCH":
+            assert payload["name"] == JOB_RESOURCE
             assert payload["etag"] == current["etag"]
             assert {key: payload[key] for key in preserved} == preserved
             assert "startExecutionToken" not in payload and "runExecutionToken" not in payload

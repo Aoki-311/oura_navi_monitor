@@ -71,6 +71,88 @@ def test_conditional_membership_is_reported_without_removing_restrictions():
     assert not cloud.sets
 
 
+def test_production_v3_empty_condition_duplicate_revoke_restore():
+    members = [f"user:employee{i}@example.com" for i in range(194)]
+    unaffected = binding(OTHER, role="roles/viewer")
+    original = {**binding(*members, MEMBER), "condition": {}}
+    cloud = PolicyApi(unaffected, original)
+    client = LcsIapPolicy(cloud)
+    assert client.reconcile(EMAIL, True) == "already_listed"
+    assert cloud.reads == 1 and not cloud.sets
+    assert client.reconcile(EMAIL, False) == "revoked"
+    assert cloud.policy["bindings"] == [unaffected, {**original, "members": members}]
+    assert client.reconcile(EMAIL, True) == "granted"
+    assert cloud.policy["bindings"] == [unaffected, original]
+    assert cloud.reads == 5 and len(cloud.sets) == 2
+    assert all(write["bindings"][1]["condition"] == {} for write in cloud.sets)
+
+
+@pytest.mark.parametrize("other_binding", [binding(OTHER), binding(OTHER, condition=True),
+                                            {**binding(OTHER), "condition": {}}])
+@pytest.mark.parametrize("grant", [True, False])
+def test_mixed_or_duplicate_opaque_templates_never_written(other_binding, grant):
+    original = {**binding(OTHER if grant else MEMBER), "condition": {}}
+    cloud = PolicyApi(original, other_binding)
+    with pytest.raises(IapPolicyError):
+        LcsIapPolicy(cloud).reconcile(EMAIL, grant)
+    assert not cloud.sets
+
+
+@pytest.mark.parametrize("rows,grant", [
+    ([{**binding(MEMBER), "condition": {}}], False),
+    ([binding(OTHER, condition=True)], True),
+    ([binding(OTHER), binding("group:other@example.com")], True),
+])
+def test_no_loss_of_only_template_or_widening_of_a_real_condition(rows, grant):
+    cloud = PolicyApi(*rows)
+    with pytest.raises(IapPolicyError):
+        LcsIapPolicy(cloud).reconcile(EMAIL, grant)
+    assert not cloud.sets
+
+
+@pytest.mark.parametrize("others", [[], [binding(OTHER)]])
+def test_revoke_from_a_genuine_conditional_binding_removes_direct_access(others):
+    cloud = PolicyApi(binding(MEMBER, condition=True), *others)
+    assert LcsIapPolicy(cloud).reconcile(EMAIL, False) == "revoked"
+    assert cloud.policy["bindings"] == others
+
+
+@pytest.mark.parametrize("status", [200, 409, 412])
+def test_opaque_grant_refuses_changed_template_on_readback_or_retry(status):
+    cloud = PolicyApi({**binding(OTHER), "condition": {}})
+    def change_template(candidate):
+        cloud.policy = {**candidate, "bindings": [binding(OTHER, MEMBER) if status == 200 else binding(OTHER)],
+                        "etag": "changed"}
+        return SimpleNamespace(status_code=status)
+    cloud.on_set = change_template
+    with pytest.raises(IapPolicyError):
+        LcsIapPolicy(cloud).reconcile(EMAIL, True)
+    assert len(cloud.sets) == 1
+    assert cloud.sets[0]["bindings"] == [{**binding(OTHER, MEMBER), "condition": {}}]
+
+
+def test_opaque_revoke_requires_original_template_to_survive_on_readback():
+    cloud = PolicyApi({**binding(OTHER, MEMBER), "condition": {}})
+    def rewrite(candidate):
+        cloud.policy = {**candidate, "bindings": [binding(OTHER)], "etag": "changed"}
+        return SimpleNamespace(status_code=200)
+    cloud.on_set = rewrite
+    with pytest.raises(IapPolicyError):
+        LcsIapPolicy(cloud).reconcile(EMAIL, False)
+    assert len(cloud.sets) == 1 and cloud.sets[0]["bindings"] == [{**binding(OTHER), "condition": {}}]
+
+
+@pytest.mark.parametrize("condition,version", [({}, 1), (None, 3), ([], 3), (True, 3),
+                                               ({"title": "missing expression"}, 3),
+                                               ({"expression": "   "}, 3), ({"expression": 1}, 3)])
+def test_invalid_condition_is_not_an_empty_template(condition, version):
+    cloud = PolicyApi({**binding(OTHER), "condition": condition})
+    cloud.policy["version"] = version
+    with pytest.raises(IapPolicyError):
+        LcsIapPolicy(cloud).reconcile(EMAIL, True)
+    assert not cloud.sets
+
+
 def test_removal_of_only_direct_grants_preserves_other_principals_and_roles():
     group = "group:team@example.com"
     read_access = binding(MEMBER, role="roles/viewer")

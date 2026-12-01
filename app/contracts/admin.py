@@ -157,7 +157,9 @@ class IapAction(BaseModel):
     email: str
     grant: bool
     state: Literal["pending", "running", "done", "failed", "superseded"]
-    outcome: Literal["granted", "already_granted", "already_conditional", "revoked", "already_absent"] | None = None
+    outcome: Literal[
+        "granted", "already_granted", "already_conditional", "already_listed", "revoked", "already_absent"
+    ] | None = None
     message: str | None = None
 
 

@@ -6,13 +6,14 @@ const stateLabels = {
   failed: "対応が必要です", superseded: "後続の操作に引き継ぎました",
 };
 const outcomeLabels = {
-  granted: "個別の利用権限を付与しました。",
+  granted: "このメールを lcs-rag-app の IAP 利用者一覧に登録しました。",
   already_granted: "このメールには既に利用権限があります。追加の操作は不要です。",
   already_conditional: "条件付きの個別権限が既にあります。設定されている条件が適用されます。",
+  already_listed: "このメールは既に IAP の利用者一覧に登録されています。設定は変更していません。",
   revoked: "このメールの個別の利用権限を解除しました。",
   already_absent: "このメールの個別の利用権限は既に解除されています。",
 };
-const grantOutcomes = new Set(["granted", "already_granted", "already_conditional"]);
+const grantOutcomes = new Set(["granted", "already_granted", "already_conditional", "already_listed"]);
 const revokeOutcomes = new Set(["revoked", "already_absent"]);
 const active = state => state === "pending" || state === "running";
 

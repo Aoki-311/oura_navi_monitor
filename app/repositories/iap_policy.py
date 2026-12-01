@@ -11,54 +11,67 @@ ACCESSOR = "roles/iap.httpsResourceAccessor"
 RESOURCE = "projects/643644246736/iap_web/cloud_run-us-central1/services/lcs-rag-app"
 POLICY_URL = "https://iap.googleapis.com/v1/" + RESOURCE
 UNCONFIRMED = "IAP の個別権限を確認できませんでした。再試行してください。"
+BINDING_REVIEW = "IAP の既存の条件を保持したまま操作できません。管理者に設定を確認してください。"
 
 
 class IapPolicyError(RuntimeError):
     """Operator-safe diagnostic. Provider errors can contain member addresses."""
 
 
-def _edit(policy, member, grant):
-    """Edit the fresh policy in place. Return (whether to write, operator outcome)."""
-    direct = []
-    open_binding = None
-    for binding in policy.get("bindings", []):
-        if binding["role"] != ACCESSOR:
-            continue
-        if "condition" not in binding:
-            open_binding = binding
-        if any(value.casefold() == member for value in binding["members"]):
-            direct.append(binding)
-
-    if grant:
-        if direct:
-            unconditional = any("condition" not in binding for binding in direct)
-            return False, "already_granted" if unconditional else "already_conditional"
-        if open_binding is None:
-            open_binding = {"role": ACCESSOR, "members": []}
-            policy.setdefault("bindings", []).append(open_binding)
-        open_binding["members"].append(member)
-        return True, "granted"
-
-    if not direct:
+def _edit(policy, accessors, member, grant):
+    """Return whether a write is needed and the membership expected on readback."""
+    direct = [b for b in accessors if any(m.casefold() == member for m in b["members"])]
+    if grant and direct:
+        if any("condition" not in b for b in direct):
+            return False, "already_granted"
+        if any(b["condition"] == {} for b in direct):
+            return False, "already_listed"
+        return False, "already_conditional"
+    if not grant and not direct:
         return False, "already_absent"
+
+    # The production API returns an empty condition object for its membership
+    # list. Preserve this representation without inferring what access it gives.
+    opaque = [b for b in accessors if b.get("condition") == {}]
+    if opaque and len(accessors) != 1:
+        raise IapPolicyError(BINDING_REVIEW)
+    if grant:
+        if opaque:
+            opaque[0]["members"].append(member)
+            return True, "already_listed"
+        if not accessors:
+            policy.setdefault("bindings", []).append({"role": ACCESSOR, "members": [member]})
+            return True, "already_granted"
+        open_bindings = [b for b in accessors if "condition" not in b]
+        if len(open_bindings) != 1:
+            raise IapPolicyError(BINDING_REVIEW)
+        open_bindings[0]["members"].append(member)
+        return True, "already_granted"
+
+    remaining = [b for b in accessors if any(m.casefold() != member for m in b["members"])]
+    if opaque and not remaining:
+        # Removing the last member would destroy the only opaque template.
+        raise IapPolicyError(BINDING_REVIEW)
     for binding in direct:
         binding["members"] = [value for value in binding["members"] if value.casefold() != member]
         if not binding["members"]:
             policy["bindings"].remove(binding)
-    return True, "revoked"
+    return True, "already_absent"
 
 
 def _readable(policy):
     if not isinstance(policy, dict) or not isinstance(policy.get("etag"), str) or not policy["etag"]:
         return False
     bindings = policy.get("bindings", [])
-    if not isinstance(bindings, list) or policy.get("version", 1) not in (0, 1, 3):
+    version = policy.get("version", 1)
+    if not isinstance(bindings, list) or type(version) is not int or version not in (0, 1, 3):
         return False
     return all(
         isinstance(b, dict) and isinstance(b.get("role"), str) and "_withcond_" not in b["role"]
         and isinstance(b.get("members"), list) and all(isinstance(m, str) for m in b["members"])
-        and ("condition" not in b or policy.get("version") == 3
-             and isinstance(b["condition"], dict) and bool(b["condition"].get("expression")))
+        and ("condition" not in b or version == 3 and isinstance(b["condition"], dict)
+             and (b["condition"] == {} or isinstance(b["condition"].get("expression"), str)
+                  and bool(b["condition"]["expression"].strip())))
         for b in bindings
     )
 
@@ -96,17 +109,27 @@ class LcsIapPolicy:
         if type(enabled) is not bool:
             raise ValueError("A boolean grant state is required")
         attempted_change = False
+        expected_membership = None
+        preserve_opaque_template = False
         for attempt in range(5):
             policy = deepcopy(self._read())
-            change, outcome = _edit(policy, member, enabled)
+            accessors = [b for b in policy.get("bindings", []) if b["role"] == ACCESSOR]
+            sole_opaque = len(accessors) == 1 and accessors[0].get("condition") == {}
+            if preserve_opaque_template and not sole_opaque:
+                raise IapPolicyError(BINDING_REVIEW)
+            change, outcome = _edit(policy, accessors, member, enabled)
+            if expected_membership is not None and outcome != expected_membership:
+                raise IapPolicyError(BINDING_REVIEW)
             if not change:
-                if attempted_change and outcome in ("already_granted", "already_absent"):
+                if attempted_change:
                     return "granted" if enabled else "revoked"
                 return outcome
             if attempt == 4:
                 break
             if before_write is not None:
                 before_write()
+            expected_membership = outcome
+            preserve_opaque_template = sole_opaque
             policy["version"] = 3
             try:
                 response = self._post("setIamPolicy", {"policy": policy})

@@ -20,25 +20,32 @@ async function newUser(page, email) {
   await form.getByRole("button",{name:"保存",exact:true}).click();
 }
 
-test("registered email keeps its existing profile and shows the actual conditional or direct IAP result", async ({page}) => {
-  await installApiMocks(page, syncEnabled);
-  let creates = 0;
-  await page.route(/\/api\/admin\/users$/, route => {
-    if (route.request().method() !== "POST") return route.fallback();
-    creates += 1;
-    return route.fulfill({json:{...user,registrationOutcome:"already_registered",
-      iapSync:receipt("pending",null)}});
+for (const [outcome, message] of [
+  ["already_conditional", "条件付きの個別権限が既にあります。設定されている条件が適用されます。"],
+  ["already_listed", "このメールは既に IAP の利用者一覧に登録されています。設定は変更していません。"],
+  ["granted", "このメールを lcs-rag-app の IAP 利用者一覧に登録しました。"],
+]) {
+  test(`registered email keeps its profile and displays the ${outcome} IAP result`, async ({page}) => {
+    await installApiMocks(page, syncEnabled);
+    let creates = 0;
+    await page.route(/\/api\/admin\/users$/, route => {
+      if (route.request().method() !== "POST") return route.fallback();
+      creates += 1;
+      return route.fulfill({json:{...user,registrationOutcome:"already_registered",
+        iapSync:receipt("pending",null)}});
+    });
+    await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+$/, route => route.fulfill({json:receipt("done",outcome)}));
+    await newUser(page,user.email);
+    await expect(page.locator("#iapRosterResult")).toContainText("登録済み");
+    await expect(page.locator("#iapSyncDialog")).toHaveAttribute("data-state","done");
+    await expect(page.locator("#iapSyncStatus")).toContainText(message);
+    await expect(page.locator("#iapSyncRetry")).toBeHidden();
+    expect(creates).toBe(1);
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#managementUserResults")).toContainText(user.name);
+    await expect(page.locator("#managementUserResults")).not.toContainText("入力された別の氏名");
   });
-  await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+$/, route => route.fulfill({json:receipt("done","already_conditional")}));
-  await newUser(page,user.email);
-  await expect(page.locator("#iapRosterResult")).toContainText("登録済み");
-  await expect(page.locator("#iapSyncDialog")).toHaveAttribute("data-state","done");
-  await expect(page.locator("#iapSyncStatus")).toContainText("条件付きの個別権限が既にあります");
-  expect(creates).toBe(1);
-  await page.keyboard.press("Escape");
-  await expect(page.locator("#managementUserResults")).toContainText(user.name);
-  await expect(page.locator("#managementUserResults")).not.toContainText("入力された別の氏名");
-});
+}
 
 test("a duplicate inactive registration stays inactive and never requests IAP",async({page})=>{
   const inactive = {...user,isActive:false,userMapScopeEnabled:false,globalScopeEnabled:false};

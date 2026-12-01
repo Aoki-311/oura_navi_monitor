@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from app.iap_job_contract import IMAGE_REPOSITORY as IAP_IMAGE_REPOSITORY
 from scripts import promotion_receipt_state
 
 
@@ -33,6 +35,25 @@ DATASET = "oura_navi_monitor"
 LOCATION = "US"
 FIRESTORE_DATABASE = "lcs-user-data"
 LOCK_COLLECTION = "monitor_release_locks"
+FIXTURE_SCRIPTS: dict[bool, Path] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stage_promotion_scripts(tmp_path_factory: pytest.TempPathFactory):
+    # Each worker shares these two release trees; receipts and fake cloud state
+    # still use each test's own tmp_path.
+    with pytest.MonkeyPatch.context() as patch:
+        for enabled in (False, True):
+            checkout = tmp_path_factory.mktemp(f"promotion-iap-{int(enabled)}")
+            shutil.copytree(ROOT / "scripts", checkout / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+            (checkout / "app").symlink_to(ROOT / "app", target_is_directory=True)
+            (checkout / "deploy").mkdir()
+            image = f"{IAP_IMAGE_REPOSITORY}@sha256:{'c' * 64}" if enabled else None
+            (checkout / "deploy" / "iap-roster-sync.json").write_text(
+                json.dumps({"enabled": enabled, "jobImage": image}), encoding="utf-8"
+            )
+            patch.setitem(FIXTURE_SCRIPTS, enabled, checkout / "scripts" / SCRIPT.name)
+        yield
 
 
 def _scheduler_json() -> dict:
@@ -372,6 +393,7 @@ def _payloads() -> tuple[dict, dict, dict]:
 def _run(
     tmp_path: Path,
     *,
+    iap_enabled: bool = False,
     business_accepted: bool = True,
     include_schema_receipt: bool = True,
     include_api_receipt: bool = True,
@@ -682,7 +704,7 @@ def _run(
     }
     arguments = [
             "bash",
-            str(SCRIPT),
+            str(FIXTURE_SCRIPTS[iap_enabled]),
             "--project",
             PROJECT,
             "--region",
@@ -865,6 +887,13 @@ def _run_separately_authorized_lock_release(
     retired_state = json.loads((tmp_path / "firestore-state.json").read_text())
     assert len(retired_state) == 1
     assert next(iter(retired_state.values()))["disposition"] == disposition
+
+
+def test_enabled_iap_release_rejects_a_legacy_revision_before_traffic(tmp_path: Path) -> None:
+    result, _, marker = _run(tmp_path, iap_enabled=True)
+    assert result.returncode != 0
+    assert "MONITOR_IAP_ROSTER_SYNC_ENABLED" in result.stderr
+    assert not marker.exists()
 
 
 def test_promotion_binds_acceptance_identity_and_exact_traffic_readback(
