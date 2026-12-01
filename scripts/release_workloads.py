@@ -6,12 +6,12 @@ import re
 import subprocess
 
 if __package__:
-    from .iap_web_release import web_iap_environment, verify_source_template, verify_web_readback
+    from .iap_web_release import environment_for_revision, web_iap_environment, verify_source_template, verify_web_readback
     from .verify_candidate_service import _require_revision_identity
     from .validate_refresh_job import _container, _first, _timeout_seconds
     from .verify_service_access_contract import require_reconciled_ready
 else:
-    from iap_web_release import web_iap_environment, verify_source_template, verify_web_readback
+    from iap_web_release import environment_for_revision, web_iap_environment, verify_source_template, verify_web_readback
     from verify_candidate_service import _require_revision_identity
     from validate_refresh_job import _container, _first, _timeout_seconds
     from verify_service_access_contract import require_reconciled_ready
@@ -150,10 +150,10 @@ def has_rag_command_fence(revision):
     return [item.get("value") for item in env if item.get("name") == RAG_FENCE_ENV] == [RAG_FENCE_VERSION]
 
 
-def verify_web_environment(revision, manifest, *, legacy_reader=False):
+def verify_web_environment(revision, manifest, *, legacy_reader=False, expected_iap=None):
     env = revision["spec"]["containers"][0].get("env") or []
     if not legacy_reader:
-        verify_web_readback(env, web_iap_environment())
+        verify_web_readback(env, expected_iap if expected_iap is not None else environment_for_revision(revision))
     if not has_rag_command_fence(revision):
         raise ValueError("Web runtime is missing the release command fence version")
     for key, value in {"MONITOR_IAP_AUDIENCE": manifest["iapAudience"],
@@ -198,9 +198,14 @@ def main():
     parser.add_argument("--source", type=Path, default=Path("deploy/cloudrun.env.yaml"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path)
+    mode.add_argument("--check-values", action="store_true")
+    parser.add_argument("--iap-worker-image")
     mode.add_argument("--verify-revision", type=Path)
     args = parser.parse_args()
     validate_web_values(args.audience, args.bucket, args.project_number)
+    if args.check_values:
+        return
+    iap_roster = web_iap_environment(worker_image=args.iap_worker_image)
     if args.verify_revision:
         if not args.service_readback or not args.iam_readback:
             parser.error("candidate verification requires the live service and IAM readbacks")
@@ -211,10 +216,9 @@ def main():
             return json.loads(response.stdout)
         verify_ingress(json.loads(args.service_readback.read_text()), json.loads(args.iam_readback.read_text()),
                        args.audience, read_iap_backend(gcloud, args.audience))
-        verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket})
+        verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket}, expected_iap=iap_roster)
     else:
         source = args.source.read_text().rstrip()
-        iap_roster = web_iap_environment()
         verify_source_template(source, iap_roster)
         values = {"MONITOR_IAP_AUDIENCE": args.audience, "MONITOR_EXPORT_BUCKET": args.bucket,
                   RAG_FENCE_ENV: RAG_FENCE_VERSION, **iap_roster}

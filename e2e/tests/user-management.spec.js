@@ -44,11 +44,9 @@ test("user management edits roster fields without label, employment or manual re
   await expect.poll(() => requests.some((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1")).toBeTruthy();
   const update = requests.find((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
   expect(update.body).not.toHaveProperty("label_ids");
-  expect(update.body).toMatchObject({
+  expect(update.body).toEqual({
     name: "山田 太郎 更新",
     hire_year: 2018,
-    role: "社員MR",
-    is_active: true,
     expected_updated_at: "2026-08-23T01:00:00Z",
     expected_scope_policy_version: "summary_department_v2",
   });
@@ -60,7 +58,9 @@ test("legacy role values neither filter the list invisibly nor enter a roster wr
     requests,
     managementMetadataOverride: { roles: ["社員MR", "本社MR", "コントラクトMR", "本部メンバー"] },
   });
-  await page.goto("/dashboard?page=management&management_role=本社MR");
+  await page.goto("/dashboard?page=management&management_role=本社MR&management_department=セールスマーケ本社");
+  await expect(page.locator("#userDepartment")).toHaveValue("");
+  await expect(page).not.toHaveURL(/management_department=/);
   await expect(page.locator("#userRole")).toHaveValue("");
   await expect(page).not.toHaveURL(/management_role=/);
   await expect(page.locator("#managementUserResults")).toContainText("山田 太郎");
@@ -75,6 +75,41 @@ test("legacy role values neither filter the list invisibly nor enter a roster wr
   });
   await expect(page.locator("#userFormError")).toBeVisible();
   expect(requests.some((row) => row.path === "/api/admin/scope-preview" || row.method === "POST")).toBeFalsy();
+});
+
+test("access toggles enable Save synchronously and submit only the access change", async ({ page }) => {
+  const requests = [];
+  const scopePolicyVersion = "summary_department_v2";
+  const scopeChoices = { "社員MR": { "MR(DM)": {
+    active: { globalScopeEnabled: true, userMapScopeEnabled: true, scopePolicyVersion },
+    inactive: { globalScopeEnabled: false, userMapScopeEnabled: false, scopePolicyVersion },
+  } } };
+  await installApiMocks(page, { requests, managementMetadataOverride: { scopeChoices }, failScopePreview: true });
+  await openManagedUser(page);
+  const states = await page.locator("#userForm").evaluate((form) => {
+    const save = form.querySelector("[type=submit]");
+    const values = [];
+    for (let i = 0; i < 3; i++) {
+      form.elements.is_active.click();
+      values.push([!save.disabled, form.querySelector("#scopeImpact").textContent]);
+    }
+    save.click();
+    return values;
+  });
+  expect(states).toEqual([
+    [true, "全体サマリーとユーザー分析の対象外です。"],
+    [true, "全体サマリーとユーザー分析に含まれます。"],
+    [true, "全体サマリーとユーザー分析の対象外です。"],
+  ]);
+  await expect(page.locator("#userForm")).toHaveCount(0);
+  expect(requests.filter((r) => r.path === "/api/admin/scope-preview")).toEqual([]);
+  const patch = requests.filter((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
+  expect(patch).toHaveLength(1);
+  expect(patch[0].body).toEqual({
+    is_active: false,
+    expected_updated_at: "2026-08-23T01:00:00Z",
+    expected_scope_policy_version: "summary_department_v2",
+  });
 });
 
 for (const repairCase of [
@@ -450,10 +485,24 @@ test("frontend canonical text and email folding match the backend write owner", 
   await page.locator('input[name="name"]').fill("\u3000山田\u3000\u3000太郎\u3000");
   await page.locator('input[name="email"]').fill("USER1@EXAMPLE.COM");
   await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
-  await expect.poll(() => requests.find(
-    (row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1",
-  )?.body?.email).toBe("USER1@EXAMPLE.COM");
   await expect(page.locator(".drawer")).toHaveCount(0);
+  const patches = () => requests.filter((row) => row.method === "PATCH" && row.path === "/api/admin/users/manage_test_1");
+  expect(patches()).toHaveLength(1);
+  expect(patches()[0].body).toEqual({
+    expected_updated_at: "2026-08-23T01:00:00Z",
+    expected_scope_policy_version: "summary_department_v2",
+  });
+  await page.locator('[data-edit-user="manage_test_1"]:visible').click();
+  await expect(page.locator('[name="email"]')).toHaveValue("user1@example.com");
+  await expect(page.locator('[name="name"]')).toHaveValue("山田 太郎");
+  await page.locator('[name="email"]').fill("CHANGED@EXAMPLE.COM");
+  await page.locator("#userForm").getByRole("button", { name: "保存" }).click();
+  await expect(page.locator(".drawer")).toHaveCount(0);
+  expect(patches()).toHaveLength(2);
+  expect(patches()[1].body.email).toBe("CHANGED@EXAMPLE.COM");
+  expect(patches()[1].body).not.toHaveProperty("name");
+  await page.locator('[data-edit-user="manage_test_1"]:visible').click();
+  await expect(page.locator('[name="email"]')).toHaveValue("changed@example.com");
 });
 
 test("rolling old management rows remain visible while unverified scope edits stay disabled", async ({ page }) => {
@@ -472,6 +521,18 @@ test("rolling old management rows remain visible while unverified scope edits st
   const editButtons = page.locator('[data-edit-user="manage_test_1"]');
   await expect(editButtons).toHaveCount(2);
   expect(await editButtons.evaluateAll((buttons) => buttons.every((button) => button.disabled))).toBeTruthy();
+});
+
+test("a bundled scope choice from a different policy cannot enable Save", async ({ page }) => {
+  const requests = [];
+  const scopeChoices = { "社員MR": { "MR(DM)": {
+    active: { globalScopeEnabled: true, userMapScopeEnabled: true, scopePolicyVersion: "expired" },
+  } } };
+  await installApiMocks(page, { requests, managementMetadataOverride: { scopeChoices } });
+  await openManagedUser(page);
+  await expect(page.locator("#scopeImpact")).toContainText("画面を再読込");
+  await expect(page.locator("#userForm button[type=submit]")).toBeDisabled();
+  expect(requests.some((r) => r.method === "PATCH")).toBe(false);
 });
 
 test("a failed server scope preview cannot save an unverified roster change", async ({ page }) => {
@@ -497,4 +558,53 @@ test("the 83-person management table keeps search focus and paginates", async ({
   await expect(search).toHaveValue("利用者 83");
   await expect(page.locator("#managementPanel tbody tr")).toHaveCount(1);
   await expect(page.locator("#managementPanel tbody")).toContainText("利用者 83");
+});
+
+test("staff drawer keeps its inputs aligned on desktop and stacks them on a phone", async ({ page }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard?page=management");
+  for (const edit of [false, true]) {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    if (edit) await page.locator('[data-edit-user="manage_test_1"]:visible').click();
+    else await page.locator("#newUser").click();
+    const form = page.locator("#userForm");
+    const pairs = [["name", "email"], ["area", "workplace"], ["role", "department"], ["team", "hire_year"]];
+    const box = async (name) => form.locator(`[name=${name}]`).boundingBox();
+    const retired = form.locator('[name=department] option[value="セールスマーケ本社"]');
+    await expect(retired).toHaveCount(0);
+    for (const [left, right] of pairs) {
+      const [a, b] = await Promise.all([box(left), box(right)]);
+      expect(Math.abs(a.width - b.width)).toBeLessThan(1);
+      expect(Math.abs(a.y - b.y)).toBeLessThan(1);
+      expect(a.height).toEqual(b.height);
+      expect(b.x).toBeGreaterThan(a.x + a.width);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const [left, right] of pairs) {
+      const [a, b] = await Promise.all([box(left), box(right)]);
+      expect(Math.abs(a.width - b.width)).toBeLessThan(1);
+      expect(a.x).toEqual(b.x);
+      expect(b.y).toBeGreaterThan(a.y);
+      expect(b.x + b.width).toBeLessThanOrEqual(390);
+    }
+    await page.locator("#closeDrawer").click();
+  }
+});
+
+test("an existing retired department remains selected when editing an unrelated field", async ({ page }) => {
+  const old = "セールスマーケ本社";
+  const requests = [];
+  await installApiMocks(page, { requests, managedUsersOverride: { users: [
+    { ...managedUsers.users[0], department: old, area: "本社", workplace: "虎ノ門", role: "本部メンバー" },
+  ] } });
+  await openManagedUser(page);
+  const select = page.locator("#userForm select[name=department]");
+  await expect(select).toHaveValue(old);
+  await expect(select.locator("option:checked")).toContainText("旧部門");
+  await page.locator("#userForm input[name=name]").fill("本部担当 更新");
+  await page.locator("#userForm button[type=submit]").click();
+  await expect.poll(() => requests.find(r => r.method === "PATCH")?.body.name).toEqual("本部担当 更新");
+  expect(requests.find(r => r.method === "PATCH").body).not.toHaveProperty("department");
+  await page.locator('[data-edit-user="manage_test_1"]:visible').click();
+  await expect(select).toHaveValue(old);
 });

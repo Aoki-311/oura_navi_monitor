@@ -2,6 +2,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from google.auth.exceptions import RefreshError, TransportError
 from requests import Timeout
 
 from app.jobs import iap_access
@@ -63,6 +64,21 @@ def test_grant_preserves_policy_and_checks_google_readback():
     assert cloud.policy["bindings"] == [other, limited, binding(group, OTHER, MEMBER)]
     assert LcsIapPolicy(cloud).reconcile(EMAIL, True) == "already_granted"
     assert len(cloud.sets) == 1
+
+
+@pytest.mark.parametrize("failure,transient", [(TransportError("timeout"), True),
+                                               (RefreshError("unavailable", retryable=True), True),
+                                               (RefreshError("denied"), False)])
+def test_service_credential_failure_is_classified_for_delivery(failure, transient):
+    cloud = PolicyApi()
+
+    def unavailable(*_args, **_kwargs):
+        raise failure
+
+    cloud.post = unavailable
+    with pytest.raises(IapPolicyError) as error:
+        LcsIapPolicy(cloud).reconcile(EMAIL, True)
+    assert isinstance(error.value, iap_policy.IapPolicyUnavailable) is transient
 
 
 def test_conditional_membership_is_reported_without_removing_restrictions():

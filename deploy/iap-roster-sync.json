@@ -1,4 +1,5 @@
 {
   "enabled": true,
-  "jobImage": "us-central1-docker.pkg.dev/lcs-developer-483404/cloud-run-source-deploy/oura-navi-monitor@sha256:1e6fa8c6251a72593ae50d536446ef4aa0eb35a5849b6d2ff9b333729e6679ff"
+  "jobImage": "us-central1-docker.pkg.dev/lcs-developer-483404/cloud-run-source-deploy/oura-navi-monitor@sha256:1e6fa8c6251a72593ae50d536446ef4aa0eb35a5849b6d2ff9b333729e6679ff",
+  "dispatchMode": "tasks"
 }

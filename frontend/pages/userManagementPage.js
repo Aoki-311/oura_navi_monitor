@@ -106,6 +106,25 @@ function normalizeManagementEmail(value) {
   return normalizeCanonicalEmail(value);
 }
 
+function expectedAccessChange(user, email, enabled) {
+  if (!user) return enabled ? [{email, grant:true}] : [];
+  const oldEmail = normalizeManagementEmail(user.email);
+  if (oldEmail === email && user.isActive === enabled) return [];
+  const changes = oldEmail === email ? [] : [{email:oldEmail, grant:false}];
+  return [...changes, {email, grant:enabled}];
+}
+
+function confirmedAccessReceipt(expected, readback, saved, previous, reusePending = false) {
+  if (!expected.length || !readback || !/^[0-9a-f]{32}$/.test(readback.id)) return null;
+  const matches = receipt => Array.isArray(receipt?.actions) &&
+    expected.every(action => receipt.actions.some(item => item?.email === action.email && item.grant === action.grant)) &&
+    receipt.actions.every(item => item && (item.grant === false || expected.some(action => action.grant && item.email === action.email)));
+  if (!matches(readback) || (saved && (saved.id !== readback.id || !matches(saved)))) return null;
+  if (readback.id === previous?.id &&
+      !(reusePending && saved && ["pending", "running"].includes(previous.state) && matches(previous))) return null;
+  return readback;
+}
+
 export class UserManagementPage {
   constructor(root, { navigate, toast, state, signal, isCurrent, setLeaveGuard }) {
     this.root = root;
@@ -158,10 +177,15 @@ export class UserManagementPage {
         user.rosterIssues.push("分析対象ポリシーを確認できません");
       }
     });
-    if (this.userRole && this.metadata && !this.metadata.roles.includes(this.userRole)) {
-      this.userRole = "";
-      this.navigate("management", { managementRole: "", managementPage: 1 }, { replace: true, render: false });
-      this.userPage = 1;
+    if (this.metadata) {
+      const role = this.metadata.roles.includes(this.userRole) ? this.userRole : "";
+      const department = this.metadata.departments.includes(this.userDepartment) ? this.userDepartment : "";
+      if (role !== this.userRole || department !== this.userDepartment) {
+        this.userRole = role;
+        this.userDepartment = department;
+        this.userPage = 1;
+        this.navigate("management", { managementRole: role, managementDepartment: department, managementPage: 1 }, { replace: true, render: false });
+      }
     }
     this.render();
     setBusy(this.root, false);
@@ -243,7 +267,7 @@ export class UserManagementPage {
     return remaining;
   }
 
-  async completeCommittedReadback({ form, lifecycle, errorBox, verify, apply, successMessage, iapResult, showAccessNotice = false, unverifiedMessage = "変更は受付済みですが、保存結果を確認できません。", onUnverified }) {
+  async completeCommittedReadback({ form, lifecycle, errorBox, verify, apply, successMessage, iapResult, accessExpected = false, showAccessNotice = false, unverifiedMessage = "変更は受付済みですが、保存結果を確認できません。", onUnverified }) {
     const retryId = "committedReadbackRetry";
     const setCommittedState = (message) => {
       lifecycle.setPhase("committed_unverified");
@@ -276,8 +300,8 @@ export class UserManagementPage {
         this.closeDrawer();
         this.render();
         const iap = iapResult?.();
-        if (this.metadata?.iapRosterSyncEnabled && (iap || showAccessNotice)) showIapDialog(this.root, {
-          signal:this.signal, operation:iap, rosterMessage:successMessage, noticeOnly:!iap,
+        if (this.metadata?.iapRosterSyncEnabled && (iap || accessExpected || showAccessNotice)) showIapDialog(this.root, {
+          signal:this.signal, operation:iap, rosterMessage:successMessage, noticeOnly:!iap, accessUnverified:accessExpected && !iap,
         });
         else this.toast(successMessage, "success");
         return true;
@@ -458,11 +482,13 @@ export class UserManagementPage {
       : null;
     const areaNeedsRepair = !isNew && !this.metadata.areas.includes(user?.area);
     const roleNeedsRepair = !isNew && !this.metadata.roles.includes(user.role);
-    const departmentNeedsRepair = !isNew && !this.metadata.departments.includes(user?.department);
+    const retiredDepartment = !isNew && this.metadata.retiredDepartments.includes(user.department) ? user.department : null;
+    const formDepartments = retiredDepartment ? [...this.metadata.departments, retiredDepartment] : this.metadata.departments;
+    const departmentNeedsRepair = !isNew && !formDepartments.includes(user.department);
     const repairOption = (field, value) => `<option value="" selected disabled>要修正: ${field}${value ? `（現在値: ${escapeHtml(value)}）` : "（未設定）"}</option>`;
     const areaOptions = `${areaNeedsRepair ? repairOption("エリア", user?.area) : ""}${this.metadata.areas.map((value) => `<option value="${escapeHtml(value)}" ${user?.area === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}`;
     const roleOptions = this.metadata.roles.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
-    const departmentOptions = `${departmentNeedsRepair ? repairOption("部門", user?.department) : ""}${this.metadata.departments.map((value) => `<option value="${escapeHtml(value)}" ${user?.department === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}`;
+    const departmentOptions = `${departmentNeedsRepair ? repairOption("部門", user?.department) : ""}${formDepartments.map((value) => `<option value="${escapeHtml(value)}" ${user?.department === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}${value === retiredDepartment ? "（旧部門）" : ""}</option>`).join("")}`;
     host.innerHTML = `<div class="drawerBackdrop"><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="userDrawerTitle"><div class="drawerHead"><div><p class="eyebrow">${isNew ? "新規登録" : "名簿編集"}</p><h3 id="userDrawerTitle">${isNew ? "ユーザーを追加" : escapeHtml(user.name)}</h3></div><button id="closeDrawer" type="button" class="iconButton" aria-label="編集画面を閉じる">×</button></div><form id="userForm" class="formGrid">
       ${review ? `<section role="status"><strong>本人確認待ち</strong><p>${escapeHtml(identityReviewReasons[review.code] || "本番のログイン情報と名簿の対応を確認してください。")} 確認開始 ${escapeHtml(displayDateTime(review.detectedAt))}</p>${review.verifiedEmail ? `<p>確認済みメール ${escapeHtml(review.verifiedEmail)}</p>` : ""}${relatedUsers.length ? `<p>関連するユーザー ${relatedUsers.map((row) => escapeHtml(row.name + "（" + row.email + "）")).join("、")}</p>` : ""}${duplicate ? '<button type="button" class="ghostButton" id="resolveIdentity">未連携の重複名簿をこのユーザーに統合</button>' : ""}</section>` : ""}
       ${user?.replayPending ? '<p class="fieldNote">過去の履歴は再集計待ちです。</p>' : ""}
@@ -471,15 +497,21 @@ export class UserManagementPage {
       ${user?.identityBound ? '<p id="boundEmailNote" class="fieldNote">メール変更は本番の本人確認情報と照合し、同じユーザーの名簿に反映します。</p>' : ""}
       <label>エリア<select name="area" required>${areaOptions}</select></label>
       <label>勤務地<input name="workplace" list="workplaceOptions" required maxlength="80" value="${escapeHtml(user?.workplace || "")}"><datalist id="workplaceOptions">${this.metadata.workplaces.map((value) => `<option value="${escapeHtml(value)}"></option>`).join("")}</datalist></label>
-      <label>役割<select name="role" required${roleNeedsRepair ? ' aria-describedby="roleNote"' : ""}>${roleOptions}</select></label>
-      ${roleNeedsRepair ? `<p id="roleNote" class="fieldNote">登録されている役割（${escapeHtml(user.role || "未設定")}）を確認し、保存する役割を選択してください。</p>` : ""}
+      <label>役割<select name="role" required${roleNeedsRepair ? ' aria-describedby="roleNote"' : ""}>${roleOptions}</select>${roleNeedsRepair ? `<small id="roleNote" class="fieldNote">登録されている役割（${escapeHtml(user.role || "未設定")}）を確認し、保存する役割を選択してください。</small>` : ""}</label>
       <label>部門<select name="department" required>${departmentOptions}</select></label>
       <label>チーム<input name="team" maxlength="120" value="${escapeHtml(user?.team || "")}" aria-describedby="teamNote"><small id="teamNote" class="fieldNote">MR（HCS）の場合に入力できます（任意）。</small></label>
       <label>入社年度<input name="hire_year" type="number" min="1000" max="9999" step="1" value="${escapeHtml(String(user?.hireYear ?? ""))}"></label>
       <label>MR経験<input name="mr_experience" maxlength="80" value="${escapeHtml(user?.mrExperience || "-")}"></label>
-      ${isNew ? '<label class="switchRow"><input name="is_active" type="checkbox" checked>登録時から有効</label>' : `<label class="switchRow"><input name="is_active" type="checkbox" ${user.isActive ? "checked" : ""}>このユーザーを有効にする</label>`}
-      <p class="fieldNote accessImpact" id="accessImpact" hidden></p>
-      <p class="scopeImpact" id="scopeImpact" role="status"></p><p class="formError" id="userFormError" role="alert" hidden></p>
+      <div class="userAccessSettings">
+        <section aria-labelledby="accessSettingTitle"><h4 id="accessSettingTitle">${this.metadata.iapRosterSyncEnabled ? "lcs-rag-app の利用" : "名簿の登録状態"}</h4>
+          <label class="accessToggle"><input name="is_active" type="checkbox" ${isNew || user.isActive ? "checked" : ""}>${this.metadata.iapRosterSyncEnabled ? "このユーザーに利用を許可する" : "名簿で有効にする"}</label>
+          <p class="fieldNote" id="accessImpact" hidden></p>
+        </section>
+        <section aria-labelledby="scopeSettingTitle"><h4 id="scopeSettingTitle">Monitor の集計対象（自動判定）</h4>
+          <p id="scopeImpact" role="status"></p>
+        </section>
+      </div>
+      <p class="formError" id="userFormError" role="alert" hidden></p>
       <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.managementRef && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>
     </form>
     </aside></div>`;
@@ -492,15 +524,14 @@ export class UserManagementPage {
       const email = normalizeManagementEmail(form.elements.email.value);
       const changingEmail = !isNew && email && email !== normalizeManagementEmail(user.email);
       let message = "";
-      if (changingEmail && active && user.isActive) {
-        message = `保存すると、${user.email} の個別権限を解除し、${email} に lcs-rag-app の利用権限を付与します。`;
-      } else if (active && (isNew || !user.isActive)) {
-        message = "保存すると、このメールに lcs-rag-app の利用権限を付与します。";
+      if (!this.metadata.iapRosterSyncEnabled) {
+        message = "この画面では lcs-rag-app の利用権限は変わりません。";
+      } else if (changingEmail && active && user.isActive) {
+        message = `保存すると、${user.email} から ${email} に利用権限を引き継ぎます。`;
       } else if (!isNew && !active && user.isActive) {
-        message = `保存すると、${user.email} の lcs-rag-app 個別権限を解除します。`;
+        message = `保存すると、${user.email} に直接付与した利用権限が解除されます。`;
       }
-      accessImpact.textContent = message && !this.metadata.iapRosterSyncEnabled
-        ? "Monitor の名簿だけを更新します。lcs-rag-app の利用権限は変わりません。" : message;
+      accessImpact.textContent = message;
       accessImpact.hidden = !message;
     };
     form.elements.email.addEventListener("input", updateAccessImpact);
@@ -512,6 +543,8 @@ export class UserManagementPage {
       const button = event.currentTarget;
       button.disabled = true;
       lifecycle.setPhase("saving");
+      const expectedAccess = expectedAccessChange(user, normalizeManagementEmail(review.verifiedEmail), user.isActive);
+      let mergedReceipt, readbackReceipt;
       const verify = async () => {
         const raw = await getManagedUsers({ include_inactive: true }, { signal: this.signal });
         const model = managementUsersModel(raw);
@@ -520,12 +553,14 @@ export class UserManagementPage {
             !current.replayPending || model.items.some((row) => row.managementRef === duplicate.managementRef)) {
           throw new Error("元のユーザーと重複名簿の統合結果を確認できません。");
         }
+        readbackReceipt = current.iapSync;
         return model;
       };
       try {
-        await resolveManagedIdentity(user.managementRef, { expected_updated_at: user.updatedAt,
+        const saved = await resolveManagedIdentity(user.managementRef, { expected_updated_at: user.updatedAt,
           expected_scope_policy_version: user.scopePolicyVersion, duplicate_ref: duplicate.managementRef,
           duplicate_updated_at: duplicate.updatedAt }, { signal: this.signal });
+        mergedReceipt = saved?.iapSync;
       } catch (error) {
         if (isCancellation(error)) return;
         if (error.code === "iap_job_unavailable" ||
@@ -539,19 +574,27 @@ export class UserManagementPage {
       lifecycle.markClean();
       await this.completeCommittedReadback({ form, lifecycle, errorBox: form.querySelector("#userFormError"),
         verify, apply: (model) => this.applyUsersReadback(model),
+        iapResult: () => confirmedAccessReceipt(expectedAccess, readbackReceipt, mergedReceipt, user.iapSync),
+        accessExpected: expectedAccess.length > 0,
         successMessage: "元のユーザーの名簿に統合しました。履歴の再集計は待機中です。",
         unverifiedMessage: "統合結果を確認できません。再送せずに読込結果を再確認してください。" });
     });
     const submitButton = form.querySelector('[type="submit"]');
+    const teamInput = form.elements.team;
+    const experienceInput = form.elements.mr_experience;
+    let teamDraft = teamInput.value;
+    let experienceDraft = experienceInput.value;
     const updateDepartmentFields = () => {
       const department = form.elements.department.value;
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
       const locations = isMr ? Object.keys(this.metadata.branchAreas) : this.metadata.workplaces;
       form.querySelector("#workplaceOptions").replaceChildren(...locations.map((value) => new Option(value)));
-      form.elements.team.disabled = department !== "MR(HCS)";
-      if (department !== "MR(HCS)") form.elements.team.value = "";
-      form.elements.mr_experience.disabled = !isMr;
-      if (this.metadata.departments.includes(department) && !isMr) form.elements.mr_experience.value = "-";
+      if (!teamInput.disabled) teamDraft = teamInput.value;
+      if (!experienceInput.disabled) experienceDraft = experienceInput.value;
+      teamInput.disabled = department !== "MR(HCS)";
+      teamInput.value = teamInput.disabled ? "" : teamDraft;
+      experienceInput.disabled = !isMr;
+      experienceInput.value = !isMr && formDepartments.includes(department) ? "-" : experienceDraft;
     };
     let previewGeneration = 0;
     let scopePreviewVerified = false;
@@ -576,7 +619,7 @@ export class UserManagementPage {
       this.metadata.areas.includes(form.elements.area.value) ? "" : "エリア",
       workplaceIssue(),
       this.metadata.roles.includes(form.elements.role.value) ? "" : "役割",
-      this.metadata.departments.includes(form.elements.department.value) ? "" : "部門",
+      formDepartments.includes(form.elements.department.value) ? "" : "部門",
     ].filter(Boolean);
     const updateScopeImpact = async () => {
       // Normalizing a valid workplace on blur does not change the role,
@@ -588,31 +631,34 @@ export class UserManagementPage {
       scopePreviewVerified = false;
       verifiedScopePreview = null;
       verifiedScopeInput = "";
-      submitButton.disabled = true;
       if (unresolvedFields.length) {
+        submitButton.disabled = true;
         target.textContent = isNew
           ? `${unresolvedFields.join("・")}を入力または選択してください。`
           : `要修正: ${unresolvedFields.join("・")}を選択してください。選択するまで保存できません。`;
         return;
       }
-      target.textContent = "保存後の分析対象を確認中です。";
+      const input = scopeInput();
+      const inputKey = JSON.stringify(input);
+      const choices = this.metadata.scopeChoices[input.role]?.[input.department];
       try {
-        const input = scopeInput();
-        const inputKey = JSON.stringify(input);
-        const preview = scopePreviewModel(
-          await previewManagedUserScope(input, { signal: this.signal }),
-          this.metadata.scopePolicyVersion,
-        );
+        let result = choices?.[input.is_active ? "active" : "inactive"];
+        if (result === undefined) {
+          submitButton.disabled = true;
+          target.textContent = "保存後の分析対象を確認中です。";
+          result = await previewManagedUserScope(input, { signal: this.signal });
+        }
+        const preview = scopePreviewModel(result, this.metadata.scopePolicyVersion);
         if (!form.isConnected || generation !== previewGeneration) return;
         scopePreviewVerified = true;
         verifiedScopePreview = preview;
         verifiedScopeInput = inputKey;
-        submitButton.disabled = false;
+        submitButton.disabled = lifecycle.getPhase() !== "idle";
         target.textContent = preview.globalScopeEnabled
-          ? "保存後: 全体サマリーとユーザー分析の両方に含まれます。"
+          ? "全体サマリーとユーザー分析に含まれます。"
           : preview.userMapScopeEnabled
-            ? "保存後: ユーザー分析に含まれ、全体サマリーには含まれません。"
-            : "保存後: ユーザー管理だけに表示され、分析対象には含まれません。";
+            ? "ユーザー分析に含まれ、全体サマリーには含まれません。"
+            : "全体サマリーとユーザー分析の対象外です。";
       } catch (error) {
         if (!isCancellation(error) && form.isConnected && generation === previewGeneration) {
           scopePreviewVerified = false;
@@ -694,36 +740,44 @@ export class UserManagementPage {
       };
       let writeSucceeded = false;
       let iapReceipt;
-      const expectedAccess = fields.is_active && (isNew || !user.isActive || expected.email !== normalizeManagementEmail(user.email))
-        ? { email:expected.email, grant:true }
-        : !isNew && user.isActive && !fields.is_active ? {email:normalizeManagementEmail(user.email), grant:false} : null;
-      const iapResult = () => {
-        if (iapReceipt) return iapReceipt;
-        const receipt = expected.readbackIap;
-        return expectedAccess && receipt?.id !== user?.iapSync?.id && receipt?.actions?.some(
-          a => a.email === expectedAccess.email && a.grant === expectedAccess.grant) ? receipt : null;
-      };
+      const previousReceipt = (user || this.users.find(row => normalizeManagementEmail(row.email) === expected.email))?.iapSync;
+      const expectedAccess = expectedAccessChange(user, expected.email, fields.is_active);
+      const iapResult = () => confirmedAccessReceipt(expectedAccess, expected.readbackIap, iapReceipt, previousReceipt);
       const verifyCommitted = () => this.completeCommittedReadback({
         form,
         lifecycle,
         errorBox,
         verify: () => this.verifyUserReadback(expected),
         apply: (model) => this.applyUsersReadback(model),
-        successMessage: "ユーザー情報を保存しました", iapResult,
+        successMessage: isNew ? "ユーザーを登録しました" : user.isActive === fields.is_active
+          ? "ユーザー情報を保存しました" : fields.is_active ? "名簿を更新しました（利用再開）" : "名簿を更新しました（利用停止）",
+        iapResult, accessExpected: expectedAccess.length > 0,
       });
       try {
-        const saved = isNew
-          ? await createManagedUser(fields, { signal: this.signal })
-          : await updateManagedUser(user.managementRef, { ...fields, expected_updated_at: user.updatedAt }, { signal: this.signal });
+        let saved;
+        if (isNew) {
+          saved = await createManagedUser(fields, { signal: this.signal });
+        } else {
+          const patch = {
+            expected_updated_at: user.updatedAt,
+            expected_scope_policy_version: verifiedScopePreview.scopePolicyVersion,
+          };
+          const viewKeys = { mr_experience: "mrExperience", hire_year: "hireYear", is_active: "isActive" };
+          for (const key of ["name", "email", "area", "workplace", "role", "department", "mr_experience", "hire_year", "team", "is_active"]) {
+            const viewKey = viewKeys[key] || key;
+            if (expected[viewKey] !== user[viewKey]) patch[key] = fields[key];
+          }
+          saved = await updateManagedUser(user.managementRef, patch, { signal: this.signal });
+        }
         writeSucceeded = true;
         lifecycle.markClean();
         lifecycle.setPhase("committed_unverified");
         if (isNew && ["already_registered","already_inactive","already_archived"].includes(saved?.registrationOutcome)) {
           const outcome = saved.registrationOutcome;
           const messages = {
-            already_registered: "このメールは有効な名簿に登録済みです。既存の登録内容を保持しました。",
-            already_inactive: "このメールは停用中の名簿に登録されています。名簿と利用権限は変更されていません。",
-            already_archived: "このメールの名簿は削除済みです。名簿と利用権限は変更されていません。",
+            already_registered: "このメールアドレスはすでに登録されています。",
+            already_inactive: "このメールアドレスのユーザーは利用停止中です。",
+            already_archived: "このメールアドレスのユーザーは削除されています。",
           };
           await this.completeCommittedReadback({
             form, lifecycle, errorBox,
@@ -738,10 +792,13 @@ export class UserManagementPage {
               if (model.issues.length || hit.length !== 1 || hit[0].isActive !== (outcome === "already_registered")) {
                 throw new Error("名簿の登録状況が変わりました。最新の状態を確認してください。");
               }
+              expected.readbackIap = hit[0].iapSync;
               return model;
             },
             apply: model => this.applyUsersReadback(model), successMessage:messages[outcome],
-            iapResult: () => outcome === "already_registered" ? saved.iapSync : null, showAccessNotice:true,
+            iapResult: () => outcome === "already_registered" && fields.is_active
+              ? confirmedAccessReceipt(expectedAccess, expected.readbackIap, saved.iapSync, previousReceipt, true) : null,
+            accessExpected: outcome === "already_registered" && fields.is_active, showAccessNotice:true,
           });
           return;
         }
@@ -780,6 +837,7 @@ export class UserManagementPage {
           });
         } else if (!isCancellation(error)) {
           if (error?.code === "scope_policy_conflict") {
+            this.metadata.scopeChoices = {};
             scopePreviewVerified = false;
             verifiedScopePreview = null;
             form.querySelector("#scopeImpact").textContent = error.message;
@@ -920,8 +978,9 @@ export class UserManagementPage {
         verify: () => this.verifyUserDeletion(expected),
         apply: (model) => this.applyUsersReadback(model),
         successMessage,
-        iapResult: () => iapReceipt || (expected.readbackIap?.actions?.some(
-          a => !a.grant && a.email === normalizeManagementEmail(user.email)) ? expected.readbackIap : null),
+        iapResult: () => confirmedAccessReceipt([{email:normalizeManagementEmail(user.email), grant:false}],
+          expected.readbackIap, iapReceipt, user.iapSync),
+        accessExpected: true,
         unverifiedMessage: "削除結果を確認できません。削除操作は繰り返さず、確認を再試行してください。",
         onUnverified: offerReturnToList,
       });

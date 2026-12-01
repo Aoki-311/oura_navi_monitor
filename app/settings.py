@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     monitor_iap_audience: str = Field(default="")
     monitor_iap_roster_sync_enabled: bool = False
     monitor_iap_job_image: str = ""
+    monitor_iap_dispatch_mode: str = "job"
+    monitor_iap_worker_image: str = ""
     monitor_admin_allowlist: str = Field(default="")
     monitor_allow_unverified_local: bool = Field(default=False)
     monitor_cors_allowed_origins: str = Field(default="")

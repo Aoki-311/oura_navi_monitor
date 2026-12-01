@@ -69,13 +69,15 @@ def access_token(opener, credential_file):
     return token
 
 
-def cloud_request(credential_file):
+def cloud_request(credential_file, *, endpoint=RUN):
+    if endpoint not in {RUN, "https://cloudtasks.googleapis.com/v2/", "https://cloudscheduler.googleapis.com/v1/"}:
+        raise ValueError("Unexpected Monitor release API endpoint")
     opener = build_opener(NoRedirect())
     token = access_token(opener, credential_file)
 
     def request(method, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
-        req = Request(RUN + path, data=data, method=method,
+        req = Request(endpoint + path, data=data, method=method,
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
         with opener.open(req, timeout=30) as response:
             return json.load(response)

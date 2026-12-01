@@ -48,7 +48,7 @@ from scripts.verify_service_access_contract import (
 )
 from scripts.validate_refresh_job import validate_refresh_job, validate_refresh_execution
 from scripts.render_runtime_env import news_usage_environment
-from scripts.iap_web_release import check_worker, web_iap_environment
+from scripts.iap_web_release import check_worker, environment_for_revision
 from scripts.release_workloads import (RAG_JOB, RAG_ACCOUNT, rag_deploy_arguments, verify_previous_reader,
                                       verify_rag_job, verify_web_environment, validate_web_values, verify_ingress, read_iap_backend, has_rag_command_fence)
 
@@ -114,7 +114,7 @@ def verify_operator_source(sha: str) -> None:
              "scripts/stage_first_csv_rollback.py", "scripts/adapt_legacy_csv.py", "scripts/routine_release.py",
              "scripts/release_workloads.py", "scripts/csv_rollback.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
-             "scripts/iap_web_release.py", "scripts/release_iap_job.py",
+             "scripts/iap_web_release.py", "scripts/release_iap_job.py", "scripts/release_iap_warm.py",
              "scripts/validate_refresh_job.py", "scripts/credential_preflight.py", "scripts/monitor_legacy_dts.py",
              "scripts/collect_legacy_pause_evidence.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",
@@ -728,7 +728,7 @@ class Cloud:
         validate_legacy_dependencies(self.m, transfer, definitions)
         software = {}
         if self.m["protocol"] == SOFTWARE_PROTOCOL:
-            check_worker(web_iap_environment(), project=PROJECT, project_number=self.m["projectNumber"],
+            check_worker(environment_for_revision(revision), project=PROJECT, project_number=self.m["projectNumber"],
                          region=REGION, service=SERVICE, service_account=self.m["webServiceAccount"],
                          credential_file=self.credential)
             rag = self.rag_job()

@@ -1,7 +1,8 @@
 """Manage individual web-user bindings on the production LCS service policy."""
 from copy import deepcopy
-from time import sleep
+from time import monotonic, sleep
 
+from google.auth.exceptions import GoogleAuthError, TransportError
 from requests import RequestException
 
 from app.domain.roster_records import normalize_roster_email
@@ -16,6 +17,10 @@ BINDING_REVIEW = "IAP の既存の条件を保持したまま操作できませ�
 
 class IapPolicyError(RuntimeError):
     """Operator-safe diagnostic. Provider errors can contain member addresses."""
+
+
+class IapPolicyUnavailable(IapPolicyError):
+    """The provider may recover, or a completed write still needs readback."""
 
 
 def _edit(policy, accessors, member, grant):
@@ -77,14 +82,25 @@ def _readable(policy):
 
 
 class LcsIapPolicy:
-    def __init__(self, http):
+    def __init__(self, http, *, deadline=None):
         self.http = http
+        self.deadline = deadline
 
     def _post(self, method, body):
+        timeout = (3, 8)
+        if self.deadline is not None:
+            remaining = self.deadline - monotonic()
+            if remaining < 1:
+                raise IapPolicyUnavailable(UNCONFIRMED)
+            timeout = (min(3, remaining / 2), min(8, remaining / 2))
         try:
-            response = self.http.post(f"{POLICY_URL}:{method}", json=body, timeout=(3, 8), allow_redirects=False)
-        except RequestException as exc:
-            raise IapPolicyError(UNCONFIRMED) from exc
+            response = self.http.post(f"{POLICY_URL}:{method}", json=body, timeout=timeout, allow_redirects=False)
+        except (RequestException, TransportError) as exc:
+            raise IapPolicyUnavailable(UNCONFIRMED) from exc
+        except GoogleAuthError as exc:
+            if exc.retryable:
+                raise IapPolicyUnavailable(UNCONFIRMED) from exc
+            raise IapPolicyError("IAP の設定権限を確認してから再試行してください。") from exc
         if response.status_code in (401, 403):
             raise IapPolicyError("IAP の設定権限を確認してから再試行してください。")
         if response.status_code == 404:
@@ -93,6 +109,8 @@ class LcsIapPolicy:
 
     def _read(self):
         response = self._post("getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+        if response.status_code in (408, 409, 412, 429) or response.status_code >= 500:
+            raise IapPolicyUnavailable(UNCONFIRMED)
         if response.status_code != 200:
             raise IapPolicyError(UNCONFIRMED)
         try:
@@ -133,17 +151,15 @@ class LcsIapPolicy:
             policy["version"] = 3
             try:
                 response = self._post("setIamPolicy", {"policy": policy})
-            except IapPolicyError as exc:
+            except IapPolicyUnavailable:
                 # A transport timeout can follow a committed change. Re-read
                 # before issuing a second write or reporting its final status.
-                if not isinstance(exc.__cause__, RequestException):
-                    raise
                 attempted_change = True
             else:
                 status = response.status_code
-                if status == 200 or status >= 500:
+                if status in (200, 408) or status >= 500:
                     attempted_change = True
                 elif status not in (409, 412, 429):
                     raise IapPolicyError(UNCONFIRMED)
             sleep(0.15 * (2 ** attempt))
-        raise IapPolicyError(UNCONFIRMED)
+        raise IapPolicyUnavailable(UNCONFIRMED)

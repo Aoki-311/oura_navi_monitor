@@ -289,7 +289,7 @@ test("an uncommitted failure permits a verified return to the list without retry
 
 test("new department form choices retain block MR experience and use the server preview", async ({ page }) => {
   const state = await installDeletionApi(page);
-  state.metadata.departments.push("MR(ブロック)", "MisW本社", "セールスマーケ本社");
+  state.metadata.departments.push("MR(ブロック)", "MisW本社");
   await page.route("**/api/admin/scope-preview", (route) => {
     const body = route.request().postDataJSON();
     return route.fulfill({ json: {
@@ -303,9 +303,8 @@ test("new department form choices retain block MR experience and use the server 
   await expect(page.locator('input[name="mr_experience"]')).toBeEnabled();
   await expect(page.locator('input[name="mr_experience"]')).toHaveValue("10年");
   await expect(page.locator("#scopeImpact")).toContainText("全体サマリーとユーザー分析");
-  for (const department of ["MisW本社", "セールスマーケ本社"]) {
-    await page.locator('select[name="department"]').selectOption(department);
-    await expect(page.locator('input[name="mr_experience"]')).toBeDisabled();
-    await expect(page.locator("#scopeImpact")).toContainText("全体サマリーには含まれません");
-  }
+  await expect(page.locator('select[name="department"] option[value="セールスマーケ本社"]')).toHaveCount(0);
+  await page.locator('select[name="department"]').selectOption("MisW本社");
+  await expect(page.locator('input[name="mr_experience"]')).toBeDisabled();
+  await expect(page.locator("#scopeImpact")).toContainText("全体サマリーには含まれません");
 });

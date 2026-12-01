@@ -38,6 +38,7 @@ from app.domain.roster_values import (
     HEADQUARTERS_WORKPLACE,
 )
 from app.domain.user_identity import available_roster_id
+from app.iap_warm_dispatch import WarmIapDispatcher
 from app.repositories.iap_queue import transitions
 
 
@@ -94,6 +95,19 @@ def normalize_roster_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).split())
 
 
+# Retired departments remain valid in historical roster and analytics records.
+RETIRED_DEPARTMENTS = (Department.SALES_MARKETING_HQ,)
+
+
+def department_for_assignment(value: object, current: dict[str, Any] | None = None) -> Department:
+    department = Department(value)
+    if department in RETIRED_DEPARTMENTS and (
+        current is None or read_canonical_roster(current).value["department"] != department.value
+    ):
+        raise ManagementError("invalid_roster_value", "この部門は新しく選択できません。現在の部門を選んでください。")
+    return department
+
+
 def canonical_area(value: str) -> str:
     area = normalize_roster_text(value)
     if area not in CANONICAL_AREAS:
@@ -127,7 +141,7 @@ class UserManagementService:
         *,
         directory: UserDirectory,
         audit_retention_days: int = 180,
-        iap_wake: Callable[[], None] | None = None,
+        iap_wake: Callable[[str, int], None] | None = None,
         iap_readiness: Callable[[], None] | None = None,
     ) -> None:
         if (iap_wake is None) != (iap_readiness is None):
@@ -194,9 +208,14 @@ class UserManagementService:
             action in {"identity_email_merge", "identity_email_update"}
             or (action in {"create", "update", "delete"} and transitions(before, after, action))
         ):
-            self._require_iap_ready()
-            change["interactive_iap"] = True
+            self._prepare_iap_change(change)
         return change
+
+    def _prepare_iap_change(self, change):
+        self._require_iap_ready()
+        change["interactive_iap"] = True
+        if isinstance(self._iap_wake, WarmIapDispatcher):
+            change["warm_iap_outbox"] = True
 
     def _require_iap_ready(self):
         try:
@@ -355,7 +374,18 @@ class UserManagementService:
             ),
             "roles": [role.value for role in ManagementRole],
             "summaryRoles": list(SUMMARY_ROLES),
-            "departments": [member.value for member in Department],
+            "departments": [member.value for member in Department if member not in RETIRED_DEPARTMENTS],
+            "retiredDepartments": [member.value for member in RETIRED_DEPARTMENTS],
+            "scopeChoices": {
+                role.value: {
+                    department.value: {
+                        "active": self.scope_preview(role=role, department=department, is_active=True),
+                        "inactive": self.scope_preview(role=role, department=department, is_active=False),
+                    }
+                    for department in Department
+                }
+                for role in ManagementRole
+            },
             "scopePolicyVersion": SCOPE_POLICY_VERSION,
         }
 
@@ -388,7 +418,7 @@ class UserManagementService:
                                  actor=actor, before=row, after=row)
             request_active = payload.is_active and row.get("is_active") is True and not row.get("is_deleted")
             if request_active:
-                self._require_iap_ready()
+                self._prepare_iap_change(audit)
             stored = self._directory.confirm_registered_access(roster_id, email, audit, request_active=request_active)
             return self._dispatch_access(stored)
 
@@ -396,7 +426,7 @@ class UserManagementService:
         if existing is not None:
             return existing_result(existing)
         label_ids = self._validate_labels(payload.label_ids)
-        department = Department(payload.department)
+        department = department_for_assignment(payload.department)
         area = canonical_area(payload.area)
         workplace = display_workplace(normalize_roster_text(payload.workplace))
         now = datetime.now(timezone.utc)
@@ -488,7 +518,7 @@ class UserManagementService:
         if "workplace" in changes:
             changes["workplace"] = display_workplace(changes["workplace"])
         if "department" in changes:
-            changes["department"] = Department(changes["department"]).value
+            changes["department"] = department_for_assignment(changes["department"], current).value
         if "area" in changes:
             changes["area"] = canonical_area(str(changes["area"]))
         if "label_ids" in changes:
@@ -518,6 +548,11 @@ class UserManagementService:
             if department is Department.HCS_FIELD
             else ""
         )
+        if updated["department"] == current.get("department"):
+            # Older forms submit default display values even when only access changes.
+            for key, empty_display in (("team", ""), ("mr_experience", "-"), ("hire_year", None)):
+                if key not in current and updated.get(key) == empty_display:
+                    updated.pop(key, None)
         updated.update({"updated_at": now, "updated_by": normalize_email(actor)})
         stored = self._directory.put_user_and_change(
             updated,

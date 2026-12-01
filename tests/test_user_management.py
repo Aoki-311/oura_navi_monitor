@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.contracts.admin import LabelCreate, LabelPatch, UserCreate, UserDelete, UserPatch
+from app.contracts.admin import LabelCreate, LabelPatch, ManagementMetadataResponse, UserCreate, UserDelete, UserPatch
 from app.domain.analysis_scopes import AnalysisScope, SCOPE_POLICY_VERSION, membership_for
 from app.domain.management_errors import ManagementError, revision_text
 from app.services.user_management import UserManagementService
@@ -835,3 +835,39 @@ def test_management_roles_exclude_observed_legacy_values_and_require_explicit_re
     )
     assert updated["role"] == "本部メンバー" and updated["department"] == "DM本社"
     assert updated["label_ids"] == ["existing-label"]
+
+
+def test_retired_department_can_be_retained_or_left_but_never_newly_assigned():
+    manager, directory = service()
+    metadata = manager.metadata()
+    retired = "セールスマーケ本社"
+    assert retired not in metadata["departments"]
+    assert retired in metadata["retiredDepartments"]
+    fields = dict(name="本部担当", email="hq@example.com", role="本部メンバー",
+                  area="本社", workplace="虎ノ門")
+    actor = "admin@example.com"
+    with pytest.raises(ManagementError, match="新しく選択できません"):
+        manager.create_user(user_create(**fields, department="本社（セールスマーケ）"), actor=actor)
+    assert not directory.users
+
+    current = manager.create_user(user_create(**fields, department="DM本社"), actor=actor)
+    key = current["roster_id"]
+    with pytest.raises(ManagementError, match="新しく選択できません"):
+        manager.update_user(key, patch_for(current, department=retired), actor=actor)
+    directory.users[key]["department"] = "本社（セールスマーケ）"
+    retained = manager.update_user(key, patch_for(current, department=retired, name="本部担当 更新"), actor=actor)
+    assert retained["department"] == retired
+    moved = manager.update_user(key, patch_for(retained, department="DM本社"), actor=actor)
+    assert moved["department"] == "DM本社"
+
+
+def test_metadata_contains_server_verified_scope_choices_for_each_role_and_department():
+    manager, _ = service()
+    metadata = ManagementMetadataResponse(**manager.metadata(), labelColors=[]).model_dump(mode="json")
+    choices = metadata["scopeChoices"]
+    assert set(choices) == set(metadata["roles"])
+    for role, departments in choices.items():
+        assert set(departments) == set(metadata["departments"] + metadata["retiredDepartments"])
+        for department, states in departments.items():
+            for status, active in (("active", True), ("inactive", False)):
+                assert states[status] == manager.scope_preview(role=role, department=department, is_active=active)

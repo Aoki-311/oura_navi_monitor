@@ -96,6 +96,8 @@ export function managementMetadataModel(payload) {
     roles: EDITABLE_ROLES,
     summaryRoles: textList(payload.summaryRoles, "summaryRoles"),
     departments: [...new Set(textList(payload.departments, "departments").map(canonicalDepartment))],
+    retiredDepartments: textList(payload.retiredDepartments ?? [], "retiredDepartments").map(canonicalDepartment),
+    scopeChoices: payload.scopeChoices ?? {},
     scopePolicyVersion: requiredText(payload.scopePolicyVersion, "scopePolicyVersion"),
   };
   if (!model.areas.length || !model.roles.length || !model.summaryRoles.length || !model.departments.length) {

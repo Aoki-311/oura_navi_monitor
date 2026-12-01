@@ -652,6 +652,9 @@ td small { margin-top: 3px; }
 .drawerHead h3 { margin: 3px 0; font-size: 22px; }
 .formGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
 .formGrid > label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 750; }
+#userForm > section[role="status"] { grid-column: 1 / -1; }
+#userForm > label:not(.switchRow) { min-width: 0; align-content: start; }
+#userForm > label > :is(input:not([type="checkbox"]), select) { min-width: 0; width: 100%; height: 40px; font-size: 14px; }
 .formGrid fieldset { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: 11px; }
 .switchRow { grid-column: 1 / -1; display: flex !important; grid-template-columns: auto 1fr !important; align-items: center; }
 .switchRow input { min-height: 18px; }
@@ -663,17 +666,16 @@ td small { margin-top: 3px; }
 .deleteUserIdentity span { color: var(--muted); }
 #deleteUserForm > p, #deleteUserForm > button { grid-column: 1 / -1; }
 .drawerNote { color: var(--muted); font-size: 10px; line-height: 1.6; }
-.scopeImpact {
+.userAccessSettings {
   grid-column: 1 / -1;
-  margin: 0;
-  padding: 10px;
-  color: var(--text-soft);
-  border-left: 3px solid var(--cyan);
-  border-radius: 8px;
-  background: rgba(36, 184, 174, .07);
-  font-size: 11px;
-  line-height: 1.55;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px;
+  border-block-start: 1px solid var(--line); padding-block-start: 14px;
 }
+.userAccessSettings h4 { margin: 0 0 8px; color: var(--text); font-size: 13px; }
+.userAccessSettings .accessToggle { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+.accessToggle input[type="checkbox"] { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--cyan); }
+.userAccessSettings #scopeImpact { color: var(--text-soft); margin: 0; font-size: 13px; line-height: 1.55; }
+.userAccessSettings .fieldNote { margin-block-start: 6px; }
 .fieldNote, .formError { grid-column: 1 / -1; margin: 0; font-size: 11px; line-height: 1.6; }
 .fieldNote { color: var(--muted); }
 .formError { padding: 9px 11px; color: #ffd9df; border: 1px solid rgba(217, 107, 122, .44); border-radius: 9px; background: rgba(217, 107, 122, .08); }
@@ -764,6 +766,7 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
   .profileMain { grid-template-columns: auto 1fr; }
   .profileMain button { grid-column: 1 / -1; }
   .formGrid { grid-template-columns: 1fr; }
+  .userAccessSettings { grid-template-columns: 1fr; }
   .chartBox, .chartBox.primaryChart { height: 235px; }
   .mapCanvas, .japanMapSvg { min-height: 430px; height: 430px; }
   .mapZoomControls { top: 7px; right: 7px; }
@@ -1002,28 +1005,80 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .iapFeedbackDialog .panelHead { margin: 0 0 14px; }
 .iapFeedbackDialog h3 { margin: 0; font-size: 1.12rem; }
 .iapFeedbackDialog p { margin: 8px 0; line-height: 1.5; }
-#iapRosterResult, .iapHistory span { color: var(--text-soft); font-size: .85rem; }
-.iapState { display: flex; align-items: center; gap: 8px; font-weight: 700; }
-.iapStateMark { display: inline-flex; align-items: center; justify-content: center; color: #9cb9ff; }
-.iapStateMark::after { content: "•"; }
-[data-state="done"] .iapStateMark { color: #7feac1; }
-[data-state="done"] .iapStateMark::after { content: "✓"; }
-[data-state="failed"] .iapStateMark { color: #ffba99; }
-[data-state="failed"] .iapStateMark::after { content: "!"; }
-:is([data-state="pending"],[data-state="running"]) .iapStateMark {
-  width: 14px; height: 14px; border-radius: 50%; border: 2px solid #536386;
-  border-top-color: #a9bfff; animation: iapSpin .8s linear infinite;
-}
-:is([data-state="pending"],[data-state="running"]) .iapStateMark::after { content: ""; }
+.iapDetail, .iapHistory span, .iapAccessEmail { color: var(--text-soft); font-size: .9rem; }
 .iapResultList, .iapHistory { padding: 0; margin: 12px 0; list-style: none; }
-.iapResultList li { display: grid; gap: 5px; padding: 10px 0; border-top: 1px solid var(--line); }
+.iapResultList { display: grid; gap: 8px; }
+.iapResultList li {
+  --iap-accent: #a6bfff;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-areas: "mark email" "mark result";
+  align-content: center; gap: 3px 14px;
+  min-height: 80px; padding: 14px;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  background: linear-gradient(110deg, color-mix(in srgb, var(--iap-accent) 9%, transparent), transparent 85%);
+}
+.iapResultList [data-action-state="running"] { --iap-accent: #7fd8ef; }
+.iapResultList [data-action-state="done"] { --iap-accent: #82e7bd; }
+.iapResultList :is([data-action-state="failed"], [data-start-unconfirmed]) { --iap-accent: #ffc18c; }
+.iapResultList [data-action-state="superseded"] { --iap-accent: #b3bdcd; }
+.iapAccessEmail { grid-area: email; align-self: end; font-size: .82rem; }
+.iapState { grid-area: result; color: var(--text); font-size: 1rem; font-weight: 700; line-height: 1.45; }
+.iapStateMark {
+  grid-area: mark; position: relative; align-self: center;
+  display: grid; place-items: center; width: 44px; height: 44px;
+  color: var(--iap-accent); border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: color-mix(in srgb, currentColor 8%, var(--surface)); border-radius: 50%;
+}
+.iapStateMark::before, .iapStateMark::after { content: ""; grid-area: 1 / 1; }
+.iapStateMark::before { position: absolute; inset: 4px; border-radius: 50%; }
+.iapStateMark::after { font-weight: 750; font-size: 1.25rem; line-height: 1; }
+[data-action-state="pending"]:not([data-start-unconfirmed]) .iapStateMark::before {
+  border: 1px solid color-mix(in srgb, currentColor 50%, transparent);
+  animation: iapWaitRing 2.4s ease-in-out infinite;
+}
+[data-action-state="pending"]:not([data-start-unconfirmed]) .iapStateMark::after {
+  width: 7px; height: 9px; border-left: 2px solid; border-bottom: 2px solid;
+  border-radius: 0 0 0 2px; transform: translate(2px, -2px);
+}
+[data-action-state="running"] .iapStateMark::before {
+  border: 2px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-top-color: currentColor; border-right-color: currentColor;
+  animation: iapSpin 1.25s linear infinite;
+}
+[data-action-state="running"] .iapStateMark::after {
+  width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 8px color-mix(in srgb, currentColor 40%, transparent);
+}
+[data-action-state="done"] .iapStateMark::after {
+  width: 17px; height: 10px; border-left: 3px solid; border-bottom: 3px solid;
+  transform: translateY(-2px) rotate(-45deg);
+}
+[data-motion="confirmed"] .iapStateMark::before {
+  border: 1px solid currentColor; opacity: 0;
+  animation: iapConfirmRing .62s ease-out;
+}
+[data-motion="confirmed"] .iapStateMark::after { animation: iapDrawCheck .38s ease-out; }
+[data-action-state="failed"] .iapStateMark::after { content: "!"; }
+[data-start-unconfirmed] .iapStateMark::after { content: "?"; }
+[data-action-state="superseded"] .iapStateMark::after { content: "↪"; }
 .iapResultList span, .iapHistory strong { overflow-wrap: anywhere; }
-.iapAccessEmail { font-weight: 700; }
 .iapHistory { display: grid; gap: 8px; }
 .iapHistory button { display: grid; gap: 4px; width: 100%; text-align: start; }
+.iapFeedbackDialog details { margin-block: 12px; }
+.iapFeedbackDialog summary { cursor: pointer; }
+.iapFeedbackDialog details ul { padding-inline-start: 1.4em; overflow-wrap: anywhere; }
 .iapDialogActions { justify-content: flex-end; margin-top: 16px; }
 @keyframes iapEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @keyframes iapSpin { to { transform: rotate(360deg); } }
+@keyframes iapWaitRing { 0%, 100% { transform: scale(.88); } 50% { transform: scale(1.02); } }
+@keyframes iapConfirmRing { from { opacity: .65; transform: scale(.75); } to { opacity: 0; transform: scale(1.22); } }
+@keyframes iapDrawCheck {
+  0% { clip-path: inset(0 100% 100% 0); }
+  45% { clip-path: inset(0 85% 0 0); }
+  100% { clip-path: inset(0); }
+}
 @media (prefers-reduced-motion: reduce) {
-  .iapFeedbackDialog[open], .iapFeedbackDialog .iapStateMark { animation: none; }
+  .iapFeedbackDialog[open], .iapFeedbackDialog .iapResultList .iapStateMark::before,
+  .iapFeedbackDialog .iapResultList .iapStateMark::after { animation: none; }
 }

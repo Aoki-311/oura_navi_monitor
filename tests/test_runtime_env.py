@@ -241,7 +241,8 @@ def test_production_web_and_rebuilt_job_render_separate_query_caps(tmp_path: Pat
     subprocess.run(
         [sys.executable, str(root / "scripts/release_workloads.py"),
          "--project-number", "12345", "--audience", "/projects/12345/global/backendServices/67890",
-         "--bucket", "test-monitor-exports", "--source", str(source), "--output", str(web)],
+         "--bucket", "test-monitor-exports", "--source", str(source), "--output", str(web),
+         "--iap-worker-image", "us-central1-docker.pkg.dev/lcs-developer-483404/cloud-run-source-deploy/oura-navi-monitor@sha256:" + "a" * 64],
         check=True,
     )
     render_refresh_env(

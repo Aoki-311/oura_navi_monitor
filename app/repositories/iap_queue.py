@@ -2,8 +2,9 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from uuid import uuid4
-from time import sleep
+from time import monotonic, sleep
 
+from google.api_core.exceptions import FailedPrecondition, GoogleAPICallError, NotFound, RetryError
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -11,7 +12,12 @@ from app.domain.roster_records import normalize_roster_email
 
 
 LEASE = timedelta(minutes=3)
+OUTBOX_DELAY = timedelta(minutes=2)
+OUTBOX_BATCH_SIZE = 4
+OUTBOX_BUDGET_SECONDS = 45
+TRANSIENT_ATTEMPTS = 3
 OPEN = ("pending", "running", "failed")
+DISPATCH_UNCONFIRMED = "IAP の処理依頼は保存済みです。開始を確認できません。再試行できます。"
 
 
 class LostClaim(Exception):
@@ -46,12 +52,27 @@ def operation_state(actions):
     return next((s for s in ("failed", "pending", "superseded") if s in states), "done")
 
 
-def update_actions(tx, ref, actions):
-    tx.update(ref, {"actions": actions, "state": operation_state(actions), "updatedAt": datetime.now(timezone.utc)})
+def update_actions(tx, ref, actions, row):
+    state = operation_state(actions)
+    now = datetime.now(timezone.utc)
+    changes = {"actions": actions, "state": state, "updatedAt": now}
+    if row.get("warmOutbox") is True:
+        changes["warmOutboxDueAt"] = now + OUTBOX_DELAY if state in {"pending", "running"} else firestore.DELETE_FIELD
+    tx.update(ref, changes)
 
 
 def public(row, operation_id):
-    return {"id": operation_id, "state": row["state"], "actions": row["actions"],
+    retry_reason = None
+    last_update = row.get("updatedAt")
+    if row["state"] == "pending" and row.get("message") == DISPATCH_UNCONFIRMED:
+        retry_reason = "dispatch_unconfirmed"
+    elif (row["state"] in {"pending", "running"} and isinstance(last_update, datetime)
+          and last_update.tzinfo is not None and datetime.now(timezone.utc) - last_update >= 2 * LEASE):
+        # History may offer recovery after two full lease periods without an
+        # update. Elapsed time alone is not evidence that the operation failed.
+        retry_reason = "no_recent_progress"
+    return {"id": operation_id, "state": row["state"], "actions": row["actions"], "retryReason": retry_reason,
+            "dispatchGeneration": row.get("dispatchGeneration", 1),
             "message": next((a.get("message") for a in row["actions"] if a.get("message")), row.get("message"))}
 
 
@@ -64,8 +85,9 @@ class IapQueue:
     def _address(self, email):
         return self.addresses.document(sha256(email.encode()).hexdigest())
 
-    def stage(self, tx, before, after, change):
-        desired = transitions(before, after, change["action"])
+    def stage(self, tx, before, after, change, *, desired=None):
+        if desired is None:
+            desired = transitions(before, after, change["action"])
         if not desired:
             return None
         # A second rename must carry any outstanding withdrawal from the first.
@@ -88,14 +110,13 @@ class IapQueue:
         # may still need work, for example the old email in a rename.
         displaced = {}
         owner = change.get("target_id") or after.get("roster_id")
-        historical = before.get("iap_managed_email")
         for raw in list(desired):
             try:
                 email = normalize_roster_email(raw)
             except ValueError:
                 continue
             current = self._address(email).get(transaction=tx).to_dict() or {}
-            if (raw == historical and raw not in {before.get("email"), after.get("email")}
+            if (raw not in {before.get("email"), after.get("email")}
                     and current.get("owner") and current["owner"] != owner):
                 # An unbound address can be reassigned after an unrelated
                 # import. A historical pointer cannot withdraw its new owner's access.
@@ -113,7 +134,7 @@ class IapQueue:
             for item in entries:
                 if item["email"] in addresses and item["state"] not in {"done", "superseded"}:
                     item.update(state="superseded", outcome=None, message=None)
-            update_actions(tx, self.ops.document(old_id), entries)
+            update_actions(tx, self.ops.document(old_id), entries, previous[old_id])
         op = self.ops.document(uuid4().hex)
         actions = []
         for raw, grant in sorted(desired.items(), key=lambda pair: pair[1]):
@@ -128,9 +149,13 @@ class IapQueue:
             tx.set(self._address(email), {"operation": op.id, "owner": owner}, merge=True)
             actions.append({"email": email, "grant": grant, "state": "pending", "outcome": None})
         now = change["updated_at"]
-        row = {"state": operation_state(actions),
+        row = {"state": operation_state(actions), "dispatchGeneration": 1,
                "actions": actions, "createdAt": now, "updatedAt": now,
                "actor": change["updated_by"], "change": change["change_id"]}
+        if change.get("warm_iap_outbox") is True:
+            row["warmOutbox"] = True
+            if row["state"] in {"pending", "running"}:
+                row["warmOutboxDueAt"] = now + OUTBOX_DELAY
         tx.create(op, row)
         return public(row, op.id)
 
@@ -155,14 +180,25 @@ class IapQueue:
     def dispatch(self, receipt, wake):
         if receipt["state"] not in {"pending", "running"}:
             return receipt
+        operation_id = receipt["id"]
+        generation = receipt.get("dispatchGeneration", 1)
         try:
-            wake()
+            wake(operation_id, generation)
         except Exception:
-            # Dispatch may have reached Cloud Run. The original operation is
-            # durable; a retry can wake it again without touching the roster.
-            message = "IAP の処理依頼は保存済みです。開始を確認できません。再試行できます。"
-            self.ops.document(receipt["id"]).update({"message": message})
-            return {**receipt, "message": message}
+            # A timeout may follow successful delivery. Do not overwrite newer
+            # progress, an explicit retry or a worker's final acknowledgement.
+            ref = self.ops.document(operation_id)
+
+            @firestore.transactional
+            def mark_unconfirmed(tx):
+                row = ref.get(transaction=tx).to_dict()
+                if (row["state"] == "pending" and row.get("dispatchGeneration", 1) == generation
+                        and row["actions"] == receipt["actions"]):
+                    row["message"] = DISPATCH_UNCONFIRMED
+                    tx.update(ref, {"message": DISPATCH_UNCONFIRMED})
+                return public(row, operation_id)
+
+            return mark_unconfirmed(self.db.transaction())
         return receipt
 
     def retry(self, operation_id, wake):
@@ -173,6 +209,9 @@ class IapQueue:
             row = ref.get(transaction=tx).to_dict()
             if row is None:
                 raise KeyError("IAP の操作が見つかりません。")
+            receipt = public(row, operation_id)
+            if row["state"] != "failed" and not receipt["retryReason"]:
+                return receipt, False
             actions = row["actions"]
             for item in actions:
                 if item["state"] == "failed":
@@ -181,11 +220,20 @@ class IapQueue:
                     except ValueError:
                         continue
                     item.update(state="pending", message=None)
-            tx.update(ref, {"message": None})
-            update_actions(tx, ref, actions)
+            state = operation_state(actions)
+            if state not in {"pending", "running"}:
+                return receipt, False
+            # Cloud Tasks reserves recently completed names. Only a genuine,
+            # explicit retry gets a fresh generation; concurrent clicks coalesce.
+            changes = {"message": None, "state": state, "actions": actions, "updatedAt": datetime.now(timezone.utc),
+                       "dispatchGeneration": receipt["dispatchGeneration"] + 1}
+            if row.get("warmOutbox") is True:
+                changes["warmOutboxDueAt"] = changes["updatedAt"] + OUTBOX_DELAY
+            tx.update(ref, changes)
+            return public({**row, **changes}, operation_id), True
 
-        reset(self.db.transaction())
-        return self.dispatch(self.status(operation_id), wake)
+        receipt, should_wake = reset(self.db.transaction())
+        return self.dispatch(receipt, wake) if should_wake else receipt
 
     def _claim(self, ref, index):
         @firestore.transactional
@@ -199,7 +247,7 @@ class IapQueue:
             address = address_ref.get(transaction=tx).to_dict() or {}
             if address.get("operation") != ref.id:
                 item.update(state="superseded", outcome=None, message=None)
-                update_actions(tx, ref, actions)
+                update_actions(tx, ref, actions, row)
                 return None
             # On a rename, release the old address before opening the new one.
             if item["grant"] and any(not a["grant"] and a["state"] not in {"done", "superseded"} for a in actions):
@@ -211,12 +259,12 @@ class IapQueue:
             tx.update(address_ref, {"token": token, "leaseUntil": now + LEASE})
             item.update(state="running", message=None)
             tx.update(ref, {"message": None})
-            update_actions(tx, ref, actions)
+            update_actions(tx, ref, actions, row)
             return item, address_ref, token
 
         return claim(self.db.transaction())
 
-    def _finish(self, ref, index, address_ref, token, outcome, failure):
+    def _finish(self, ref, index, address_ref, token, outcome, failure, *, retryable=False):
         @firestore.transactional
         def finish(tx):
             row = ref.get(transaction=tx).to_dict()
@@ -225,51 +273,126 @@ class IapQueue:
                 return
             actions = row["actions"]
             item = actions[index]
+            previous_failures = item.pop("transientFailures", 0)
             if address.get("operation") != ref.id:
                 item.update(state="superseded", outcome=None, message=None)
+            elif retryable and previous_failures + 1 < TRANSIENT_ATTEMPTS:
+                item.update(state="pending", outcome=None, message=None, transientFailures=previous_failures + 1)
             elif failure:
                 item.update(state="failed", outcome=None, message=failure)
             else:
                 item.update(state="done", outcome=outcome, message=None)
             tx.update(address_ref, {"token": None, "leaseUntil": None})
-            update_actions(tx, ref, actions)
+            update_actions(tx, ref, actions, row)
 
         finish(self.db.transaction())
 
-    def drain(self, policy):
-        from app.repositories.iap_policy import IapPolicyError
+    def _process_actions(self, doc, policy, *, retry_transient, deadline=None):
+        from app.repositories.iap_policy import IapPolicyError, IapPolicyUnavailable
 
+        completed = 0
+        waits = []
+        for index in range(len(doc.to_dict()["actions"])):
+            if deadline is not None and monotonic() >= deadline:
+                break
+            claim = self._claim(doc.reference, index)
+            if isinstance(claim, datetime):
+                waits.append(claim)
+                continue
+            if not claim:
+                continue
+            item, address, token = claim
+
+            def before_write():
+                latest = address.get().to_dict() or {}
+                if (latest.get("operation") != doc.id or latest.get("token") != token
+                        or latest["leaseUntil"] <= datetime.now(timezone.utc)):
+                    raise LostClaim()
+
+            outcome = failure = None
+            retryable = False
+            try:
+                outcome = policy.reconcile(item["email"], item["grant"], before_write=before_write)
+            except LostClaim:
+                failure = "処理結果を確認できませんでした。もう一度お試しください。"
+                retryable = retry_transient
+            except (GoogleAPICallError, RetryError):
+                # The ownership check before the IAM write could not complete.
+                failure = "処理状況を確認できませんでした。もう一度お試しください。"
+                retryable = retry_transient
+            except IapPolicyError as exc:
+                failure = str(exc)
+                retryable = retry_transient and isinstance(exc, IapPolicyUnavailable)
+            except Exception:
+                failure = "IAP の結果を確認できません。再試行してください。"
+            self._finish(doc.reference, index, address, token, outcome, failure, retryable=retryable)
+            completed += 1
+        return completed, waits
+
+    def process_operation(self, operation_id, policy, *, deadline=None):
+        """Process only the committed receipt in this delivery. False requests redelivery."""
+        ref = self.ops.document(operation_id)
+        doc = ref.get()
+        if not doc.exists or doc.get("state") not in {"pending", "running"}:
+            return True
+        self._process_actions(doc, policy, retry_transient=True, deadline=deadline)
+        # Another delivery may own an unexpired lease. Let the queue back off
+        # rather than holding a service instance while that lease is active.
+        latest = ref.get()
+        return not latest.exists or latest.get("state") not in {"pending", "running"}
+
+    def recover_stale(self, policy, *, deadline=None):
+        """Recover a bounded page of mature warm receipts, oldest scheduled date first."""
+        if deadline is None:
+            deadline = monotonic() + OUTBOX_BUDGET_SECONDS
+        now = datetime.now(timezone.utc)
+        # This sparse, single-field index is written only for open warm receipts.
+        # It is also the fair queue: defer a visited item even if its claim is busy.
+        query = (self.ops.where(filter=FieldFilter("warmOutboxDueAt", "<=", now))
+                 .order_by("warmOutboxDueAt").limit(OUTBOX_BATCH_SIZE))
+        stats = {"scanned": 0, "terminal": 0, "pending": 0, "skipped": 0, "errors": 0}
+        for doc in query.get(retry=None, timeout=3):
+            if monotonic() + 3 >= deadline:
+                break
+            stats["scanned"] += 1
+            row = doc.to_dict()
+            try:
+                option = self.db.write_option(last_update_time=doc.update_time)
+                if row.get("warmOutbox") is not True or row.get("state") not in {"pending", "running"}:
+                    # A pre-upgrade Job may have finished a warm receipt without
+                    # removing the newer scheduling field.
+                    doc.reference.update({"warmOutboxDueAt": firestore.DELETE_FIELD}, option, retry=None, timeout=3)
+                    stats["skipped"] += 1
+                    continue
+                changed = row.get("updatedAt")
+                valid_time = isinstance(changed, datetime) and changed.tzinfo is not None
+                next_due = max(now, changed) + OUTBOX_DELAY if valid_time else now + OUTBOX_DELAY
+                doc.reference.update({"warmOutboxDueAt": next_due}, option, retry=None, timeout=3)
+                if not valid_time:
+                    raise ValueError("Malformed IAP receipt time")
+                if changed + OUTBOX_DELAY > now:
+                    stats["skipped"] += 1
+                    continue
+                terminal = self.process_operation(doc.id, policy, deadline=deadline)
+                stats["terminal" if terminal else "pending"] += 1
+            except (FailedPrecondition, NotFound):
+                # A concurrent delivery progressed this receipt after the query.
+                stats["skipped"] += 1
+            except (GoogleAPICallError, RetryError, KeyError, ValueError, TypeError, IndexError):
+                stats["errors"] += 1
+        return stats
+
+    def drain(self, policy):
         completed = 0
         while True:
             worked = False
             waits = []
             rows = self.ops.where(filter=FieldFilter("state", "in", ["pending", "running"])).stream()
             for doc in rows:
-                for index in range(len(doc.to_dict()["actions"])):
-                    claim = self._claim(doc.reference, index)
-                    if isinstance(claim, datetime):
-                        waits.append(claim)
-                        continue
-                    if not claim:
-                        continue
-                    item, address, token = claim
-                    def before_write():
-                        latest = address.get().to_dict() or {}
-                        if (latest.get("operation") != doc.id or latest.get("token") != token
-                                or latest["leaseUntil"] <= datetime.now(timezone.utc)):
-                            raise LostClaim()
-                    outcome = failure = None
-                    try:
-                        outcome = policy.reconcile(item["email"], item["grant"], before_write=before_write)
-                    except LostClaim:
-                        failure = "新しい操作が優先されました。"
-                    except IapPolicyError as exc:
-                        failure = str(exc)
-                    except Exception:
-                        failure = "IAP の結果を確認できません。再試行してください。"
-                    self._finish(doc.reference, index, address, token, outcome, failure)
-                    completed += 1
-                    worked = True
+                count, locked = self._process_actions(doc, policy, retry_transient=False)
+                completed += count
+                worked = worked or count > 0
+                waits.extend(locked)
             if not worked:
                 if waits:
                     # A freshly dispatched Job may be the only survivor after

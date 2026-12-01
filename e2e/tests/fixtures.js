@@ -149,7 +149,7 @@ const newsUsage = {
 const conversations = { status: "ready", conversations: [{ conversationId: "conv_1", title: "製品情報の確認", messageCount: 4, updatedAt: "2026-08-23T01:00:00Z", updatedAtJst: "2026-08-23 10:00:00" }] };
 const managedUsers = { users: [{ managementRef: "manage_test_1", name: "山田 太郎", email: "user1@example.com", area: "関西", areaKey: "関西", workplace: "大阪", role: "社員MR", department: "MR(DM)", mrExperience: "10年", labelIds: ["label_1"], isActive: true, identityBound: true, globalScopeEnabled: true, userMapScopeEnabled: true, scopePolicyVersion: "summary_department_v2", rosterIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com" }] };
 const managedLabels = { labels: [{ labelId: "label_1", name: "重点", color: "#23d28f", usageCount: 1, isActive: true, labelIssues: [], updatedAt: "2026-08-23T01:00:00Z", updatedBy: "admin@example.com" }] };
-const managementMetadata = { areas: ["北海道東北", "関東A", "関東B", "首都圏A", "首都圏B", "東海北陸", "関西", "中四国", "九州", "本社"], workplaces: ["大阪", "虎ノ門"], branchAreas: { 大阪: "関西", 新潟: "関東A", 沖縄: "九州" }, roles: ["社員MR", "コントラクトMR", "本部メンバー"], summaryRoles: ["社員MR", "本社MR", "コントラクトMR"], departments: ["MR(DM)", "MR(HCS)", "ヘルスケア本社", "DM本社", "管理者"], scopePolicyVersion: "summary_department_v2", labelColors: ["#23d28f", "#386dff", "#ffb340", "#ff5b74", "#7c5cff", "#27d9d2", "#5f6285"] };
+const managementMetadata = { areas: ["北海道東北", "関東A", "関東B", "首都圏A", "首都圏B", "東海北陸", "関西", "中四国", "九州", "本社"], workplaces: ["大阪", "虎ノ門"], branchAreas: { 大阪: "関西", 新潟: "関東A", 沖縄: "九州" }, roles: ["社員MR", "コントラクトMR", "本部メンバー"], summaryRoles: ["社員MR", "本社MR", "コントラクトMR"], departments: ["MR(DM)", "MR(HCS)", "ヘルスケア本社", "DM本社", "管理者"], retiredDepartments: ["セールスマーケ本社"], scopePolicyVersion: "summary_department_v2", labelColors: ["#23d28f", "#386dff", "#ffb340", "#ff5b74", "#7c5cff", "#27d9d2", "#5f6285"] };
 
 const canonicalText = (value) => String(value ?? "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const canonicalEmail = (value) => String(value ?? "").normalize("NFKC").trim().toLowerCase()
@@ -348,7 +348,14 @@ async function installApiMocks(page, {
       if (userMatch && request.method() === "PATCH") {
         const managementRef = decodeURIComponent(userMatch[1]);
         const index = managedUserRows.findIndex((row) => row.managementRef === managementRef);
-        const saved = userFields(request.postDataJSON(), managedUserRows[index] || { managementRef, identityBound: false });
+        const existing = managedUserRows[index] || { managementRef, identityBound: false };
+        const saved = userFields({
+          ...existing,
+          mr_experience: existing.mrExperience,
+          hire_year: existing.hireYear,
+          is_active: existing.isActive,
+          ...request.postDataJSON(),
+        }, existing);
         saved.managementRef = managementRef;
         saved.identityBound = Boolean(managedUserRows[index]?.identityBound);
         if (index >= 0) managedUserRows[index] = saved; else managedUserRows.push(saved);

@@ -142,11 +142,13 @@ Cloud Build 创建无流量候选 Web 版本。正式软件发布独立读回网
 用户管理区分有効、停用和删除。停用用户仍在默认名册中；删除确认后归档名册记录，
 保留身份约束、历史日志及删除审计，默认列表隐藏该用户。
 
-网页默认只维护 Monitor 名册。专用 Job 和权限就绪后，在 Monitor 网页显式设置 `MONITOR_IAP_ROSTER_SYNC_ENABLED=true` 才开启联动。
+网页默认只维护 Monitor 名册。发布配置确认授权处理服务就绪后，在 Monitor 网页显式设置 `MONITOR_IAP_ROSTER_SYNC_ENABLED=true` 才开启联动。
 
 联动启用后，管理员通过用户管理页新增启用人员或重新启用人员时，Monitor 会登记该邮箱的 IAP 开通请求。停用或删除时，会登记撤销请求。更换邮箱时，先撤旧邮箱再处理新邮箱。目标是生产 `lcs-rag-app` 上的个人 `roles/iap.httpsResourceAccessor`。网页会显示每项处理结果，管理员也可以从「IAP 連携履歴」查看或重试。同一邮箱已有个人授权时保留原授权条件。群组和上级资源另行授予的访问权继续由原策略管理。
 
-首次上线时，专用 Cloud Run Job `oura-navi-monitor-iap` 应使用同版 Monitor 镜像，入口为 `python -m app.jobs.iap_access`，区域为 `us-central1`，运行账号为 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`。Job 需要读写 `lcs-user-data` 中的同步记录，以及读取、更新目标 IAP 服务策略。网页运行账号需要在这个 Job 上有 `run.jobs.run`。网页登记操作后按需启动 Job；普通问答、名单导入和小时统计沿用各自的流程。
+常驻模式使用 `MONITOR_IAP_DISPATCH_MODE=tasks`。保存名单时，Monitor 同步保存这次授权操作，再向 Cloud Tasks 的 `oura-navi-monitor-iap` 队列投递操作编号。私有服务 `oura-navi-monitor-iap-worker` 在 `us-central1` 保持一个实例就绪，用 `oura-navi-monitor` 账号处理并读回个人授权。队列使用专用的 `oura-monitor-iap-invoker` 身份调用服务。员工日常登录和提问沿用原流程。
+
+名单保存后若网页意外退出，`oura-navi-monitor-iap-outbox` 每两分钟检查已到期的常驻模式待办。重复投递共用同一份操作记录。管理员可在「IAP 連携履歴」查看需要处理的失败。旧版网页使用的 Cloud Run Job `oura-navi-monitor-iap` 按原镜像保留。候选构建会核对队列、服务镜像、调用身份与恢复调度，然后给新网页挂上 `candidate` 标签。
 
 管理 API 给浏览器返回当前管理员专用的 `managementRef`，用于编辑、归档、解决绑定冲突和申请补录。分析页显示既有分析编号。首次授权访问管理名单时，网页运行账号在 Monitor Firestore 的 `monitor_web_configuration/management_refs_v1` 建立一份随机密钥配置。各网页实例共享这份配置，长期保留以支持已打开的编辑页和回退版。
 管理员 `DELETE /api/admin/users/{management_ref}` 必须携带当前 `expected_updated_at`

@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 from app.iap_job_contract import (JOB_ENV, JOB_RESOURCE, PROJECT, PROJECT_NUMBER, REGION,
                                   WEB_ACCOUNT, WEB_SERVICE, validate_iap_job_image)
 from scripts.release_iap_job import cloud_request, verified_job
+from scripts.release_iap_warm import MODE, PIN, SCHEDULER, TASKS, check_warm, env_pin
 
 CONFIG = ROOT / "deploy/iap-roster-sync.json"
 FLAG = "MONITOR_IAP_ROSTER_SYNC_ENABLED"
@@ -26,11 +27,33 @@ def _unique_object(pairs):
     return result
 
 
-def web_iap_environment(path=None):
+def release_config(path=None):
     config = json.loads((path or CONFIG).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-    if (not isinstance(config, dict) or set(config) != {"enabled", "jobImage"}
+    if (not isinstance(config, dict) or not {"enabled", "jobImage"} <= set(config)
+            or set(config) - {"enabled", "jobImage", "dispatchMode", "workerImage"}
             or type(config["enabled"]) is not bool):
         raise ValueError("Monitor IAP roster configuration requires enabled and jobImage")
+    mode = config.get("dispatchMode", "job")
+    if mode not in ("job", "tasks") or (mode == "tasks" and not config["enabled"]):
+        raise ValueError("Unexpected IAP dispatch mode")
+    if "workerImage" in config:
+        if mode != "tasks":
+            raise ValueError("An explicit worker image requires task dispatch")
+        validate_iap_job_image(config["workerImage"])
+    return config
+
+
+def web_iap_environment(path=None, *, worker_image=None, bootstrap_image=None):
+    config = release_config(path)
+    if config.get("dispatchMode") == "tasks":
+        validate_iap_job_image(config["jobImage"])
+        if config.get("workerImage") and worker_image and worker_image != config["workerImage"]:
+            raise ValueError("Runtime worker digest conflicts with the reviewed release pin")
+        pin = worker_image or config.get("workerImage") or bootstrap_image
+        validate_iap_job_image(pin)
+        return {FLAG: "true", IMAGE: config["jobImage"], MODE: "tasks", PIN: pin}
+    if worker_image:
+        raise ValueError("A warm worker image requires task dispatch")
     if config["enabled"]:
         validate_iap_job_image(config["jobImage"])
         return {FLAG: "true", IMAGE: config["jobImage"]}
@@ -47,7 +70,7 @@ def verify_source_template(source, environment):
             continue
         name, separator, value = line.partition(":")
         name = name.strip()
-        if name.strip("\"'").upper() in {FLAG, IMAGE}:
+        if name.strip("\"'").upper() in {FLAG, IMAGE, MODE, PIN}:
             raise ValueError("duplicate Web release configuration for the IAP roster")
         if IMAGE not in environment:
             continue
@@ -60,7 +83,7 @@ def verify_source_template(source, environment):
 
 
 def verify_web_readback(entries, environment):
-    expected = {FLAG: environment[FLAG], IMAGE: environment.get(IMAGE)}
+    expected = {name: environment.get(name) for name in (FLAG, IMAGE, MODE, PIN)}
     if IMAGE in environment:
         expected.update(ROSTER_SOURCE, FIRESTORE_EMULATOR_HOST=None)
     for key, value in expected.items():
@@ -70,22 +93,34 @@ def verify_web_readback(entries, environment):
             raise ValueError(f"Web runtime {key} differs from the reviewed IAP roster configuration")
 
 
+def require_web_target(project, project_number, region, service, service_account):
+    if (project, str(project_number), region, service, service_account) != (
+            PROJECT, str(PROJECT_NUMBER), REGION, WEB_SERVICE, WEB_ACCOUNT):
+        raise ValueError("IAP roster sync requires the production Monitor Web target and runtime identity")
+
+
+def environment_for_revision(revision):
+    pin = env_pin(revision["spec"]["containers"][0].get("env", []))
+    return web_iap_environment(worker_image=pin) if pin else web_iap_environment()
+
+
 def check_worker(environment, *, project, project_number, region, service, service_account,
                  credential_file=None):
     if IMAGE not in environment:
         return
-    if (project, str(project_number), region, service, service_account) != (
-            PROJECT, str(PROJECT_NUMBER), REGION, WEB_SERVICE, WEB_ACCOUNT):
-        raise ValueError("IAP roster sync requires the production Monitor Web target and runtime identity")
+    require_web_target(project, project_number, region, service, service_account)
     request = cloud_request(credential_file)
     verified_job(request("GET", JOB_RESOURCE), environment[IMAGE])
+    if environment.get(MODE) == "tasks":
+        check_warm(request, cloud_request(credential_file, endpoint=TASKS),
+                   cloud_request(credential_file, endpoint=SCHEDULER), environment[PIN])
 
 
 def check_migration_reader(revision, *, project, region, service, service_account, credential_file):
     # The original migration can still select a revision that predates the switch.
     env = revision["spec"]["containers"][0].get("env", [])
-    expected = web_iap_environment()
-    if IMAGE not in expected and not any(row.get("name", "").upper() in {FLAG, IMAGE} for row in env):
+    expected = environment_for_revision(revision)
+    if IMAGE not in expected and not any(row.get("name", "").upper() in {FLAG, IMAGE, MODE, PIN} for row in env):
         return
     verify_web_readback(env, expected)
     if IMAGE in expected and revision["spec"].get("serviceAccountName") != service_account:
@@ -104,15 +139,17 @@ if __name__ == "__main__":
     parser.add_argument("--region", required=True)
     parser.add_argument("--service", required=True)
     parser.add_argument("--service-account", required=True)
+    parser.add_argument("--worker-image")
     identity = parser.add_mutually_exclusive_group(required=True)
     identity.add_argument("--credential-file")
     identity.add_argument("--cloud-build", action="store_true", help="use the attached Cloud Build identity")
     options = vars(parser.parse_args())
     options.pop("cloud_build")
+    pin = options.pop("worker_image")
     if options.pop("migration_revision_stdin"):
         if not options["credential_file"]:
             parser.error("operator promotion requires its explicit credential file")
         options.pop("project_number")
         check_migration_reader(json.load(sys.stdin), **options)
     else:
-        check_worker(web_iap_environment(), **options)
+        check_worker(web_iap_environment(worker_image=pin), **options)

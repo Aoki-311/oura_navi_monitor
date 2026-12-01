@@ -47,17 +47,21 @@ def get_export_job_repository() -> ExportJobRepository:
 
 @lru_cache(maxsize=1)
 def get_user_management_service() -> UserManagementService:
+    from app.iap_warm_dispatch import WarmIapDispatcher
     from app.jobs.iap_access import verify_iap_job_ready, web_dispatcher
     settings = get_settings()
     try:
         wake = web_dispatcher(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail={"code": "iap_job_unavailable", "message": str(exc)}) from exc
+    readiness = None
+    if wake:
+        readiness = wake.check_ready if isinstance(wake, WarmIapDispatcher) else verify_iap_job_ready
     return UserManagementService(
         directory=get_user_directory_repository(),
         audit_retention_days=settings.monitor_admin_change_retention_days,
         iap_wake=wake,
-        iap_readiness=verify_iap_job_ready if wake else None,
+        iap_readiness=readiness,
     )
 
 

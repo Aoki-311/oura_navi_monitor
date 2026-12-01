@@ -19,7 +19,7 @@ from app.domain.identity_reconciliation import email_attribution_since, history_
 from app.domain.production_chat import accepts_child, matches_chat_source, confirmed_source_settings, production_roots, read_verified_root, source_profile
 from app.domain.management_errors import ManagementError, revision_text
 from app.domain.roster_records import normalize_roster_email
-from app.repositories.iap_queue import IapQueue, public as public_iap
+from app.repositories.iap_queue import IapQueue, public as public_iap, transitions
 from app.repositories.person_numbers import PersonNumberRegistry
 from app.repositories.trace_roster import LiveTraceRoster
 from app.repositories.read_cache import PublishedReadCache
@@ -390,6 +390,40 @@ class UserDirectoryRepository:
             raise ManagementError("duplicate_email", "email identity is ambiguous")
         return matches[0] if matches else None
 
+    def _stage_access(self, tx, before, after, change):
+        desired = transitions(before, after, change["action"])
+        if not desired:
+            return None
+        owner = change.get("target_id") or after.get("roster_id")
+        current = {before.get("email"), after.get("email")}
+        # Older hourly jobs recorded verified renames and reserved both email
+        # claims, but did not record which address the administrator last managed.
+        # Recover those addresses only when this exact roster still owns them.
+        historical = set()
+        managed = before.get("iap_managed_email")
+        if managed and managed not in current:
+            historical.add(managed)
+        elif not managed and before.get("user_id"):
+            history = before.get("identity_email_history")
+            for entry in history if isinstance(history, list) else []:
+                if isinstance(entry, dict) and entry.get("subject") == before["user_id"]:
+                    try:
+                        address = normalize_roster_email(entry.get("email"))
+                    except ValueError:
+                        continue
+                    if address not in current:
+                        historical.add(address)
+        for address in sorted(historical):
+            ref = self._claim_collection().document(self._claim_document_id("email", address))
+            claim = ref.get(transaction=tx).to_dict() or {}
+            # An explicit prior managed address predates claims on some rows.
+            # Refuse any conflicting current owner, including a newer IAP receipt.
+            if claim.get("target_id") == owner or (address == managed and not claim):
+                desired[address] = False
+            else:
+                desired.pop(address, None)
+        return self.iap_queue.stage(tx, before, after, change, desired=desired)
+
     def confirm_registered_access(self, roster_id, email, change, *, request_active):
         ref = self._user_collection().document(roster_id)
 
@@ -406,10 +440,11 @@ class UserDirectoryRepository:
                 return result
             op_id = row.get("iap_operation")
             prior = self.iap_queue.ops.document(op_id).get(transaction=tx).to_dict() if op_id else {}
-            if (prior and prior.get("state") in {"pending", "running"} and
-                    any(a["grant"] and a["email"] == email for a in prior["actions"])):
+            if (prior and prior.get("state") in {"pending", "running"}
+                    and (not change.get("warm_iap_outbox") or prior.get("warmOutbox") is True)
+                    and any(a["grant"] and a["email"] == email for a in prior["actions"])):
                 return {**result, "iapSync": public_iap(prior, op_id)}
-            receipt = self.iap_queue.stage(tx, row, row, change)
+            receipt = self._stage_access(tx, row, row, change)
             tx.update(ref, {"iap_operation": receipt["id"], "iap_managed_email": email})
             tx.set(self._client.collection(self._changes).document(change["change_id"]), change)
             return {**result, "iapSync": receipt}
@@ -534,7 +569,7 @@ class UserDirectoryRepository:
                     effective_payload[key] = current_payload[key]
             receipt = None
             if change and change.get("interactive_iap"):
-                receipt = self.iap_queue.stage(transaction, current_payload, effective_payload, change)
+                receipt = self._stage_access(transaction, current_payload, effective_payload, change)
                 if receipt:
                     effective_payload.update(iap_managed_email=new_email, iap_operation=receipt["id"])
             for ref, values in number_writes:
@@ -555,7 +590,10 @@ class UserDirectoryRepository:
                         "updated_at": effective_payload.get("updated_at"),
                     },
                 )
-            transaction.set(user_ref, effective_payload)
+            # A roster edit can update only the managed fields. Preserve any
+            # other existing fields from this transaction's Firestore snapshot.
+            stored_payload = {**current_payload, **effective_payload} if action == "update" else effective_payload
+            transaction.set(user_ref, stored_payload)
             if change is not None:
                 transaction.set(
                     self._client.collection(self._changes).document(change_id),
@@ -959,7 +997,7 @@ class UserDirectoryRepository:
             # workflow changes access; keep the last managed address otherwise.
             receipt = None
             if change.get("interactive_iap"):
-                receipt = self.iap_queue.stage(tx, current, {**current, **patch}, change)
+                receipt = self._stage_access(tx, current, {**current, **patch}, change)
                 if receipt:
                     patch.update(iap_managed_email=email, iap_operation=receipt["id"])
             if duplicate_id:
@@ -1012,7 +1050,7 @@ class UserDirectoryRepository:
             }
             receipt = None
             if change.get("interactive_iap"):
-                receipt = self.iap_queue.stage(transaction, current_payload, {**current_payload, **patch}, change)
+                receipt = self._stage_access(transaction, current_payload, {**current_payload, **patch}, change)
                 if receipt:
                     patch["iap_operation"] = receipt["id"]
             # Do not replace the document or touch label/identity claim rows.

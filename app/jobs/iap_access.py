@@ -11,6 +11,7 @@ from app.iap_job_contract import (
     JOB_ACCOUNT, JOB_NAME, JOB_RESOURCE, PROJECT, PROJECT_NUMBER, REGION, ROSTER_COLLECTION,
     ROSTER_DATABASE, WEB_ACCOUNT, WEB_SERVICE, validate_iap_job, validate_iap_job_image,
 )
+from app.iap_warm_dispatch import WarmIapDispatcher
 from app.repositories.iap_policy import LcsIapPolicy
 
 
@@ -47,16 +48,20 @@ def _require_web_settings(settings):
         raise RuntimeError("IAP 同期 Job のイメージ設定を確認してください。") from exc
 
 
+def _verify_web_identity():
+    if (_metadata_value("project/project-id") != PROJECT
+            or _metadata_value("instance/region") != f"projects/{PROJECT_NUMBER}/regions/{REGION}"
+            or _metadata_value("instance/service-accounts/default/email") != WEB_ACCOUNT):
+        raise RuntimeError("本番 Monitor の実行アカウントと実行環境を確認してください。")
+
+
 def _read_ready_job(http):
     from app.settings import get_settings
 
     try:
         settings = get_settings()
         _require_web_settings(settings)
-        if (_metadata_value("project/project-id") != PROJECT
-                or _metadata_value("instance/region") != f"projects/{PROJECT_NUMBER}/regions/{REGION}"
-                or _metadata_value("instance/service-accounts/default/email") != WEB_ACCOUNT):
-            raise RuntimeError("本番 Monitor の実行アカウントと実行環境を確認してください。")
+        _verify_web_identity()
         response = http.get(JOB_URL, timeout=(3, 8), allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError("IAP 同期 Job の設定を読み取れません。管理者に確認してください。")
@@ -73,7 +78,7 @@ def verify_iap_job_ready():
         _read_ready_job(http)
 
 
-def wake_iap_job():
+def wake_iap_job(operation_id=None, generation=1):
     with _runtime_session() as http:
         # Bind this run to the configuration read back *after* queuing. If a
         # release races the request, the receipt can be retried without overrides.
@@ -87,7 +92,15 @@ def web_dispatcher(settings):
     if not settings.monitor_iap_roster_sync_enabled:
         return None
     _require_web_settings(settings)
-    return wake_iap_job
+    if settings.monitor_iap_dispatch_mode == "job" and not settings.monitor_iap_worker_image:
+        return wake_iap_job
+    if settings.monitor_iap_dispatch_mode != "tasks":
+        raise RuntimeError("IAP 連携の実行方式を確認してください。")
+    try:
+        validate_iap_job_image(settings.monitor_iap_worker_image)
+    except ValueError as exc:
+        raise RuntimeError("権限を反映するサービスのイメージ設定を確認してください。") from exc
+    return WarmIapDispatcher(_runtime_session, _verify_web_identity, settings.monitor_iap_worker_image)
 
 
 def main():

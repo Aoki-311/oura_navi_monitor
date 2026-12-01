@@ -168,6 +168,7 @@ class IapSync(BaseModel):
     state: Literal["pending", "running", "done", "failed", "superseded"]
     actions: list[IapAction]
     message: str | None = None
+    retryReason: Literal["dispatch_unconfirmed", "no_recent_progress"] | None = None
 
 
 class UserView(BaseModel):
@@ -226,6 +227,19 @@ class LabelListResponse(BaseModel):
     labels: list[LabelView]
 
 
+class ScopePreviewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    globalScopeEnabled: bool
+    userMapScopeEnabled: bool
+    scopePolicyVersion: str
+
+
+class ScopeChoices(BaseModel):
+    active: ScopePreviewResponse
+    inactive: ScopePreviewResponse
+
+
 class ManagementMetadataResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -236,6 +250,8 @@ class ManagementMetadataResponse(BaseModel):
     roles: list[ManagementRole]
     summaryRoles: list[str]
     departments: list[Department]
+    retiredDepartments: list[Department] = Field(default_factory=list)
+    scopeChoices: dict[ManagementRole, dict[Department, ScopeChoices]] = Field(default_factory=dict)
     scopePolicyVersion: str
     labelColors: list[str]
 
@@ -246,11 +262,3 @@ class ScopePreviewRequest(BaseModel):
     role: ManagementRole
     department: Department
     is_active: bool = True
-
-
-class ScopePreviewResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    globalScopeEnabled: bool
-    userMapScopeEnabled: bool
-    scopePolicyVersion: str
