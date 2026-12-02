@@ -31,6 +31,11 @@ class RefreshPolicy:
     no_success_critical_minutes: int = 180
     lease_ttl_minutes: int = 45
     job_timeout_minutes: int = 30
+    history_control_query_seconds: int = 90
+    history_publish_query_seconds: int = 300
+    # Chat and News publish sequentially. Leave four minutes for Firestore,
+    # leases and receipts, finishing before the next 15-minute dispatch.
+    history_execution_seconds: int = 840
 
     def fresh_until(self, data_through: datetime) -> datetime:
         return data_through + timedelta(minutes=self.freshness_stale_after_minutes)

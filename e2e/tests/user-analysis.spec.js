@@ -26,6 +26,22 @@ test("user detail keeps profile, demand portrait and conversation-message double
   await expect(page.locator('[data-module="summary"]')).not.toContainText("8 / 10件を計測");
 });
 
+test("single-contributor averages are withheld per metric and the employee's numbers remain visible", async ({ page }) => {
+  await installApiMocks(page, { detailOverride: { comparisons: {
+    area: { ...detail.comparisons.area, activeDaysPeerCount: 1, averageActiveDays: null,
+      averageCompleteDelivery: { ...detail.comparisons.area.averageCompleteDelivery, value: null, measuredCount: 1 } },
+    role: { ...detail.comparisons.role, peerCount: 1, activeDaysPeerCount: 0, averageQuestions: null, averageActiveDays: null,
+      averageCompleteDelivery: { value: null, measuredCount: 1, totalCount: 1, measurementState: "measured", measurementReason: "complete" } },
+  } } });
+  await page.goto("/dashboard?page=user&roster=roster_1");
+  const area = page.getByRole("table", { name: "同じエリアの利用者との比較" });
+  const role = page.getByRole("table", { name: "同じ役割の利用者との比較" });
+  await expect(area.getByRole("row", { name: /質問数/ }).getByRole("cell")).toHaveText(["20件", "8.2件", "10人"]);
+  await expect(area.getByRole("row", { name: /回答成功率/ }).getByRole("cell")).toHaveText(["90.0%", "比較人数不足", "1人"]);
+  await expect(role.getByRole("row", { name: /質問数/ }).getByRole("cell")).toHaveText(["20件", "比較人数不足", "1人"]);
+  await expect(role.getByRole("row", { name: /利用日数/ }).getByRole("cell").nth(2)).toHaveText("0人");
+});
+
 for (const diagnosticCase of [
   {
     name: "missing",

@@ -273,9 +273,14 @@ class UserSummary(AttemptCounts):
     p95Latency: LatencyMeasurement
 
 
+MINIMUM_COMPARISON_PEERS = 2
+
+
 class PeerComparison(AnalyticsModel):
     label: str
     peerCount: int
+    activeDaysPeerCount: int = Field(ge=0)
+    minimumPeerCount: Literal[2] = MINIMUM_COMPARISON_PEERS
     averageQuestions: float | None
     averageActiveDays: float | None
     averageCompleteDelivery: RateMeasurement

@@ -128,12 +128,12 @@ class PipelineRepository:
         try:
             config = self._query_config()
             config.use_query_cache = False
-            rows = self._client.query(
+            rows = self._client.query_and_wait(
                 f"""SELECT published_run_id, {self._news_published_run()} AS news_published_run_id
                 FROM {self._table} WHERE source = 'published' AND status = 'succeeded'
                 ORDER BY updated_at DESC LIMIT 1""",
                 job_config=config, location=self._settings.monitor_bq_location,
-            ).result()
+            )
             row = next(iter(rows), None)
         except GoogleAPICallError as error:
             logger.warning("Could not verify the current analytics publication",
@@ -157,7 +157,7 @@ class PipelineRepository:
         }
         try:
             publication_rows = list(
-                self._client.query(
+                self._client.query_and_wait(
                     f"""
                     SELECT
                       data_through,
@@ -191,7 +191,7 @@ class PipelineRepository:
                     """,
                     job_config=self._query_config(),
                     location=self._settings.monitor_bq_location,
-                ).result()
+                )
             )
         except GoogleAPICallError as error:
             error_code = self._provider_error_code(error)
@@ -223,7 +223,7 @@ class PipelineRepository:
         published_updated_at = snapshot.get("updated_at")
         try:
             diagnostic_rows = list(
-                self._client.query(
+                self._client.query_and_wait(
                     f"""
                     WITH latest_run AS (
                   SELECT run_id, status, error_code, started_at, finished_at
@@ -309,7 +309,7 @@ class PipelineRepository:
                         ]
                     ),
                     location=self._settings.monitor_bq_location,
-                ).result()
+                )
             )
         except GoogleAPICallError as error:
             error_code = self._provider_error_code(error)

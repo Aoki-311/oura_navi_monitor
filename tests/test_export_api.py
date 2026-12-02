@@ -144,8 +144,10 @@ class _Analytics:
                 "p95Latency": {"valueMs": 2500, **measured},
             },
             "comparisons": {
-                "area": {"label": "関西", "peerCount": 0, "averageQuestions": None, "averageActiveDays": None, "averageCompleteDelivery": {"value": None, **no_usage}},
-                "role": {"label": "本社MR", "peerCount": 0, "averageQuestions": None, "averageActiveDays": None, "averageCompleteDelivery": {"value": None, **no_usage}},
+                "area": {"label": "関西", "peerCount": 3, "activeDaysPeerCount": 2, "averageQuestions": 1.0, "averageActiveDays": 0.5,
+                         "averageCompleteDelivery": {"value": None, "measuredCount": 1, "totalCount": 3, "measurementState": "partial", "measurementReason": "population_without_usage"}},
+                "role": {"label": "本社MR", "peerCount": 0, "activeDaysPeerCount": 0, "averageQuestions": None, "averageActiveDays": None,
+                         "averageCompleteDelivery": {"value": None, **no_usage}},
             },
             "trend": [{"date": "2026-08-24", "questions": 2, "completeDelivery": {"value": 1.0, **measured}, "isPartial": False}],
             "products": [{"label": "テルフュージョン", "count": 2}],
@@ -661,7 +663,7 @@ def test_user_detail_csv_contains_all_analytics_axes_without_conversation_text()
         download = client.get(response.json()["downloadUrl"], headers=headers)
         assert download.status_code == 200
         assert "roster_1" not in download.text + download.headers["content-disposition"] + response.json()["filename"]
-        assert "利用者" not in download.text and "user@example.com" not in download.text
+        assert "利用者" not in download.text.replace("の利用者との比較", "") and "user@example.com" not in download.text
         for expected in (
             "P95応答時間",
             "回答成功率",
@@ -672,8 +674,15 @@ def test_user_detail_csv_contains_all_analytics_axes_without_conversation_text()
             "デバイス",
         ):
             assert expected in download.text
-        records = csv.DictReader(io.StringIO(download.text.lstrip("\ufeff")))
+        records = list(csv.DictReader(io.StringIO(download.text.lstrip("\ufeff"))))
         modes = {row["項目"]: row["値"] for row in records if row["セクション"] == "利用モード"}
+        comparisons = {row["項目"]: row["値"] for row in records if row["セクション"] == "比較"}
+        assert comparisons["同じエリアの利用者との比較・平均回答成功率"] == "比較人数不足"
+        assert comparisons["同じエリアの利用者との比較・回答成功率の集計人数"] == "1"
+        assert comparisons["同じエリアの利用者との比較・利用日数（平日）の集計人数"] == "2"
+        assert comparisons["同じエリアの利用者との比較・平均利用日数（平日）"] == "0.5"
+        assert comparisons["同じ役割の利用者との比較・平均質問数"] == "比較人数不足"
+        assert "利用した平日1日あたりの質問数" in download.text
         assert modes["社内モード"] == modes["旧・標準"] == modes["モード判定不可"] == "0"
         assert modes["社外モード"] == "2" and modes["社外モードの割合"] == "100.0%"
         assert "Web検索モード" not in modes

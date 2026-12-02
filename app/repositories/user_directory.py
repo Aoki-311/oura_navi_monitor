@@ -10,9 +10,11 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
+from google.protobuf.timestamp_pb2 import Timestamp
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError, RetryError
 from google.cloud import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+from google.cloud.firestore_v1.base_query import And, FieldFilter, Or
 
 from app.domain.chat_usage import ChatUsage, TOKYO, business_dates, event_time
 from app.domain.identity_reconciliation import email_attribution_since, history_emails, reconcile_identities
@@ -668,6 +670,31 @@ class UserDirectoryRepository:
                 continue
         return confirmed
 
+    def _activity_conversation_headers(self, references, fields, timeout):
+        """Batch direct children of the verified owners; a failed batch falls back to point reads."""
+        grouped = {}
+        retained = 0
+        for offset in range(0, len(references), 30):
+            refs = references[offset:offset + 30]
+            by_owner = {ref.path: [] for ref in refs}
+            bounds = [And([FieldFilter("__name__", ">", ref),
+                           FieldFilter("__name__", "<", ref.collection("conversations~").document("end"))])
+                      for ref in refs]
+            query = self._client.collection_group("conversations").select(fields).where(filter=Or(bounds))
+            try:
+                for chat in query.stream(timeout=timeout):
+                    owner = chat.reference.parent.parent
+                    if owner and owner.path in by_owner:
+                        # Very large rosters keep the existing per-owner streaming footprint.
+                        if retained >= 4096:
+                            return grouped
+                        by_owner[owner.path].append(chat)
+                        retained += 1
+            except (GoogleAPICallError, RetryError):
+                continue
+            grouped.update(by_owner)
+        return grouped
+
     def activity_chat_history(self, people, *, through, window, published):
         """Supplement the published days and last date from verified chat roots."""
         epoch = int(monotonic() // 300)
@@ -702,10 +729,32 @@ class UserDirectoryRepository:
                             dates.add(day)
             return ChatUsage(True if latest or undated else False, latest, frozenset(dates), complete)
 
-        def read(person, candidates, known_latest, missing_days):
-            if len({r.space for r in candidates}) != len(candidates) or any(
-                    not person.get("user_id") or r.subject != person["user_id"]
-                    or r.email != person["email"].strip().casefold() for r in candidates):
+        fields = ["space_id", "spaceId", "updatedAt", "syncToken", "revision"]
+        verified_people = []
+        cold_owners = {}
+        for person in people:
+            rid = person["roster_id"]
+            facts = published.get(rid, {})
+            latest = event_time(facts.get("last_used_at"))
+            missing = period_days.difference(facts.get("business_usage_dates") or ())
+            email = person["email"].strip().casefold()
+            subject = person.get("user_id")
+            candidates = [r for r in verified if (subject and r.subject == subject) or r.email == email]
+            if (len({r.space for r in candidates}) != len(candidates)
+                    or any(not subject or r.subject != subject or r.email != email for r in candidates)):
+                candidates = None
+            key = ("person", epoch, through, profile, rid, subject, email, latest,
+                   window.start_utc, period_end, tuple(sorted(missing)))
+            verified_people.append((rid, key, candidates, latest, missing))
+            if candidates and not self._chat_history_reads.contains(key):
+                for root in candidates:
+                    ref = self._client.collection(collections[root.space]).document(root.key)
+                    cold_owners[ref.path] = ref
+        headers = (self._activity_conversation_headers(list(cold_owners.values()), fields, read_args["timeout"])
+                   if len(cold_owners) > 4 else {})
+
+        def read(candidates, known_latest, missing_days):
+            if candidates is None:
                 return ChatUsage()
             dates = set()
             latest = known_latest
@@ -718,20 +767,24 @@ class UserDirectoryRepository:
                     # does not advance the business updatedAt field. Its Firestore
                     # version is therefore the conservative bound for live writes.
                     # An imported older message may precede the parent's createdAt.
-                    chats = uid.collection("conversations").select(["space_id", "spaceId", "updatedAt", "syncToken", "revision"])
+                    chats = headers.get(uid.path)
+                    if chats is None:
+                        chats = uid.collection("conversations").select(fields).stream(**read_args)
                     candidates_by_date = []
-                    for chat in chats.stream(**read_args):
+                    for chat in chats:
                         payload = chat.to_dict() or {}
                         if not matches_chat_source(payload, root.space):
                             continue
                         revision = chat.update_time
+                        if isinstance(revision, Timestamp):
+                            revision = DatetimeWithNanoseconds.from_timestamp_pb(revision)
                         business_updated = event_time(payload.get("updatedAt"))
                         upper = (max(business_updated, revision) if revision and business_updated
                                  and payload.get("syncToken") and payload.get("revision") else None)
-                        candidates_by_date.append((upper, chat))
+                        candidates_by_date.append((upper, revision, chat))
                     candidates_by_date.sort(key=lambda row: row[0] or datetime.min.replace(tzinfo=timezone.utc),
                                             reverse=True)
-                    for upper, chat in candidates_by_date:
+                    for upper, revision, chat in candidates_by_date:
                         if upper and latest and upper <= latest:
                             remaining = missing_days - dates
                             if not any(day <= upper.astimezone(TOKYO).date() for day in remaining):
@@ -741,7 +794,7 @@ class UserDirectoryRepository:
                         # excluded midnight from the first instant after it.
                         cutoff = through if upper is None or upper >= through else None
                         end_key = min(period_end, upper + timedelta(microseconds=1)) if upper else period_end
-                        key = ("chat-days", root.space, chat.reference.path, chat.update_time, cutoff,
+                        key = ("chat-days", root.space, chat.reference.path, revision, cutoff,
                                window.start_utc, end_key, None if upper else epoch)
                         result = self._chat_history_reads.read(key, lambda: message_days(chat, root.space))
                         used = used or result.used is True
@@ -753,19 +806,12 @@ class UserDirectoryRepository:
                     complete = False
             return ChatUsage(True if used else (False if complete else None), latest, frozenset(dates), complete)
 
-        def cached_read(person):
-            rid = person["roster_id"]
-            facts = published.get(rid, {})
-            latest = event_time(facts.get("last_used_at"))
-            missing = period_days.difference(facts.get("business_usage_dates") or ())
-            email = person["email"].strip().casefold()
-            candidates = [r for r in verified if (person.get("user_id") and r.subject == person["user_id"]) or r.email == email]
-            key = ("person", epoch, through, profile, rid, person.get("user_id"), email, latest,
-                   window.start_utc, period_end, tuple(sorted(missing)))
-            return rid, self._chat_history_reads.read(key, lambda: read(person, candidates, latest, missing))
+        def cached_read(entry):
+            rid, key, candidates, latest, missing = entry
+            return rid, self._chat_history_reads.read(key, lambda: read(candidates, latest, missing))
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            return dict(pool.map(cached_read, people))
+            return dict(pool.map(cached_read, verified_people))
 
     def connection_roots(self):
         """Read the production root identity index without message bodies."""

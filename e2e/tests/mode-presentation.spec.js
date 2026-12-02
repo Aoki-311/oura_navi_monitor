@@ -65,15 +65,16 @@ for (const { name, values, missing } of cases) {
   });
 }
 
-test("conversation mode labels retain the reason when history is incomplete", async ({ page }) => {
+test("conversation badges stay side by side in a narrow list and missing evidence leaves messages unlabelled", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 });
   await installApiMocks(page);
   const examples = [
     ["internal", "recorded", "社内モード"],
     ["websearch", "recovered", "社外モード（履歴から復元）"],
     ["standard", "recorded", "旧・標準"],
-    ["unknown", "conflicting", "モード判定不可（記録の不一致）"],
-    ["unknown", "missing", "モード判定不可（判定根拠なし）"],
-    ["unknown", "invalid", "モード判定不可（記録値が不正）"],
+    ["unknown", "conflicting", ""],
+    ["unknown", "missing", ""],
+    ["unknown", "invalid", ""],
   ];
   await page.route("**/api/trace/conversations?**", route => route.fulfill({
     json: { status: "ready", page: { nextCursor: "" }, conversations:
@@ -90,6 +91,11 @@ test("conversation mode labels retain the reason when history is incomplete", as
   await page.locator("[data-open-conversations]").click();
   const items = page.locator(".conversationItem");
   await expect(items.nth(0).locator(".conversationMode")).toHaveText(["社内モード", "社外モード"]);
+  const bounds = await items.first().evaluate(el => {
+    const [left, right] = [...el.querySelectorAll(".conversationMode")].map(node => node.getBoundingClientRect());
+    return { sameRow: left.top === right.top, adjacent: left.right <= right.left, fits: right.right <= el.getBoundingClientRect().right };
+  });
+  expect(bounds).toEqual({ sameRow: true, adjacent: true, fits: true });
   await expect(items.nth(1).locator(".conversationMode")).toHaveText(["社外モード"]);
   await expect(items.nth(2).locator(".conversationMode")).toHaveCount(0);
   await expect(page.getByText("所属不明", { exact: false })).toHaveCount(0);
@@ -98,6 +104,11 @@ test("conversation mode labels retain the reason when history is incomplete", as
   await expect(authors).toHaveCount(examples.length);
   for (let index = 0; index < examples.length; index += 1) {
     const badge = authors.nth(index).locator(".conversationMode");
+    if (!examples[index][2]) {
+      await expect(badge).toHaveCount(0);
+      await expect(authors.nth(index)).toHaveText("ユーザー");
+      continue;
+    }
     await expect(badge).toHaveText(examples[index][2].split("（")[0]);
     if (examples[index][2].includes("（")) await expect(badge).toHaveAttribute("aria-label", examples[index][2]);
     const sameSize = await authors.nth(index).evaluate(el =>

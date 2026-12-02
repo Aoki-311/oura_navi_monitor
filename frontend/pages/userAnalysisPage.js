@@ -681,18 +681,16 @@ export class UserAnalysisPage {
       const title = `同じ${field}の利用者との比較`;
       const heading = `<h4>${title}</h4>`;
       if (!row) return `<article class="benchmark">${heading}${moduleMessage("比較データを取得できませんでした。", "error")}</article>`;
-      if (["", "-", "未設定"].includes(row.label.trim())) {
-        return `<article class="benchmark">${heading}<p>${field}が未設定のため、比較できません。</p></article>`;
-      }
-      const subtitle = `<p class="benchmarkScope">${escapeHtml(row.label)} · 本人を除く${displayCount(row.peerCount)}人</p>`;
-      if (row.peerCount < 2) return `<article class="benchmark">${heading}${subtitle}<p>比較対象が2人未満のため、平均は表示しません。</p></article>`;
+      const subtitle = ["", "-", "未設定"].includes(row.label.trim())
+        ? `<p class="benchmarkScope">${field}が未設定のため、比較できません。</p>`
+        : `<p class="benchmarkScope">${escapeHtml(row.label)} · 本人を除く${displayCount(row.peerCount)}人</p>`;
       const records = [
-        ["質問数", format(summary.questions, "件"), format(row.averageQuestions, "件", 1), row.averageQuestions == null ? null : row.peerCount],
-        ["利用日数（平日）", format(summary.activeDays, "日"), format(row.averageActiveDays, "日", 1), row.averageActiveDays == null ? null : row.peerCount],
+        ["質問数", format(summary.questions, "件"), format(row.averageQuestions, "件", 1), row.peerCount],
+        ["利用日数（平日）", format(summary.activeDays, "日"), format(row.averageActiveDays, "日", 1), row.activeDaysPeerCount],
         ["回答成功率", displayMeasuredRate(summary.completeDelivery), displayMeasuredRate(row.averageCompleteDelivery), row.averageCompleteDelivery.measuredCount],
       ];
       const rows = records.map(([label, own, average, count]) =>
-        `<tr><th scope="row">${label}</th><td>${escapeHtml(own)}</td><td>${escapeHtml(average)}</td><td>${format(count, "人")}</td></tr>`).join("");
+        `<tr><th scope="row">${label}</th><td>${escapeHtml(own)}</td><td>${count < row.minimumPeerCount ? "比較人数不足" : escapeHtml(average)}</td><td>${format(count, "人")}</td></tr>`).join("");
       return `<article class="benchmark">${heading}${subtitle}<table aria-label="${title}">
         <thead><tr><th scope="col">指標</th><th scope="col">本人</th><th scope="col">グループ平均</th><th scope="col">集計人数</th></tr></thead>
         <tbody>${rows}</tbody></table></article>`;
@@ -904,14 +902,11 @@ export class UserAnalysisPage {
         this.messageCursor = "";
         return;
       }
-      const unknownReasons = { conflicting: "記録の不一致", invalid: "記録値が不正", missing: "判定根拠なし" };
       const messageMode = (row) => {
-        if (row.role !== "user") return "";
-        const known = row.mode !== "unknown" && Object.hasOwn(MODE_LABELS, row.mode);
-        const label = known ? MODE_LABELS[row.mode] : MODE_LABELS.unknown;
-        const source = known ? (row.modeStatus === "recovered" ? "履歴から復元" : "")
-          : (Object.hasOwn(unknownReasons, row.modeStatus) ? unknownReasons[row.modeStatus] : unknownReasons.missing);
-        return `<span class="conversationMode" data-mode="${known ? row.mode : "unknown"}"${source ? ` title="${source}" aria-label="${label}（${source}）"` : ""}>${label}</span>`;
+        if (row.role !== "user" || row.mode === "unknown" || !Object.hasOwn(MODE_LABELS, row.mode)) return "";
+        const label = MODE_LABELS[row.mode];
+        const source = row.modeStatus === "recovered" ? ` title="履歴から復元" aria-label="${label}（履歴から復元）"` : "";
+        return `<span class="conversationMode" data-mode="${row.mode}"${source}>${label}</span>`;
       };
       const statusLabels = {
         cancelled: "キャンセル", canceled: "キャンセル", failed: "失敗", error: "失敗",

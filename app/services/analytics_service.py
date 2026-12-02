@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.domain.user_identity import analytics_person_number, attach_person_numbers, matches_person_number
-from app.contracts.analytics import UserFilters
+from app.contracts.analytics import MINIMUM_COMPARISON_PEERS, UserFilters
 from app.domain.export_scope import export_scope_confirmed
 from app.domain.roster_values import display_workplace
 from app.domain.message_modes import MODE_LABELS, VALID_MODES
@@ -1725,7 +1725,7 @@ class AnalyticsService:
     @staticmethod
     def _same_peer_group(user, row, field):
         value = user[field]
-        if field == "area" and str(value or "").strip() in ("", "-", "未設定"):
+        if str(value or "").strip() in ("", "-", "未設定"):
             return False
         return row[field] == value
 
@@ -1987,7 +1987,8 @@ class AnalyticsService:
             and AnalyticsService._same_peer_group(user, item, field)
         ]
         questions = [len(_turns(_attempt_rows(events.get(str(item["roster_id"]), [])))) for item in peers]
-        active_days = [usage[item["roster_id"]]["businessUsageDays"] for item in peers]
+        active_days = [days for item in peers
+                       if (days := usage[item["roster_id"]]["businessUsageDays"]) is not None]
         complete_rates: list[float] = []
         unmeasured_reasons: list[str] = []
         for item in peers:
@@ -2008,12 +2009,14 @@ class AnalyticsService:
         return {
             "label": label,
             "peerCount": len(peers),
-            "averageQuestions": sum(questions) / len(questions) if questions else None,
-            "averageActiveDays": sum(active_days) / len(active_days) if active_days and None not in active_days else None,
+            "minimumPeerCount": MINIMUM_COMPARISON_PEERS,
+            "activeDaysPeerCount": len(active_days),
+            "averageQuestions": sum(questions) / len(questions) if len(questions) >= MINIMUM_COMPARISON_PEERS else None,
+            "averageActiveDays": sum(active_days) / len(active_days) if len(active_days) >= MINIMUM_COMPARISON_PEERS else None,
             "averageCompleteDelivery": {
                 "value": (
                     sum(complete_rates) / len(complete_rates)
-                    if complete_rates
+                    if len(complete_rates) >= MINIMUM_COMPARISON_PEERS
                     else None
                 ),
                 **complete_delivery_coverage,

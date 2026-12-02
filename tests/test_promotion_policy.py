@@ -146,8 +146,8 @@ if [[ " $* " == *" run services describe "* ]]; then
   fi
   count=$((count + 1))
   printf '%s' "${count}" > "${FAKE_SERVICE_DESCRIBE_COUNT}"
-  if [[ "${count}" -eq 2 && "${FAKE_HELD_READBACK_DELAY_SECONDS:-0}" != "0" ]]; then
-    sleep "${FAKE_HELD_READBACK_DELAY_SECONDS}"
+  if [[ "${count}" -eq 2 && -n "${FAKE_HELD_READBACK_AT:-}" ]]; then
+    printf '%s' "${FAKE_HELD_READBACK_AT}" > "${FAKE_PROMOTION_CLOCK}"
   fi
   if [[ "${count}" -ge 2 && "${FAKE_SERVICE_REVERTS_UNDER_LOCK:-false}" == "true" ]]; then
     printf '%s\n' "${FAKE_SERVICE_BEFORE}"
@@ -332,7 +332,9 @@ def transactional(function):
         encoding="utf-8",
     )
     (modules / "sitecustomize.py").write_text(
-        """import importlib.util
+        """import datetime
+import importlib.util
+import os
 import sys
 from pathlib import Path
 from google.oauth2 import service_account
@@ -346,6 +348,19 @@ spec = importlib.util.spec_from_file_location("google.cloud.firestore", path)
 module = importlib.util.module_from_spec(spec)
 sys.modules["google.cloud.firestore"] = module
 spec.loader.exec_module(module)
+
+# Only the receipt validator uses this test clock. The second fake service
+# read advances it after the gate takes the simulated Firestore lock.
+if os.environ.get("FAKE_HELD_READBACK_AT") and Path(sys.argv[0]).name == "promotion_receipt_state.py":
+    class FixtureDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = cls.fromisoformat(Path(os.environ["FAKE_PROMOTION_CLOCK"]).read_text())
+            if tz is None:
+                return instant.astimezone().replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    datetime.datetime = FixtureDateTime
 """,
         encoding="utf-8",
     )
@@ -418,7 +433,7 @@ def _run(
     transfer_json: dict | None = None,
     fail_release_after_commit_once: bool = False,
     acceptance_age_minutes: float = 5,
-    held_readback_delay_seconds: float = 0,
+    advance_held_clock_seconds: int = 0,
     pause_age_minutes: int = 73 * 60,
     observation_actual_minutes: int = 4321,
     observation_reported_minutes: int = 4321,
@@ -667,7 +682,11 @@ def _run(
         "GOOGLE_APPLICATION_CREDENTIALS": str(credential),
         "FAKE_UPDATE_MARKER": str(marker),
         "FAKE_SERVICE_DESCRIBE_COUNT": str(tmp_path / "service-describe-count"),
-        "FAKE_HELD_READBACK_DELAY_SECONDS": str(held_readback_delay_seconds),
+        "FAKE_PROMOTION_CLOCK": str(clock),
+        "FAKE_HELD_READBACK_AT": (
+            (now + timedelta(seconds=advance_held_clock_seconds)).isoformat()
+            if advance_held_clock_seconds else ""
+        ),
         "FAKE_RELEASE_EVENTS": str(release_events),
         "FAKE_SERVICE_BEFORE": json.dumps(before),
         "FAKE_SERVICE_AFTER": json.dumps(after),
@@ -1091,13 +1110,14 @@ def test_prelock_fresh_receipts_that_expire_under_the_lock_never_change_traffic(
     result, snapshot, marker = _run(
         tmp_path,
         acceptance_age_minutes=59.5,
-        held_readback_delay_seconds=35,
+        advance_held_clock_seconds=35,
         pause_age_minutes=74 * 60,
     )
 
     assert result.returncode != 0
     assert "is older than 60 minutes" in result.stderr
     assert not marker.exists()
+    assert (tmp_path / "service-describe-count").read_text() == "2"
     assert json.loads(snapshot.read_text())["state"] == "intent"
     assert len(json.loads((tmp_path / "firestore-state.json").read_text())) == 1
     assert (tmp_path / "release-events.log").read_text().splitlines() == [

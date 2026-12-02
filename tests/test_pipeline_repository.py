@@ -9,25 +9,17 @@ from app.repositories.pipeline_repository import PipelineRepository
 from app.settings import Settings
 
 
-class _QueryResult:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def result(self):
-        return list(self._rows)
-
-
 class _Client:
     def __init__(self, *responses):
         self._responses = list(responses)
         self.calls = []
 
-    def query(self, sql, *, job_config, location):
+    def query_and_wait(self, sql, *, job_config, location):
         self.calls.append((sql, job_config, location))
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        return _QueryResult(response)
+        return list(response)
 
 
 def test_publication_snapshot_reads_watermark_and_quality_from_one_published_run() -> None:

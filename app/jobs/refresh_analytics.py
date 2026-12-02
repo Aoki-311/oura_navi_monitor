@@ -359,14 +359,16 @@ class AnalyticsRefreshJob:
         ).hexdigest()[:32]
         return f"refresh_{digest}"
 
-    def _query(self, sql: str, parameters: list[Any]) -> Any:
+    def _query(self, sql: str, parameters: list[Any], *, person_publication: bool = False) -> Any:
         config = bigquery.QueryJobConfig(
             query_parameters=parameters,
             maximum_bytes_billed=self._settings.monitor_query_maximum_bytes,
             use_query_cache=False,
         )
         if getattr(self, "_trigger_source", None) == "person_replay":
-            config.job_timeout_ms = 90_000
+            seconds = (REFRESH_POLICY.history_publish_query_seconds if person_publication
+                       else REFRESH_POLICY.history_control_query_seconds)
+            config.job_timeout_ms = seconds * 1000
         return self._client.query(
             sql,
             job_config=config,
@@ -792,6 +794,7 @@ ORDER BY check_name
                     for row in self._query(
                         render_publish_sql(self._settings),
                         publish_parameters,
+                        person_publication=prepared_batch is not None,
                     )
                 ]
             except Exception as publish_exc:

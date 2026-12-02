@@ -617,19 +617,14 @@ td small { margin-top: 3px; }
 }
 .conversationList { max-height: 650px; padding: 9px; overflow: auto; border-right: 1px solid var(--line); background: rgba(7, 16, 29, .3); }
 .conversationItem, .userChoice { display: grid; width: 100%; text-align: left; }
-.conversationList { container-type: inline-size; container-name: conversation-list; }
-.conversationItem { grid-template-columns: minmax(0, 1fr) 5.3rem; align-items: center; gap: 8px; margin-bottom: 7px; padding: 11px; }
+.conversationItem { grid-template-columns: minmax(0, 1fr) 10.5rem; align-items: center; gap: 8px; margin-bottom: 7px; padding: 11px; }
 .conversationInfo { display: grid; min-width: 0; gap: 5px; }
 .conversationInfo strong, .conversationInfo small { overflow-wrap: anywhere; }
 .conversationInfo small { color: var(--muted); }
-.conversationModes { display: flex; min-height: 2.9rem; flex-direction: column; align-items: flex-end; justify-content: center; gap: 3px; }
+.conversationModes { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
 .conversationMode { display: inline-flex; align-items: center; white-space: nowrap; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font-weight: 600; font-size: 12px; line-height: 1.45; }
 .conversationMode[data-mode="internal"] { color: #81e5bd; background: rgba(31, 145, 103, .15); border-color: rgba(69, 176, 133, .4); }
 .conversationMode[data-mode="websearch"] { color: #bbd1ff; background: rgba(75, 119, 215, .18); border-color: rgba(109, 147, 233, .45); }
-@container conversation-list (min-width: 385px) {
-  .conversationItem { grid-template-columns: minmax(0, 1fr) 10.5rem; }
-  .conversationModes { flex-direction: row; justify-content: flex-end; align-items: center; gap: 4px; }
-}
 .conversationItem.isSelected { border-color: rgba(36, 184, 174, .7); background: rgba(36, 184, 174, .08); box-shadow: inset 3px 0 0 #24b8ae; }
 .messageList { display: flex; max-height: 650px; flex-direction: column; gap: 10px; padding: 16px; overflow: auto; }
 .messageBubble { max-width: 88%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: rgba(25, 40, 64, .68); }

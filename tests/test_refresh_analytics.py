@@ -165,7 +165,7 @@ class _BeginRunCaptureJob(AnalyticsRefreshJob):
         )
         self.parameters = {}
 
-    def _query(self, sql, parameters):
+    def _query(self, sql, parameters, *, person_publication=False):
         self.parameters = {
             parameter.name: parameter.value for parameter in parameters
         }
@@ -349,7 +349,7 @@ class _AmbiguousCommitJob(AnalyticsRefreshJob):
     def _release_lease(self, lease_id):
         self.lease_released = True
 
-    def _query(self, sql, parameters):
+    def _query(self, sql, parameters, *, person_publication=False):
         if sql.lstrip().startswith("DECLARE event_partition_start"):
             raise TimeoutError("result stream ended after commit")
         if "AS state_status" in sql and "AS run_status" in sql:
@@ -443,7 +443,7 @@ class _QualityBlockedJob(AnalyticsRefreshJob):
     def _release_lease(self, lease_id):
         self.lease_released = True
 
-    def _query(self, sql, parameters):
+    def _query(self, sql, parameters, *, person_publication=False):
         if sql.lstrip().startswith("DECLARE event_partition_start"):
             return [
                 {

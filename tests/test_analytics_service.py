@@ -1398,7 +1398,9 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
     )
 
     assert comparison["peerCount"] == 1
-    assert comparison["averageQuestions"] == 1.0
+    assert comparison["averageQuestions"] is None
+    assert comparison["activeDaysPeerCount"] == 1
+    assert comparison["averageActiveDays"] is None
     assert comparison["averageCompleteDelivery"] == {
         "value": None,
         "measuredCount": 0,
@@ -1406,6 +1408,23 @@ def test_peer_comparison_excludes_the_selected_user_and_discloses_coverage() -> 
         "measurementState": "not_measured",
         "measurementReason": "current_data_gap",
     }
+
+
+@pytest.mark.parametrize("field", ["area", "role"])
+def test_peer_averages_require_two_measured_people_per_metric(field):
+    selected, first, second, third = roster = [
+        {"roster_id": rid, field: "group"} for rid in ("self", "one", "two", "three")
+    ]
+    events = {"one": [{"space_id": "lcs", "roster_id": "one", "conversation_id": "c", "turn_id": "t",
+                       "measurement_available": True, "measurement_profile": "runtime_truth_full", "complete_delivery": True}]}
+    usage = {person["roster_id"]: {"businessUsageDays": days} for person, days in
+             ((selected, 50), (first, 0), (second, 2), (third, None))}
+    comp = _ProductionAnalyticsService._peer_comparison(
+        user=selected, roster=roster, field=field, events=events, usage=usage)
+    assert comp["peerCount"] == 3 and comp["averageQuestions"] == pytest.approx(1 / 3)
+    assert comp["activeDaysPeerCount"] == 2 and comp["averageActiveDays"] == 1
+    assert comp["averageCompleteDelivery"]["measuredCount"] == 1
+    assert comp["averageCompleteDelivery"]["value"] is None
 
 
 @pytest.mark.parametrize(("question_days", "business_days", "history", "expected"), [

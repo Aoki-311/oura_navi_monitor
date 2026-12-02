@@ -25,6 +25,10 @@ class PublishedReadCache:
         self._pending: dict[Hashable, Future] = {}
         self._lock = Lock()
 
+    def contains(self, key: Hashable) -> bool:
+        with self._lock:
+            return key in self._values
+
     def read(self, key: Hashable, loader: Callable[[], Any], *, retain: bool = True) -> Any:
         with self._lock:
             cached = self._values.get(key)

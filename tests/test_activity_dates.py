@@ -170,3 +170,28 @@ def test_cold_reader_skips_covered_conversations_and_one_persons_retry_is_isolat
     assert queries["good"].call_count == 1
     assert sum(doc.reference.collection.call_count for doc in older) == 0
     assert newest.reference.collection.call_count == 1
+
+
+def test_batched_activity_headers_preserve_exact_owner_and_fallback_failed_chunk():
+    from unittest.mock import Mock
+
+    from google.api_core.exceptions import ServiceUnavailable
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import firestore
+
+    client = firestore.Client(project="demo-monitor-activity", credentials=AnonymousCredentials())
+    repo = UserDirectoryRepository(Settings(), client=client)
+    roots = [client.collection("chat_users").document(f"person{i}") for i in range(31)]
+    docs = [Mock(reference=r.collection("conversations").document("one")) for r in roots[:2]]
+    outside = Mock(reference=client.collection("other_source").document("person0")
+                   .collection("conversations").document("one"))
+    stream = Mock(side_effect=[[outside, *docs], ServiceUnavailable("temporary failure")])
+    query = Mock()
+    query.select.return_value.where.return_value.stream = stream
+    client.collection_group = Mock(return_value=query)
+    result = repo._activity_conversation_headers(roots, ["spaceId"], timeout=5)
+    assert result[roots[0].path] == [docs[0]]
+    assert result[roots[1].path] == [docs[1]]
+    assert result[roots[2].path] == []
+    assert set(result) == {r.path for r in roots[:30]}
+    assert stream.call_count == 2

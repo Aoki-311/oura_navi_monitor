@@ -7,18 +7,13 @@ from app.settings import Settings
 from app.time_window import MetricsTimeWindow
 
 
-class _Job:
-    def result(self):
-        return []
-
-
 class _Client:
     def __init__(self) -> None:
         self.calls = []
 
-    def query(self, sql, *, job_config, location):
+    def query_and_wait(self, sql, *, job_config, location):
         self.calls.append((sql, job_config, location))
-        return _Job()
+        return []
 
 
 def _window() -> MetricsTimeWindow:

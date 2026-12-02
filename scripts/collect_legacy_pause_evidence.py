@@ -207,14 +207,14 @@ def verify_history_executions(receipt, *, image, writer, invoker):
     schedule = receipt.get("historyScheduler")
     if not schedule or schedule.get("name") != f"{PARENT}/{HISTORY}" or schedule.get("state") != "ENABLED" or not invoker:
         raise ValueError("history execution has no governed enabled Scheduler")
-    validate_trigger(schedule, invoker)
+    timeout = validate_trigger(schedule, invoker)
     ids = {ex["uid"] for ex in raw["executions"]}
     for worker in workers:
         name = worker["name"].rsplit("/", 1)[-1]
         spec = worker["template"]
         validate_refresh_execution(worker, expected_image=image, expected_service_account=writer)
         if (worker["name"] != f"{PARENT}/{JOB}/executions/{name}" or not worker.get("uid") or worker["uid"] in ids
-                or _execution_creator(worker) != invoker or worker.get("taskCount") != 1 or spec.get("timeout") != "600s"
+                or _execution_creator(worker) != invoker or worker.get("taskCount") != 1 or spec.get("timeout") != timeout
                 or [c.get("state") for c in worker.get("conditions", []) if c.get("type") == "Completed"] != ["CONDITION_SUCCEEDED"]
                 or [c.get("command") for c in spec["containers"]] != [["python"]]
                 or [c.get("args") for c in spec["containers"]] != [["-m", "app.jobs.history_replay", "--apply"]]

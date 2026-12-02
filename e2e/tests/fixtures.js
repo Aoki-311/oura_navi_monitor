@@ -119,8 +119,8 @@ const detail = {
   profile: { rosterId: "roster_1", area: "関西", workplace: "大阪", role: "本社MR", department: "MR(DM)", mrExperience: "10年" },
   summary: { lastActiveAt: "2026-08-23T01:00:00Z", activeDays: 5, questions: 20, questionsPerActiveDay: 4, completeDelivery: measurement(.9, 18, 20), p95Latency: { valueMs: 72000, ...measurement(null, 18, 20) } },
   comparisons: {
-    area: { label: "関西", peerCount: 10, averageQuestions: 8.2, averageActiveDays: 3.1, averageCompleteDelivery: measurement(.84, 8, 10) },
-    role: { label: "本社MR", peerCount: 39, averageQuestions: 7.3, averageActiveDays: 2.8, averageCompleteDelivery: measurement(.86, 30, 39) },
+    area: { label: "関西", peerCount: 10, activeDaysPeerCount: 10, minimumPeerCount: 2, averageQuestions: 8.2, averageActiveDays: 3.1, averageCompleteDelivery: measurement(.84, 8, 10) },
+    role: { label: "本社MR", peerCount: 39, activeDaysPeerCount: 39, minimumPeerCount: 2, averageQuestions: 7.3, averageActiveDays: 2.8, averageCompleteDelivery: measurement(.86, 30, 39) },
   },
   trend: [{ date: "2026-08-22", questions: 7, completeDelivery: measurement(.86, 7, 7), isPartial: false }, { date: "2026-08-23", questions: 13, completeDelivery: measurement(.92, 11, 13), isPartial: true }],
   products: [{ label: "テルフュージョン", count: 12 }],

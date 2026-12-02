@@ -378,7 +378,7 @@ class _SimulatedNewsJob(NewsUsageRefreshJob):
     def _renew_lease(self, lease_id):
         self.calls.append("renew")
 
-    def _query(self, sql, parameters):
+    def _query(self, sql, parameters, *, person_publication=False):
         assert "merge `test-project.monitor.news_usage_events`" in sql.lower()
         self.calls.append("publish")
         parameter_names = [parameter.name for parameter in parameters]

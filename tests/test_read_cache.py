@@ -63,21 +63,14 @@ def test_result_size_and_entry_limits_evict_without_changing_values():
 
 
 def test_repository_retains_only_immutable_roster_and_separates_publications():
-    class Job:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def result(self):
-            return self.rows
-
     class Client:
         def __init__(self):
             self.calls = []
 
-        def query(self, sql, *, job_config, location):
+        def query_and_wait(self, sql, *, job_config, location):
             run = next(p.value for p in job_config.query_parameters if p.name == "published_run_id")
             self.calls.append(run)
-            return Job([{"snapshot_run_id": run, "label_ids_json": "[]"}])
+            return [{"snapshot_run_id": run, "label_ids_json": "[]"}]
 
     client = Client()
     repository = AnalyticsRepository(Settings(), client=client)

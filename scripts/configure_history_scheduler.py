@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan or create the independent history trigger for the released Monitor refresh image."""
+"""Plan, create or resume the independent history trigger for the released Monitor refresh image."""
 from __future__ import annotations
 
 import argparse
@@ -24,22 +24,28 @@ REGION = "us-central1"
 NAME = "oura-navi-monitor-history-replay"
 URI = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/jobs/{REFRESH_POLICY.job_name}:run"
 CRON = "20,35,50 * * * *"
+LEGACY_TIMEOUT = "600s"
 BODY = {"overrides": {"containerOverrides": [{"args": ["-m", "app.jobs.history_replay", "--apply"]}],
-                      "taskCount": 1, "timeout": "600s"}}
+                      "taskCount": 1, "timeout": f"{REFRESH_POLICY.history_execution_seconds}s"}}
 
 
-def validate_trigger(row, invoker):
+def validate_trigger(row, invoker) -> str:
+    """Validate the complete current or previous trigger and return its execution timeout."""
     target = row.get("httpTarget") or {}
     try:
         body = json.loads(base64.b64decode(target.get("body", ""), validate=True))
     except (TypeError, ValueError):
         body = None
+    # Existing deployments may still have the former, governed 10-minute
+    # body. A different account, command or target is never a timeout migration.
+    previous = {"overrides": {**BODY["overrides"], "timeout": LEGACY_TIMEOUT}}
     if (str(row.get("name", "")).rsplit("/", 1)[-1] != NAME or row.get("schedule") != CRON
             or row.get("timeZone") != REFRESH_POLICY.timezone or row.get("attemptDeadline") != "60s"
             or int((row.get("retryConfig") or {}).get("retryCount", 0)) != 0
-            or target.get("httpMethod") != "POST" or target.get("uri") != URI or body != BODY
+            or target.get("httpMethod") != "POST" or target.get("uri") != URI or body not in (BODY, previous)
             or (target.get("oauthToken") or {}).get("serviceAccountEmail") != invoker):
         raise ValueError("history Scheduler identity, command, timing or target differs from release contract")
+    return body["overrides"]["timeout"]
 
 
 def validate_released_worker(job, execution, image, writer):
@@ -83,10 +89,11 @@ def activation_status(inventory, invoker):
     history = rows.get(NAME)
     if history is None:
         return "missing"
-    validate_trigger(history, invoker)
-    if history.get("state") != "ENABLED":
-        raise ValueError(f"history Scheduler is {history.get('state')}; verify or end its pause before activation")
-    return "enabled"
+    timeout = validate_trigger(history, invoker)
+    state = history.get("state")
+    if state not in ("ENABLED", "PAUSED"):
+        raise ValueError(f"unexpected history Scheduler state: {state}")
+    return state.lower() + ("_legacy_timeout" if timeout == LEGACY_TIMEOUT else "")
 
 
 def main():
@@ -98,7 +105,8 @@ def main():
     parser.add_argument("--probe-execution", help="successful read-only probe of the released worker")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify released worker, effective invoker IAM and trigger without writes")
-    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--apply", action="store_true", help="create a missing trigger")
+    mode.add_argument("--resume", action="store_true", help="upgrade the timeout if needed and resume the existing paused trigger")
     args = parser.parse_args()
     if not re.fullmatch(rf"[^@\s]+@{re.escape(PROJECT)}\.iam\.gserviceaccount\.com", args.scheduler_account):
         parser.error("expected a scheduler invoker in the Monitor project")
@@ -108,7 +116,7 @@ def main():
               f"--oauth-service-account-email={args.scheduler_account}", "--headers=Content-Type=application/json",
               "--message-body=" + json.dumps(BODY, separators=(",", ":")), "--attempt-deadline=60s",
               "--max-retry-attempts=0", "--format=json"]
-    if not (args.apply or args.check):
+    if not (args.apply or args.check or args.resume):
         print(json.dumps({"mode": "plan", "afterRelease": True, "probe": [
             "gcloud", f"--project={PROJECT}", "run", "jobs", "execute", REFRESH_POLICY.job_name,
             f"--region={REGION}", "--args=-m,app.jobs.history_replay,--probe", "--wait"], "command": create}))
@@ -121,21 +129,39 @@ def main():
         parser.error("live checks require a read-only --probe-execution of the production refresh Job")
     cred = str(approved_credential_path(args.credential_file))
     env = dict(os.environ, CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=cred, GOOGLE_APPLICATION_CREDENTIALS=cred)
+
     def run(command):
-        return json.loads(subprocess.check_output(command, env=env, timeout=60))
+        raw = subprocess.check_output(command, env=env, timeout=60)
+        return json.loads(raw) if raw.strip() else None
+
     jobs = ["gcloud", f"--project={PROJECT}", "run", "jobs"]
     live_job = run([*jobs, "describe", REFRESH_POLICY.job_name, f"--region={REGION}", "--format=json"])
     executed_probe = run([*jobs, "executions", "describe", args.probe_execution, f"--region={REGION}", "--format=json"])
     validate_released_worker(live_job, executed_probe, args.image, args.writer_account)
-    inventory = run([*cmd, "list", f"--location={REGION}", "--format=json"])
+
+    def state():
+        return activation_status(run([*cmd, "list", f"--location={REGION}", "--format=json"]), args.scheduler_account)
+
     verify_invoker(cred, args.scheduler_account)
-    before = activation_status(inventory, args.scheduler_account)
+    before = state()
     if args.check:
         print(json.dumps({"scheduler": NAME, "state": before, "mode": "check", "readyToCreate": before == "missing"}))
         return 0
-    if before == "missing":
+    if args.resume:
+        if before == "paused_legacy_timeout":
+            run([*cmd, "update", "http", NAME, f"--location={REGION}",
+                 "--message-body=" + json.dumps(BODY, separators=(",", ":")), "--format=json"])
+            if state() != "paused":
+                raise ValueError("could not verify the updated timeout on the paused history Scheduler")
+        elif before not in ("paused", "enabled"):
+            raise ValueError("resume requires the existing history Scheduler to be paused")
+        if before != "enabled":
+            run([*cmd, "resume", NAME, f"--location={REGION}", "--format=json"])
+    elif before == "missing":
         run(create)
-    if activation_status(run([*cmd, "list", f"--location={REGION}", "--format=json"]), args.scheduler_account) != "enabled":
+    elif before != "enabled":
+        raise ValueError("use --resume on the existing paused history Scheduler")
+    if state() != "enabled":
         raise ValueError("history Scheduler is absent after activation")
     print(json.dumps({"scheduler": NAME, "state": "ENABLED", "created": before == "missing"}))
     return 0

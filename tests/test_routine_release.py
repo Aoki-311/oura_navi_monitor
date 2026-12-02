@@ -402,7 +402,7 @@ def test_proved_interleaved_history_worker_may_be_latest_job_but_never_the_chat_
         ex = copy.deepcopy(raw["executions"][0])
         ex.update(name=path+r.JOB+"/executions/"+short, uid=f"history-{minute}",
                   createTime=hour+f"{minute}:01Z", completionTime=hour+f"{minute+1}:30Z", taskCount=1)
-        ex["template"]["timeout"] = "600s"
+        ex["template"]["timeout"] = history.BODY["overrides"]["timeout"]
         ex["template"]["containers"][0]["args"] = ["-m","app.jobs.history_replay","--apply"]
         raw["historyExecutions"].append(ex)
         sys_event = copy.deepcopy(raw["systemEvents"][0])

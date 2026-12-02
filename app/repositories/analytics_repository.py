@@ -130,11 +130,11 @@ class AnalyticsRepository:
             maximum_bytes_billed=max(1, int(self._settings.monitor_query_maximum_bytes)),
             use_query_cache=True,
         )
-        return [dict(row.items()) for row in self._client.query(
+        return [dict(row.items()) for row in self._client.query_and_wait(
             sql,
             job_config=config,
             location=self._settings.monitor_bq_location,
-        ).result()]
+        )]
 
     @staticmethod
     def _partition_parameters(window: MetricsTimeWindow) -> list[Any]:

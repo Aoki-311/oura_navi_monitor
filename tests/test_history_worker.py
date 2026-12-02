@@ -22,6 +22,29 @@ def receipt(batch):
     return {"status": "succeeded", "runId": "committed", "personReplayReceipts": evidence(batch)}
 
 
+@pytest.mark.parametrize("source", ["chat", "news"])
+@pytest.mark.parametrize("trigger_source, publication, seconds", [
+    ("person_replay", True, 300), ("person_replay", False, 90),
+    ("scheduler_hourly", False, None), ("manual", False, None),
+])
+def test_real_query_config_uses_the_wider_budget_only_for_person_publication(source, trigger_source, publication, seconds):
+    from unittest.mock import Mock
+    from app.jobs.news_usage_ingestion import NewsUsageRefreshJob
+    from app.jobs.refresh_analytics import AnalyticsRefreshJob
+    from app.refresh_policy import REFRESH_POLICY
+
+    client = Mock()
+    settings = Settings(monitor_news_usage_source_service="lcs-rag-app", monitor_news_usage_start_at=END.isoformat())
+    job = (AnalyticsRefreshJob(settings, client=client, projector=object(), trigger_source=trigger_source) if source == "chat"
+           else NewsUsageRefreshJob(settings, client=client, trigger_source=trigger_source))
+    job._query("SELECT 1", [], person_publication=publication)
+    cfg = client.query.call_args.kwargs["job_config"]
+    assert cfg.to_api_repr().get("jobTimeoutMs") == (None if seconds is None else str(seconds * 1000))
+    assert cfg.maximum_bytes_billed == settings.monitor_query_maximum_bytes
+    assert not cfg.use_query_cache
+    assert 2 * REFRESH_POLICY.history_publish_query_seconds < REFRESH_POLICY.history_execution_seconds < 15 * 60
+
+
 def test_failed_person_gives_next_worker_invocation_to_another_person(queue):
     directory, replay, put = queue
     put(user("r2", created_at=END, identity_replay_pending=END))
@@ -195,10 +218,68 @@ def test_activation_distinguishes_missing_enabled_and_paused_history():
                               "body": base64.b64encode(json.dumps(trigger.BODY).encode()).decode()}}
     assert trigger.activation_status([hourly], sa) == "missing"
     assert trigger.activation_status([hourly, history], sa) == "enabled"
-    with pytest.raises(ValueError, match="PAUSED"):
-        trigger.activation_status([hourly, {**history, "state": "PAUSED"}], sa)
+    assert trigger.activation_status([hourly, {**history, "state": "PAUSED"}], sa) == "paused"
+    legacy = {"overrides": {**trigger.BODY["overrides"], "timeout": "600s"}}
+    paused = {**history, "state": "PAUSED", "httpTarget": {**history["httpTarget"],
+              "body": base64.b64encode(json.dumps(legacy).encode()).decode()}}
+    assert trigger.activation_status([hourly, paused], sa) == "paused_legacy_timeout"
+    legacy["overrides"]["timeout"] = "1800s"
+    paused["httpTarget"]["body"] = base64.b64encode(json.dumps(legacy).encode()).decode()
+    with pytest.raises(ValueError, match="contract"):
+        trigger.activation_status([hourly, paused], sa)
     with pytest.raises(ValueError, match="running hourly"):
         trigger.activation_status([{**hourly, "state": "PAUSED"}, history], sa)
+
+
+@pytest.mark.parametrize("mode,fail_readback,expected", [
+    ("--check", False, []), ("--apply", False, []),
+    ("--resume", False, ["update", "resume"]), ("--resume", True, ["update"]),
+])
+def test_paused_trigger_upgrades_only_on_explicit_resume(monkeypatch, mode, fail_readback, expected):
+    invoker = f"scheduler@{trigger.PROJECT}.iam.gserviceaccount.com"
+    writer = f"worker@{trigger.PROJECT}.iam.gserviceaccount.com"
+    image = f"{trigger.REGION}-docker.pkg.dev/{trigger.PROJECT}/repo/monitor@sha256:" + "a" * 64
+    oauth = {"oauthToken": {"serviceAccountEmail": invoker}}
+    hourly = {"name": trigger.REFRESH_POLICY.scheduler_name, "state": "ENABLED",
+              "schedule": trigger.REFRESH_POLICY.scheduler_cron, "httpTarget": oauth}
+    old = {"overrides": {**trigger.BODY["overrides"], "timeout": "600s"}}
+    paused = {"name": trigger.NAME, "state": "PAUSED", "schedule": trigger.CRON, "timeZone": "Asia/Tokyo",
+              "attemptDeadline": "60s", "httpTarget": {**oauth, "uri": trigger.URI, "httpMethod": "POST",
+              "body": base64.b64encode(json.dumps(old).encode()).decode()}}
+    writes = []
+    def cloud(command, **kwargs):
+        if "describe" in command:
+            return b"{}"
+        if "list" in command:
+            return json.dumps([hourly, paused]).encode()
+        if "update" in command:
+            writes.append("update")
+            arg = next(v for v in command if v.startswith("--message-body=")).split("=", 1)[1]
+            assert json.loads(arg) == trigger.BODY and paused["state"] == "PAUSED"
+            if not fail_readback:
+                paused["httpTarget"]["body"] = base64.b64encode(arg.encode()).decode()
+            return b"{}"
+        assert "resume" in command
+        assert trigger.validate_trigger(paused, invoker) == trigger.BODY["overrides"]["timeout"]
+        writes.append("resume")
+        paused["state"] = "ENABLED"
+        return b""
+
+    monkeypatch.setattr(trigger.subprocess, "check_output", cloud)
+    monkeypatch.setattr(trigger, "approved_credential_path", lambda *_: "/qa/credential")
+    monkeypatch.setattr(trigger, "validate_released_worker", lambda *_: None)
+    monkeypatch.setattr(trigger, "verify_invoker", lambda *_: None)
+    monkeypatch.setattr(trigger.sys, "argv", ["script", mode, "--scheduler-account", invoker,
+            "--writer-account", writer, "--probe-execution", trigger.REFRESH_POLICY.job_name + "-example",
+            "--image", image])
+    if mode == "--apply" or fail_readback:
+        with pytest.raises(ValueError):
+            trigger.main()
+    else:
+        assert trigger.main() == 0
+        if mode == "--resume":
+            assert trigger.main() == 0
+    assert writes == expected
 
 
 def test_changed_turn_policy_replays_completed_chat_once_preserves_news_and_prioritizes_registration(queue, monkeypatch):

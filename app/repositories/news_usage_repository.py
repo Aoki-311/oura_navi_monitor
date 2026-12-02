@@ -184,11 +184,11 @@ class NewsUsageRepository:
         if self._client is None:
             self._client = bigquery.Client(project=self._settings.monitor_project_id)
         try:
-            rows = self._client.query(
+            rows = self._client.query_and_wait(
                 sql,
                 job_config=self._query_config(parameters),
                 location=self._settings.monitor_bq_location,
-            ).result()
+            )
         except GoogleAPICallError as error:
             code = self._provider_error_code(error)
             LOGGER.warning(

@@ -4,6 +4,10 @@ const DEFAULT_TIMEOUT_MS = 18000;
 const LONG_REPORT_TIMEOUT_MS = 120000;
 
 function reportTimeout(path, params) {
+  // These reports reconcile the complete peer roster or its Firestore history.
+  // A cold, valid read can outlast the ordinary interaction deadline.
+  if (path === "/api/analytics/users" || path.startsWith("/api/analytics/users/")
+    || path.startsWith("/api/news-usage/users/")) return LONG_REPORT_TIMEOUT_MS;
   const report = path.startsWith("/api/analytics/") || path.startsWith("/api/news-usage/");
   return report && params?.preset === "all" ? LONG_REPORT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
 }

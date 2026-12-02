@@ -132,14 +132,16 @@ class NewsUsageRefreshJob:
         }:
             raise ValueError("unsupported refresh trigger source")
 
-    def _query(self, sql: str, parameters: list[Any]) -> Any:
+    def _query(self, sql: str, parameters: list[Any], *, person_publication: bool = False) -> Any:
         config = bigquery.QueryJobConfig(
             query_parameters=parameters,
             maximum_bytes_billed=self._settings.monitor_query_maximum_bytes,
             use_query_cache=False,
         )
         if getattr(self, "_trigger_source", None) == "person_replay":
-            config.job_timeout_ms = 90_000
+            seconds = (REFRESH_POLICY.history_publish_query_seconds if person_publication
+                       else REFRESH_POLICY.history_control_query_seconds)
+            config.job_timeout_ms = seconds * 1000
         return self._client.query(
             sql,
             job_config=config,
@@ -601,6 +603,7 @@ LIMIT 1
                     for row in self._query(
                         render_news_usage_sql("publish_news_usage.sql", self._settings),
                         parameters,
+                        person_publication=prepared_batch is not None,
                     )
                 ]
                 summary = rows[0] if rows else {}

@@ -455,15 +455,22 @@ def _create_content(
     add("個人サマリー", "質問数", summary.questions)
     add("個人サマリー", "回答試行数", summary.answerAttempts)
     add("個人サマリー", "質問との対応未確認", summary.unlinkedAttempts)
-    add("個人サマリー", "1日平均質問", summary.questionsPerActiveDay)
+    add("個人サマリー", "利用した平日1日あたりの質問数", summary.questionsPerActiveDay)
     add_measurement("個人サマリー", "回答成功率", _percent(summary.completeDelivery.value), summary.completeDelivery)
     add_measurement("個人サマリー", "P95応答時間", summary.p95Latency.valueMs, summary.p95Latency, "ミリ秒")
-    for label, comparison in (("同じ地域", payload.comparisons.area), ("同じ役割", payload.comparisons.role)):
+    for label, comparison in (("同じエリアの利用者との比較", payload.comparisons.area), ("同じ役割の利用者との比較", payload.comparisons.role)):
         add("比較", f"{label}・対象", comparison.label)
-        add("比較", f"{label}・人数", comparison.peerCount)
-        add("比較", f"{label}・平均質問", comparison.averageQuestions)
-        add("比較", f"{label}・平均利用日", comparison.averageActiveDays)
-        add_measurement("比較", f"{label}・平均回答成功率", _percent(comparison.averageCompleteDelivery.value), comparison.averageCompleteDelivery)
+        add("比較", f"{label}・本人を除く人数", comparison.peerCount)
+        for metric, average, count in (
+            ("質問数", comparison.averageQuestions, comparison.peerCount),
+            ("利用日数（平日）", comparison.averageActiveDays, comparison.activeDaysPeerCount),
+        ):
+            add("比較", f"{label}・{metric}の集計人数", count)
+            add("比較", f"{label}・平均{metric}", "比較人数不足" if count < comparison.minimumPeerCount else average)
+        success = comparison.averageCompleteDelivery
+        add("比較", f"{label}・回答成功率の集計人数", success.measuredCount)
+        add_measurement("比較", f"{label}・平均回答成功率",
+                        "比較人数不足" if success.measuredCount < comparison.minimumPeerCount else _percent(success.value), success)
     for trend in payload.trend:
         note = "途中集計" if trend.isPartial else ""
         add("利用推移", f"{trend.date}・質問数", trend.questions, note)

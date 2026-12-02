@@ -9,22 +9,14 @@ from app.settings import Settings
 from app.time_window import MetricsTimeWindow
 
 
-class _Job:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def result(self):
-        return self.rows
-
-
 class _Client:
     def __init__(self, results=None):
         self.results = list(results or [[]])
         self.calls = []
 
-    def query(self, sql, *, job_config, location):
+    def query_and_wait(self, sql, *, job_config, location):
         self.calls.append((sql, job_config, location))
-        return _Job(self.results.pop(0) if self.results else [])
+        return self.results.pop(0) if self.results else []
 
 
 def _settings(**updates) -> Settings:
