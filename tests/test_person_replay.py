@@ -133,6 +133,42 @@ def test_complete_publication_and_preflight_parameters_cover_replay():
     assert sql.index("_replay_questions") < sql.index("ROLLBACK TRANSACTION")
 
 
+def test_dated_replay_conflicts_block_only_the_matching_input_offset():
+    sql = render_publish_sql(Settings())
+    for family, kind, day_column in (("questions", "question", "question_date"),
+                                     ("answers", "answer", "answer_date")):
+        start = f"CREATE TEMP TABLE _replay_blocked_{family} AS"
+        block = sql.split(start, 1)[1].split(";", 1)[0]
+        block = block.replace(f"UNNEST(@replay_{family}) a WITH OFFSET AS input_offset", "incoming a")
+        block = re.sub(r"`[^`]+\." + kind + r"_events`", "facts", block)
+        block = block.replace("DATE(@analytics_start, @replay_timezone)", "10").replace(
+            "DATE(@window_end, @replay_timezone)", "20")
+        columns = "event_id,user_id,conversation_id,message_id,request_id,space_id,roster_id,turn_id,trace_id"
+        shared = ("event", "u", "conversation", "message", "request", "lcs", "roster", "turn", "trace")
+        with sqlite3.connect(":memory:") as db:
+            db.execute(f"CREATE TABLE incoming(input_offset, user_message_id, {columns})")
+            db.execute(f"CREATE TABLE facts({day_column}, {columns})")
+            db.execute(f"CREATE TABLE _run_monitor_source(event_family, source_event_hash, {columns})")
+            db.execute("CREATE TABLE _run_event_issues(source_event_hash, disposition)")
+            db.execute("INSERT INTO facts VALUES (15,?,?,?,?,?,?,?,?,?)", shared)
+            # A contradicting turn blocks only this copy of the ID; a second exact copy stays eligible.
+            db.executemany("INSERT INTO incoming VALUES(?,NULL,?,?,?,?,?,?,?,?,?)", [
+                (0, *shared[:7], "other", shared[8]), (1, *shared)])
+            # Out-of-range collisions cannot exclude an otherwise valid input.
+            db.execute("INSERT INTO facts VALUES (9,?,?,?,?,?,?,?,?,?)", (*shared[:7], "outside", shared[8]))
+            # The namespace guard on reused request IDs also applies to quarantined raw events.
+            other = ("another-event","other","chat","m","request","misw","other","t","other-trace")
+            event_family = "question_received" if family == "questions" else "answer_completed"
+            db.execute("INSERT INTO _run_monitor_source VALUES(?,?,?,?,?,?,?,?,?,?,?)", (event_family, "raw", *other))
+            db.execute("INSERT INTO _run_event_issues VALUES('raw','row_quarantined')")
+            db.execute(start + block)
+            predicate = sql.split(f") AND NOT EXISTS (SELECT 1 FROM _replay_blocked_{family} ", 1)[1].split(")\n", 1)[0]
+            assert db.execute(f"SELECT candidate_offset FROM (SELECT input_offset AS candidate_offset FROM incoming) "
+                              f"WHERE NOT EXISTS (SELECT 1 FROM _replay_blocked_{family} " + predicate + ")").fetchall() == [(1,)]
+            db.execute("UPDATE _run_monitor_source SET space_id='lcs'")
+            assert set(db.execute(block)) == {(0,), (1,)}
+
+
 def test_news_stale_snapshot_defers_old_email_until_published_roster_matches():
     from app.jobs.news_usage_ingestion import render_news_usage_sql
     start = END - timedelta(days=5)

@@ -12,7 +12,7 @@ from app.domain.identity_reconciliation import history_emails
 from app.domain.analysis_scopes import Department, ScopeEvaluation, employment_type, evaluate_membership, field_department
 from app.domain.roster_values import (
     CANONICAL_AREAS, BRANCH_AREAS, display_workplace,
-    HEADQUARTERS_AREA,
+    HEADQUARTERS_AREAS,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
     UNASSIGNED_LOCATION,
@@ -119,7 +119,7 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
     # Historical rows can carry an obsolete, internally consistent reporting
     # region. A known branch owns its business jurisdiction in the workbook.
     if (workplace in BRANCH_AREAS and source["area"] in CANONICAL_AREAS
-            and source["area"] not in (HEADQUARTERS_AREA, UNASSIGNED_LOCATION) and source["area_key"] == source["area"]):
+            and source["area"] not in (*HEADQUARTERS_AREAS, UNASSIGNED_LOCATION) and source["area_key"] == source["area"]):
         source["area"] = source["area_key"] = BRANCH_AREAS[workplace]
 
     # A non-empty location is not necessarily a valid reporting location.
@@ -134,7 +134,7 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
         issues.append("invalid_area")
     elif source["area"]:
         expected_area_key = source["area"]
-        if source["area"] == HEADQUARTERS_AREA:
+        if source["area"] in HEADQUARTERS_AREAS:
             expected_area_key = HEADQUARTERS_AREA_KEY
             if field_department(source.get("department")):
                 issues.append("unknown_branch")

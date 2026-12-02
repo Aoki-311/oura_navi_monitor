@@ -18,7 +18,9 @@ from app.contracts.admin import ManagementRole, RosterEntry, UserCreate, UserPat
 from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, membership_for
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
-from app.domain.roster_values import BRANCH_AREAS, UNASSIGNED_LOCATION, branch_key
+from app.domain.roster_values import (
+    BRANCH_AREAS, HEADQUARTERS_AREAS, HEADQUARTERS_AREA_KEY, HEADQUARTERS_WORKPLACE, UNASSIGNED_LOCATION, branch_key,
+)
 from app.domain.user_identity import available_roster_id, roster_id_for_email
 from app.repositories.user_directory import UserDirectoryRepository
 from app.services.user_management import UserManagementService, area_key_for, normalize_roster_text
@@ -132,10 +134,10 @@ def load_roster_plan(
             key = branch_key(workplace)
             if not area and not workplace:
                 area = workplace = UNASSIGNED_LOCATION
-            elif key == "虎ノ門" and area in {"東京", "本社"}:
-                if area != "本社":
+            elif key == HEADQUARTERS_WORKPLACE and area in HEADQUARTERS_AREAS:
+                if area == "東京":
                     normalized_headquarters_rows.append(row_number)
-                area, workplace = "本社", "虎ノ門"
+                workplace = HEADQUARTERS_WORKPLACE
             else:
                 expected_area = branch_areas.get(key)
                 if branch_sheets and not expected_area:
@@ -369,6 +371,12 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
             key: planned[key] for key in _SOURCE_FIELDS
             if current.get(key, "" if key == "team" else None) != planned[key]
         }
+        # A previous import stored 東京 / 虎ノ門 as 本社 / 虎ノ門. Keep that
+        # existing personnel value when it already has the same reporting key.
+        if (current.get("area") == "本社" and planned["area"] == "東京"
+                and current.get("workplace") == planned["workplace"] == HEADQUARTERS_WORKPLACE
+                and current.get("area_key") == planned["area_key"] == HEADQUARTERS_AREA_KEY):
+            changes.pop("area", None)
         # Excel uses typographic spaces in branch names such as 新　潟.
         if "workplace" in changes and branch_key(current.get("workplace")) == branch_key(planned["workplace"]):
             changes.pop("workplace")

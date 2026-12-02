@@ -587,6 +587,9 @@ export class UserManagementPage {
     const updateDepartmentFields = () => {
       const department = form.elements.department.value;
       const isMr = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department);
+      for (const option of form.elements.area.options) {
+        if (["本社", "東京"].includes(option.value)) option.disabled = isMr;
+      }
       const locations = isMr ? [...Object.keys(this.metadata.branchAreas), "未設定"] : this.metadata.workplaces;
       form.querySelector("#workplaceOptions").replaceChildren(...locations.map((value) => new Option(value)));
       if (!teamInput.disabled) teamDraft = teamInput.value;
@@ -611,7 +614,9 @@ export class UserManagementPage {
       const office = normalizeManagementText(workplace.value).replace(/\s/g, "").replace(/支店$/, "");
       const field = ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(department.value);
       if (area.value === "未設定" || office === "未設定") return area.value === office ? "" : "エリア・勤務地（両方とも未設定）";
-      if (area.value === "本社" && !field) return office === "虎ノ門" ? "" : "本社の勤務地（虎ノ門）";
+      if (["本社", "東京"].includes(area.value)) {
+        return !field && office === "虎ノ門" ? "" : "エリア・勤務地（本部は虎ノ門、MRは所属支店）";
+      }
       if (!field) return "";
       const expected = this.metadata.branchAreas[office];
       return expected === area.value ? "" : "勤務地（管理対象の支店とエリア）";
@@ -669,7 +674,7 @@ export class UserManagementPage {
       }
     };
     const updateHeadquarters = () => {
-      if (form.elements.area.value === "本社") form.elements.workplace.value = "虎ノ門";
+      if (["本社", "東京"].includes(form.elements.area.value)) form.elements.workplace.value = "虎ノ門";
     };
     updateDepartmentFields();
     if (isNew) updateHeadquarters();

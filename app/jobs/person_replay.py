@@ -545,32 +545,34 @@ def render_fallback_sql(history_sql, dataset):
                        for field in ("latency_evidence", "total_latency_ms")]
         updates = ",\n  ".join(update)
         statements.append(f"""
-CREATE TEMP TABLE _replay_{family} AS
-SELECT a.* FROM UNNEST(@replay_{family}) a
-JOIN _run_scope_by_user scope ON scope.user_id = a.user_id AND scope.roster_id = a.roster_id
-  AND scope.roster_match_count = 1
-WHERE NOT EXISTS (
-  SELECT 1 FROM _history_attempt_decisions d WHERE d.family = '{kind}'
-    AND d.old_id = a.event_id AND d.user_id = a.user_id AND d.roster_id = a.roster_id
-    AND d.conversation_id = a.conversation_id AND d.space_id = COALESCE(a.space_id, 'unattributed')
-) AND NOT EXISTS (
-  SELECT 1 FROM _run_monitor_source b
-  WHERE b.event_family = '{event_family}' AND (({match}) OR ({exact_trace}))
+-- Match conflicts before anti-joining. BigQuery can prune the independent fact
+-- scan, and each result identifies the exact input even for duplicate event IDs.
+CREATE TEMP TABLE _replay_blocked_{family} AS
+SELECT input_offset FROM UNNEST(@replay_{family}) a WITH OFFSET AS input_offset
+JOIN _run_monitor_source b ON (({match}) OR ({exact_trace}))
     AND (b.event_id = a.event_id OR {namespace})
-    AND EXISTS (SELECT 1 FROM _run_event_issues issue
-                WHERE issue.source_event_hash = b.source_event_hash AND issue.disposition = 'row_quarantined')
-) AND NOT EXISTS (
-  SELECT 1 FROM {table_id} b
-  WHERE b.{date_column} BETWEEN DATE(@analytics_start, @replay_timezone) AND DATE(@window_end, @replay_timezone)
-    AND ({match}) AND (b.event_id = a.event_id OR {namespace})
+JOIN _run_event_issues issue ON issue.source_event_hash = b.source_event_hash
+WHERE b.event_family = '{event_family}' AND issue.disposition = 'row_quarantined'
+UNION ALL
+SELECT input_offset FROM UNNEST(@replay_{family}) a WITH OFFSET AS input_offset
+JOIN {table_id} b ON ({match}) AND (b.event_id = a.event_id OR {namespace})
+WHERE b.{date_column} BETWEEN DATE(@analytics_start, @replay_timezone) AND DATE(@window_end, @replay_timezone)
     AND (b.event_id != a.event_id OR b.user_id IS DISTINCT FROM a.user_id
       OR b.roster_id IS DISTINCT FROM a.roster_id OR b.conversation_id IS DISTINCT FROM a.conversation_id
       OR (NULLIF(b.turn_id, '') IS NOT NULL AND NULLIF(a.turn_id, '') IS NOT NULL AND b.turn_id != a.turn_id)
       OR (NULLIF(b.trace_id, '') IS NOT NULL AND NULLIF(a.trace_id, '') IS NOT NULL AND b.trace_id != a.trace_id)
       OR (NULLIF(b.message_id, '') IS NOT NULL AND NULLIF(a.message_id, '') IS NOT NULL AND b.message_id != a.message_id
           AND NOT COALESCE(({input_id_bridge}), FALSE))
-      OR NOT ({namespace}))
-)
+      OR NOT ({namespace}));
+CREATE TEMP TABLE _replay_{family} AS
+SELECT a.* FROM UNNEST(@replay_{family}) a WITH OFFSET AS candidate_offset
+JOIN _run_scope_by_user scope ON scope.user_id = a.user_id AND scope.roster_id = a.roster_id
+  AND scope.roster_match_count = 1
+WHERE NOT EXISTS (
+  SELECT 1 FROM _history_attempt_decisions d WHERE d.family = '{kind}'
+    AND d.old_id = a.event_id AND d.user_id = a.user_id AND d.roster_id = a.roster_id
+    AND d.conversation_id = a.conversation_id AND d.space_id = COALESCE(a.space_id, 'unattributed')
+) AND NOT EXISTS (SELECT 1 FROM _replay_blocked_{family} b WHERE b.input_offset = candidate_offset)
 QUALIFY COUNT(*) OVER (PARTITION BY a.event_id) = 1;
 MERGE {table_id} target USING _replay_{family} source
 ON target.event_id = source.event_id

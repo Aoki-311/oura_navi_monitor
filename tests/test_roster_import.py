@@ -192,7 +192,10 @@ def test_new_workbook_requires_explicit_duplicate_choice_and_preserves_hcs_field
     assert transferred["team"] == "HCS静岡マルチ"
     assert transferred["mr_experience"] == "20年以上"
     assert next(item for item in plan.users if item["email"] == "hcs@example.com")["team"] == ""
-    assert next(item for item in plan.users if item["email"] == "hq@example.com")["area_key"] == "本社・虎ノ門"
+    hq = next(item for item in plan.users if item["email"] == "hq@example.com")
+    assert (hq["area"], hq["workplace"], hq["area_key"]) == ("東京", "虎ノ門", "本社・虎ノ門")
+    legacy = [{**item, "area": "本社"} if item == hq else item for item in plan.users]
+    assert not importer._sync_diff(plan, legacy)["updates"]
 
 
 def test_duplicate_resolution_must_select_exactly_one_source_record(hcs_workbook: Path) -> None:

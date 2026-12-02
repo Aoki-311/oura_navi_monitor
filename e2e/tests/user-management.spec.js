@@ -1,6 +1,22 @@
 const { test, expect } = require("@playwright/test");
 const { openManagedUser, installApiMocks, makeManagedUsers, managedLabels, managedUsers } = require("./fixtures");
 
+test("東京 is a headquarters area at 虎ノ門 and cannot be selected for a field MR", async ({ page }) => {
+  await installApiMocks(page);
+  await page.goto("/dashboard?page=management");
+  await page.locator("#newUser").click();
+  const form = page.locator("#userForm");
+  const area = form.locator("[name=area]");
+  await form.locator("[name=department]").selectOption("DM本社");
+  await area.selectOption("東京");
+  await expect(form.locator("[name=workplace]")).toHaveValue("虎ノ門");
+  await form.locator("[name=department]").selectOption("MR(DM)");
+  await expect(area.locator('option[value="東京"]')).toHaveJSProperty("disabled", true);
+  await form.locator("[name=workplace]").fill("大阪");
+  await form.locator("[name=workplace]").press("Tab");
+  await expect(area).toHaveValue("関西");
+});
+
 test("opening the staff form immediately focuses the name and lets the operator move straight to email", async ({ page }) => {
   await installApiMocks(page);
   await page.goto("/dashboard?page=management");

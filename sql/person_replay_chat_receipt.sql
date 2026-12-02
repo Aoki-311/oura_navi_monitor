@@ -69,12 +69,21 @@ SET chat_replay_receipts = ARRAY(
     JOIN `${PROJECT_ID}.${DATASET_ID}.answer_events` a USING (event_id, roster_id)
     WHERE a.answer_date BETWEEN DATE(@analytics_start, @replay_timezone) AND DATE(@window_end, @replay_timezone)
       AND a.record_origin = 'firestore_history'
+  ), fallback_counts AS (
+    SELECT roster_id, COUNT(DISTINCT event_id) AS n FROM fallback GROUP BY roster_id
+  ), rejected_counts AS (
+    SELECT roster_id, COUNT(DISTINCT event_id) AS n FROM rejected GROUP BY roster_id
+  ), repair_issue_counts AS (
+    SELECT roster_id, COUNT(DISTINCT event_id) AS n FROM _conversation_repair_issues GROUP BY roster_id
   )
   SELECT AS STRUCT counts.roster_id, counts.raw_count,
-    (SELECT COUNT(DISTINCT event_id) FROM fallback WHERE fallback.roster_id = counts.roster_id) AS fallback_count,
-    counts.quarantined_count + (SELECT COUNT(DISTINCT event_id) FROM rejected WHERE rejected.roster_id = counts.roster_id) + (SELECT COUNT(DISTINCT event_id) FROM _conversation_repair_issues
-      WHERE roster_id = counts.roster_id) AS quarantined_count, counts.first_observed, replay_oldest_partition, replay_expiration_days,
+    COALESCE(fallback_counts.n, 0) AS fallback_count,
+    counts.quarantined_count + COALESCE(rejected_counts.n, 0) + COALESCE(repair_issue_counts.n, 0) AS quarantined_count,
+    counts.first_observed, replay_oldest_partition, replay_expiration_days,
     coverage.retained_micros, coverage.delivery_retained_micros, counts.raw_turns, counts.raw_modes, counts.raw_answers, counts.raw_durations, counts.raw_terminals,
     final.confirmed_canonical, final.confirmed_fallback
   FROM counts JOIN _person_replay_retention coverage USING (roster_id) LEFT JOIN final_counts final USING (roster_id)
+  LEFT JOIN fallback_counts USING (roster_id)
+  LEFT JOIN rejected_counts USING (roster_id)
+  LEFT JOIN repair_issue_counts USING (roster_id)
 );

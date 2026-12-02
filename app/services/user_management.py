@@ -33,7 +33,7 @@ from app.domain.roster_values import (
     CANONICAL_AREAS,
     branch_key,
     display_workplace,
-    HEADQUARTERS_AREA,
+    HEADQUARTERS_AREAS,
     HEADQUARTERS_AREA_KEY,
     HEADQUARTERS_WORKPLACE,
     UNASSIGNED_LOCATION,
@@ -123,7 +123,7 @@ def area_key_for(*, area: str, workplace: str, department: object) -> str:
         if normalized_area == normalized_workplace:
             return UNASSIGNED_LOCATION
         raise ManagementError("invalid_roster_value", "エリアと勤務地は両方を指定するか、両方を未設定にしてください。")
-    if normalized_area == HEADQUARTERS_AREA:
+    if normalized_area in HEADQUARTERS_AREAS:
         if field_department(department):
             raise ManagementError("unknown_branch", "現場MRの勤務地は管理対象の支店から選択してください")
         if normalized_workplace != HEADQUARTERS_WORKPLACE:

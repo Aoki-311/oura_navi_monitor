@@ -156,7 +156,9 @@ class _Documents:
         self.docs = list(docs)
 
     def document(self, key):
-        return next((doc for doc in self.docs if doc.id == key), _Node(key, exists=False))
+        node = next((doc for doc in self.docs if doc.id == key), _Node(key, exists=False))
+        node.parent = self
+        return node
 
     def where(self, *, filter):
         if filter.op_string == "==":
@@ -192,7 +194,15 @@ class _Node:
         return refs
 
     def collection(self, name):
-        return self.children.get(name, _Documents())
+        collection = self.children.get(name, _Documents())
+        collection.id, collection.parent = name, self
+        return collection
+
+    @property
+    def path(self):
+        if not hasattr(self, "parent"):
+            return self.id
+        return f"{self.parent.parent.path}/{self.parent.id}/{self.id}"
 
     def get(self, **_kwargs):
         return self
@@ -201,8 +211,41 @@ class _Node:
         return dict(self.data)
 
 
+class _MetadataGroup:
+    """In-memory Firestore transport for owner-scoped document-name range queries."""
+    def __init__(self, collection):
+        self.collection = collection
+
+    def select(self, fields):
+        assert "content" not in fields
+        self.fields = fields
+        return self
+
+    def where(self, *, filter):
+        self.ranges = []
+        for branch in filter.filters:
+            lower, upper = branch.filters
+            assert (lower.field_path, lower.op_string, upper.field_path, upper.op_string) == (
+                "__name__", ">", "__name__", "<")
+            self.ranges.append((lower.value.path.split("/"), upper.value.path.split("/")))
+        return self
+
+    def stream(self, *, transaction):
+        from types import SimpleNamespace
+
+        conversations = self.collection.parent.collection("conversations")
+        for conversation in conversations.docs:
+            children = conversations.document(conversation.id).collection(self.collection.id)
+            for child in children.docs:
+                reference = children.document(child.id)
+                if any(low < reference.path.split("/") < high for low, high in self.ranges):
+                    data = {k: v for k, v in child.data.items() if k in self.fields}
+                    yield SimpleNamespace(id=child.id, reference=reference, to_dict=lambda data=data: data)
+
+
 def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_misw_tags(monkeypatch):
     monkeypatch.setattr("app.repositories.conversation_history.firestore.transactional", lambda run: run)
+    monkeypatch.setattr("app.repositories.conversation_history.CollectionGroup", _MetadataGroup)
     from fastapi.testclient import TestClient
     from app.dependencies import get_conversation_history_repository, get_user_directory_repository
     from person_number_fixtures import TestNumberDirectory, expected_number
@@ -215,7 +258,8 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
     user = {"roster_id": "member", "email": "member@example.com", "user_id": "sub", "chat_user_id": "lcs-key",
             "department": "MR(DM)", "role": "社員MR", "is_active": True}
     def owner(key, space):
-        messages = _Documents([_Node("m", {"role": "user", "timestamp": STAMP, "content": space, "modeAtSend": "internal"})])
+        mode = "internal" if space == "lcs" else "websearch"
+        messages = _Documents([_Node("m", {"role": "user", "timestamp": STAMP, "content": space, "modeAtSend": mode})])
         chat = _Node("shared", {"spaceId": space, "messageCount": 1, "updatedAt": STAMP}, children={"messages": messages})
         chats = _Documents([chat, _Node("old", {"updatedAt": STAMP})])
         return _Node(key, {"identityVerified": True, "subject": "sub", "userEmail": user["email"]}, children={"conversations": chats})
@@ -239,6 +283,7 @@ def test_production_trace_reads_only_selected_verified_root_and_rejects_missing_
             assert listing.json()["sourceWarnings"] == [{"code": "invalid_message_count" if space == "lcs" else "space_mismatch", "count": 1}]
             rows = listing.json()["conversations"]
             assert [row["conversationId"] for row in rows] == (["shared", "old"] if space == "lcs" else ["shared"])
+            assert rows[0]["modes"] == (["internal"] if space == "lcs" else ["websearch"])
             messages = endpoint.get("/api/trace/messages", params={**args, "conversation_id": "shared"}, headers=headers)
             assert messages.json()["messages"][0]["content"] == space
         blocked = endpoint.get("/api/trace/messages", params={"space": "misw", "roster_id": public_id, "conversation_id": "old"}, headers=headers)

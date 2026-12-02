@@ -812,6 +812,14 @@ def test_unknown_field_branch_is_visible_for_repair_and_cannot_be_published() ->
     assert area_key_for(area="関東A", workplace=" 新 潟支店 ", department="MR(HCS)") == "関東A"
     assert area_key_for(area="九州", workplace="沖縄支店", department="MR(ブロック)") == "九州"
     assert area_key_for(area="本社", workplace="虎ノ門", department="本社（DM）") == "本社・虎ノ門"
+    assert area_key_for(area="東京", workplace="虎ノ門", department="HCS本社") == "本社・虎ノ門"
+    assert area_key_for(area="首都圏A", workplace="東京支店", department="MR(DM)") == "首都圏A"
+    for department, workplace in (("MR(DM)", "虎ノ門"), ("MR(DM)", "東京"), ("HCS本社", "大阪")):
+        with pytest.raises(ManagementError):
+            area_key_for(area="東京", workplace=workplace, department=department)
+    hq = read_canonical_roster({**row.value, "department": "HCS本社", "role": "本部メンバー",
+                                "area": "東京", "area_key": "本社・虎ノ門", "workplace": "虎ノ門"})
+    assert hq.value["area"] == "東京" and hq.analytics_eligible and not hq.evaluation.membership.global_enabled
     with pytest.raises(ManagementError, match="支店"):
         area_key_for(area="本社", workplace="虎ノ門", department="MR(DM)")
     invalid_hq = read_canonical_roster({**row.value, "area": "本社", "area_key": "本社・虎ノ門", "workplace": "虎ノ門"})

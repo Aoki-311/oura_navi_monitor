@@ -5,6 +5,8 @@ from typing import Final
 
 
 UNASSIGNED_LOCATION: Final[str] = "未設定"
+HEADQUARTERS_AREA: Final[str] = "本社"
+HEADQUARTERS_AREAS: Final[tuple[str, str]] = (HEADQUARTERS_AREA, "東京")
 
 
 # Reporting regions from the operations workbook's branch jurisdiction sheet.
@@ -18,10 +20,9 @@ CANONICAL_AREAS: Final[tuple[str, ...]] = (
     "関西",
     "中四国",
     "九州",
-    "本社",
+    *HEADQUARTERS_AREAS,
     UNASSIGNED_LOCATION,
 )
-HEADQUARTERS_AREA: Final[str] = "本社"
 HEADQUARTERS_WORKPLACE: Final[str] = "虎ノ門"
 HEADQUARTERS_AREA_KEY: Final[str] = "本社・虎ノ門"
 
