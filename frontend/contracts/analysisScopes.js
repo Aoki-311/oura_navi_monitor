@@ -16,8 +16,12 @@ export function isSummaryRole(value) {
   return SUMMARY_ROLES.includes(value);
 }
 
+export function isFieldDepartment(department) {
+  return ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(canonicalDepartment(department));
+}
+
 export function isSummaryUser(row) {
-  return isSummaryRole(row?.role) && ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(canonicalDepartment(row?.department));
+  return isSummaryRole(row?.role) && isFieldDepartment(row?.department);
 }
 
 export function isExactSummaryRoleSet(values) {

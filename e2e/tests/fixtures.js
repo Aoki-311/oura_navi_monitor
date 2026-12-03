@@ -332,7 +332,7 @@ async function installApiMocks(page, {
         workplace: canonicalText(body.workplace),
         role: canonicalText(body.role),
         department: canonicalText(body.department),
-        team: body.department === "MR(HCS)" ? canonicalText(body.team) : "",
+        team: ["MR(DM)", "MR(HCS)", "MR(ブロック)"].includes(body.department) ? canonicalText(body.team) : "",
         hireYear: body.hire_year ?? null,
         mrExperience: canonicalText(body.mr_experience) || "-",
         labelIds: Object.hasOwn(body, "label_ids") ? [...body.label_ids] : [...(current.labelIds || [])],

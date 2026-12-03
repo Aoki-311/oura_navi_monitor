@@ -4,6 +4,7 @@ USER_LOG_COLUMNS = {
     "questionAt": "質問日時（日本時間）",
     "department": "部門",
     "area": "エリア",
+    "team": "チーム名",
     "space": "利用スペース",
     "attemptType": "質問・回答試行の区分",
     "mode": "利用モード",

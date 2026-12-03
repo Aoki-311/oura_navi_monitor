@@ -181,6 +181,7 @@ def project_user_scope(
                 "role": user.get("role"),
                 "department": user.get("department"),
                 "hire_year": user.get("hire_year"),
+                "team": user.get("team") or None,
                 "mr_experience": user.get("mr_experience"),
                 "label_ids_json": json.dumps(
                     list(user.get("label_ids") or []), ensure_ascii=False

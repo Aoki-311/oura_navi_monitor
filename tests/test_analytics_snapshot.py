@@ -75,3 +75,13 @@ def test_optional_hire_year_preserves_old_receipt_and_hashes_new_value() -> None
     prior = roster_fingerprint(original)
     assert roster_fingerprint([{**original[0], "hire_year": None}]) == prior
     assert roster_fingerprint([{**original[0], "hire_year": 2017}]) != prior
+
+
+def test_team_receipts_preserve_pre_team_publications() -> None:
+    row, = _roster("2026-08-30T01:02:03Z")
+    prior = roster_fingerprint([row])
+    for empty in (None, ""):
+        assert roster_fingerprint([{**row, "team": empty}]) == prior
+    assigned = roster_fingerprint([{**row, "team": "関西A"}])
+    assert assigned != prior
+    assert assigned != roster_fingerprint([{**row, "team": "関西B"}])

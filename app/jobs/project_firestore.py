@@ -204,6 +204,7 @@ USER_SCOPE_SCHEMA = [
     ("roster_id", "STRING"), ("user_id", "STRING"), ("name", "STRING"), ("email", "STRING"), ("email_verified_since", "TIMESTAMP"),
     ("area", "STRING"), ("area_key", "STRING"),
     ("workplace", "STRING"), ("role", "STRING"), ("department", "STRING"), ("mr_experience", "STRING"), ("hire_year", "INT64"),
+    ("team", "STRING"),
     ("label_ids_json", "STRING"), ("labels_json", "STRING"),
     ("is_active", "BOOL"), ("global_scope_enabled", "BOOL"), ("user_map_scope_enabled", "BOOL"),
     ("is_admin", "BOOL"), ("updated_at", "TIMESTAMP"),

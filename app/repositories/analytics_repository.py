@@ -160,6 +160,7 @@ class AnalyticsRepository:
               snapshot_run_id, snapshot_created_at,
               roster_id, user_id, name, email, area, area_key, workplace,
               role, department, mr_experience, hire_year, label_ids_json, labels_json,
+              JSON_VALUE(TO_JSON_STRING(scope_row), '$.team') AS team,
               is_active, global_scope_enabled, user_map_scope_enabled,
               is_admin, updated_at, roster_isolated_count,
               roster_issue_counts_json, roster_diagnostic_fingerprint,

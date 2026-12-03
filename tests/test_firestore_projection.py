@@ -5,6 +5,7 @@ from google.api_core.exceptions import DeadlineExceeded
 
 from app.jobs.project_firestore import (
     CONVERSATION_SCHEMA,
+    USER_SCOPE_SCHEMA,
     FirestoreChatReader,
     FirestoreProjector,
     ProjectionDataError,
@@ -687,6 +688,23 @@ def test_projection_validates_branch_region_and_preserves_raw_firestore_row() ->
     assert projected["area_key"] == projected["area"] == "関東A"
     assert projected["hire_year"] == 2014
     assert user["area"] == user["area_key"] == "北海道東北"
+
+
+def test_published_team_is_normalized_for_each_mr_department_and_omitted_for_headquarters():
+    projector = FirestoreProjector.__new__(FirestoreProjector)
+    user = {
+        "roster_id": "employee", "name": "利用者", "email": "employee@example.com",
+        "area": "関西", "area_key": "関西", "workplace": "大阪", "team": "　関西Ａ ",
+        "is_active": True, "updated_at": datetime(2026, 8, 24, tzinfo=timezone.utc),
+    }
+    assert dict(USER_SCOPE_SCHEMA)["team"] == "STRING"
+    for department in ("MR(DM)", "MR(HCS)", "MR(ブロック)", "DM本社"):
+        headquarters = department == "DM本社"
+        projector._directory = _Directory([{
+            **user, "department": department, "role": "本部メンバー" if headquarters else "社員MR",
+        }])
+        projected, = projector.user_scope_rows()
+        assert projected["team"] == (None if headquarters else "関西A")
 
 
 def test_bound_identity_with_missing_hr_profile_is_ingested_without_analytics_membership():

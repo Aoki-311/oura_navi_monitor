@@ -22,6 +22,7 @@ def roster_workbook(tmp_path: Path) -> Path:
         "役割",
         "テルモMR経歴",
         "備考",
+        "チーム名",
     ])
     sheet.append(["北海道東北", "札幌", "MR利用者", "mr@example.com", "社員MR", "10年", "MR"])
     sheet.append(["本社", "虎ノ門", "HC利用者", "hc@example.com", "本部メンバー", "", "本社（ヘルスケア）"])
@@ -505,8 +506,8 @@ def test_sync_refuses_missing_label_before_any_writes(hcs_workbook: Path) -> Non
 def test_hcs_headquarters_and_hire_year_are_independent_of_mr_experience(roster_workbook: Path) -> None:
     workbook = load_workbook(roster_workbook)
     sheet = workbook.active
-    sheet.cell(1, 8, "入社年度")
-    sheet.cell(2, 8, 2019)
+    sheet.cell(1, 9, "入社年度")
+    sheet.cell(2, 9, 2019)
     sheet.append(["東京", "虎ノ門", "合成本部", "hq-hcs@example.com", "本部メンバー", "5年", "本社（HCS）"])
     workbook.save(roster_workbook)
     workbook.close()
@@ -562,3 +563,18 @@ def test_import_preserves_missing_location_and_skips_equivalent_branch_spellings
     sapporo = next(user for user in existing if user["workplace"] == "札幌")
     sapporo["workplace"] = "札　幌"
     assert importer._sync_diff(plan, existing)["updates"] == []
+
+@pytest.mark.parametrize("headers", [[], ["チーム名", "HCSチーム"], ["チーム名", "チーム名"]])
+def test_import_rejects_missing_or_ambiguous_team_header(tmp_path, headers):
+    path = tmp_path / "teams.xlsx"
+    workbook = Workbook()
+    workbook.active.append([*importer.EXPECTED_HEADERS, *headers])
+    workbook.save(path)
+    with pytest.raises(ValueError, match="チーム名"):
+        load_roster_plan(path)
+
+
+def test_import_preserves_team_if_source_is_blank(roster_workbook):
+    plan = load_roster_plan(roster_workbook)
+    current = [{**row, "team": "北海道・東北DM"} if row["department"] == "MR(DM)" else row for row in plan.users]
+    assert not importer._sync_diff(plan, current)["updates"]

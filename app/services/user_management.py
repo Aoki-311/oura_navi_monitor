@@ -448,12 +448,12 @@ class UserManagementService:
             "hire_year": payload.hire_year,
             "mr_experience": (
                 normalize_roster_text(payload.mr_experience) or "-"
-                if department in (Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD)
+                if field_department(department)
                 else "-"
             ),
             "team": (
                 normalize_roster_text(payload.team)
-                if department is Department.HCS_FIELD
+                if field_department(department)
                 else ""
             ),
             "label_ids": label_ids,
@@ -546,11 +546,15 @@ class UserManagementService:
         updated["area_key"] = area_key_for(area=updated["area"], workplace=updated["workplace"], department=updated["department"])
         department = Department(updated["department"])
         updated["department"] = department.value
-        if department not in (Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD):
+        if not field_department(department):
             updated["mr_experience"] = "-"
+        if "department" in changes and "team" not in changes:
+            previous = read_canonical_roster(current).value.get("department")
+            if previous != department.value:
+                updated["team"] = ""
         updated["team"] = (
             normalize_roster_text(updated.get("team", ""))
-            if department is Department.HCS_FIELD
+            if field_department(department)
             else ""
         )
         if updated["department"] == current.get("department"):

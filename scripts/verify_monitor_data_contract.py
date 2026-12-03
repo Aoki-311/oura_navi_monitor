@@ -115,7 +115,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, set[str]] = {
         "role",
         "department",
         "mr_experience",
-        "hire_year", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version",
+        "hire_year", "team", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version",
         "label_ids_json",
         "labels_json",
         "global_scope_enabled",
@@ -343,7 +343,7 @@ def verify_storage_contract(client, dataset_ref: str, *, include_news: bool):
             observed = field_type(field)
             if observed != expected:
                 raise ValueError(f"{table_name}.{column} type mismatch: expected {expected}, got {observed}")
-            if (column in {"space_id", "user_message_id", "persistence_evidence", "hire_year", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version"}
+            if (column in {"space_id", "user_message_id", "persistence_evidence", "hire_year", "team", "email_verified_since", "roster_export_scope_json", "snapshot_scope_policy_version"}
                     and getattr(field, "mode", "") == "REQUIRED"):
                 raise ValueError(f"{table_name}.{column} must allow legacy rows without a value")
         verified_tables[table_name] = sorted(required_columns)

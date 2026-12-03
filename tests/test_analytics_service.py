@@ -1698,6 +1698,33 @@ def test_user_log_exports_attempts_at_inclusive_start_and_exclusive_end_and_neve
         service.user_log_rows(window=window, scope=AnalysisScope.GLOBAL, columns=["questionAt"], expected_run="old")
 
 
+@pytest.mark.parametrize("department,role,team,expected", [
+    ("MR(DM)", "社員MR", "大阪営業", "大阪営業"),
+    ("MR(HCS)", "コントラクトMR", "関西A", "関西A"),
+    ("MR(ブロック)", "社員MR", "関西B", "関西B"),
+    ("MR(DM)", "社員MR", None, ""),
+    ("MR(DM)", "本部メンバー", "旧所属", ""),
+    ("DM本社", "本部メンバー", "旧所属", ""),
+])
+def test_log_team_uses_published_roster_not_live_profile_or_event(department, role, team, expected):
+    window = _window(datetime.now(timezone.utc))
+    directory = _Directory()
+    person = directory.users[1] if department == "DM本社" else directory.users[0]
+    person.update(department=department, role=role, user_id="sub", team=team)
+    event = {
+        "roster_id": person["roster_id"], "user_id": "sub", "valid_question": True,
+        "question_ts": window.start_utc, "request_id": "1", "question_event_id": "q1",
+        "team": "質問時の所属",
+    }
+    analytics = _Analytics([event])
+    service = AnalyticsService(analytics=analytics, directory=directory, pipeline=_Pipeline(), settings=Settings())
+    analytics.user_log_events = lambda **kw: analytics.rows
+    person["team"] = "集計後の変更"
+    result = service.user_log_rows(window=window, scope=AnalysisScope.USER_MAP,
+                                   roster_id=expected_number(person["roster_id"]), columns=["team"])
+    assert result["rows"] == [{"team": expected}]
+
+
 def test_user_log_groups_text_by_verified_person_space_and_conversation_and_keeps_expired_rows():
     now = datetime.now(timezone.utc)
     directory = _Directory()

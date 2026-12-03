@@ -50,14 +50,14 @@ def test_deleted_roster_is_excluded_without_treating_inactive_as_deleted() -> No
     assert malformed.value["is_active"] is False
 
 
-def test_team_is_read_only_for_canonical_hcs_and_old_records_remain_valid() -> None:
+def test_team_is_read_for_canonical_mr_and_old_records_remain_valid() -> None:
     hcs = read_canonical_roster({**_valid_row(), "department": "MR（HCS）", "team": "　関西Ａ  チーム　"})
     assert hcs.value["department"] == "MR(HCS)"
     assert hcs.value["team"] == "関西A チーム"
     assert hcs.analytics_eligible is True
     assert hcs.evaluation.membership.global_enabled is True
-    dm = read_canonical_roster({**_valid_row(), "team": "残存データ"})
-    assert dm.value["team"] == ""
+    dm = read_canonical_roster({**_valid_row(), "team": "関西DM"})
+    assert dm.value["team"] == "関西DM"
     assert dm.issues == ()
 
 

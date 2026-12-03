@@ -1651,6 +1651,7 @@ class AnalyticsService:
             values = {
                 "questionAt": at.astimezone(ZoneInfo(window.timezone)).strftime("%Y-%m-%d %H:%M:%S"),
                 "department": display_department(owner["department"]), "area": owner["area"],
+                "team": (owner.get("team") or "") if summary_cohort_matches(owner) else "",
                 "space": {"lcs": "LCS", "misw": "MisW"}.get(space, "帰属未確認"),
                 "attemptType": ("初回質問" if event["is_turn_start"] else "同一質問の追加試行")
                                if event["turn_linked"] else "質問との対応未確認",

@@ -13,7 +13,7 @@ WHERE snapshot_run_id = @run_id;
 INSERT INTO `${PROJECT_ID}.${DATASET_ID}.user_scope` (
   snapshot_run_id, snapshot_scope_policy_version, snapshot_created_at,
   roster_id, user_id, name, email, email_verified_since, area, area_key, workplace, role, department,
-  mr_experience, hire_year, label_ids_json, labels_json,
+  mr_experience, hire_year, team, label_ids_json, labels_json,
   is_active, global_scope_enabled, user_map_scope_enabled,
   is_admin, updated_at, roster_isolated_count, roster_issue_counts_json, roster_export_scope_json,
   roster_diagnostic_fingerprint, global_label_catalog_status,
@@ -23,7 +23,7 @@ INSERT INTO `${PROJECT_ID}.${DATASET_ID}.user_scope` (
 SELECT
   snapshot_run_id, @scope_policy_version, snapshot_created_at,
   roster_id, user_id, name, email, email_verified_since, area, area_key, workplace, role, department,
-  mr_experience, hire_year, label_ids_json, labels_json,
+  mr_experience, hire_year, team, label_ids_json, labels_json,
   is_active, global_scope_enabled, user_map_scope_enabled,
   is_admin, updated_at, roster_isolated_count, roster_issue_counts_json, roster_export_scope_json,
   roster_diagnostic_fingerprint, global_label_catalog_status,

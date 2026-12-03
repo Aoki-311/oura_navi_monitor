@@ -15,7 +15,7 @@ from google.cloud import firestore
 from google.oauth2 import service_account
 
 from app.contracts.admin import ManagementRole, RosterEntry, UserCreate, UserPatch, normalize_email
-from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, membership_for
+from app.domain.analysis_scopes import AnalysisScope, Department, SCOPE_POLICY_VERSION, employment_type, field_department, membership_for
 from app.domain.management_errors import revision_text
 from app.domain.roster_records import read_canonical_roster_collection
 from app.domain.roster_values import (
@@ -90,7 +90,10 @@ def load_roster_plan(
             raise ValueError("expected exactly one roster sheet with the required A:G headers")
         sheet = candidates[0]
         headers = [str(value or "").strip() for value in next(sheet.values)]
-        team_column = headers.index("HCSチーム") if "HCSチーム" in headers else None
+        team_columns = [i for i, title in enumerate(headers) if title in ("チーム名", "HCSチーム")]
+        if len(team_columns) != 1:
+            raise ValueError("名簿には「チーム名」または「HCSチーム」の列を1つだけ用意してください。")
+        team_column = team_columns[0]
         year_column = headers.index("入社年度") if "入社年度" in headers else None
         source = list(sheet.iter_rows(min_row=2, values_only=True))
         branch_sheets = [tab for tab in workbook if tab.title.strip() == "DMエリア追加 支店別対象管轄エリア"]
@@ -146,6 +149,11 @@ def load_roster_plan(
                     if expected_area != area:
                         corrected_branch_rows.append(row_number)
                     area, workplace = expected_area, key
+            team = ""
+            if field_department(department) and (headers[team_column] == "チーム名" or department is Department.HCS_FIELD):
+                team = normalize_roster_text(values[team_column])
+                if team in ("-", "ー"):
+                    team = ""
             payload = RosterEntry(
                 name=normalize_roster_text(row["社員名"]),
                 email=str(row["社員メールアドレス"] or ""),
@@ -155,10 +163,10 @@ def load_roster_plan(
                 department=department,
                 mr_experience=(
                     normalize_roster_text(row["テルモMR経歴"])
-                    if department in {Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD}
+                    if field_department(department)
                     else "-"
                 ),
-                team=normalize_roster_text(values[team_column]) if team_column is not None and department is Department.HCS_FIELD else "",
+                team=team,
                 hire_year=values[year_column] if year_column is not None and values[year_column] not in (None, "") else None,
                 expected_scope_policy_version=SCOPE_POLICY_VERSION,
             )
@@ -371,6 +379,16 @@ def _sync_diff(plan: RosterPlan, existing: list[dict[str, Any]]) -> dict[str, An
             key: planned[key] for key in _SOURCE_FIELDS
             if current.get(key, "" if key == "team" else None) != planned[key]
         }
+        # Empty cells and legacy HCS-only workbooks cannot erase an existing MR team.
+        if field_department(planned["department"]):
+            same_department = (
+                field_department(current.get("department"))
+                and Department(current["department"]).value == planned["department"]
+            )
+            if same_department and not planned["team"]:
+                changes.pop("team", None)
+            elif not same_department and planned["team"]:
+                changes["team"] = planned["team"]
         # A previous import stored 東京 / 虎ノ門 as 本社 / 虎ノ門. Keep that
         # existing personnel value when it already has the same reporting key.
         if (current.get("area") == "本社" and planned["area"] == "東京"

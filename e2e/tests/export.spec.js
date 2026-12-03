@@ -240,13 +240,14 @@ test("user log options require dates and a column and never reuse another select
   const requests = [];
   await installApiMocks(page, { requests });
   await page.route("**/api/export/user-log-columns", (route) => route.fulfill({ json: { columns: [
-    { key: "questionAt", label: "質問日時" }, { key: "questionText", label: "質問本文" },
+    { key: "questionAt", label: "質問日時" }, { key: "team", label: "チーム名" }, { key: "questionText", label: "質問本文" },
   ] } }));
   await page.goto("/dashboard?preset=custom&start=2026-08-14&end=2026-08-15");
   const dialog = page.locator("#userLogDialog");
   const open = async () => {
     await chooseReport(page, "user_logs");
-    await expect(dialog.locator("input[name=columns]:checked")).toHaveCount(2);
+    await expect(dialog.locator("input[name=columns]:checked")).toHaveCount(3);
+    await expect(dialog.getByLabel("チーム名")).toBeChecked();
   };
   const save = async () => {
     const download = page.waitForEvent("download");
@@ -259,6 +260,7 @@ test("user log options require dates and a column and never reuse another select
   await expect(dialog.locator("[name=endDate]")).toHaveValue("2026-08-15");
   await expect(dialog.locator("[data-log-retention]")).toBeVisible();
   const initial = await save();
+  expect(initial.columns).toEqual(["questionAt", "team", "questionText"]);
   await open();
   await dialog.getByLabel("全選択").uncheck();
   await expect(dialog.locator("#userLogSubmit")).toBeDisabled();

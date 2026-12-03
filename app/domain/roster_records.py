@@ -197,7 +197,7 @@ def read_canonical_roster(value: object | None) -> CanonicalRosterRecord:
     )
     source["team"] = (
         " ".join(unicodedata.normalize("NFKC", str(source.get("team") or "")).split())
-        if evaluation.department is Department.HCS_FIELD
+        if field_department(evaluation.department)
         else ""
     )
     source["employment_type"] = employment_type(evaluation.normalized_role, evaluation.department)

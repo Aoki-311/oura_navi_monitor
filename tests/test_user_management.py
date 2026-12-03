@@ -285,21 +285,24 @@ def test_hcs_team_roundtrip_edit_clear_and_transfer_preserve_user_identity() -> 
     assert directory.audit[-1]["after"]["team"] == ""
 
 
-@pytest.mark.parametrize("department", ["MR(DM)", "DM専任", "ヘルスケア本社", "DM本社", "管理者"])
-def test_non_hcs_create_and_edit_never_save_submitted_team(department: str) -> None:
+@pytest.mark.parametrize("department,can_save", [
+    ("MR(DM)", True), ("DM専任", True), ("MR(ブロック)", True),
+    ("ヘルスケア本社", False), ("DM本社", False), ("管理者", False),
+])
+def test_only_mr_can_save_team(department: str, can_save: bool) -> None:
     manager, _ = service()
     user = manager.create_user(
         user_create(
             name="利用者", email="field@example.com", area="関西", workplace="大阪",
-            role="社員MR", department=department, team="入力不可のチーム",
+            role="社員MR", department=department, team="関西チーム",
         ),
         actor="admin@example.com",
     )
-    assert user["team"] == ""
+    assert user["team"] == ("関西チーム" if can_save else "")
     updated = manager.update_user(
         user["roster_id"], patch_for(user, team="別のチーム"), actor="admin@example.com",
     )
-    assert updated["team"] == ""
+    assert updated["team"] == ("別のチーム" if can_save else "")
 
 
 def test_hcs_team_is_optional_and_legacy_department_is_canonicalized_on_edit() -> None:

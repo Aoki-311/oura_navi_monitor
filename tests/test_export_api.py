@@ -275,7 +275,7 @@ def user_log_client(monkeypatch):
         def user_log_rows(self, **kwargs):
             calls.append(kwargs)
             row = {key: "" for key in USER_LOG_COLUMNS}
-            row.update(questionAt="2026-08-24 23:59:59", questionText="=数式,質問", answerText="回答\n続き")
+            row.update(questionAt="2026-08-24 23:59:59", team="関西チーム", questionText="=数式,質問", answerText="回答\n続き")
             return {"rows": [row], "publishedRunId": "pub", "rosterFingerprint": "roster",
                     "contentFingerprint": "content", "scopePolicyVersion": "policy",
                     "freshness": {"dataThrough": "2026-08-25T00:00:00Z"}}
@@ -361,6 +361,7 @@ def test_user_log_catalog_default_and_selected_columns(user_log_client, monkeypa
     reader = csv.DictReader(io.StringIO(download.content.decode("utf-8-sig"), newline=""))
     assert reader.fieldnames == [c["label"] for c in catalog]
     row, = reader
+    assert row["チーム名"] == "関西チーム"
     assert row["質問本文"] == "'=数式,質問" and row["回答本文"] == "回答\n続き"
 
     monkeypatch.setitem(app.dependency_overrides, get_export_history_factory,

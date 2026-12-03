@@ -347,10 +347,11 @@ class NewsUsageRepository:
               snapshot_run_id, snapshot_created_at, roster_id, user_id,
               name, email, area, area_key, workplace, role, department,
               mr_experience, hire_year, label_ids_json, is_active, global_scope_enabled,
+              JSON_VALUE(TO_JSON_STRING(scope_row), '$.team') AS team,
               user_map_scope_enabled, is_admin, updated_at,
               roster_isolated_count, roster_issue_counts_json,
               roster_diagnostic_fingerprint
-            FROM {self._view('user_scope')}
+            FROM {self._view('user_scope')} AS scope_row
             WHERE snapshot_run_id = @roster_snapshot_run_id
             ORDER BY roster_id
             """,

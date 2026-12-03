@@ -45,8 +45,9 @@ def roster_fingerprint(
             "department": str(item.get("department") or ""),
             "area_key": str(item.get("area_key") or ""),
             "workplace": str(item.get("workplace") or ""),
-            # Omit absent years to preserve receipts of immutable legacy runs.
+            # Omit absent optional fields to preserve receipts of immutable legacy runs.
             **({"hire_year": item["hire_year"]} if item.get("hire_year") is not None else {}),
+            **({"team": item["team"]} if item.get("team") else {}),
             "mr_experience": str(item.get("mr_experience") or ""),
             "label_ids": sorted(
                 str(value) for value in list(item.get("label_ids") or [])

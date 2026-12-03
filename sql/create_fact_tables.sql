@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
   department STRING,
   mr_experience STRING,
   hire_year INT64,
+  team STRING,
   label_ids_json STRING,
   labels_json STRING,
   is_active BOOL,
@@ -295,6 +296,7 @@ CREATE TABLE IF NOT EXISTS `${PROJECT_ID}.${DATASET_ID}.user_scope` (
 CLUSTER BY snapshot_run_id, roster_id, area_key, department;
 ALTER TABLE `${PROJECT_ID}.${DATASET_ID}.user_scope`
 ADD COLUMN IF NOT EXISTS hire_year INT64,
+ADD COLUMN IF NOT EXISTS team STRING,
 ADD COLUMN IF NOT EXISTS snapshot_scope_policy_version STRING,
 ADD COLUMN IF NOT EXISTS snapshot_run_id STRING,
 ADD COLUMN IF NOT EXISTS snapshot_created_at TIMESTAMP,

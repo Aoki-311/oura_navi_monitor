@@ -92,12 +92,11 @@ test("a response from another cohort is rejected", async ({ page }) => {
   await expect(reportOption(page, "overview_users")).toBeDisabled();
 });
 
-test("HCS team and MR experience save and reopen, and leaving HCS clears the team", async ({ page }) => {
+test("MR teams save and reopen without carrying an old team across departments", async ({ page }) => {
   const requests = [];
   await installApiMocks(page, { requests });
   await page.goto("/dashboard?page=management");
   await page.getByRole("button", { name: "ユーザーを追加", exact: true }).click();
-  await expect(page.locator('[name="team"]')).toBeDisabled();
   await page.locator('[name="name"]').fill("HCS 新規ユーザー");
   await page.locator('[name="email"]').fill("new-hcs@example.com");
   await page.locator('[name="area"]').selectOption("関西");
@@ -120,20 +119,22 @@ test("HCS team and MR experience save and reopen, and leaving HCS clears the tea
   await page.locator('[name="team"]').fill("大阪チーム");
   await page.locator('[name="mr_experience"]').fill("20年以上");
   await page.locator('[name="department"]').selectOption("DM本社");
+  await expect(page.locator('[name="team"]')).toBeDisabled();
   await expect(page.locator('[name="team"]')).toHaveValue("");
   await expect(page.locator('[name="mr_experience"]')).toHaveValue("-");
   await page.locator('[name="department"]').selectOption("MR(HCS)");
   await expect(page.locator('[name="team"]')).toHaveValue("大阪チーム");
   await expect(page.locator('[name="mr_experience"]')).toHaveValue("20年以上");
   await page.locator('[name="department"]').selectOption("MR(DM)");
-  await expect(page.locator('[name="team"]')).toBeDisabled();
+  await expect(page.locator('[name="team"]')).toBeEnabled();
   await expect(page.locator('[name="team"]')).toHaveValue("");
+  await page.locator('[name="team"]').fill("関西DM");
   await expect(page.locator("#userForm").getByRole("button", { name: "保存", exact: true })).toBeEnabled();
   await page.locator("#userForm").getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.locator(".drawer")).toHaveCount(0);
-  expect(requests.find((row) => row.path.startsWith("/api/admin/users/") && row.method === "PATCH").body).toMatchObject({ department: "MR(DM)", team: "", mr_experience: "20年以上" });
+  expect(requests.find((row) => row.path.startsWith("/api/admin/users/") && row.method === "PATCH").body).toMatchObject({ department: "MR(DM)", team: "関西DM", mr_experience: "20年以上" });
   await row.getByRole("button", { name: "編集", exact: true }).click();
-  await expect(page.locator('[name="team"]')).toHaveValue("");
+  await expect(page.locator('[name="team"]')).toHaveValue("関西DM");
 });
 
 test("an existing HCS user can save an empty optional team and legacy DM remains editable", async ({ page }) => {
@@ -148,7 +149,7 @@ test("an existing HCS user can save an empty optional team and legacy DM remains
   await installApiMocks(page, { managedUsersOverride: { users: [{ ...managedUsers.users[0], department: "DM専任" }] } });
   await openManagedUser(page);
   await expect(page.locator('[name="department"]')).toHaveValue("MR(DM)");
-  await expect(page.locator('[name="team"]')).toBeDisabled();
+  await expect(page.locator('[name="team"]')).toBeEnabled();
 });
 
 
