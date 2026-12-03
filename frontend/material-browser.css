@@ -14,7 +14,7 @@
 .materialBrowserSide code, .materialDatastore, .materialUri, .materialLibraryCards small { color: var(--muted); overflow-wrap: anywhere; }
 .materialBrowserSide .materialLibrary, .materialLibraryCards button { text-align: left; padding: 10px 12px; min-width: 0; }
 .materialLibraryCards button { display: grid; gap: 4px; }
-.materialBrowserBody { padding: clamp(16px, 2.5vw, 32px); }
+.materialBrowserBody { padding: clamp(16px, 2.5vw, 32px); grid-template-columns: minmax(0, 1fr); }
 .materialBrowserBody header { display: grid; gap: 5px; }
 .materialBrowserBody h3 { overflow-wrap: anywhere; }
 .materialUri { display: block; font-size: .85rem; line-height: 1.55; }
@@ -69,11 +69,12 @@
 .materialPickerButton:focus-within { outline: 2px solid var(--cyan); outline-offset: 2px; }
 .materialDraftFields { min-width: 0; margin: 0; padding: 0; border: 0; }
 .materialDraft > [data-material-upload-start] { justify-self: start; }
-.materialUploads { display: grid; gap: 10px; padding-block: 14px; border-block: 1px solid var(--line); }
+.materialUploads { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-block: 14px; border-block: 1px solid var(--line); }
 .materialUploadHeader, .materialUploadList li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
 .materialUploads article, .materialUploadList li > div { display: grid; gap: 5px; overflow-wrap: anywhere; }
 .materialUploads progress { width: 100%; height: 8px; accent-color: var(--cyan); }
-.materialUploads select { max-width: 100%; }
+.materialUploads > label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.materialUploads select { width: 100%; min-width: 0; max-width: 36rem; }
 .materialUploadList { display: grid; margin: 0; padding: 0; list-style: none; }
 .materialUploadList li { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .materialUploadList small, .materialUploadList li span { color: var(--muted); font-size: 14px; }
