@@ -15,6 +15,7 @@ from app.routers.admin import router as admin_router
 from app.routers.analytics import router as analytics_router
 from app.routers.export import router as export_router
 from app.routers.health import router as health_router
+from app.routers.materials import router as materials_router
 from app.routers.news_usage import router as news_usage_router
 from app.routers.rag_versions import router as rag_versions_router
 from app.routers.trace import router as trace_router
@@ -42,6 +43,7 @@ app.include_router(trace_router)
 app.include_router(export_router)
 app.include_router(news_usage_router)
 app.include_router(rag_versions_router)
+app.include_router(materials_router)
 
 frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
 if frontend_dir.exists():

@@ -6,7 +6,7 @@ import { OverviewPage } from "./pages/overviewPage.js";
 import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeControl, overviewDateFields, overviewRouteDates } from "./components/dateRangeControl.js";
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
-import { MaterialsPage } from "./rag-versions.js";
+import { MaterialsPage } from "./pages/materialBrowserPage.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
 import { bindUserLogDialog } from "./components/userLogExport.js";
 

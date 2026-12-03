@@ -1,0 +1,353 @@
+import { escapeHtml as h } from "../components/dom.js";
+import { MaterialsPage as ExistingReplacements } from "../rag-versions.js";
+
+const API = "/api/admin/materials";
+// Keep local file selections while navigating Monitor in the same document.
+// Reloading the dashboard drops file handles, and no filenames are written to browser storage.
+const draftsByDashboard = new WeakMap();
+const modes = { add: "新規追加", replace: "差し替え", delete: "削除" };
+const extension = /\.(pdf|docx|pptx|xlsx|txt)$/i;
+const draftRow = () => ({ query: "", term: "", result: null, target: null, file: null, loading: false, error: "", requestId: 0 });
+const newLibrary = () => ({ mode: "add", prefix: "", drafts: new Map(), replace: [draftRow()], delete: [draftRow()] });
+const baseName = path => path.split("/").pop();
+const sameObject = (a,b) => a && b && a.path === b.path && a.generation === b.generation
+  && JSON.stringify(a.docIds) === JSON.stringify(b.docIds) && a.sourceStatus === b.sourceStatus && a.indexStatus === b.indexStatus;
+const formatSize = size => size >= 1048576 ? (size / 1048576).toLocaleString("ja-JP", {maximumFractionDigits: 1}) + " MB"
+  : size >= 1024 ? Math.ceil(size / 1024) + " KB" : size + " B";
+const byteLabel = size => Number.isSafeInteger(size) && size >= 0 ? formatSize(size) : "—";
+const button = (attrs, text, cls = "ghostButton", disabled = false) =>
+  `<button type="button" class="${cls}" ${attrs} ${disabled ? "disabled" : ""}>${h(text)}</button>`;
+const busy = text => `<span class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(text)}</span>`;
+const warning = text => `<p class="materialBrowserError" role="alert">${h(text)}</p>`;
+const selectMode = (row, mode) => {
+  if (mode === "replace") return row.selectable && row.sourceStatus === "present" && row.indexStatus === "present" && row.docIds.length === 1;
+  return [row.sourceStatus, row.indexStatus].every(s => s === "present" || s === "absent")
+    && (row.sourceStatus === "present" || row.indexStatus === "present") && row.docIds.length <= 1;
+};
+const statusTags = row => [["原本", row.sourceStatus],["検索登録", row.indexStatus]].map(([label,state]) =>
+  `<span class="materialBrowserTag" data-status="${h(state)}">${label} ${({present:"あり", absent:"なし", unknown:"未確認"})[state] || "未確認"}</span>`).join("");
+function fileProblem(file) {
+  const path = file.webkitRelativePath || file.name;
+  if (!path || path.split("/").some(p => !p || p === "." || p === ".." || /[\\\u0000-\u001f]/u.test(p))) return "ファイル名または保存先を確認してください。";
+  if (!file.size) return "空のファイルです。";
+  if (!extension.test(file.name)) return "対象外のファイル形式です。";
+  return "";
+}
+
+export class MaterialsPage {
+  constructor(root, { signal }) {
+    this.root = root;
+    this.signal = signal;
+    this.bu = "";
+    this.library = null;
+    this.libraries = [];
+    this.states = draftsByDashboard.get(root) || new Map();
+    draftsByDashboard.set(root, this.states);
+    this.navigation = 0;
+    this.navigationBusy = false;
+    this.navigationError = "";
+    this.listing = null;
+  }
+
+  load() {
+    this.host = document.createElement("section");
+    this.host.className = "materialBrowser";
+    this.root.replaceChildren(this.host);
+    this.host.addEventListener("click", e => this.click(e), {signal:this.signal});
+    this.host.addEventListener("input", e => this.input(e), {signal:this.signal});
+    this.host.addEventListener("change", e => this.change(e), {signal:this.signal});
+    this.host.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.isComposing && e.target.matches("[data-material-query]")) {
+        e.preventDefault(); void this.lookup(this.rowIndex(e.target));
+      }
+    }, {signal:this.signal});
+    this.render();
+  }
+
+  async get(endpoint, params) {
+    const response = await fetch(API + endpoint + "?" + new URLSearchParams(params), {
+      credentials: "same-origin", cache: "no-store", signal: AbortSignal.any([this.signal, AbortSignal.timeout(90000)]),
+      headers: {Accept:"application/json"}
+    });
+    if (!response.ok) {
+      if ([401,403].includes(response.status)) {
+        this.states.clear();
+        this.libraries=[]; this.library=null; this.listing=null;
+        this.navigationError="この資料を表示する権限を確認してください。";
+        this.render();
+        throw new Error(this.navigationError);
+      }
+      throw new Error("クラウドの一覧を取得できませんでした。もう一度お試しください。");
+    }
+    try { return await response.json(); }
+    catch { throw new Error("ログイン状態を確認して、再読み込みしてください。"); }
+  }
+
+  state() { return this.states.get(this.library?.id); }
+  currentDraft() {
+    const state = this.state();
+    if (!state.drafts.has(state.prefix)) state.drafts.set(state.prefix, []);
+    return state.drafts.get(state.prefix);
+  }
+  async selectBu(bu) {
+    const seq = ++this.navigation;
+    Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:""});
+    this.render();
+    try {
+      const result = await this.get("/libraries",{bu});
+      if (seq === this.navigation) this.libraries = result.libraries.filter(row => row.bu === bu);
+    } catch(e) {
+      if (seq === this.navigation) this.navigationError = e.message;
+    } finally {
+      if (seq === this.navigation) {this.navigationBusy=false;this.render();}
+    }
+  }
+  selectLibrary(id) {
+    const lib = this.libraries.find(row => row.id === id && row.bu === this.bu);
+    if (!lib) return;
+    this.library = lib;
+    if (!this.states.has(id)) this.states.set(id,newLibrary());
+    return this.openFolder(this.state().prefix || lib.folder);
+  }
+  async openFolder(path, more = false) {
+    const l = this.library;
+    if (!l || !(path === l.folder || path.startsWith(l.folder + "/"))) return;
+    const seq = ++this.navigation;
+    const token = more ? this.listing?.nextPageToken : "";
+    if (more && !token) return;
+    this.state().prefix = path;
+    if (!more) this.listing = null;
+    this.navigationBusy = true; this.navigationError = ""; this.render();
+    try {
+      const args = {bu:l.bu,prefix:path};
+      if (token) args.page_token = token;
+      const page = await this.get("/"+encodeURIComponent(l.id)+"/folders", args);
+      if (seq !== this.navigation) return;
+      const uniquePaths = rows => [...new Map(rows.map(row => [row.path,row])).values()];
+      this.listing = {folders:uniquePaths([...(this.listing?.folders || []),...page.folders]),
+        files:uniquePaths([...(this.listing?.files || []),...page.files]),nextPageToken:page.nextPageToken};
+    } catch(e) {
+      if (seq === this.navigation) this.navigationError=e.message;
+    } finally {
+      if (seq === this.navigation) {this.navigationBusy=false;this.render();}
+    }
+  }
+
+  async lookup(index) {
+    const l=this.library, state=this.state(), mode=state.mode;
+    if (mode === "add") return;
+    const rows=state[mode], row=rows[index], term=row?.query.trim();
+    if (!term) return;
+    const id=++row.requestId;
+    row.loading=true; row.error=""; this.render();
+    try {
+      const result=await this.get("/"+encodeURIComponent(l.id)+"/lookup",{bu:l.bu,q:term});
+      if (row.requestId!==id || !rows.includes(row)) return;
+      const old=row.target;
+      row.result=result;row.term=term;row.target=null;
+      if (result.complete && !result.truncated) {
+        const eligible = found => selectMode(found,mode) && !rows.some(other => other!==row && other.target?.path===found.path);
+        const retained=result.matches.find(found => sameObject(old,found) && eligible(found));
+        const unique=result.matches.length===1 && eligible(result.matches[0]) ? result.matches[0] : null;
+        row.target=retained||unique;
+        if (!retained) row.file=null;
+      } else row.file=null;
+    } catch(e) {
+      if (row.requestId===id) {row.result=null;row.target=null;row.file=null;row.error=e.message;}
+    } finally {
+      if (row.requestId===id) row.loading=false;
+      if (l.id===this.library?.id && mode===this.state()?.mode) this.render();
+    }
+  }
+
+  render() {
+    if (this.signal.aborted || !this.host?.isConnected) return;
+    const l=this.library;
+    const focused=this.host.contains(document.activeElement) && document.activeElement.matches("[data-material-query]") ? document.activeElement : null;
+    const cursor=focused && {id:focused.id,start:focused.selectionStart,end:focused.selectionEnd};
+    this.host.innerHTML=`<div class="pageHeading"><div><h2>資料管理</h2></div>
+      ${button("data-material-legacy","従来のLCS換版手続き")}</div>
+      <div class="materialBrowserBu"><strong>BUを選択</strong>${["lcs","misw"].map(id=>button('data-material-bu="'+id+'" aria-pressed="'+(id===this.bu)+'"',id==="lcs"?"LCS":"MisW")).join("")}</div>
+      ${this.bu ? this.libraryLayout(l) : '<section class="panel materialBrowserBlank">資料を確認するBUを選んでください。</section>'}`;
+    this.bindFilePickers();
+    if (cursor) {
+      const field=this.host.querySelector("#"+cursor.id);
+      if (field) { field.focus({preventScroll:true}); field.setSelectionRange(cursor.start,cursor.end); }
+    }
+  }
+  bindFilePickers() {
+    const library = this.library;
+    if (!library) return;
+    const state = this.state();
+    const stillAuthorized = () => !this.signal.aborted && this.states.get(library.id) === state;
+
+    // A folder or lookup response can redraw the screen while the OS file chooser is open.
+    // Bind to the input itself and retain its original destination, even if it is detached.
+    const inputs = this.host.querySelectorAll("[data-material-files], [data-material-directory]");
+    if (inputs.length) {
+      const draft = this.currentDraft();
+      for (const input of inputs) {
+        input.onchange = () => {
+          if (!stillAuthorized() || !input.files.length) return;
+          for (const file of input.files) draft.push({file, rel: file.webkitRelativePath || file.name, issue: ""});
+          this.checkDraft(draft);
+          this.render();
+        };
+      }
+    }
+
+    for (const input of this.host.querySelectorAll("[data-material-new-file]")) {
+      const row = state.replace[this.rowIndex(input)];
+      const old = row.target;
+      input.onchange = () => {
+        const file = input.files[0];
+        if (!file || !stillAuthorized() || !state.replace.includes(row) || !sameObject(old, row.target)) return;
+        row.error = fileProblem(file);
+        row.file = row.error ? null : file;
+        this.render();
+      };
+    }
+  }
+
+  libraryLayout(l) {
+    const nav=this.libraries.map(row=>button('data-material-library="'+h(row.id)+'" aria-pressed="'+(l?.id===row.id)+'"',row.folder,"materialLibrary")).join("");
+    let body="";
+    if (!l) {
+      body=this.navigationBusy?busy("ライブラリを読み込んでいます…"):this.navigationError?
+        warning(this.navigationError)+button("data-material-retry","再読み込み"):`<h3>ライブラリを選択</h3><div class="materialLibraryCards">${this.libraries.map(row=>`<button type="button" data-material-open="${h(row.id)}"><strong>${h(row.folder)}</strong><small>${h(row.id)}</small></button>`).join("") || "利用できるライブラリはありません。"}</div>`;
+    } else {
+      const state=this.state(), prefix=state.prefix,parts=prefix.split("/");
+      const crumb=parts.map((v,i)=>button('data-material-folder="'+h(parts.slice(0,i+1).join("/"))+'"',v,"linkButton")).join('<span aria-hidden="true"> / </span>');
+      body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
+        <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
+        <div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>
+        ${state.mode==="add"?this.uploadSection():this.searchSection()}
+        ${this.navigationError?warning(this.navigationError)+button("data-material-retry","一覧を再読み込み"):""}
+        ${this.navigationBusy?busy("フォルダを読み込んでいます…"):""}
+        ${this.listing?this.folderTable():""}`;
+    }
+    return `<div class="materialBrowserLayout"><aside class="panel materialBrowserSide"><h3>ライブラリ</h3>${this.libraries.length?'<code>'+h("gs://"+this.libraries[0].bucket)+'</code>':""}${nav}</aside><section class="panel materialBrowserBody">${body}</section></div>`;
+  }
+  folderTable() {
+    const {folders,files,nextPageToken}=this.listing;
+    const rows=folders.map(f=>`<tr><td>${button('data-material-folder="'+h(f.path)+'"',f.name,"linkButton materialFolder")}</td><td>フォルダ</td><td>—</td></tr>`)
+      .concat(files.map(f=>`<tr><td>${h(f.name)}</td><td>ファイル</td><td>${byteLabel(f.size)}</td></tr>`));
+    return `<section class="materialDirectory"><h4>フォルダの内容</h4>${rows.length?`<table><thead><tr><th>名前</th><th>種類</th><th>サイズ</th></tr></thead><tbody>${rows.join("")}</tbody></table>`:'<p>このフォルダは空です。</p>'}
+      ${nextPageToken?button("data-material-more","続きを表示","ghostButton",this.navigationBusy):""}</section>`;
+  }
+  uploadSection() {
+    const rows=this.currentDraft(), ready=rows.filter(row=>!row.issue).length;
+    return `<div class="materialDraft"><h4>追加するファイル</h4><p class="materialHelp">この端末でファイルを選択できます。アップロードの実行はまだ利用できません。</p>
+      <div class="materialActions">${button("data-select-files",rows.length?"＋ ファイルを追加":"ファイルを選ぶ","primaryButton",!this.listing)}
+      ${button("data-select-dir",rows.length?"＋ フォルダを追加":"フォルダを選ぶ","ghostButton",!this.listing)}
+      ${this.listing ? '<input hidden type="file" multiple data-material-files><input hidden type="file" multiple webkitdirectory data-material-directory>' : ""}</div>
+      ${rows.length?`<p class="materialCount">選択した ${rows.length} 件のうち、対象 ${ready} 件</p><ul class="materialDraftList">${rows.map((row,i)=>`<li data-material-draft-file><div><strong>${h(row.rel)}</strong><small>${h(row.issue||byteLabel(row.file.size))}</small></div>${button('data-material-remove-file="'+i+'"',"外す")}</li>`).join("")}</ul>`:""}</div>`;
+  }
+  searchSection() {
+    const state=this.state(), mode=state.mode,rows=state[mode];
+    return `<section class="materialDraft"><h4>${mode==="replace"?"資料を差し替える":"削除する資料を探す"}</h4>
+      <p class="materialHelp">${mode==="replace"?"このライブラリで旧資料を検索し、その直下に新版を指定します。ここでは照合と選択まで行えます。":"このライブラリ全体で原本と検索登録を照合します。ここでは対象の確認まで行えます。"}</p>
+      ${rows.map((row,i)=>this.pair(row,i,mode)).join("")}
+      ${button("data-material-plus",mode==="replace"?"＋ 差し替える資料を追加":"＋ ファイル名を追加")}</section>`;
+  }
+  pair(row,i,mode) {
+    const result=row.result;
+    return `<article class="materialPair" data-material-pair="${i}"><div class="materialPairHeading"><label for="material-query-${i}">旧ファイル名</label>
+      ${this.state()[mode].length>1?button("data-material-remove-pair","この行を外す","linkButton"):""}</div>
+      <div class="materialQuery"><input data-material-query id="material-query-${i}" type="search" value="${h(row.query)}" placeholder="ファイル名またはその一部" autocomplete="off">
+      ${button("data-material-find",row.loading?"照合中…":"資料を探す","ghostButton",row.loading)}</div>
+      ${row.error?warning(row.error):""}
+      ${result?`<div data-material-results>${!result.complete?warning("照合を完了できませんでした。再検索してください。"):result.truncated?warning("候補が多いため、ファイル名を絞ってください。"):""}
+         ${result.matches.length>1 && result.complete && !result.truncated?'<p class="materialHelp">保存先を確認して1件選択してください。</p>':""}
+         ${result.matches.map((found,k)=>this.candidate(row,found,k,mode)).join("")}
+         ${!result.matches.length && result.complete && !result.truncated?'<p>該当する資料はありません。新しい資料は「新規追加」から選択できます。</p>':""}</div>`:""}</article>`;
+  }
+  candidate(row,found,index,mode) {
+    const selected=row.target?.path===found.path;
+    const other=this.state()[mode].some(r=>r!==row && r.target?.path===found.path);
+    const enabled=row.result.complete && !row.result.truncated && selectMode(found,mode) && !other;
+    return `<div data-material-result class="materialCandidate${selected?" chosen":""}">
+      <label><input type="checkbox" data-material-match="${index}" ${selected?"checked":""} ${enabled?"":"disabled"}><strong>${h(found.name)}</strong></label>
+      <code class="materialUri">${h(found.uri)}</code><div class="materialTags">${statusTags(found)}</div>
+      ${found.docIds.length?`<details><summary>文書IDを確認</summary>${found.docIds.map(id=>`<code class="materialUri">${h(id)}</code>`).join("")}</details>`:""}
+      ${other?'<small>ほかの行で選択済みです。</small>':!enabled&&row.result.complete&&!row.result.truncated?'<small>資料を特定できるまで選択できません。</small>':""}
+      ${mode==="replace"&&selected?`<div class="materialPairFile"><span>差し替え用の新版</span><label class="materialPickerButton">${row.file?"新版を選び直す":"新版を選ぶ"}<input class="srOnly" type="file" data-material-new-file aria-label="${h(found.name)}の新版を選ぶ" accept=".pdf,.docx,.pptx,.xlsx,.txt"></label>
+      ${row.file?`<strong>${h(row.file.name)} <small>${byteLabel(row.file.size)}</small></strong>`:""}</div>`:""}</div>`;
+  }
+
+  rowIndex(el) {return Number(el.closest("[data-material-pair]")?.dataset.materialPair);}
+  async click(event) {
+    const b=event.target.closest("button");
+    if (!b || !this.host.contains(b)) return;
+    const d=b.dataset;
+    if ("materialLegacy" in d) {
+      const shell=document.createElement("div");
+      const back=document.createElement("button");back.type="button";back.className="ghostButton";back.textContent="資料管理に戻る";
+      const page=document.createElement("div");
+      shell.append(back,page);this.root.replaceChildren(shell);
+      const local=new AbortController();
+      back.onclick=()=>{local.abort();this.root.replaceChildren(this.host);this.render();};
+      const legacySignal=AbortSignal.any([this.signal,local.signal]);
+      try { await new ExistingReplacements(page,{signal:legacySignal}).load(); }
+      catch (e) { if (!legacySignal.aborted) page.insertAdjacentHTML("afterbegin",warning("換版状況を取得できませんでした。")); }
+      return;
+    }
+    if (d.materialBu) return this.selectBu(d.materialBu);
+    if ("materialRetry" in d) return this.library ? this.openFolder(this.state().prefix,!!this.listing?.nextPageToken) : this.selectBu(this.bu);
+    if (d.materialLibrary||d.materialOpen) return this.selectLibrary(d.materialLibrary||d.materialOpen);
+    if (!this.library) return;
+    const state=this.state();
+    if (d.materialFolder) return this.openFolder(d.materialFolder);
+    if ("materialMore" in d) return this.openFolder(state.prefix,true);
+    if (d.materialMode) {state.mode=d.materialMode;this.render();return;}
+    if ("selectFiles" in d || "selectDir" in d) {
+      this.host.querySelector("selectDir" in d?"[data-material-directory]":"[data-material-files]").click();return;
+    }
+    if ("materialRemoveFile" in d) {
+      this.currentDraft().splice(Number(d.materialRemoveFile),1);this.checkDraft();this.render();return;
+    }
+    const rows=state[state.mode];if (!Array.isArray(rows)) return;
+    const index=this.rowIndex(b);
+    if ("materialPlus" in d) {rows.push(draftRow());this.render();const fields=this.host.querySelectorAll("[data-material-query]");fields[fields.length-1].focus();}
+    if ("materialRemovePair" in d) {rows.splice(index,1);this.render();}
+    if ("materialFind" in d) return this.lookup(index);
+  }
+  input(event) {
+    const el=event.target;
+    if (!el.matches("[data-material-query]")) return;
+    const row=this.state()[this.state().mode][this.rowIndex(el)];
+    row.query=el.value;row.requestId++;row.loading=false;
+    if (row.result || row.error || row.target || row.term) {
+      row.result=null;row.target=null;row.term="";row.error="";row.file=null;
+      const i=this.rowIndex(el),pos=el.selectionStart;
+      this.render();
+      const next=this.host.querySelector(`[data-material-pair="${i}"] [data-material-query]`);next.focus();next.setSelectionRange(pos,pos);
+    } else {
+      const find=el.closest("[data-material-pair]").querySelector("[data-material-find]");find.disabled=false;find.textContent="資料を探す";
+    }
+  }
+  checkDraft(draft = this.currentDraft()) {
+    const known=new Set();
+    // The current directory listing can be paginated. The server performs the authoritative
+    // collision check when uploads are introduced; only reject duplicates in this draft here.
+    for (const row of draft) {
+      const key=row.rel.normalize("NFC");
+      row.issue=fileProblem(row.file) || (known.has(key)?"同じ保存先が既に選ばれています。":"");
+      if (!row.issue) known.add(key);
+    }
+  }
+  change(event) {
+    const el=event.target,state=this.state();
+    if (!state) return;
+
+    const row=state[state.mode]?.[this.rowIndex(el)];
+    if (!row) return;
+    if (el.matches("[data-material-match]")) {
+      const found=row.result?.matches[Number(el.dataset.materialMatch)];
+      if (!found || !row.result.complete || row.result.truncated || !selectMode(found,state.mode)) return;
+      const duplicate=state[state.mode].some(r=>r!==row && r.target?.path===found.path);
+      if (duplicate) return;
+      row.target=el.checked?found:null;row.file=null;row.error="";this.render();
+    }
+  }
+}

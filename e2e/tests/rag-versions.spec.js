@@ -57,6 +57,7 @@ test("the fourth tab verifies the upload, then sends one confirmed replacement a
     return json(route, current);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await fill(page);
   await page.locator("#preview").click();
   await expect(page.locator("#register")).toBeEnabled();
@@ -94,6 +95,7 @@ test("a lost acknowledgement is recovered from the server after reload without s
     return json(route, null);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await fill(page);
   await page.locator("#preview").click();
   await expect(page.locator("#notice")).toContainText("再読込");
@@ -101,6 +103,7 @@ test("a lost acknowledgement is recovered from the server after reload without s
   const saved = await page.evaluate(() => JSON.stringify(sessionStorage));
   expect(saved).not.toContain(input.old_manifest);
   await page.reload();
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#register")).toBeEnabled();
   await expect(page.locator("#comparison")).toContainText("旧資料.pdf");
   expect(posts).toBe(1);
@@ -122,6 +125,7 @@ test("an unavailable receipt from a different administrator never blocks the nex
     return json(route, null);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#notice")).toContainText("現在のアカウント");
   await expect(page.locator("[name=oldDocument]")).toBeEnabled();
   await expect(page.locator("#preview")).toBeDisabled();
@@ -157,6 +161,7 @@ for (const [failed, retryLabel, running] of [
       throw new Error("Unexpected endpoint: " + path);
     });
     await page.goto("/dashboard/materials");
+    await page.locator("[data-material-legacy]").click();
     await expect(page.locator("[name=library]")).toHaveValue(other.id);
     await expect(page.locator("#details")).toContainText("失敗");
     await expect(page.locator("#details")).toContainText("旧資料.pdf");
@@ -182,6 +187,7 @@ test("an empty browser session finds a queued registration and wakes the same co
     throw new Error("Unexpected endpoint: " + path);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#notice")).toContainText("登録済みの処理は実行待ち");
   await expect(page.locator("#preview")).toBeDisabled();
   await page.locator("#reload").click();
@@ -217,6 +223,7 @@ test("multiple server receipts keep new actions locked until the current run is 
     throw new Error("Unexpected endpoint: " + path);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#notice")).toContainText("別の登録済み操作");
   await expect(page.locator("#next")).toBeDisabled();
   await page.locator("#reload").click();
@@ -240,6 +247,7 @@ test("a stored run without a revision remains viewable and requests a reload bef
     return json(route, snapshot);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#details")).toContainText("画面を再読み込み");
   await expect(page.locator("#next")).toBeDisabled();
   await expect(page.locator("#restore")).toBeDisabled();
@@ -266,6 +274,7 @@ test("materials selection, paging and all four navigation buttons work on a narr
     return json(route, null);
   });
   await page.goto("/dashboard/materials");
+  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("[name=library] option")).toHaveCount(1);
   await expect(page.locator("[name=oldDocument] option[value=missing]")).toHaveJSProperty("disabled", true);
   await page.locator("[name=documentSearch]").fill("資料B");
@@ -276,6 +285,10 @@ test("materials selection, paging and all four navigation buttons work on a narr
     const tab = page.locator('.mainNav [data-page="' + name + '"]');
     await tab.click();
     await expect(tab).toHaveAttribute("aria-current", "page");
+    if (name === "materials") {
+      await expect(page.locator("[data-material-bu=misw]")).toBeVisible();
+      await page.locator("[data-material-legacy]").click();
+    }
     await expect(page.locator("#replacement")).toHaveCount(name === "materials" ? 1 : 0);
   }
   await expect(page.locator("[name=oldDocument]")).toHaveValue("");
