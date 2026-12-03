@@ -797,7 +797,7 @@ function checkCalendarDay() {
   midnightTimer = window.setTimeout(checkCalendarDay, nextMidnight - now + 1);
   if (displayedCalendarDay === today) return false;
   displayedCalendarDay = today;
-  if (stateFromUrl().page === "management") return false;
+  if (["management", "materials"].includes(stateFromUrl().page)) return false;
   // Drop the previous day's charts, News links and export receipt together.
   // Even if the new day's request fails, no old values are labelled as 今日.
   renderController?.abort();

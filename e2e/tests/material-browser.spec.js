@@ -37,7 +37,7 @@ async function selectLibrary(page, bu) {
 }
 
 function file(name) {
-  return { name, mimeType: "application/pdf", buffer: Buffer.from("local selection") };
+  return { name, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\nlocal selection\n%%EOF\n") };
 }
 
 test("each old document keeps its own replacement when adding another row or switching BU", async ({ page }) => {
@@ -75,4 +75,164 @@ test("separate file selections build one editable local list and send no file da
   await expect(drafts).toHaveCount(1);
   await expect(drafts.first()).toContainText("second.pdf");
   expect(new Set(methods)).toEqual(new Set(["GET"]));
+});
+
+async function installUploadApi(page) {
+  const { createHash } = require("node:crypto");
+  const batches = new Map();
+  const attempted = [];
+  const unexpected = [];
+  let retryFails = true;
+  const snapshot = batch => {
+    const uploaded = batch.files.filter(item => item.status === "uploaded").length;
+    const included = batch.files.filter(item => item.status !== "excluded").length;
+    batch.state = included === 0 ? "closed" : uploaded === included ? "awaiting_confirmation"
+      : batch.files.some(item => item.status === "failed") ? "partial" : "uploading";
+    return batch;
+  };
+  await page.route("**/api/admin/materials/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const lib = libraries[url.searchParams.get("bu")];
+    const reply = (json, status = 200) => route.fulfill({ status, json });
+    const parts = url.pathname.split("/").slice(4);
+    if (request.method() === "GET" && parts[0] === "libraries") {
+      return reply({ libraries: [lib], uploadEnabled: true, maxFileBytes: 31457280, maxFiles: 100 });
+    }
+    if (lib && parts[0] === lib.id) {
+      if (parts[1] === "folders" && request.method() === "GET") {
+        return reply({ prefix: lib.folder, folders: [], files: [], nextPageToken: "" });
+      }
+      if (parts[1] === "uploads") {
+        const batch = batches.get(parts[2]);
+        if (request.method() === "POST" && !parts[2]) {
+          const data = request.postDataJSON();
+          const created = { ...data, library: lib.id, bu: lib.bu, updatedAt: "2026-12-03T12:00:00Z",
+            files: data.files.map(item => ({ ...item, targetPath: data.prefix + "/" + item.relativePath, status: "pending" })) };
+          batches.set(data.batchId, created);
+          return reply(snapshot(created));
+        }
+        if (request.method() === "GET" && !parts[2]) {
+          return reply({ batches: Array.from(batches.values()).filter(b => b.library === lib.id).map(b => ({
+            batchId: b.batchId, library: b.library, bu: b.bu, mode: b.mode, prefix: b.prefix,
+            updatedAt: b.updatedAt, state: b.state, fileCount: b.files.length,
+            uploadedCount: b.files.filter(f => f.status === "uploaded").length,
+          })) });
+        }
+        if (batch?.library === lib.id && request.method() === "GET" && !parts[3]) return reply(snapshot(batch));
+        if (batch?.library === lib.id && request.method() === "POST" && parts[3] === "files" && parts[5] === "exclude") {
+          const item = batch.files.find(f => f.fileId === parts[4]);
+          expect(item.canExclude).toBe(true);
+          Object.assign(item, { status: "excluded", canExclude: false });
+          return reply(snapshot(batch));
+        }
+        if (batch?.library === lib.id && request.method() === "PUT" && parts[3] === "files") {
+          const item = batch.files.find(f => f.fileId === parts[4]);
+          const bytes = request.postDataBuffer();
+          expect(bytes.length).toBe(item.size);
+          expect(createHash("sha256").update(bytes).digest("hex")).toBe(item.sha256);
+          attempted.push(item.relativePath);
+          if (item.relativePath === "taken.pdf") {
+            Object.assign(item, { status: "failed", canExclude: true, error: "保存先に同名のファイルがあります。" });
+            snapshot(batch);
+            return reply({ detail: item.error }, 409);
+          }
+          if (retryFails && item.relativePath === "retry.pdf") {
+            retryFails = false;
+            item.error = "一時的に保存できませんでした。";
+            item.status = "failed";
+            snapshot(batch);
+            return reply({ detail: item.error }, 503);
+          }
+          Object.assign(item, { status: "uploaded", uri: "gs://" + lib.bucket + "/" + item.targetPath, generation: "123" });
+          delete item.error;
+          return reply(snapshot(batch));
+        }
+      }
+    }
+    unexpected.push(request.method() + " " + url.pathname);
+    return reply({ detail: "Unexpected request in materials browser test" }, 404);
+  });
+  return { batches, attempted, unexpected };
+}
+
+test("failed file can resume after reload without resending the other file or entering RAG registration", async ({ page }) => {
+  const api = await installUploadApi(page);
+  await page.goto("/dashboard?page=materials");
+  await selectLibrary(page, "misw");
+  const files = page.locator("[data-material-files]");
+  const good = file("ready.pdf");
+  const retry = file("retry.pdf");
+  await files.setInputFiles(good);
+  await files.setInputFiles(retry);
+  await page.locator("[data-material-upload-start]").click();
+  const row = status => page.locator('[data-material-batch-item][data-upload-status="' + status + '"]');
+  await expect(row("uploaded")).toContainText("ready.pdf");
+  await expect(row("failed")).toContainText("retry.pdf");
+  expect(api.attempted.filter(path => path === "ready.pdf")).toHaveLength(1);
+
+  await page.reload();
+  await selectLibrary(page, "lcs");
+  await expect(page.locator("[data-material-batch-item]")).toHaveCount(0);
+  await selectLibrary(page, "misw");
+  await expect(row("failed")).toContainText("retry.pdf");
+  const replacementInput = row("failed").locator("[data-material-reselect]");
+  await replacementInput.setInputFiles({ ...retry, buffer: Buffer.from("%PDF-1.4\nwrong selection\n%%EOF\n") });
+  await expect(row("failed")).toContainText("最初に選んだファイルと内容が異なります。");
+  await replacementInput.setInputFiles(retry);
+  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした2件をRAG検索用に登録しますか？");
+  await expect(row("uploaded")).toHaveCount(2);
+  expect(api.attempted.filter(path => path === "ready.pdf")).toHaveLength(1);
+  expect(api.attempted.filter(path => path === "retry.pdf")).toHaveLength(2);
+  expect(api.batches.size).toBe(1);
+  expect(api.unexpected).toEqual([]);
+});
+
+test("a permanent collision stays visible and only the explicitly retained uploads reach RAG confirmation", async ({ page }) => {
+  const api = await installUploadApi(page);
+  await page.goto("/dashboard?page=materials");
+  await selectLibrary(page, "misw");
+  await page.locator("[data-material-files]").setInputFiles([file("ready.pdf"), file("taken.pdf")]);
+  await page.locator("[data-material-upload-start]").click();
+  const conflict = page.locator("[data-material-batch-item]").filter({ hasText: "taken.pdf" });
+  await expect(conflict).toContainText("保存先に同名のファイルがあります。");
+  await conflict.locator("[data-material-exclude]").click();
+  await conflict.locator("[data-material-exclude-cancel]").click();
+  await expect(conflict).toHaveAttribute("data-upload-status", "failed");
+  await expect(page.locator("[data-material-await-rag]")).toHaveCount(0);
+  await conflict.locator("[data-material-exclude]").click();
+  await conflict.locator("[data-material-exclude-confirm]").click();
+  await expect(conflict).toHaveAttribute("data-upload-status", "excluded");
+  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした1件をRAG検索用に登録しますか？");
+  expect(api.attempted.sort()).toEqual(["ready.pdf", "taken.pdf"]);
+  expect(api.unexpected).toEqual([]);
+});
+
+test("Japan midnight preserves the selected library and an upload in progress", async ({ page }) => {
+  const api = await installUploadApi(page);
+  await page.clock.setFixedTime(new Date("2026-12-03T23:58:00+09:00"));
+  let markStarted;
+  let finish;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const hold = new Promise(resolve => { finish = resolve; });
+  await page.route("**/uploads/*/files/*?bu=misw", async route => {
+    markStarted();
+    await hold;
+    return route.fallback();
+  });
+  await page.goto("/dashboard?page=materials");
+  await selectLibrary(page, "misw");
+  await page.locator("[data-material-files]").setInputFiles(file("overnight.pdf"));
+  await page.locator("[data-material-upload-start]").click();
+  try {
+    await started;
+    await page.clock.setFixedTime(new Date("2026-12-04T00:01:00+09:00"));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.locator('[data-material-bu="misw"]')).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-material-batch-item][data-upload-status="sending"]')).toContainText("overnight.pdf");
+  } finally {
+    finish();
+  }
+  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした1件をRAG検索用に登録しますか？");
+  expect(api.attempted).toEqual(["overnight.pdf"]);
 });

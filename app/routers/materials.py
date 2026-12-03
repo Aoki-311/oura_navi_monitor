@@ -1,12 +1,21 @@
-"""Authenticated, read-only endpoints for the Monitor materials tab."""
+"""Administrator endpoints for the Monitor materials tab."""
 from dataclasses import asdict
 from functools import lru_cache
+from io import BytesIO
+from threading import BoundedSemaphore
+from uuid import UUID
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
+
+from app.domain.rag_versions import VersionConflict
 
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog
 from app.security.auth import require_admin
+from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, UploadIssue, UploadPlan
+from app.services.rag_uploads import MAX_UPLOAD_BYTES
+from app.settings import Settings, get_settings
 
 
 router = APIRouter(prefix="/api/admin/materials", tags=["資料管理"], dependencies=[Depends(require_admin)])
@@ -26,8 +35,10 @@ def selected_library(library: str, bu: BU):
 
 
 @router.get("/libraries")
-def libraries(bu: BU):
-    return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu]}
+def libraries(bu: BU, settings: Settings = Depends(get_settings)):
+    return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
+            "uploadEnabled": settings.material_storage_upload_enabled,
+            "maxFileBytes": MAX_UPLOAD_BYTES, "maxFiles": MAX_FILES}
 
 
 @router.get("/{library}/folders")
@@ -50,3 +61,79 @@ def lookup(q: str = Query(min_length=1, max_length=1150),
         return catalog.lookup(lib, q)
     except CLOUD_ERRORS as exc:
         raise HTTPException(503, "原本と検索登録を照合できません。再試行してください。") from exc
+
+
+def storage_enabled(settings: Settings = Depends(get_settings)):
+    if not settings.material_storage_upload_enabled:
+        raise HTTPException(403, "この環境では原本のアップロードを利用できません。")
+
+
+# Two maximum-size files plus HTTP encoding fit alongside the normal dashboard.
+# Reject excess concurrent transfers before accumulating their bodies in memory.
+_upload_slots = BoundedSemaphore(2)
+
+
+def upload_slot():
+    if not _upload_slots.acquire(blocking=False):
+        raise HTTPException(429, "ほかのファイルを保存中です。少し待ってから再試行してください。")
+    try:
+        yield
+    finally:
+        _upload_slots.release()
+
+
+def material_uploads():
+    return MaterialUploadBatches()
+
+
+def storage_result(operation, *args):
+    try:
+        return operation(*args)
+    except UploadIssue as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    except VersionConflict as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except CLOUD_ERRORS as exc:
+        raise HTTPException(503, "Cloud Storage と通信できません。時間をおいて再試行してください。") from exc
+
+
+@router.get("/{library}/uploads", dependencies=[Depends(storage_enabled)])
+def upload_history(page_token: str = Query(default="", max_length=2048), lib=Depends(selected_library),
+                   admin=Depends(require_admin), service=Depends(material_uploads)):
+    return storage_result(service.list, lib, admin.email, page_token)
+
+
+@router.post("/{library}/uploads", dependencies=[Depends(storage_enabled)])
+def create_upload(body: UploadPlan, lib=Depends(selected_library),
+                  admin=Depends(require_admin), service=Depends(material_uploads)):
+    return storage_result(service.create, lib, admin.email, body)
+
+
+@router.get("/{library}/uploads/{batch_id}", dependencies=[Depends(storage_enabled)])
+def upload_state(batch_id: UUID, lib=Depends(selected_library),
+                 admin=Depends(require_admin), service=Depends(material_uploads)):
+    return storage_result(service.get, lib, admin.email, batch_id)
+
+
+@router.put("/{library}/uploads/{batch_id}/files/{file_id}", dependencies=[Depends(storage_enabled), Depends(upload_slot)])
+async def upload_bytes(request: Request, batch_id: UUID, file_id: UUID, lib=Depends(selected_library),
+                       admin=Depends(require_admin), service=Depends(material_uploads)):
+    if request.headers.get("content-type", "").lower() != "application/octet-stream":
+        raise HTTPException(415, "アップロードするファイルを選び直してください。")
+    length = request.headers.get("content-length")
+    if length and (len(length) > 12 or not length.isdecimal() or int(length) > MAX_UPLOAD_BYTES):
+        raise HTTPException(413, "30 MiB 以下のファイルを選択してください。")
+    with BytesIO() as buffer:
+        async for chunk in request.stream():
+            if buffer.tell() + len(chunk) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "30 MiB 以下のファイルを選択してください。")
+            buffer.write(chunk)
+        return await run_in_threadpool(storage_result, service.put, lib, admin.email, batch_id, file_id,
+                                       buffer.getvalue())
+
+
+
+@router.post("/{library}/uploads/{batch_id}/files/{file_id}/exclude", dependencies=[Depends(storage_enabled)])
+def exclude_file(batch_id: UUID, file_id: UUID, lib=Depends(selected_library),
+                 admin=Depends(require_admin), service=Depends(material_uploads)):
+    return storage_result(service.exclude, lib, admin.email, batch_id, file_id)

@@ -1,0 +1,330 @@
+import { escapeHtml as h } from "../components/dom.js";
+
+async function fingerprint(file) {
+  try {
+    const bytes = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    throw new Error("ファイルを読み取れませんでした。端末にある元のファイルを選び直してください。");
+  }
+}
+
+const stageLabel = { uploading: "アップロード待ち", partial: "一部未完了", awaiting_confirmation: "RAG検索への登録確認待ち", closed: "受付終了" };
+const terminal = row => row.status === "uploaded" || row.status === "excluded";
+const networkMessage = "通信が途切れました。アップロード状況を確認してから再開してください。";
+const japaneseTime = new Intl.DateTimeFormat("ja-JP", {timeZone:"Asia/Tokyo", month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"});
+function historyTime(item) {
+  const t = Date.parse(item.updatedAt);
+  return Number.isFinite(t) ? japaneseTime.format(t) : stageLabel[item.state];
+}
+
+function uploadUrl(v, path, params = {}) {
+  return "/api/admin/materials/" + encodeURIComponent(v.library.id) + "/uploads" + path
+    + "?" + new URLSearchParams({bu:v.library.bu, ...params});
+}
+
+export class MaterialUploads {
+  constructor(signal, { render, onAccessDenied, onStored, onTransfer }) {
+    this.pageSignal = signal;
+    this.render = render;
+    this.onAccessDenied = onAccessDenied;
+    this.onStored = onStored;
+    this.onTransfer = onTransfer;
+    this.view = null;
+  }
+
+  close() {
+    this.view?.controller.abort();
+    this.view = null;
+  }
+
+  open(library, limits, memory) {
+    this.close();
+    if (!limits) return;
+    const controller = new AbortController();
+    const view = { library, limits, controller, signal: AbortSignal.any([controller.signal, this.pageSignal]),
+      history: [], batch: null, sources: memory.sources, errors: new Map(), error: "", busy: false,
+      historyReady: false, nextPageToken: "", activeFile: "", preparing: "", memory, storedIn: "", confirming: "" };
+    this.view = view;
+    void this.history(view);
+  }
+
+  async request(v, path = "", options = {}, params = {}) {
+    let response;
+    try {
+      response = await fetch(uploadUrl(v,path,params), { credentials: "same-origin", cache: "no-store", ...options,
+        headers: { Accept: "application/json", ...options.headers },
+        signal: AbortSignal.any([v.signal, AbortSignal.timeout(120000)]) });
+    } catch {
+      v.signal.throwIfAborted();
+      throw new Error(networkMessage);
+    }
+    const data = await response.json().catch(() => null);
+    return this.response(v, response.status, data);
+  }
+
+  response(v, status, data) {
+    v.signal.throwIfAborted();
+    if (status < 200 || status >= 300 || !data) {
+      if ([401,403].includes(status)) {
+        this.onAccessDenied();
+        throw new Error("ログイン状態と資料管理の権限を確認してください。");
+      }
+      throw new Error(typeof data?.detail === "string" ? data.detail : "処理結果を確認できませんでした。もう一度お試しください。");
+    }
+    return data;
+  }
+
+  acceptBatch(v, batch, expectedId) {
+    v.signal.throwIfAborted();
+    if (batch.bu !== v.library.bu || batch.library !== v.library.id || batch.batchId !== expectedId || !Array.isArray(batch.files))
+      throw new Error("選択中のライブラリと受付内容が一致しません。状況を再読み込みしてください。");
+    if (v.batch?.batchId !== expectedId || !batch.files.some(f => f.fileId === v.confirming && f.status === "failed" && f.canExclude))
+      v.confirming = "";
+    v.batch = batch;
+    const uploadedCount = batch.files.filter(f => f.status === "uploaded").length;
+    const proposal = v.memory.proposal;
+    if (proposal?.batchId === batch.batchId) {
+      for (const row of proposal.rows) v.sources.set(row.fileId, row.file);
+      proposal.onAccepted();
+      v.memory.proposal = null;
+    }
+    for (const f of batch.files) {
+      if (terminal(f)) { v.sources.delete(f.fileId); v.errors.delete(f.fileId); }
+    }
+    const summary = { ...batch, fileCount: batch.files.length, uploadedCount };
+    v.history = [summary, ...v.history.filter(b => b.batchId !== batch.batchId)];
+  }
+
+  async readBatch(v, id) {
+    this.acceptBatch(v, await this.request(v, "/" + encodeURIComponent(id)), id);
+  }
+
+  async withStatus(v, fn) {
+    if (!v || v.busy || v.signal.aborted) return;
+    v.busy = true;
+    v.error = "";
+    this.render();
+    try { await fn(); }
+    catch (e) { if (!v.signal.aborted) v.error = e.message; }
+    finally {
+      v.busy = false; v.activeFile = ""; v.preparing = "";
+      if (!v.signal.aborted) {
+        this.render();
+        if (v.storedIn) { this.onStored(v.library, v.storedIn); v.storedIn = ""; }
+      }
+    }
+  }
+
+  async history(v = this.view, selectedId = "") {
+    await this.withStatus(v, async () => {
+      v.historyReady = false;
+      if (!selectedId) {
+        const page = await this.request(v);
+        v.history = page.batches.filter(b => b.bu === v.library.bu && b.library === v.library.id);
+        v.nextPageToken = page.nextPageToken || "";
+      }
+      const id = selectedId || v.batch?.batchId || v.history[0]?.batchId;
+      if (id) await this.readBatch(v, id);
+      else v.batch = null;
+      v.historyReady = true;
+    });
+  }
+
+  async older() {
+    const v = this.view;
+    if (!v?.nextPageToken) return;
+    await this.withStatus(v, async () => {
+      const page = await this.request(v, "", {}, {page_token:v.nextPageToken});
+      const known = new Set(v.history.map(item => item.batchId));
+      v.history.push(...page.batches.filter(item => item.bu === v.library.bu && item.library === v.library.id && !known.has(item.batchId)));
+      v.nextPageToken = page.nextPageToken || "";
+    });
+  }
+
+  async start(mode, prefix, selections, onAccepted) {
+    const v = this.view;
+    if (!v?.historyReady || !selections.length) return;
+    await this.withStatus(v, async () => {
+      if (selections.length > v.limits.maxFiles) throw new Error("一度に選べるのは " + v.limits.maxFiles + " 件までです。");
+      const tooLarge = selections.find(s => s.file.size > v.limits.maxFileBytes);
+      if (tooLarge) throw new Error(tooLarge.file.name + " はファイルサイズの上限を超えています。");
+      // Reuse the same idempotency keys if the receipt was lost during creation.
+      const old = v.memory.proposal;
+      const same = old && old.mode === mode && old.prefix === prefix && old.rows.length === selections.length &&
+        old.rows.every((s, i) => s.file === selections[i].file && s.relativePath === selections[i].relativePath &&
+          JSON.stringify(s.old) === JSON.stringify(selections[i].old));
+      if (!same) {
+        const rows = [];
+        for (const s of selections) {
+          v.preparing = s.relativePath; this.render();
+          const sha256 = await fingerprint(s.file);
+          v.signal.throwIfAborted();
+          rows.push({ ...s, fileId: crypto.randomUUID(), sha256 });
+        }
+        v.memory.proposal = { batchId: crypto.randomUUID(), prefix, mode, rows, onAccepted };
+      }
+      const { batchId, rows } = v.memory.proposal;
+      const files = rows.map(({ fileId, relativePath, sha256, old, file }) => ({
+        fileId, relativePath, sha256, size: file.size, ...(old ? {old} : {}) }));
+      v.preparing = "アップロードを受け付けています…"; this.render();
+      const batch = await this.request(v, "", { method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ batchId, prefix, mode, files }) });
+      this.acceptBatch(v, batch, batchId);
+      v.preparing = "";
+      this.render();
+      for (const f of batch.files) {
+        v.signal.throwIfAborted();
+        if (!terminal(f)) await this.sendFile(v, f);
+      }
+    });
+  }
+
+  async sendFile(v, f) {
+    const id = v.batch.batchId;
+    const file = v.sources.get(f.fileId);
+    const current = v.batch.files.find(item => item.fileId === f.fileId);
+    if (!file || !current || terminal(current)) return;
+    v.activeFile = f.fileId;
+    v.errors.delete(f.fileId);
+    this.render();
+    try {
+      const path = "/" + encodeURIComponent(id) + "/files/" + encodeURIComponent(f.fileId);
+      this.acceptBatch(v, await this.transfer(v, path, f, file), id);
+    } catch (e) {
+      v.signal.throwIfAborted();
+      v.errors.set(f.fileId, e.message);
+      // The server might already have saved the bytes despite a lost response.
+      await this.readBatch(v, id);
+    } finally {
+      v.activeFile = "";
+      if (v.batch.mode === "add" && v.batch.files.some(row => row.fileId === f.fileId && row.status === "uploaded"))
+        v.storedIn = v.batch.prefix;
+      if (!v.signal.aborted) this.render();
+    }
+  }
+
+  async transfer(v, path, f, file) {
+    v.signal.throwIfAborted();
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("PUT", uploadUrl(v, path));
+    xhr.responseType = "json";
+    xhr.timeout = 120000;
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = event => {
+      if (!v.signal.aborted && event.lengthComputable && event.total > 0 && v.activeFile === f.fileId) {
+        this.onTransfer(f.fileId, event.loaded, event.total);
+      }
+    };
+    v.signal.addEventListener("abort", abort, {once:true});
+    try {
+      await new Promise((resolve, reject) => {
+        xhr.onload = resolve;
+        xhr.onabort = xhr.onerror = xhr.ontimeout = () => reject(new Error(networkMessage));
+        xhr.send(file);
+      });
+      return this.response(v, xhr.status, xhr.response);
+    } finally {
+      v.signal.removeEventListener("abort", abort);
+    }
+  }
+
+  async resume(fileId, replacement) {
+    const v = this.view, id = v?.batch?.batchId;
+    if (!id || !v.historyReady) return;
+    await this.withStatus(v, async () => {
+      await this.readBatch(v, id);
+      const f = v.batch.files.find(row => row.fileId === fileId);
+      if (!f || terminal(f)) return;
+      if (replacement) {
+        if (replacement.size !== f.size || await fingerprint(replacement) !== f.sha256) {
+          v.errors.set(fileId, "最初に選んだファイルと内容が異なります。同じファイルを選んでください。");
+          return;
+        }
+        v.signal.throwIfAborted();
+        v.sources.set(fileId, replacement);
+      }
+      await this.sendFile(v, f);
+    });
+  }
+
+  confirmExclusion(fileId) {
+    const v = this.view;
+    if (!v?.historyReady || v.busy) return;
+    if (fileId && !v.batch?.files.some(f => f.fileId === fileId && f.status === "failed" && f.canExclude === true)) return;
+    v.confirming = fileId;
+    this.render();
+  }
+
+  async exclude(fileId) {
+    const v = this.view, id = v?.batch?.batchId;
+    if (!id || !v.historyReady || v.confirming !== fileId) return;
+    await this.withStatus(v, async () => {
+      await this.readBatch(v, id);
+      if (!v.batch.files.some(f => f.fileId === fileId && f.status === "failed" && f.canExclude === true)) return;
+      const path = "/" + encodeURIComponent(id) + "/files/" + encodeURIComponent(fileId) + "/exclude";
+      try {
+        this.acceptBatch(v, await this.request(v, path, {method:"POST"}), id);
+      } catch (err) {
+        v.signal.throwIfAborted();
+        await this.readBatch(v, id);
+        if (!v.batch.files.some(f => f.fileId === fileId && f.status === "excluded")) throw err;
+      }
+    });
+  }
+
+  markup() {
+    const v = this.view;
+    if (!v) return "";
+    const b = v.batch, disabled = v.busy ? "disabled" : "";
+    const options = v.history.map(item => `<option value="${h(item.batchId)}" ${item.batchId === b?.batchId ? "selected" : ""}>${h(item.prefix)} · ${item.mode === "replace" ? "差し替え" : "追加"} ${h(item.fileCount)}件 · ${h(historyTime(item))}</option>`).join("");
+    const status = v.preparing === "アップロードを受け付けています…" ? v.preparing :
+      v.preparing ? "ファイルの内容を確認しています　" + v.preparing : "";
+    return `<section class="materialUploads" aria-label="アップロード状況">
+      <div class="materialUploadHeader"><h4>アップロード状況</h4><button type="button" class="linkButton" data-material-upload-refresh ${disabled}>状況を再読み込み</button></div>
+      ${v.history.length > 1 ? `<label>最近の受付 <select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
+      ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前の受付を表示</button>` : ""}
+      ${v.error ? `<p class="materialBrowserError" role="alert">${h(v.error)}</p>` : ""}
+      ${status ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(status)}</p>` : ""}
+      ${b ? this.receiptMarkup(v, b) : `<p class="materialHelp">${v.busy ? "受付状況を確認しています…" : v.historyReady ? "このライブラリには、あなたのアップロード履歴がありません。" : "受付状況を再読み込みしてください。"}</p>`}</section>`;
+  }
+
+  receiptMarkup(v, b) {
+    const count = b.files.filter(f => f.status === "uploaded").length;
+    const excluded = b.files.filter(f => f.status === "excluded").length;
+    const included = b.files.length - excluded;
+    const waiting = b.state === "awaiting_confirmation" && count > 0 && count === included;
+    return `<article data-material-batch="${h(b.batchId)}"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
+      <p class="materialCount" role="status">${included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
+      ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
+      <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
+      ${waiting ? `<div data-material-await-rag role="status"><strong>アップロードした${count}件をRAG検索用に登録しますか？</strong><p>Cloud Storage への保存が完了しました。RAG検索への登録は確認待ちです。</p></div>` : ""}
+      ${b.state === "closed" && !included ? '<p data-material-closed role="status">すべてのファイルを除外したため、この受付を終了しました。</p>' : ""}</article>`;
+  }
+
+  itemMarkup(v, f) {
+    const sent = f.status === "uploaded", sending = v.activeFile === f.fileId, held = v.sources.has(f.fileId);
+    const error = v.errors.get(f.fileId) || f.error;
+    const text = sent ? "アップロード済み" : f.status === "excluded" ? "今回の登録から除外済み" : sending ? "アップロード中…" : error || f.status === "failed" ? "未完了" : "アップロード待ち";
+    const disabled = v.busy || !v.historyReady ? "disabled" : "";
+    let action = "";
+    if (!terminal(f) && !sending) {
+      action = held ? `<button type="button" class="ghostButton" data-material-upload-retry="${h(f.fileId)}" ${disabled}>このファイルを再送</button>` :
+        `<label class="materialPickerButton">同じファイルを選んで再開<input type="file" class="srOnly" data-material-reselect="${h(f.fileId)}" ${disabled}></label>`;
+    }
+    if (f.status === "failed" && f.canExclude === true) {
+      if (v.confirming === f.fileId) {
+        action = `<div class="materialExcludeConfirm" role="group" aria-label="除外の確認"><p>このファイルを今回の登録から外しますか？ 原本はそのまま残ります。</p>
+          <button type="button" class="ghostButton" data-material-exclude-cancel ${disabled}>キャンセル</button>
+          <button type="button" class="primaryButton" data-material-exclude-confirm="${h(f.fileId)}" ${disabled}>今回の登録から外す</button></div>`;
+      } else {
+        action += `<button type="button" class="linkButton" data-material-exclude="${h(f.fileId)}" ${disabled}>このファイルを今回の登録から外す</button>`;
+      }
+    }
+    return `<li data-material-batch-item="${h(f.fileId)}" data-upload-status="${h(sent ? "uploaded" : sending ? "sending" : f.status)}">
+      <div><strong>${h(f.relativePath)}</strong>${f.old ? `<small>旧資料　${h(f.old.path)}</small>` : ""}
+      <span ${sending ? "data-material-transfer-text" : ""}>${text}</span>${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>${action}</li>`;
+  }
+}

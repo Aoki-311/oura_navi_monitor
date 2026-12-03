@@ -1,5 +1,6 @@
 import { escapeHtml as h } from "../components/dom.js";
 import { MaterialsPage as ExistingReplacements } from "../rag-versions.js";
+import { MaterialUploads } from "./materialUploads.js";
 
 const API = "/api/admin/materials";
 // Keep local file selections while navigating Monitor in the same document.
@@ -7,8 +8,12 @@ const API = "/api/admin/materials";
 const draftsByDashboard = new WeakMap();
 const modes = { add: "新規追加", replace: "差し替え", delete: "削除" };
 const extension = /\.(pdf|docx|pptx|xlsx|txt)$/i;
+const utf8 = new TextEncoder();
+const targetKey = path => path.normalize("NFC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
+const parentPath = path => path.slice(0, path.lastIndexOf("/"));
 const draftRow = () => ({ query: "", term: "", result: null, target: null, file: null, loading: false, error: "", requestId: 0 });
-const newLibrary = () => ({ mode: "add", prefix: "", drafts: new Map(), replace: [draftRow()], delete: [draftRow()] });
+const newLibrary = () => ({ mode: "add", prefix: "", drafts: new Map(), replace: [draftRow()], delete: [draftRow()],
+  uploads: {sources: new Map(), proposal: null} });
 const baseName = path => path.split("/").pop();
 const sameObject = (a,b) => a && b && a.path === b.path && a.generation === b.generation
   && JSON.stringify(a.docIds) === JSON.stringify(b.docIds) && a.sourceStatus === b.sourceStatus && a.indexStatus === b.indexStatus;
@@ -26,12 +31,26 @@ const selectMode = (row, mode) => {
 };
 const statusTags = row => [["原本", row.sourceStatus],["検索登録", row.indexStatus]].map(([label,state]) =>
   `<span class="materialBrowserTag" data-status="${h(state)}">${label} ${({present:"あり", absent:"なし", unknown:"未確認"})[state] || "未確認"}</span>`).join("");
-function fileProblem(file) {
+function fileProblem(file, prefix, maxBytes) {
   const path = file.webkitRelativePath || file.name;
-  if (!path || path.split("/").some(p => !p || p === "." || p === ".." || /[\\\u0000-\u001f]/u.test(p))) return "ファイル名または保存先を確認してください。";
+  if (!path || path.split("/").some(p => !p || p !== p.trim() || p.startsWith(".") || utf8.encode(p).length > 255
+    || /[\\:*?"<>|\u0000-\u001f\u007f]/u.test(p))) return "フォルダ名とファイル名を確認してください。";
+  if (utf8.encode(prefix + "/" + path).length > 1024) return "保存先のパスが長すぎます。フォルダ名やファイル名を短くしてください。";
   if (!file.size) return "空のファイルです。";
   if (!extension.test(file.name)) return "対象外のファイル形式です。";
+  if (/\.txt$/i.test(file.name) && file.size > 2500000) return "TXT ファイルは 2.5 MB までです。";
+  if (maxBytes && file.size > maxBytes) return "ファイルサイズの上限は " + formatSize(maxBytes) + " です。";
   return "";
+}
+function duplicateReplacement(rows) {
+  const destinations = new Set();
+  return rows.find(row => {
+    if (!row.file || !row.target) return false;
+    const path = targetKey(parentPath(row.target.path) + "/" + row.file.name);
+    if (destinations.has(path)) return true;
+    destinations.add(path);
+    return false;
+  });
 }
 
 export class MaterialsPage {
@@ -47,6 +66,19 @@ export class MaterialsPage {
     this.navigationBusy = false;
     this.navigationError = "";
     this.listing = null;
+    this.uploadLimits = null;
+    this.uploads = new MaterialUploads(this.signal, {
+      render: () => this.render(), onAccessDenied: () => this.clearAccess(),
+      onTransfer: (fileId, loaded, total) => {
+        const label = this.host.querySelector(`[data-material-batch-item="${CSS.escape(fileId)}"] [data-material-transfer-text]`);
+        if (label) label.textContent = loaded < total
+          ? "アップロード中　" + Math.floor(loaded / total * 100) + "%"
+          : "転送済み・保存を確認しています…";
+      },
+      onStored: (library, prefix) => {
+        if (this.library === library && this.state()?.prefix === prefix) void this.openFolder(prefix);
+      }
+    });
   }
 
   load() {
@@ -64,6 +96,14 @@ export class MaterialsPage {
     this.render();
   }
 
+  clearAccess() {
+    this.navigation++;
+    this.uploads.close(); this.uploadLimits=null; this.states.clear();
+    this.libraries=[]; this.library=null; this.listing=null; this.navigationBusy=false;
+    this.navigationError="ログイン状態と資料管理の権限を確認してください。";
+    this.render();
+  }
+
   async get(endpoint, params) {
     const response = await fetch(API + endpoint + "?" + new URLSearchParams(params), {
       credentials: "same-origin", cache: "no-store", signal: AbortSignal.any([this.signal, AbortSignal.timeout(90000)]),
@@ -71,10 +111,7 @@ export class MaterialsPage {
     });
     if (!response.ok) {
       if ([401,403].includes(response.status)) {
-        this.states.clear();
-        this.libraries=[]; this.library=null; this.listing=null;
-        this.navigationError="この資料を表示する権限を確認してください。";
-        this.render();
+        this.clearAccess();
         throw new Error(this.navigationError);
       }
       throw new Error("クラウドの一覧を取得できませんでした。もう一度お試しください。");
@@ -91,11 +128,17 @@ export class MaterialsPage {
   }
   async selectBu(bu) {
     const seq = ++this.navigation;
+    this.uploads.close(); this.uploadLimits=null;
     Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:""});
     this.render();
     try {
       const result = await this.get("/libraries",{bu});
-      if (seq === this.navigation) this.libraries = result.libraries.filter(row => row.bu === bu);
+      if (seq === this.navigation) {
+        this.libraries = result.libraries.filter(row => row.bu === bu);
+        if (result.uploadEnabled === true && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0
+            && Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0)
+          this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles};
+      }
     } catch(e) {
       if (seq === this.navigation) this.navigationError = e.message;
     } finally {
@@ -107,7 +150,9 @@ export class MaterialsPage {
     if (!lib) return;
     this.library = lib;
     if (!this.states.has(id)) this.states.set(id,newLibrary());
-    return this.openFolder(this.state().prefix || lib.folder);
+    const listing = this.openFolder(this.state().prefix || lib.folder);
+    this.uploads.open(lib, this.uploadLimits, this.state().uploads);
+    return listing;
   }
   async openFolder(path, more = false) {
     const l = this.library;
@@ -179,18 +224,19 @@ export class MaterialsPage {
     const library = this.library;
     if (!library) return;
     const state = this.state();
-    const stillAuthorized = () => !this.signal.aborted && this.states.get(library.id) === state;
+    const stillAuthorized = () => !this.signal.aborted && this.library === library && this.states.get(library.id) === state;
 
     // A folder or lookup response can redraw the screen while the OS file chooser is open.
     // Bind to the input itself and retain its original destination, even if it is detached.
     const inputs = this.host.querySelectorAll("[data-material-files], [data-material-directory]");
     if (inputs.length) {
       const draft = this.currentDraft();
+      const prefix = state.prefix;
       for (const input of inputs) {
         input.onchange = () => {
           if (!stillAuthorized() || !input.files.length) return;
           for (const file of input.files) draft.push({file, rel: file.webkitRelativePath || file.name, issue: ""});
-          this.checkDraft(draft);
+          this.checkDraft(draft, prefix);
           this.render();
         };
       }
@@ -202,9 +248,16 @@ export class MaterialsPage {
       input.onchange = () => {
         const file = input.files[0];
         if (!file || !stillAuthorized() || !state.replace.includes(row) || !sameObject(old, row.target)) return;
-        row.error = fileProblem(file);
+        row.error = fileProblem(file, parentPath(old.path), this.uploadLimits?.maxFileBytes);
         row.file = row.error ? null : file;
         this.render();
+      };
+    }
+    const view = this.uploads.view, receipt = view?.batch?.batchId;
+    for (const input of this.host.querySelectorAll("[data-material-reselect]")) {
+      input.onchange = () => {
+        if (input.files[0] && stillAuthorized() && this.uploads.view === view && view.batch?.batchId === receipt)
+          void this.uploads.resume(input.dataset.materialReselect, input.files[0]);
       };
     }
   }
@@ -221,7 +274,9 @@ export class MaterialsPage {
       body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
         <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
         <div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>
-        ${state.mode==="add"?this.uploadSection():this.searchSection()}
+        <fieldset class="materialDraftFields" ${this.uploads.view?.busy ? "disabled" : ""}>
+        ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>
+        ${state.mode==="delete" ? "" : this.uploads.markup()}
         ${this.navigationError?warning(this.navigationError)+button("data-material-retry","一覧を再読み込み"):""}
         ${this.navigationBusy?busy("フォルダを読み込んでいます…"):""}
         ${this.listing?this.folderTable():""}`;
@@ -237,18 +292,49 @@ export class MaterialsPage {
   }
   uploadSection() {
     const rows=this.currentDraft(), ready=rows.filter(row=>!row.issue).length;
-    return `<div class="materialDraft"><h4>追加するファイル</h4><p class="materialHelp">この端末でファイルを選択できます。アップロードの実行はまだ利用できません。</p>
+    return `<div class="materialDraft"><h4>追加するファイル</h4><p class="materialHelp">${this.uploadLimits ? "ファイルまたはフォルダを選んで、表示中の保存先にアップロードします。" : "この端末でファイルを選択できます。アップロードの実行はまだ利用できません。"}</p>
       <div class="materialActions">${button("data-select-files",rows.length?"＋ ファイルを追加":"ファイルを選ぶ","primaryButton",!this.listing)}
       ${button("data-select-dir",rows.length?"＋ フォルダを追加":"フォルダを選ぶ","ghostButton",!this.listing)}
       ${this.listing ? '<input hidden type="file" multiple data-material-files><input hidden type="file" multiple webkitdirectory data-material-directory>' : ""}</div>
-      ${rows.length?`<p class="materialCount">選択した ${rows.length} 件のうち、対象 ${ready} 件</p><ul class="materialDraftList">${rows.map((row,i)=>`<li data-material-draft-file><div><strong>${h(row.rel)}</strong><small>${h(row.issue||byteLabel(row.file.size))}</small></div>${button('data-material-remove-file="'+i+'"',"外す")}</li>`).join("")}</ul>`:""}</div>`;
+      ${rows.length?`<p class="materialCount">選択した ${rows.length} 件のうち、対象 ${ready} 件</p><ul class="materialDraftList">${rows.map((row,i)=>`<li data-material-draft-file><div><strong>${h(row.rel)}</strong><small>${h(row.issue||byteLabel(row.file.size))}</small></div>${button('data-material-remove-file="'+i+'"',"外す")}</li>`).join("")}</ul>`:""}
+      ${this.uploadButton(rows.length, ready === rows.length)}</div>`;
+  }
+  uploadButton(count, valid) {
+    if (!this.uploadLimits || !count) return "";
+    return button("data-material-upload-start", count+"件をアップロード", "primaryButton",
+      !valid || !this.listing || !this.uploads.view?.historyReady || this.uploads.view?.library !== this.library || this.uploads.view.busy);
   }
   searchSection() {
     const state=this.state(), mode=state.mode,rows=state[mode];
+    const duplicate = mode === "replace" && duplicateReplacement(rows);
     return `<section class="materialDraft"><h4>${mode==="replace"?"資料を差し替える":"削除する資料を探す"}</h4>
-      <p class="materialHelp">${mode==="replace"?"このライブラリで旧資料を検索し、その直下に新版を指定します。ここでは照合と選択まで行えます。":"このライブラリ全体で原本と検索登録を照合します。ここでは対象の確認まで行えます。"}</p>
+      <p class="materialHelp">${mode==="replace"?(this.uploadLimits?"旧資料を探し、その下で新版を選んでください。旧資料はそのまま保管されます。":"このライブラリで旧資料を検索し、その直下に新版を指定します。ここでは照合と選択まで行えます。"):"このライブラリ全体で原本と検索登録を照合します。ここでは対象の確認まで行えます。"}</p>
       ${rows.map((row,i)=>this.pair(row,i,mode)).join("")}
-      ${button("data-material-plus",mode==="replace"?"＋ 差し替える資料を追加":"＋ ファイル名を追加")}</section>`;
+      ${button("data-material-plus",mode==="replace"?"＋ 差し替える資料を追加":"＋ ファイル名を追加")}
+      ${duplicate ? warning(duplicate.file.name + " は別の行と保存先が重複しています。新版のファイル名を変更してください。") : ""}
+      ${mode==="replace" ? this.uploadButton(rows.filter(r=>r.target && r.file).length, !duplicate && rows.every(r=>!r.query.trim() || r.target && r.file)) : ""}</section>`;
+  }
+  startUpload() {
+    const library = this.library, state = this.state(), mode = state.mode;
+    if (!this.listing || !this.uploadLimits || this.uploads.view?.library !== library || mode === "delete") return;
+    if (mode === "replace") {
+      const pairs = state.replace.filter(r => r.target && r.file);
+      if (duplicateReplacement(pairs) || state.replace.some(r => r.query.trim() && !(r.target && r.file))) return;
+      const selections = pairs.map(r => ({file:r.file, relativePath:r.file.name,
+        old:{path:r.target.path, docId:r.target.docIds[0], generation:r.target.generation}}));
+      return this.uploads.start(mode, library.folder, selections, () => {
+        state.replace = state.replace.filter(row => !pairs.includes(row));
+        if (!state.replace.length) state.replace.push(draftRow());
+      });
+    }
+    const draft = this.currentDraft(), selected = draft.slice();
+    if (selected.some(row => row.issue)) return;
+    return this.uploads.start(mode, state.prefix, selected.map(r => ({file:r.file, relativePath:r.rel})), () => {
+      for (const row of selected) {
+        const index = draft.indexOf(row);
+        if (index >= 0) draft.splice(index, 1);
+      }
+    });
   }
   pair(row,i,mode) {
     const result=row.result;
@@ -297,6 +383,13 @@ export class MaterialsPage {
     if (d.materialLibrary||d.materialOpen) return this.selectLibrary(d.materialLibrary||d.materialOpen);
     if (!this.library) return;
     const state=this.state();
+    if ("materialUploadStart" in d) return this.startUpload();
+    if ("materialUploadRefresh" in d) return this.uploads.history();
+    if ("materialOlderReceipts" in d) return this.uploads.older();
+    if ("materialExcludeCancel" in d) return this.uploads.confirmExclusion("");
+    if (d.materialExclude) return this.uploads.confirmExclusion(d.materialExclude);
+    if (d.materialExcludeConfirm) return this.uploads.exclude(d.materialExcludeConfirm);
+    if (d.materialUploadRetry) return this.uploads.resume(d.materialUploadRetry);
     if (d.materialFolder) return this.openFolder(d.materialFolder);
     if ("materialMore" in d) return this.openFolder(state.prefix,true);
     if (d.materialMode) {state.mode=d.materialMode;this.render();return;}
@@ -326,19 +419,20 @@ export class MaterialsPage {
       const find=el.closest("[data-material-pair]").querySelector("[data-material-find]");find.disabled=false;find.textContent="資料を探す";
     }
   }
-  checkDraft(draft = this.currentDraft()) {
+  checkDraft(draft = this.currentDraft(), prefix = this.state().prefix) {
     const known=new Set();
     // The current directory listing can be paginated. The server performs the authoritative
     // collision check when uploads are introduced; only reject duplicates in this draft here.
     for (const row of draft) {
-      const key=row.rel.normalize("NFC");
-      row.issue=fileProblem(row.file) || (known.has(key)?"同じ保存先が既に選ばれています。":"");
+      const key=targetKey(row.rel);
+      row.issue=fileProblem(row.file, prefix, this.uploadLimits?.maxFileBytes) || (known.has(key)?"同じ保存先が既に選ばれています。":"");
       if (!row.issue) known.add(key);
     }
   }
   change(event) {
     const el=event.target,state=this.state();
     if (!state) return;
+    if (el.matches("[data-material-receipt-choice]")) { void this.uploads.history(this.uploads.view, el.value); return; }
 
     const row=state[state.mode]?.[this.rowIndex(el)];
     if (!row) return;

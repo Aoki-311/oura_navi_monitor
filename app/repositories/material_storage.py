@@ -1,0 +1,163 @@
+"""Generation-conditional GCS operations for administrator upload batches."""
+import base64
+from hashlib import md5
+import json
+from urllib.parse import quote
+from uuid import uuid4
+
+from app.domain.rag_versions import SEARCH_PROJECT_NUMBER
+from app.repositories.material_catalog import InventoryUnavailable
+
+
+class MaterialStorage:
+    def __init__(self, http, library):
+        self.http = http
+        self.lib = library
+        self.root = f"https://storage.googleapis.com/storage/v1/b/{library.bucket}/o"
+        self.upload_url = f"https://storage.googleapis.com/upload/storage/v1/b/{library.bucket}/o"
+
+    def object_url(self, path):
+        return f"{self.root}/{quote(path, safe='')}"
+
+    def metadata(self, path):
+        response = self.http.get(self.object_url(path), timeout=(3, 10))
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        item = response.json()
+        if item.get("name") != path or not str(item.get("generation", "")).isdecimal():
+            raise InventoryUnavailable("invalid object identity")
+        return item
+
+    def receipt(self, path):
+        # Pin the media read to the metadata generation. A concurrent update
+        # can retire that generation between calls in a non-versioned bucket.
+        for _ in range(5):
+            item = self.metadata(path)
+            if item is None:
+                return None, "0"
+            generation = str(item["generation"])
+            response = self.http.get(self.object_url(path), params={"alt": "media", "generation": generation},
+                                     timeout=(3, 10))
+            if response.status_code != 404:
+                response.raise_for_status()
+                return response.json(), generation
+        raise InventoryUnavailable("receipt changed during read")
+
+    @staticmethod
+    def _pack(value):
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode()
+
+    @staticmethod
+    def _unpack(value):
+        return json.loads(base64.b64decode(value.encode("ascii"), altchars=b"-_", validate=True))
+
+    def save_receipt(self, path, value, generation, summary):
+        data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        tags = {"monitor-summary": self._pack(summary)}
+        response = self._insert(path, "application/json", data, tags, generation)
+        if response.status_code == 412:
+            return False
+        response.raise_for_status()
+        return True
+
+    def recent_receipts(self, prefix, limit, cursor):
+        # GCS lists in name order; only list metadata is needed to sort by
+        # time. Never fetch every receipt body just to render its history row.
+        before = None
+        if cursor:
+            try:
+                stamp, name = self._unpack(cursor)
+                if not isinstance(stamp, str) or not isinstance(name, str) or not name.startswith(prefix):
+                    raise ValueError
+                before = (stamp, name)
+            except (ValueError, TypeError, UnicodeError) as exc:
+                raise ValueError("保存履歴のページを選び直してください。") from exc
+        page_token = ""
+        seen = set()
+        recent = []
+        while True:
+            params = {"prefix": prefix, "maxResults": 1000, "fields": "items(name,updated,metadata),nextPageToken"}
+            if page_token:
+                params["pageToken"] = page_token
+            response = self.http.get(self.root, params=params, timeout=(3, 10))
+            response.raise_for_status()
+            page = response.json()
+            for item in page.get("items", []):
+                name = item["name"]
+                order = (item["updated"], name)
+                if (name.startswith(prefix) and "/" not in name[len(prefix):] and name.endswith(".json")
+                        and (before is None or order < before)):
+                    recent.append((order, item.get("metadata", {}).get("monitor-summary", "")))
+            recent = sorted(recent, key=lambda r: r[0], reverse=True)[:limit + 1]
+            page_token = page.get("nextPageToken")
+            if not page_token:
+                break
+            if page_token in seen:
+                raise InventoryUnavailable("repeated page token")
+            seen.add(page_token)
+        more = self._pack(recent[limit-1][0]) if len(recent) > limit else ""
+        try:
+            return [(key[1], self._unpack(raw)) for key, raw in recent[:limit]], more
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise InventoryUnavailable("invalid upload summary") from exc
+
+    def check_old(self, old):
+        info = self.metadata(old["path"])
+        if not info or str(info["generation"]) != old["generation"]:
+            return False
+        doc_id = old["docId"]
+        resource = f"{self.lib.resource}/branches/default_branch/documents/{quote(doc_id, safe='')}"
+        response = self.http.get("https://discoveryengine.googleapis.com/v1/" + resource,
+                                 params={"fields": "name,id,content/uri"}, timeout=(3, 10))
+        if response.status_code == 404:
+            return False
+        response.raise_for_status()
+        doc = response.json()
+        valid_names = {
+            f"{self.lib.resource.replace('projects/lcs-general/', 'projects/' + project + '/')}"
+            f"/branches/{branch}/documents/{doc_id}"
+            for project in ("lcs-general", SEARCH_PROJECT_NUMBER) for branch in ("default_branch", "0")
+        }
+        return (doc.get("name") in valid_names and doc.get("id") == doc_id
+                and (doc.get("content") or {}).get("uri") == f"gs://{self.lib.bucket}/{old['path']}")
+
+    def _insert(self, name, mime, data, tags, generation):
+        # Metadata and bytes must be committed in one GCS operation: both
+        # identify our own write if the client loses its first acknowledgement.
+        boundary = uuid4().hex
+        metadata = {"name": name, "contentType": mime, "metadata": tags,
+                    "md5Hash": base64.b64encode(md5(data, usedforsecurity=False).digest()).decode()}
+        body = b"".join([f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode(),
+                         json.dumps(metadata, ensure_ascii=False).encode(),
+                         f"\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode(),
+                         data, f"\r\n--{boundary}--\r\n".encode()])
+        return self.http.post(self.upload_url, params={"uploadType": "multipart", "ifGenerationMatch": generation},
+                                  headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                                  data=body, timeout=(5, 90))
+
+    def existing_upload(self, name, data, tags):
+        current = self.metadata(name)
+        if current is None:
+            return None
+        if current.get("metadata") != tags:
+            return False, str(current["generation"])
+        expected_md5 = base64.b64encode(md5(data, usedforsecurity=False).digest()).decode()
+        if str(current.get("size")) != str(len(data)) or current.get("md5Hash") != expected_md5:
+            raise InventoryUnavailable("size or checksum of prior upload cannot be verified")
+        return True, str(current["generation"])
+
+    def insert_original(self, name, mime, data, tags):
+        response = self._insert(name, mime, data, tags, "0")
+        if response.status_code != 412:
+            response.raise_for_status()
+        found = self.existing_upload(name, data, tags)
+        if found is None:
+            raise InventoryUnavailable("missing object after insert")
+        ours, generation = found
+        if not ours:
+            if response.status_code == 412:
+                return None
+            raise InventoryUnavailable("uploaded object changed before verification")
+        return generation

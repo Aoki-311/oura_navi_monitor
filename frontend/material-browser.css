@@ -67,3 +67,18 @@
 
 .materialPickerButton { justify-self: start; padding: 7px 11px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-raised); cursor: pointer; }
 .materialPickerButton:focus-within { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.materialDraftFields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.materialDraft > [data-material-upload-start] { justify-self: start; }
+.materialUploads { display: grid; gap: 10px; padding-block: 14px; border-block: 1px solid var(--line); }
+.materialUploadHeader, .materialUploadList li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
+.materialUploads article, .materialUploadList li > div { display: grid; gap: 5px; overflow-wrap: anywhere; }
+.materialUploads progress { width: 100%; height: 8px; accent-color: var(--cyan); }
+.materialUploads select { max-width: 100%; }
+.materialUploadList { display: grid; margin: 0; padding: 0; list-style: none; }
+.materialUploadList li { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.materialUploadList small, .materialUploadList li span { color: var(--muted); font-size: 14px; }
+.materialUploadList [data-upload-status=uploaded] span { color: #a6e8ce; }
+.materialUploads [data-material-await-rag] { padding: 12px; border-left: 3px solid var(--cyan); background: rgba(60, 165, 150, .08); }
+.materialUploads [data-material-await-rag] p { margin-top: 4px; font-size: 14px; }
+.materialUploadList li > .materialExcludeConfirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-basis: 100%; padding: 10px; border-left: 3px solid var(--cyan); }
+.materialExcludeConfirm p { flex-basis: 100%; }
