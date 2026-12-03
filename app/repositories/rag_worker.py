@@ -24,9 +24,9 @@ def same_resource(actual, expected):
     return actual in (expected, expected.replace(f"projects/{PROJECT}/", f"projects/{PROJECT_NUMBER}/", 1))
 
 
-def verify_worker(http, revision):
+def verified_job(http, revision, *, resource, module, permissions):
     """Check the bound generation and the immutable image used by this web revision."""
-    job_response = http.get(RUN + JOB, timeout=6)
+    job_response = http.get(RUN + resource, timeout=6)
     if job_response.status_code == 404:
         raise VersionConflict(WAIT_FOR_JOB)
     job_response.raise_for_status()
@@ -34,7 +34,7 @@ def verify_worker(http, revision):
     generation = job.get("generation")
     task = job.get("template", {}).get("template", {})
     containers = task.get("containers") or []
-    if (not same_resource(job.get("name"), JOB) or job.get("deleteTime") or job.get("reconciling")
+    if (not same_resource(job.get("name"), resource) or job.get("deleteTime") or job.get("reconciling")
             or not generation or job.get("observedGeneration") != generation
             or (job.get("terminalCondition") or {}).get("state") != "CONDITION_SUCCEEDED"
             or task.get("serviceAccount") != WORKER_ACCOUNT or len(containers) != 1):
@@ -42,18 +42,24 @@ def verify_worker(http, revision):
     worker = containers[0]
     image = worker.get("image", "")
     if (not re.fullmatch(IMAGE, image) or worker.get("command") != ["python"]
-            or worker.get("args") != ["-m", "app.jobs.rag_versions"]):
+            or worker.get("args") != ["-m", module]):
         raise VersionConflict(WAIT_FOR_JOB)
-    resource = f"{LOCATION}/services/{SERVICE}/revisions/{revision}"
-    web_response = http.get(RUN + resource, params={"fields": "name,containers(image)"}, timeout=6)
+    web_resource = f"{LOCATION}/services/{SERVICE}/revisions/{revision}"
+    web_response = http.get(RUN + web_resource, params={"fields": "name,containers(image)"}, timeout=6)
     web_response.raise_for_status()
     web = web_response.json()
-    if not same_resource(web.get("name"), resource) or web.get("containers") != [{"image": image}]:
+    if not same_resource(web.get("name"), web_resource) or web.get("containers") != [{"image": image}]:
         raise VersionConflict("資料管理 Job とこの画面の版が一致しません。切替後に再読込してください。")
-    permission = http.post(RUN + JOB + ":testIamPermissions", json={"permissions": ["run.jobs.run"]}, timeout=6)
+    permission = http.post(RUN + resource + ":testIamPermissions", json={"permissions": permissions}, timeout=6)
     permission.raise_for_status()
-    if "run.jobs.run" not in permission.json().get("permissions", []):
+    if not set(permissions).issubset(permission.json().get("permissions", [])):
         raise VersionConflict(WAIT_FOR_JOB)
+
+    return job
+
+
+def verify_worker(http, revision):
+    verified_job(http, revision, resource=JOB, module="app.jobs.rag_versions", permissions=["run.jobs.run"])
 
 
 def require_worker_ready():

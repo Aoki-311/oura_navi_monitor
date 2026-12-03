@@ -1,4 +1,5 @@
 """Persist the originals-upload step. RAG registration requires a later explicit action."""
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -58,8 +59,18 @@ class UploadPlan(StrictRequest):
     files: list[UploadFile] = Field(min_length=1, max_length=MAX_FILES)
 
 
+@dataclass(frozen=True)
+class StoredOwner:
+    """Internal worker identity recovered from a scoped server receipt path."""
+    digest: str
+
+    def __post_init__(self):
+        if not re.fullmatch("[0-9a-f]{64}", self.digest):
+            raise ValueError("Invalid receipt owner")
+
+
 def paths(lib, actor):
-    owner = sha256(actor.strip().lower().encode()).hexdigest()
+    owner = actor.digest if isinstance(actor, StoredOwner) else sha256(actor.strip().lower().encode()).hexdigest()
     return f"_monitor_uploads/v1/{lib.bu}/{lib.id}/{owner}"
 
 

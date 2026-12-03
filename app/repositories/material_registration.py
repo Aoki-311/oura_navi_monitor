@@ -1,0 +1,136 @@
+"""Scoped Storage and Discovery Engine operations for metadata-based registration."""
+from contextlib import nullcontext
+from hashlib import sha256
+from pathlib import PurePosixPath
+import re
+from unicodedata import normalize
+
+from requests import HTTPError
+
+from app.domain.rag_versions import MIME_TYPES, VersionConflict, replacement_metadata_supported
+from app.repositories.material_catalog import InventoryUnavailable, MaterialCatalog
+from app.repositories.material_storage import MaterialStorage
+from app.repositories.rag_versions import VertexLibrary
+from app.services.material_manifests import build_registration_row
+from app.services.rag_versions import matches
+
+
+class ImportRejected(Exception):
+    """The service explicitly rejected the request without accepting an import."""
+
+
+class RegistrationIndex(VertexLibrary):
+    def valid_operation(self, name):
+        tail = self._scoped_tail(name)
+        return (len(tail) == 2 and tail[0] == "operations" and
+                re.fullmatch(r"[a-zA-Z0-9_-]+", tail[1]) is not None)
+
+    def submit_manifest(self, uri):
+        try:
+            result = self._api("POST", self.docs + ":import", json={
+                "gcsSource": {"inputUris": [uri], "dataSchema": "document"},
+                "reconciliationMode": "INCREMENTAL", "autoGenerateIds": False,
+            })
+        except HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            if 400 <= code < 500 and code != 408:
+                raise ImportRejected(f"Vertex AI Search が登録を受け付けませんでした（HTTP {code}）。"
+                                     "資料庫の設定と登録権限を確認して再開してください。") from exc
+            raise
+        name = (result or {}).get("name")
+        if not self.valid_operation(name):
+            raise VersionConflict("登録の処理番号を確認できません。登録結果を確認してください。")
+        return name
+
+
+class RegistrationCloud:
+    def __init__(self, http, lib):
+        self.lib = lib
+        self.storage = MaterialStorage(http, lib)
+        self.index = RegistrationIndex(lib)
+        self.index.http = http
+
+    def references(self):
+        catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
+        refs, complete, _ = catalog._scan(self.lib, index=True)
+        if not complete:
+            raise InventoryUnavailable("incomplete source-to-document inventory")
+        return refs
+
+    def check_file(self, item, batch_id, owner, *, read_bytes=False):
+        prefix = "gs://" + self.lib.bucket + "/"
+        name = item["uri"].removeprefix(prefix)
+        info = self.storage.metadata(name)
+        tags = {"monitor-batch": batch_id, "monitor-file": item["fileId"], "monitor-owner": owner,
+                "sha256": item["sha256"]}
+        if (not info or str(info["generation"]) != item["generation"] or info.get("metadata") != tags
+                or str(info.get("size")) != str(item["size"])):
+            raise VersionConflict("アップロード後に原本が変更されています。対象のファイルを確認してください。")
+        if not read_bytes:
+            return None
+        with self.storage.http.get(self.storage.object_url(name), params={
+            "alt": "media", "generation": item["generation"]
+        }, timeout=(5, 40), stream=True) as response:
+            response.raise_for_status()
+            payload = bytearray()
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if len(payload) + len(chunk) > item["size"]:
+                    raise VersionConflict("原本のサイズがアップロード時と異なります。")
+                payload.extend(chunk)
+        if len(payload) != item["size"] or sha256(payload).hexdigest() != item["sha256"]:
+            raise VersionConflict("原本の内容がアップロード時と異なります。")
+        return bytes(payload)
+
+    def row(self, item):
+        old = item.get("old")
+        document = None
+        if old:
+            path = item["targetPath"]
+            if normalize("NFC", old["path"]).casefold() == normalize("NFC", path).casefold():
+                raise VersionConflict("旧版と同じ名前です。旧版を残すため、別の名前で新版を用意してください。")
+            info = self.storage.metadata(old["path"])
+            document = self.index.document(old["docId"])
+            if (not info or str(info["generation"]) != old["generation"] or not document
+                    or not document.get("name") or (document.get("content") or {}).get("uri")
+                    != f"gs://{self.lib.bucket}/{old['path']}"):
+                raise VersionConflict("旧資料の内容または検索登録が変わりました。旧資料を選び直してください。")
+            if not replacement_metadata_supported(document):
+                raise VersionConflict("旧資料の閲覧制限または個別の登録設定を引き継げません。管理者に確認してください。")
+        row = build_registration_row(self.lib, item, item["targetPath"], document)
+        if old and row["id"] == old["docId"]:
+            raise VersionConflict("新版と旧版の文書IDが重なっています。")
+        return row
+
+    def prepare(self, item, batch_id, owner, expected):
+        data = self.check_file(item, batch_id, owner, read_bytes=True)
+        if self.row(item) != expected:
+            raise VersionConflict("確認時のメタデータと一致しません。")
+        generation = item["generation"]
+        if item.get("old"):
+            suffix = PurePosixPath(item["targetPath"]).suffix.lower()
+            tags = {"monitor-source-file": item["fileId"], "monitor-batch": batch_id,
+                    "monitor-owner": owner, "sha256": item["sha256"]}
+            generation = self.storage.insert_original(item["targetPath"], MIME_TYPES[suffix], data, tags)
+            if generation is None:
+                raise VersionConflict("新版の保存先に別の資料があります。既存のファイルは保管されています。")
+        return generation
+
+    def current_document(self, row):
+        doc = self.index.document(row["id"])
+        if doc is None:
+            return False
+        if not doc.get("name") or not matches(doc, row):
+            raise VersionConflict("同じ文書IDに異なる登録内容があります。資料の登録を停止しました。")
+        return True
+
+    def check_generation(self, item, generation):
+        info = self.storage.metadata(item["targetPath"])
+        if not info or str(info["generation"]) != generation:
+            raise VersionConflict("登録対象の原本が変更されています。現在の資料を確認してください。")
+
+    def write_manifest(self, path, data, batch_id):
+        generation = self.storage.insert_original(path, "application/x-ndjson", data, {
+            "monitor-batch": batch_id, "sha256": sha256(data).hexdigest()})
+        if not generation:
+            raise VersionConflict("登録用メタデータの保存先に別の内容があります。")
+        return generation

@@ -83,3 +83,11 @@
 .materialUploads [data-material-await-rag] p { margin-top: 4px; font-size: 14px; }
 .materialUploadList li > .materialExcludeConfirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-basis: 100%; padding: 10px; border-left: 3px solid var(--cyan); }
 .materialExcludeConfirm p { flex-basis: 100%; }
+
+.materialRegistration { display: grid; gap: 8px; min-width: 0; padding: 12px; border-left: 3px solid var(--cyan); background: rgba(60, 165, 150, .08); overflow-wrap: anywhere; }
+.materialRegistration > strong { display: flex; align-items: center; gap: 8px; }
+.materialRegistration button { justify-self: start; max-width: 100%; }
+.materialUploads .materialRegistration p { margin: 0; font-size: 14px; }
+.materialRegistration[data-material-registration-state=failed] { border-color: #ffd7c5; }
+.materialUploadList [data-rag-status=verified] { color: #a6e8ce; }
+.materialUploadList [data-rag-status=blocked] { color: #ffd7c5; }

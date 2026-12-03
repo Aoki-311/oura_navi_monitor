@@ -1,4 +1,5 @@
 import { escapeHtml as h } from "../components/dom.js";
+import { MaterialRegistration } from "./materialRegistration.js";
 
 async function fingerprint(file) {
   try {
@@ -49,15 +50,15 @@ export class MaterialUploads {
     void this.history(view);
   }
 
-  async request(v, path = "", options = {}, params = {}) {
+  async request(v, path = "", options = {}, params = {}, unavailable = networkMessage) {
     let response;
     try {
       response = await fetch(uploadUrl(v,path,params), { credentials: "same-origin", cache: "no-store", ...options,
         headers: { Accept: "application/json", ...options.headers },
-        signal: AbortSignal.any([v.signal, AbortSignal.timeout(120000)]) });
+        signal: AbortSignal.any([v.signal, ...(options.signal ? [options.signal] : []), AbortSignal.timeout(120000)]) });
     } catch {
       v.signal.throwIfAborted();
-      throw new Error(networkMessage);
+      throw new Error(unavailable);
     }
     const data = await response.json().catch(() => null);
     return this.response(v, response.status, data);
@@ -75,7 +76,7 @@ export class MaterialUploads {
     return data;
   }
 
-  acceptBatch(v, batch, expectedId) {
+  acceptBatch(v, batch, expectedId, refreshRegistration = false) {
     v.signal.throwIfAborted();
     if (batch.bu !== v.library.bu || batch.library !== v.library.id || batch.batchId !== expectedId || !Array.isArray(batch.files))
       throw new Error("選択中のライブラリと受付内容が一致しません。状況を再読み込みしてください。");
@@ -94,10 +95,21 @@ export class MaterialUploads {
     }
     const summary = { ...batch, fileCount: batch.files.length, uploadedCount };
     v.history = [summary, ...v.history.filter(b => b.batchId !== batch.batchId)];
+    const canRegister = v.limits.registrationEnabled && batch.state === "awaiting_confirmation"
+      && uploadedCount > 0 && batch.files.every(terminal);
+    if (!canRegister || v.registration?.batch.batchId !== expectedId) {
+      v.registration?.close();
+      v.registration = null;
+      if (canRegister) {
+        v.registration = new MaterialRegistration(batch, v.limits.registrationBackground, v.signal, (path, options) =>
+          this.request(v, path, options, {}, "通信が途切れました。登録状況を確認してください。"), this.render);
+        void v.registration.refresh();
+      }
+    } else if (refreshRegistration) void v.registration.refresh();
   }
 
-  async readBatch(v, id) {
-    this.acceptBatch(v, await this.request(v, "/" + encodeURIComponent(id)), id);
+  async readBatch(v, id, refreshRegistration = false) {
+    this.acceptBatch(v, await this.request(v, "/" + encodeURIComponent(id)), id, refreshRegistration);
   }
 
   async withStatus(v, fn) {
@@ -119,14 +131,18 @@ export class MaterialUploads {
   async history(v = this.view, selectedId = "") {
     await this.withStatus(v, async () => {
       v.historyReady = false;
+      if (selectedId && selectedId !== v.batch?.batchId) {
+        v.registration?.close(); v.registration = null; v.batch = null;
+        this.render();
+      }
       if (!selectedId) {
         const page = await this.request(v);
         v.history = page.batches.filter(b => b.bu === v.library.bu && b.library === v.library.id);
         v.nextPageToken = page.nextPageToken || "";
       }
       const id = selectedId || v.batch?.batchId || v.history[0]?.batchId;
-      if (id) await this.readBatch(v, id);
-      else v.batch = null;
+      if (id) await this.readBatch(v, id, true);
+      else { v.registration?.close(); v.registration = null; v.batch = null; }
       v.historyReady = true;
     });
   }
@@ -300,7 +316,7 @@ export class MaterialUploads {
       <p class="materialCount" role="status">${included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
       ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
       <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
-      ${waiting ? `<div data-material-await-rag role="status"><strong>アップロードした${count}件をRAG検索用に登録しますか？</strong><p>Cloud Storage への保存が完了しました。RAG検索への登録は確認待ちです。</p></div>` : ""}
+      ${waiting ? v.registration?.markup(v.busy || !v.historyReady) ?? `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}
       ${b.state === "closed" && !included ? '<p data-material-closed role="status">すべてのファイルを除外したため、この受付を終了しました。</p>' : ""}</article>`;
   }
 
@@ -325,6 +341,6 @@ export class MaterialUploads {
     }
     return `<li data-material-batch-item="${h(f.fileId)}" data-upload-status="${h(sent ? "uploaded" : sending ? "sending" : f.status)}">
       <div><strong>${h(f.relativePath)}</strong>${f.old ? `<small>旧資料　${h(f.old.path)}</small>` : ""}
-      <span ${sending ? "data-material-transfer-text" : ""}>${text}</span>${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>${action}</li>`;
+      <span ${sending ? "data-material-transfer-text" : ""}>${text}</span>${v.registration?.fileMarkup(f) || ""}${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>${action}</li>`;
   }
 }

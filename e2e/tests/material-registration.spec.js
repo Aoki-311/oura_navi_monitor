@@ -1,0 +1,156 @@
+const { test, expect } = require("@playwright/test");
+
+const lib = { id: "misw-product-base_1795660923957", bu: "misw", folder: "01_Product_base", bucket: "misw_rag_source" };
+const upload = { batchId: "selected-batch", library: lib.id, bu: lib.bu, mode: "replace", prefix: lib.folder,
+  state: "awaiting_confirmation", files: ["新版.pdf", "旧A.pdf"].map((name, i) =>
+    ({ fileId: "file-" + i, relativePath: name, targetPath: lib.folder + "/" + name, status: "uploaded" })) };
+const blockedReason = "旧版と同じファイル名です。別のファイル名で新版をアップロードしてください。";
+const header = '[data-material-registration-state]';
+
+async function open(page) {
+  await page.goto("/dashboard?page=materials");
+  await page.locator('[data-material-bu="misw"]').click();
+  await page.locator('[data-material-library="' + lib.id + '"]').click();
+}
+
+async function registrationApi(page, options = {}) {
+  const api = { state: "not_started", background: false, enabled: true, blocked: ["file-1"],
+    retryable: false, error: "", writes: [], reads: 0, denied: false, ...options };
+  const status = () => ({ batchId: upload.batchId, bu: lib.bu, library: lib.id, state: api.state,
+    error: api.error, retryable: api.retryable,
+    files: upload.files.map(f => {
+      const blocked = api.blocked.includes(f.fileId);
+      const prepared = ["importing", "verifying", "failed"].includes(api.state);
+      return { fileId: f.fileId, path: f.targetPath, status: blocked ? "blocked"
+        : api.state === "completed" ? "verified" : prepared ? "prepared" : "pending", error: blocked ? blockedReason : "" };
+    }) });
+  await page.route("**/api/admin/materials/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const reply = (json, code = 200) => route.fulfill({ json, status: code });
+    const parts = url.pathname.split("/").slice(4);
+    expect(url.searchParams.get("bu")).toBe("misw");
+    if (parts[0] === "libraries") return reply({ libraries: [lib], uploadEnabled: true, registrationEnabled: api.enabled,
+      registrationBackground: api.background, maxFileBytes: 31457280, maxFiles: 100 });
+    expect(parts[0]).toBe(lib.id);
+    if (parts[1] === "folders") return reply({ prefix: lib.folder, folders: [], files: [], nextPageToken: "" });
+    expect(parts[1]).toBe("uploads");
+    if (!parts[2]) return reply({ batches: [{ ...upload, fileCount: 2, uploadedCount: 2 }], nextPageToken: "" });
+    expect(parts[2]).toBe(upload.batchId);
+    if (!parts[3]) return reply(upload);
+    expect(parts[3]).toBe("registration");
+    if (request.method() === "GET") {
+      api.reads++;
+      if (api.denied) return reply({ detail: "forbidden" }, 403);
+    } else {
+      expect(request.method()).toBe("POST");
+      const body = request.postDataJSON();
+      api.writes.push({ action: parts[4] || "confirm", body });
+      if (!parts[4]) {
+        expect(body).toEqual({ confirm: true, fileIds: upload.files.filter(f => !api.blocked.includes(f.fileId)).map(f => f.fileId) });
+        api.state = "preparing";
+        if (api.loseAck) { api.loseAck = false; return route.abort(); }
+      } else {
+        expect(parts[4]).toBe("advance");
+        if (api.state === "failed") {
+          expect(body.retry).toBe(true);
+          api.state = "verifying"; api.error = ""; api.retryable = false;
+        } else {
+          expect(body.retry).toBe(false);
+          api.state = ({ preparing: "importing", importing: "verifying", verifying: "completed" })[api.state];
+        }
+      }
+    }
+    return reply(api.transform ? api.transform(status()) : status());
+  });
+  return api;
+}
+
+test("background registration confirms only eligible files and completes only after search verification", async ({ page }) => {
+  const api = await registrationApi(page, { background: true });
+  await open(page);
+  const region = page.locator(header);
+  await expect(region).toContainText("アップロードした2件のうち、1件をRAG検索用に登録しますか？");
+  await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText(blockedReason);
+  for (const width of [320, 390]) {
+    await page.setViewportSize({width, height:800});
+    const bounds = await region.evaluate(section => {
+      const panel = section.closest(".panel").getBoundingClientRect();
+      return [section, ...section.querySelectorAll("strong,p,button")].every(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left >= panel.left && rect.right <= panel.right + 1 && rect.right <= innerWidth;
+      });
+    });
+    expect(bounds).toBe(true);
+  }
+  expect(api.writes).toEqual([]);
+  await region.getByRole("button", { name: "RAG検索に登録する", exact: true }).click();
+  await expect(region).toHaveAttribute("data-material-registration-state", "preparing");
+  api.state = "importing";
+  await expect(region).toHaveAttribute("data-material-registration-state", "importing", { timeout: 15000 });
+  await page.reload();
+  await page.locator('[data-material-bu="misw"]').click();
+  await page.locator('[data-material-library="' + lib.id + '"]').click();
+  await expect(region).toHaveAttribute("data-material-registration-state", "importing");
+  api.state = "verifying";
+  await expect(region).toContainText("0件を検索結果で確認済み", { timeout: 15000 });
+  await expect(region).not.toContainText("登録が完了しました");
+  api.state = "completed";
+  await expect(region).toContainText("1件の登録が完了しました", { timeout: 15000 });
+  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG検索で確認済み");
+  expect(api.writes).toEqual([{ action: "confirm", body: { confirm: true, fileIds: ["file-0"] } }]);
+});
+
+test("all blocked files and a disabled registration feature keep registration closed", async ({ page }) => {
+  const api = await registrationApi(page, { blocked: ["file-0", "file-1"] });
+  await open(page);
+  await expect(page.locator(header)).toContainText("この受付に登録できる資料はありません");
+  await expect(page.locator("[data-material-register]")).toHaveCount(0);
+  const reads = api.reads;
+  api.enabled = false;
+  await open(page);
+  await expect(page.locator("[data-material-await-rag]")).toContainText("この環境では現在、RAG検索への登録を受け付けていません。");
+  await expect(page.locator("[data-material-register]")).toHaveCount(0);
+  expect(api.reads).toBe(reads);
+  expect(api.writes).toEqual([]);
+});
+
+test("a lost registration response is recovered by GET and explicit resume does not repeat consent", async ({ page }) => {
+  const api = await registrationApi(page, { loseAck: true });
+  await open(page);
+  await page.locator("[data-material-register]").click();
+  await expect(page.locator("[data-material-register-resume]")).toBeVisible();
+  expect(api.writes.map(x => x.action)).toEqual(["confirm"]);
+  await page.locator("[data-material-register-resume]").click();
+  await expect(page.locator(header)).toHaveAttribute("data-material-registration-state", "completed", { timeout: 25000 });
+  expect(api.writes.map(x => x.action)).toEqual(["confirm", "advance", "advance", "advance"]);
+});
+
+test("a failed batch shows the reason, retries once on request, and clears on access loss", async ({ page }) => {
+  const api = await registrationApi(page, { background: true, state: "failed", error: "登録先が一時的に応答していません。", retryable: true });
+  await open(page);
+  await expect(page.locator(header)).toContainText(api.error);
+  expect(api.writes).toEqual([]);
+  await page.locator("[data-material-register-retry]").click();
+  await expect(page.locator(header)).toHaveAttribute("data-material-registration-state", "verifying");
+  api.denied = true;
+  await expect(page.getByText("ログイン状態と資料管理の権限を確認してください。")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText("新版.pdf", { exact: true })).toHaveCount(0);
+  expect(api.writes).toEqual([{ action: "advance", body: { retry: true } }]);
+});
+
+test("rejects another BU's status and refuses to display completion for unverified files", async ({ page }) => {
+  const api = await registrationApi(page, { transform: receipt => ({ ...receipt, bu: "lcs" }) });
+  await open(page);
+  const area = page.locator(header);
+  await expect(area).toContainText("登録状況を確認してください");
+  await expect(area.locator("[data-material-register]")).toHaveCount(0);
+  api.transform = receipt => ({ ...receipt, state: "completed" });
+  await area.locator("[data-material-register-refresh]").click();
+  await expect(area).not.toContainText("登録が完了しました");
+  await expect(area.locator("[data-material-register-refresh]")).toBeVisible();
+  delete api.transform;
+  await area.locator("[data-material-register-refresh]").click();
+  await expect(area.locator("[data-material-register]")).toBeVisible();
+  expect(api.writes).toEqual([]);
+});

@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     monitor_firestore_unique_claim_collection: str = Field(default="monitor_unique_claims")
     monitor_iap_audience: str = Field(default="")
     material_storage_upload_enabled: bool = False
+    material_registration_enabled: bool = False
     monitor_iap_roster_sync_enabled: bool = False
     monitor_iap_job_image: str = ""
     monitor_iap_dispatch_mode: str = "job"

@@ -7,12 +7,15 @@ from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from app.domain.rag_versions import VersionConflict
 
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog
 from app.security.auth import require_admin
+from app.services.material_registrations import MaterialRegistrations
+from app.services.material_registration_driver import registration_driver
 from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, UploadIssue, UploadPlan
 from app.services.rag_uploads import MAX_UPLOAD_BYTES
 from app.settings import Settings, get_settings
@@ -35,9 +38,11 @@ def selected_library(library: str, bu: BU):
 
 
 @router.get("/libraries")
-def libraries(bu: BU, settings: Settings = Depends(get_settings)):
+def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends(registration_driver)):
     return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
             "uploadEnabled": settings.material_storage_upload_enabled,
+            "registrationEnabled": settings.material_storage_upload_enabled and settings.material_registration_enabled,
+            "registrationBackground": driver.background,
             "maxFileBytes": MAX_UPLOAD_BYTES, "maxFiles": MAX_FILES}
 
 
@@ -86,9 +91,9 @@ def material_uploads():
     return MaterialUploadBatches()
 
 
-def storage_result(operation, *args):
+def storage_result(operation, *args, **kwargs):
     try:
-        return operation(*args)
+        return operation(*args, **kwargs)
     except UploadIssue as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     except VersionConflict as exc:
@@ -137,3 +142,64 @@ async def upload_bytes(request: Request, batch_id: UUID, file_id: UUID, lib=Depe
 def exclude_file(batch_id: UUID, file_id: UUID, lib=Depends(selected_library),
                  admin=Depends(require_admin), service=Depends(material_uploads)):
     return storage_result(service.exclude, lib, admin.email, batch_id, file_id)
+
+
+def registration_enabled(settings: Settings = Depends(get_settings)):
+    if not (settings.material_storage_upload_enabled and settings.material_registration_enabled):
+        raise HTTPException(403, "この環境では RAG検索への登録を利用できません。")
+
+
+class ConfirmRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    fileIds: list[UUID] = Field(min_length=1, max_length=MAX_FILES)
+
+
+class AdvanceRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    retry: StrictBool = False
+
+
+def material_registrations():
+    return MaterialRegistrations()
+
+
+REGISTER = "/{library}/uploads/{batch_id}/registration"
+
+
+@router.get(REGISTER, dependencies=[Depends(registration_enabled)])
+def registration_status(batch_id: UUID, lib=Depends(selected_library), admin=Depends(require_admin),
+                        service=Depends(material_registrations)):
+    return storage_result(service.get, lib, admin.email, batch_id)
+
+
+@router.post(REGISTER, dependencies=[Depends(registration_enabled)])
+def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(selected_library),
+                         admin=Depends(require_admin), service=Depends(material_registrations),
+                         driver=Depends(registration_driver)):
+    if not body.confirm:
+        raise HTTPException(400, "登録するファイルを確認してください。")
+    record, created = storage_result(service.accept_once, lib, admin.email, batch_id, body.fileIds,
+                                     before_accept=driver.ready)
+    if not created:
+        return record
+    return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record,
+                          retry=False, confirmed=True)
+
+
+@router.post(REGISTER + "/advance", dependencies=[Depends(registration_enabled)])
+def advance_registration(body: AdvanceRegistration, batch_id: UUID, lib=Depends(selected_library),
+                         admin=Depends(require_admin), service=Depends(material_registrations),
+                         driver=Depends(registration_driver)):
+    record = storage_result(service.get, lib, admin.email, batch_id)
+    if record["state"] == "not_started":
+        raise HTTPException(409, "RAG検索への登録を確認してから続けてください。")
+    if body.retry and driver.background:
+        if record["state"] != "failed" or not record["retryable"]:
+            return record
+        storage_result(driver.ready)
+        record, changed = storage_result(service.retry_once, lib, admin.email, batch_id)
+        if not changed:
+            return record
+        return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record)
+    return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record, retry=body.retry)

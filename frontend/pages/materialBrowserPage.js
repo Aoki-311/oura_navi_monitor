@@ -137,7 +137,8 @@ export class MaterialsPage {
         this.libraries = result.libraries.filter(row => row.bu === bu);
         if (result.uploadEnabled === true && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0
             && Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0)
-          this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles};
+          this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles, registrationEnabled:result.registrationEnabled === true,
+            registrationBackground:result.registrationBackground === true};
       }
     } catch(e) {
       if (seq === this.navigation) this.navigationError = e.message;
@@ -383,6 +384,12 @@ export class MaterialsPage {
     if (d.materialLibrary||d.materialOpen) return this.selectLibrary(d.materialLibrary||d.materialOpen);
     if (!this.library) return;
     const state=this.state();
+    const uploadView = this.uploads.view;
+    const registration = uploadView?.historyReady && !uploadView.busy ? uploadView.registration : null;
+    if ("materialRegister" in d) return registration?.run("confirm");
+    if ("materialRegisterResume" in d) return registration?.run("resume");
+    if ("materialRegisterRetry" in d) return registration?.run("retry");
+    if ("materialRegisterRefresh" in d) return registration?.refresh();
     if ("materialUploadStart" in d) return this.startUpload();
     if ("materialUploadRefresh" in d) return this.uploads.history();
     if ("materialOlderReceipts" in d) return this.uploads.older();

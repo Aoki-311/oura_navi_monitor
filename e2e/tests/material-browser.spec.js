@@ -180,7 +180,7 @@ test("failed file can resume after reload without resending the other file or en
   await replacementInput.setInputFiles({ ...retry, buffer: Buffer.from("%PDF-1.4\nwrong selection\n%%EOF\n") });
   await expect(row("failed")).toContainText("最初に選んだファイルと内容が異なります。");
   await replacementInput.setInputFiles(retry);
-  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした2件をRAG検索用に登録しますか？");
+  await expect(page.locator("[data-material-await-rag]")).toContainText("2件のアップロードが完了しました");
   await expect(row("uploaded")).toHaveCount(2);
   expect(api.attempted.filter(path => path === "ready.pdf")).toHaveLength(1);
   expect(api.attempted.filter(path => path === "retry.pdf")).toHaveLength(2);
@@ -203,7 +203,7 @@ test("a permanent collision stays visible and only the explicitly retained uploa
   await conflict.locator("[data-material-exclude]").click();
   await conflict.locator("[data-material-exclude-confirm]").click();
   await expect(conflict).toHaveAttribute("data-upload-status", "excluded");
-  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした1件をRAG検索用に登録しますか？");
+  await expect(page.locator("[data-material-await-rag]")).toContainText("1件のアップロードが完了しました");
   expect(api.attempted.sort()).toEqual(["ready.pdf", "taken.pdf"]);
   expect(api.unexpected).toEqual([]);
 });
@@ -233,6 +233,6 @@ test("Japan midnight preserves the selected library and an upload in progress", 
   } finally {
     finish();
   }
-  await expect(page.locator("[data-material-await-rag]")).toContainText("アップロードした1件をRAG検索用に登録しますか？");
+  await expect(page.locator("[data-material-await-rag]")).toContainText("1件のアップロードが完了しました");
   expect(api.attempted).toEqual(["overnight.pdf"]);
 });

@@ -1,0 +1,204 @@
+import { escapeHtml as h } from "../components/dom.js";
+
+const active = new Set(["preparing", "importing", "verifying"]);
+const states = new Set(["not_started", ...active, "completed", "failed"]);
+const fileStates = new Set(["pending", "prepared", "verified", "blocked"]);
+const statusError = "この受付の登録状況を確認できません。状況を再読み込みしてください。";
+const stages = {
+  preparing: "原本を照合し、登録用のメタデータを準備しています",
+  importing: "メタデータを使って資料を検索用に取り込んでいます",
+  verifying: "各資料がRAG検索の結果に表示されるか確認しています",
+};
+
+function waitForNextCheck(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const stopped = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", stopped); resolve(); }, ms);
+    signal.addEventListener("abort", stopped, { once: true });
+  });
+}
+
+export class MaterialRegistration {
+  constructor(batch, background, parentSignal, request, render) {
+    this.batch = batch;
+    this.background = background;
+    this.request = request;
+    this.render = render;
+    this.controller = new AbortController();
+    this.signal = AbortSignal.any([parentSignal, this.controller.signal]);
+    this.path = "/" + encodeURIComponent(batch.batchId) + "/registration";
+    this.files = batch.files.filter(file => file.status === "uploaded");
+    this.items = new Map();
+    this.receipt = null;
+    this.error = "";
+    this.busy = false;
+    this.sending = "";
+    this.recheck = "";
+    this.epoch = 0;
+    this.pollDelay = 1000;
+    this.signal.addEventListener("abort", () => clearTimeout(this.timer), {once: true});
+    if (background) document.addEventListener("visibilitychange", () => this.watch(0), {signal: this.signal});
+  }
+
+  close() { this.controller.abort(); }
+
+  async read(path = "", body, epoch = this.epoch) {
+    const options = { signal: this.signal };
+    if (body) Object.assign(options, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const receipt = await this.request(this.path + path, options);
+    this.signal.throwIfAborted();
+    if (epoch !== this.epoch) return false;
+    if (receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
+        || !states.has(receipt.state) || !Array.isArray(receipt.files)) throw new Error(statusError);
+    const items = new Map(receipt.files.map(row => [row.fileId, row]));
+    if (items.size !== this.files.length || receipt.files.length !== items.size
+        || this.files.some(file => !fileStates.has(items.get(file.fileId)?.status))) throw new Error(statusError);
+    const eligible = receipt.files.filter(row => row.status !== "blocked");
+    if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
+    const changed = this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
+      || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
+        const previous = this.items.get(row.fileId);
+        return previous?.status !== row.status || previous?.error !== row.error;
+      });
+    this.receipt = receipt;
+    this.items = items;
+    if (changed) { this.recheck = ""; this.render(); }
+    return changed;
+  }
+
+  watch(wait = this.pollDelay) {
+    clearTimeout(this.timer);
+    if (!this.background || this.signal.aborted || document.hidden || this.busy || this.error || !active.has(this.receipt?.state)) return;
+    const epoch = this.epoch;
+    this.timer = setTimeout(async () => {
+      try {
+        const changed = await this.read("", undefined, epoch);
+        if (epoch !== this.epoch || this.signal.aborted) return;
+        this.pollDelay = changed ? 1000 : Math.min(this.pollDelay * 2, 10000);
+        this.watch();
+      } catch (e) {
+        if (epoch === this.epoch && !this.signal.aborted) { this.error = e.message; this.render(); }
+      }
+    }, wait);
+  }
+
+  async refresh() {
+    if (this.busy || this.signal.aborted) return;
+    clearTimeout(this.timer); this.epoch++;
+    this.busy = true;
+    this.error = "";
+    try { await this.read(); }
+    catch (e) { if (!this.signal.aborted) { this.receipt = null; this.items.clear(); this.error = e.message; } }
+    finally { this.busy = false; if (!this.signal.aborted) { this.render(); this.watch(); } }
+  }
+
+  eligible() { return this.files.filter(file => this.items.has(file.fileId) && this.items.get(file.fileId).status !== "blocked"); }
+
+  async run(action) {
+    const state = this.receipt?.state;
+    if (this.busy || this.signal.aborted || !this.receipt || this.error) return;
+    const fileIds = this.eligible().map(file => file.fileId);
+    if (!fileIds.length) return;
+    if (action === "confirm" && state !== "not_started") return;
+    if (action === "resume" && !active.has(state)) return;
+    if (action === "retry" && !(state === "failed" && this.receipt.retryable)) return;
+    clearTimeout(this.timer); this.epoch++;
+    this.busy = true; this.sending = action; this.recheck = "";
+    this.render();
+    try {
+      if (action === "confirm") await this.read("", { confirm: true, fileIds });
+      if (action === "retry") await this.read("/advance", { retry: true });
+      if (this.background) {
+        if (action === "resume") await this.read("/advance", { retry: false });
+        return;
+      }
+      let delay = 1000;
+      while (active.has(this.receipt.state)) {
+        const changed = await this.read("/advance", { retry: false });
+        if (!active.has(this.receipt.state)) break;
+        // Small batches can prepare quickly; allow the cloud index time to publish.
+        delay = changed ? 1000 : Math.min(delay * 2, 10000);
+        await waitForNextCheck(delay, this.signal);
+      }
+    } catch (e) {
+      if (this.signal.aborted) return;
+      // A reply can disappear after the server saved consent or submitted an import.
+      // Recover by reading the receipt. Never repeat the write automatically.
+      try {
+        await this.read();
+        if (active.has(this.receipt.state)) this.recheck = "受付を確認しました。処理が進まない場合は同じ受付から再開できます。";
+        else if (this.receipt.state === "not_started") this.error = e.message;
+      } catch {
+        if (!this.signal.aborted) { this.receipt = null; this.items.clear(); this.error = statusError; }
+      }
+    } finally {
+      this.busy = false; this.sending = "";
+      if (!this.signal.aborted) { this.render(); this.watch(); }
+    }
+  }
+
+  fileMarkup(file) {
+    const item = this.items.get(file.fileId);
+    if (!item || (this.receipt.state === "not_started" && item.status === "pending")) return "";
+    const label = {pending:"登録準備待ち", prepared:"メタデータ準備済み", verified:"RAG検索で確認済み", blocked:"今回の登録対象外"}[item.status];
+    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}">${label}${item.error ? " · " + h(item.error) : ""}</small>`;
+  }
+
+  markup(uploadBusy) {
+    const r = this.receipt;
+    const state = r?.state || "loading";
+    const eligible = this.eligible().length, total = this.files.length, excluded = total - eligible;
+    const disabled = this.busy || uploadBusy ? "disabled" : "";
+    const button = (attr, text, primary = false) =>
+      `<button type="button" class="${primary ? "primaryButton" : "ghostButton"}" ${attr} ${disabled}>${text}</button>`;
+    let heading, detail = "", control = "", progress = "";
+    if (this.error) {
+      heading = "登録状況を確認してください";
+      detail = h(this.error);
+      control = button("data-material-register-refresh", "登録状況を再読み込み");
+    } else if (!r) {
+      heading = "RAG検索の登録状況を確認しています…";
+    } else if (state === "not_started") {
+      if (!eligible) {
+        heading = "この受付に登録できる資料はありません";
+        detail = "各ファイルの理由を確認してください。";
+      } else {
+        heading = excluded ? `アップロードした${total}件のうち、${eligible}件をRAG検索用に登録しますか？`
+          : `アップロードした${total}件をRAG検索用に登録しますか？`;
+        if (excluded) detail = `対象外の${excluded}件は、ファイルごとに理由を表示しています。`;
+        control = button("data-material-register", this.sending === "confirm" ? "登録を受け付けています…" : "RAG検索に登録する", true);
+      }
+    } else if (state === "completed") {
+      heading = `${eligible}件の登録が完了しました`;
+      detail = `登録した${eligible}件はRAG検索で確認できました。` + (excluded ? `対象外の${excluded}件は含まれていません。` : "");
+    } else if (state === "failed") {
+      heading = "登録を完了できませんでした";
+      detail = h(r.error || "登録状況を再読み込みしてください。");
+      if (r.retryable) control = button("data-material-register-retry", "登録を再試行", true);
+    } else {
+      heading = stages[state];
+      if (state === "preparing") {
+        const prepared = r.files.filter(row => row.status === "prepared" || row.status === "verified").length;
+        progress = `<p>${eligible}件中${prepared}件のメタデータを準備済み</p>`;
+      } else if (state === "verifying") {
+        const verified = r.files.filter(row => row.status === "verified").length;
+        progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
+      }
+      if (this.background) {
+        detail = this.recheck || "画面を閉じても処理は続きます。同じ受付で結果を確認できます。";
+        control = this.recheck ? button("data-material-register-resume", "登録を再開", true)
+          : `<details><summary>処理が進まないとき</summary>${button("data-material-register-resume", "登録を再開")}</details>`;
+      } else {
+        detail = this.recheck || (this.busy ? "画面を閉じた場合は、同じ受付から続きを確認できます。" : "この受付の続きから登録状況を確認できます。");
+        if (!this.busy) control = button("data-material-register-resume", "登録を続ける", true);
+      }
+    }
+    if (this.batch.mode === "replace" && eligible && !["loading","failed"].includes(state) && !this.error)
+      detail += " 旧版はそのまま保持されます。";
+    const spinner = !this.error && (!r || active.has(state) && (this.busy || this.background))
+      ? '<i class="loadingSpinner" aria-hidden="true"></i>' : '';
+    return `<section class="materialRegistration" data-material-registration-state="${h(state)}" ${state === "not_started" && eligible ? "data-material-await-rag" : ""} aria-label="RAG検索への登録">
+      <strong role="status">${spinner}${heading}</strong>${detail ? `<p>${detail}</p>` : ""}${progress}${control}</section>`;
+  }
+}
