@@ -1,5 +1,6 @@
 from collections import Counter
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from app.domain.rag_versions import LIBRARIES
 from app.repositories.material_catalog import CATALOG, MaterialCatalog
 from app.routers.materials import material_catalog, router
 from app.security.auth import require_admin
+from app.settings import get_settings
 
 
 LIB = CATALOG["misw-product-base_1795660923957"]
@@ -165,3 +167,23 @@ def test_long_paging_stops_without_treating_the_missing_tail_as_absent():
     reply = svc.lookup(LIB, "unread")
     assert not reply["complete"] and reply["matches"][0]["indexStatus"] == "unknown"
     assert not svc.reads["index","later"]
+
+def test_mutation_lookup_returns_new_identity_or_absence_immediately_after_completion():
+    source = item("same.pdf")
+    catalog = Pages({"": {"items": [source]}}, {"": {"documents": [doc("same.pdf", "old-id")]}})
+    assert catalog.lookup(LIB, "same.pdf")["matches"][0]["docIds"] == ["old-id"]
+    source["generation"] = "980124"
+    catalog.documents[""]["documents"] = [doc("same.pdf", "new-id")]
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[material_catalog] = lambda: catalog
+    app.dependency_overrides[require_admin] = lambda: "admin"
+    app.dependency_overrides[get_settings] = lambda: SimpleNamespace(material_mutations_enabled=True)
+    client = TestClient(app)
+    url = f"/api/admin/materials/{LIB.id}/lookup"
+    result = client.get(url, params={"bu": "misw", "q": "same.pdf"}).json()["matches"]
+    assert result[0]["docIds"] == ["new-id"] and result[0]["generation"] == "980124"
+    catalog.objects[""]["items"] = []
+    catalog.documents[""]["documents"] = []
+    assert client.get(url, params={"bu": "misw", "q": "same.pdf"}).json()["matches"] == []
+    assert catalog.reads["index", ""] == 3

@@ -14,8 +14,15 @@ from app.services.rag_commands import Commands, UnknownCommand
 from app.services.rag_uploads import DOCUMENT_ID, MAX_UPLOAD_BYTES, MaterialUploads, uploaded_filename
 from app.services.rag_versions import public
 from app.security.auth import AdminIdentity, require_admin
+from app.settings import Settings, get_settings
 
-router = APIRouter(prefix="/api/admin/rag-versions", tags=["資料管理"], dependencies=[Depends(require_admin)])
+def legacy_writer_available(request: Request, settings: Settings = Depends(get_settings)):
+    if request.method == "POST" and settings.material_mutations_enabled and settings.material_storage_upload_enabled:
+        raise HTTPException(409, "新しい資料管理画面で差し替え・削除を行ってください。従来の受付履歴はここで確認できます。")
+
+
+router = APIRouter(prefix="/api/admin/rag-versions", tags=["資料管理"],
+                   dependencies=[Depends(require_admin), Depends(legacy_writer_available)])
 
 
 @lru_cache(maxsize=1)

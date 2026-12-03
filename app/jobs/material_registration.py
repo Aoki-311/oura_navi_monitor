@@ -12,7 +12,7 @@ from app.settings import get_settings
 
 
 def run_registration(service, library, owner, batch_id, *, retry=False, sleeper=sleep,
-                     clock=monotonic, budget=3000, poll_interval=5):
+                     clock=monotonic, budget=3000, poll_interval=5, active_states=ACTIVE):
     deadline = clock() + budget
     last_progress = None
     while clock() < deadline:
@@ -25,9 +25,9 @@ def run_registration(service, library, owner, batch_id, *, retry=False, sleeper=
             pass  # A new attempt reads the durable stage before advancing.
         else:
             retry = False
-            if record["state"] not in ACTIVE:
+            if record["state"] not in active_states:
                 return record
-            progress = (record["state"], tuple((row["fileId"], row["status"]) for row in record.get("files", [])))
+            progress = (record["state"], tuple((row["fileId"], row["status"], row.get("stage")) for row in record.get("files", [])))
             if progress != last_progress:
                 last_progress = progress
                 continue

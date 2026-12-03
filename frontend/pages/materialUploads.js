@@ -25,12 +25,13 @@ function uploadUrl(v, path, params = {}) {
 }
 
 export class MaterialUploads {
-  constructor(signal, { render, onAccessDenied, onStored, onTransfer }) {
+  constructor(signal, { render, onAccessDenied, onStored, onTransfer, replacementAction }) {
     this.pageSignal = signal;
     this.render = render;
     this.onAccessDenied = onAccessDenied;
     this.onStored = onStored;
     this.onTransfer = onTransfer;
+    this.replacementAction = replacementAction;
     this.view = null;
   }
 
@@ -102,7 +103,7 @@ export class MaterialUploads {
       v.registration = null;
       if (canRegister) {
         v.registration = new MaterialRegistration(batch, v.limits.registrationBackground, v.signal, (path, options) =>
-          this.request(v, path, options, {}, "通信が途切れました。登録状況を確認してください。"), this.render);
+          this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), this.render);
         void v.registration.refresh();
       }
     } else if (refreshRegistration) void v.registration.refresh();
@@ -312,11 +313,14 @@ export class MaterialUploads {
     const excluded = b.files.filter(f => f.status === "excluded").length;
     const included = b.files.length - excluded;
     const waiting = b.state === "awaiting_confirmation" && count > 0 && count === included;
+    const registered = v.registration;
+    const cutover = waiting && b.mode === "replace" && v.limits.mutationEnabled;
+    const legacy = registered && !(cutover && registered.receipt?.state === "not_started");
     return `<article data-material-batch="${h(b.batchId)}"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
       <p class="materialCount" role="status">${included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
       ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
       <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
-      ${waiting ? v.registration?.markup(v.busy || !v.historyReady) ?? `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}
+      ${waiting ? legacy ? registered.markup(v.busy || !v.historyReady) : cutover ? this.replacementAction(b, v.busy || !v.historyReady) : `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}
       ${b.state === "closed" && !included ? '<p data-material-closed role="status">すべてのファイルを除外したため、この受付を終了しました。</p>' : ""}</article>`;
   }
 

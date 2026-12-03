@@ -263,7 +263,7 @@ def test_history_orders_across_gcs_pages_paginates_and_reads_zero_receipt_bodies
     calls = []
 
     def get(url, params, timeout):
-        assert url.endswith("/o") and "alt" not in params
+        assert url.endswith("/o") and "alt" not in params and params["delimiter"] == "/"
         calls.append(params)
         page = {"items": items[13:]} if "pageToken" in params else {"items": items[:13], "nextPageToken": "more"}
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: page)

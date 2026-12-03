@@ -178,10 +178,10 @@ class MaterialCatalog:
             log.warning("Incomplete %s inventory for %s (%s)", "Vertex" if index else "GCS", lib.id, type(exc).__name__)
         return values, False, unlinked
 
-    def _snapshot(self, lib):
+    def _snapshot(self, lib, *, fresh=False):
         with self._locks[lib.id]:
             cached = self._cache.get(lib.id)
-            if cached and self.clock() < cached[0]:
+            if not fresh and cached and self.clock() < cached[0]:
                 return cached[1]
             sources, source_complete, _ = self._scan(lib, index=False)
             indexed, index_complete, unlinked = self._scan(lib, index=True)
@@ -190,11 +190,11 @@ class MaterialCatalog:
             self._cache[lib.id] = (self.clock() + ttl, result)
             return result
 
-    def lookup(self, lib, query):
+    def lookup(self, lib, query, *, fresh=False):
         query = normalize("NFC", query.strip()).casefold()
         if not query:
             raise ValueError("旧ファイル名を入力してください。")
-        sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib)
+        sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib, fresh=fresh)
         if not (source_complete or index_complete or sources or indexed):
             raise InventoryUnavailable("原本と検索登録の照合に失敗しました。再試行してください。")
         matches = []

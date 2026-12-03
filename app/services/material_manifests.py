@@ -16,7 +16,8 @@ from app.services.rag_uploads import manifest_bytes
 MISW_SHAREPOINT_PATH = "/sites/Teams-02164/Shared Documents/General/Oura navi作業用フォルダ/MISW_RAG_検証/"
 
 
-def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_document: dict | None = None) -> dict:
+def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_document: dict | None = None,
+                           *, replacing_original=False) -> dict:
     """Use the verified upload's logical destination, never its private staging URI."""
     if CATALOG.get(lib.id) != lib or lib.bu not in {"lcs", "misw"}:
         raise VersionConflict("対象の資料庫を確認してください。")
@@ -37,7 +38,7 @@ def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_docu
                 or (old_document.get("content") or {}).get("uri") != f"gs://{lib.bucket}/{old['path']}"):
             raise VersionConflict("旧資料の文書ID・保存先・閲覧設定を確認してください。")
         # SharePoint paths are case-insensitive and the old URI still serves readers.
-        if normalize("NFC", old["path"]).casefold() == normalize("NFC", path).casefold():
+        if not replacing_original and normalize("NFC", old["path"]).casefold() == normalize("NFC", path).casefold():
             raise VersionConflict("旧版と同じファイル名です。旧版を残して登録するには、新版を別名で用意してください。")
     elif old_document is not None:
         raise VersionConflict("新規追加の資料に旧版は指定できません。")

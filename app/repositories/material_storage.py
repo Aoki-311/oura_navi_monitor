@@ -78,7 +78,8 @@ class MaterialStorage:
         seen = set()
         recent = []
         while True:
-            params = {"prefix": prefix, "maxResults": 1000, "fields": "items(name,updated,metadata),nextPageToken"}
+            params = {"prefix": prefix, "delimiter": "/", "maxResults": 1000,
+                      "fields": "items(name,updated,metadata),nextPageToken"}
             if page_token:
                 params["pageToken"] = page_token
             response = self.http.get(self.root, params=params, timeout=(3, 10))
@@ -123,7 +124,7 @@ class MaterialStorage:
         return (doc.get("name") in valid_names and doc.get("id") == doc_id
                 and (doc.get("content") or {}).get("uri") == f"gs://{self.lib.bucket}/{old['path']}")
 
-    def _insert(self, name, mime, data, tags, generation):
+    def _insert(self, name, mime, data, tags, generation, *, metageneration=None):
         # Metadata and bytes must be committed in one GCS operation: both
         # identify our own write if the client loses its first acknowledgement.
         boundary = uuid4().hex
@@ -133,9 +134,12 @@ class MaterialStorage:
                          json.dumps(metadata, ensure_ascii=False).encode(),
                          f"\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode(),
                          data, f"\r\n--{boundary}--\r\n".encode()])
-        return self.http.post(self.upload_url, params={"uploadType": "multipart", "ifGenerationMatch": generation},
-                                  headers={"Content-Type": f"multipart/related; boundary={boundary}"},
-                                  data=body, timeout=(5, 90))
+        params = {"uploadType": "multipart", "ifGenerationMatch": generation}
+        if metageneration is not None:
+            params["ifMetagenerationMatch"] = metageneration
+        return self.http.post(self.upload_url, params=params,
+                              headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                              data=body, timeout=(5, 90))
 
     def existing_upload(self, name, data, tags):
         current = self.metadata(name)

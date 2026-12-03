@@ -15,7 +15,8 @@ from app.domain.rag_versions import VersionConflict
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog
 from app.security.auth import require_admin
 from app.services.material_registrations import MaterialRegistrations
-from app.services.material_registration_driver import registration_driver
+from app.services.material_registration_driver import mutation_driver, registration_driver
+from app.services.material_mutations import MaterialMutations, MutationPlan
 from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, UploadIssue, UploadPlan
 from app.services.rag_uploads import MAX_UPLOAD_BYTES
 from app.settings import Settings, get_settings
@@ -43,6 +44,8 @@ def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends
             "uploadEnabled": settings.material_storage_upload_enabled,
             "registrationEnabled": settings.material_storage_upload_enabled and settings.material_registration_enabled,
             "registrationBackground": driver.background,
+            "mutationEnabled": settings.material_mutations_enabled and settings.material_storage_upload_enabled,
+            "mutationBackground": driver.background,
             "maxFileBytes": MAX_UPLOAD_BYTES, "maxFiles": MAX_FILES}
 
 
@@ -58,11 +61,15 @@ def folders(prefix: str = Query(default="", max_length=1024), page_token: str = 
 
 
 @router.get("/{library}/lookup")
-def lookup(q: str = Query(min_length=1, max_length=1150),
+def lookup(q: str = Query(min_length=1, max_length=1150), settings: Settings = Depends(get_settings),
            lib=Depends(selected_library), catalog=Depends(material_catalog)):
     if not q.strip():
         raise HTTPException(400, "旧ファイル名を入力してください。")
     try:
+        if settings.material_mutations_enabled:
+            # An administrator may look up the same filename immediately after a
+            # verified cutover. Resolve the newly indexed identity on this request.
+            return catalog.lookup(lib, q, fresh=True)
         return catalog.lookup(lib, q)
     except CLOUD_ERRORS as exc:
         raise HTTPException(503, "原本と検索登録を照合できません。再試行してください。") from exc
@@ -168,19 +175,19 @@ REGISTER = "/{library}/uploads/{batch_id}/registration"
 
 
 @router.get(REGISTER, dependencies=[Depends(registration_enabled)])
-def registration_status(batch_id: UUID, lib=Depends(selected_library), admin=Depends(require_admin),
+def registration_status(batch_id: UUID, existing_only: bool = False, lib=Depends(selected_library), admin=Depends(require_admin),
                         service=Depends(material_registrations)):
-    return storage_result(service.get, lib, admin.email, batch_id)
+    return storage_result(service.get, lib, admin.email, batch_id, existing_only=existing_only)
 
 
 @router.post(REGISTER, dependencies=[Depends(registration_enabled)])
 def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(selected_library),
                          admin=Depends(require_admin), service=Depends(material_registrations),
-                         driver=Depends(registration_driver)):
+                         driver=Depends(registration_driver), settings: Settings = Depends(get_settings)):
     if not body.confirm:
         raise HTTPException(400, "登録するファイルを確認してください。")
     record, created = storage_result(service.accept_once, lib, admin.email, batch_id, body.fileIds,
-                                     before_accept=driver.ready)
+                                     before_accept=driver.ready, allow_new_replacement=not settings.material_mutations_enabled)
     if not created:
         return record
     return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record,
@@ -203,3 +210,52 @@ def advance_registration(body: AdvanceRegistration, batch_id: UUID, lib=Depends(
             return record
         return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record)
     return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record, retry=body.retry)
+
+
+def material_mutations():
+    return MaterialMutations()
+
+
+def mutations_enabled(settings: Settings = Depends(get_settings)):
+    if not (settings.material_storage_upload_enabled and settings.material_mutations_enabled):
+        raise HTTPException(403, "この環境では資料の差し替え・削除を利用できません。")
+
+
+MUTATIONS = "/{library}/mutations"
+
+
+@router.get(MUTATIONS, dependencies=[Depends(mutations_enabled)])
+def mutation_history(page_token: str = Query(default="", max_length=2048), lib=Depends(selected_library),
+                     admin=Depends(require_admin), service=Depends(material_mutations)):
+    return storage_result(service.list, lib, admin.email, page_token)
+
+
+@router.get(MUTATIONS + "/{operation_id}", dependencies=[Depends(mutations_enabled)])
+def mutation_status(operation_id: UUID, lib=Depends(selected_library), admin=Depends(require_admin),
+                    service=Depends(material_mutations)):
+    return storage_result(service.get, lib, admin.email, operation_id)
+
+
+@router.post(MUTATIONS, dependencies=[Depends(mutations_enabled)])
+def confirm_mutation(body: MutationPlan, lib=Depends(selected_library), admin=Depends(require_admin),
+                     service=Depends(material_mutations), driver=Depends(mutation_driver)):
+    if body.confirmed is not True:
+        raise HTTPException(400, "対象の資料と操作内容を確認してください。")
+    receipt, created = storage_result(service.create, lib, admin.email, body, before_accept=driver.ready)
+    if not created:
+        return receipt
+    return storage_result(driver.dispatch, service, lib, admin.email, body.operationId, receipt, confirmed=True)
+
+
+@router.post(MUTATIONS + "/{operation_id}/advance", dependencies=[Depends(mutations_enabled)])
+def advance_mutation(operation_id: UUID, body: AdvanceRegistration, lib=Depends(selected_library),
+                     admin=Depends(require_admin), service=Depends(material_mutations), driver=Depends(mutation_driver)):
+    receipt = storage_result(service.get, lib, admin.email, operation_id)
+    if body.retry:
+        if receipt["state"] != "failed" or not receipt["retryable"]:
+            return receipt
+        storage_result(driver.ready)
+        receipt, changed = storage_result(service.retry_once, lib, admin.email, operation_id)
+        if not changed:
+            return receipt
+    return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)

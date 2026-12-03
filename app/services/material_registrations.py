@@ -11,7 +11,7 @@ from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
-from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, paths
+from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, claim_workflow, paths
 
 
 INDEX_WAIT = 900
@@ -40,6 +40,7 @@ class RegistrationContext:
         batch, _ = MaterialUploadBatches._read(self.storage, upload_path, lib, actor)
         if batch["state"] != "awaiting_confirmation":
             raise UploadIssue(409, "原本のアップロードが完了してから登録してください。")
+        self.mode = batch["mode"]
         self.items = {row["fileId"]: row for row in batch["files"] if row["status"] == "uploaded"}
         self.binding = digest([self.base, self.batch_id, list(self.items.values())])
 
@@ -160,9 +161,12 @@ class MaterialRegistrations:
         entries = self.map_items(ctx, ctx.items, inspect)
         return {"binding": ctx.binding, "entries": entries, "phase": "not_started"}
 
-    def get(self, lib, actor, batch_id):
+    def get(self, lib, actor, batch_id, *, existing_only=False):
         with self.context(lib, actor, batch_id) as ctx:
             record, _ = ctx.read()
+            if existing_only and record is None:
+                entries = {key: {"status": "pending"} for key in ctx.items}
+                return ctx.public({"phase": "not_started", "entries": entries})
             return ctx.public(record or self.preview(ctx))
 
     def get_owner(self, lib, owner_digest, batch_id):
@@ -172,11 +176,13 @@ class MaterialRegistrations:
         record, _ = self.accept_once(lib, actor, batch_id, file_ids)
         return record
 
-    def accept_once(self, lib, actor, batch_id, file_ids, *, before_accept=None):
+    def accept_once(self, lib, actor, batch_id, file_ids, *, before_accept=None, allow_new_replacement=True):
         """Only the request that persists the consent should dispatch the initial Job."""
         with self.context(lib, actor, batch_id) as ctx:
             for _ in range(4):
                 saved, version = ctx.read()
+                if saved is None and ctx.mode == "replace" and not allow_new_replacement:
+                    raise UploadIssue(409, "差し替えの対象を確認し、差し替え画面から開始してください。")
                 record = saved or self.preview(ctx)
                 allowed = sorted(key for key, entry in record["entries"].items() if entry["status"] != "blocked")
                 if not allowed or sorted(str(key) for key in file_ids) != allowed:
@@ -185,6 +191,8 @@ class MaterialRegistrations:
                     return ctx.public(saved), False
                 if before_accept is not None:
                     before_accept()
+                if ctx.mode == "replace":
+                    claim_workflow(ctx.storage, lib, actor, batch_id, "registration")
                 record.update(phase="preparing", selection=digest(allowed))
                 if ctx.write(record, version):
                     return ctx.public(record), True

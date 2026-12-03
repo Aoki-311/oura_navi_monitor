@@ -91,3 +91,14 @@
 .materialRegistration[data-material-registration-state=failed] { border-color: #ffd7c5; }
 .materialUploadList [data-rag-status=verified] { color: #a6e8ce; }
 .materialUploadList [data-rag-status=blocked] { color: #ffd7c5; }
+
+.materialMutations, .materialMutationConfirm { display: grid; gap: 10px; min-width: 0; }
+.materialMutations { padding-block: 14px; border-block: 1px solid var(--line); }
+.materialMutations select { max-width: 100%; }
+.materialMutations article, .materialMutationRows li, .materialMutationConfirm li { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.materialMutations article { gap: 8px; }
+.materialMutationRows, .materialMutationConfirm ul { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.materialMutationRows li, .materialMutationConfirm li { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.materialMutations article > button { justify-self: start; }
+.materialMutationConfirm { border: 1px solid var(--line-strong); border-left: 3px solid var(--cyan); padding: 14px; border-radius: var(--radius-sm); }
+.materialMutationRows [data-material-mutation-stage=completed] > span { color: #a6e8ce; }

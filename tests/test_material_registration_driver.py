@@ -8,7 +8,7 @@ from app.domain.rag_versions import VersionConflict
 from app.jobs.material_registration import run_registration
 from app.repositories.material_catalog import CATALOG
 from app.repositories.rag_worker import LOCATION, RUN, SERVICE, WORKER_ACCOUNT
-from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver
+from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver, MaterialMutationDriver
 from app.services.material_upload_batches import UploadIssue
 from e2e.materials_worker_fixture import LocalWorkerControl, response
 
@@ -18,7 +18,8 @@ OWNER = sha256(b"operator@example.invalid").hexdigest()
 
 
 class JobAPI:
-    def __init__(self, fault=None):
+    def __init__(self, fault=None, driver_type=RegistrationDriver):
+        self.worker = driver_type
         self.fault = fault
         self.executions = []
 
@@ -26,11 +27,11 @@ class JobAPI:
         web = f"{LOCATION}/services/{SERVICE}/revisions/{SERVICE}-candidate"
         if url == RUN + web:
             return response(200, {"name": web, "containers": [{"image": LocalWorkerControl.image}]})
-        assert url == RUN + JOB_RESOURCE
+        assert url == RUN + self.worker.resource
         if self.fault == "missing":
             return response(404, {})
-        worker = {"command": ["python"], "args": ["-m", MODULE], "image": LocalWorkerControl.image,
-                  "env": [{"name": "MATERIAL_REGISTRATION_ENABLED", "value": "true"}]}
+        worker = {"command": ["python"], "args": ["-m", self.worker.module], "image": LocalWorkerControl.image,
+                  "env": [{"name": self.worker.flag, "value": "true"}]}
         task = {"containers": [worker], "serviceAccount": WORKER_ACCOUNT, "timeout": "3600s"}
         if self.fault == "account":
             task["serviceAccount"] = "other"
@@ -40,14 +41,14 @@ class JobAPI:
             worker["image"] = LocalWorkerControl.image[:-1] + "f"
         if self.fault == "short":
             task["timeout"] = "30s"
-        return response(200, {"name": JOB_RESOURCE, "generation": "2", "observedGeneration": "2",
+        return response(200, {"name": self.worker.resource, "generation": "2", "observedGeneration": "2",
                               "terminalCondition": {"state": "CONDITION_SUCCEEDED"}, "etag": "v2",
                               "template": {"template": task, "taskCount": 1}})
 
     def post(self, url, *, json, timeout):
-        if url == RUN + JOB_RESOURCE + ":testIamPermissions":
+        if url == RUN + self.worker.resource + ":testIamPermissions":
             return response(200, {"permissions": ["run.jobs.run"] if self.fault == "no-overrides" else json["permissions"]})
-        assert url == RUN + JOB_RESOURCE + ":run"
+        assert url == RUN + self.worker.resource + ":run"
         self.executions.append(json)
         return response(200, {"name": LOCATION + "/operations/test"})
 
@@ -94,3 +95,22 @@ def test_worker_resumes_from_receipt_and_consumes_operator_retry_once():
     assert run_registration(Steps(), LIB, OWNER, uuid4(), retry=True, sleeper=waits.append)["state"] == "completed"
     assert attempts == [True, True, False, False, False]
     assert waits == [5]  # Only the transient error requires backoff.
+
+
+def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registration(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", SERVICE)
+    api = JobAPI(driver_type=MaterialMutationDriver)
+    driver = MaterialMutationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
+    api.fault = "no-overrides"
+    with pytest.raises(VersionConflict):
+        driver.ready()
+    assert not api.executions
+    api.fault = None
+    driver.ready()
+    batch = uuid4()
+    driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "running"}, confirmed=True)
+    args = api.executions[0]["overrides"]["containerOverrides"][0]["args"]
+    assert driver.resource.endswith("/jobs/oura-navi-monitor-rag-mutate")
+    assert args == ["-m", "app.jobs.material_mutations", "--library", LIB.id, "--owner", OWNER, "--batch", str(batch)]
+    driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "completed"})
+    assert len(api.executions) == 1

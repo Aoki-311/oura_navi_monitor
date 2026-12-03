@@ -11,7 +11,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.domain.rag_versions import MIME_TYPES, VersionConflict
+from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, MaterialCatalog, authenticated_session, business_file, safe_path
 from app.repositories.material_storage import MaterialStorage
 from app.services.rag_uploads import DOCUMENT_ID, MAX_UPLOAD_BYTES, uploaded_filename, validate_upload
@@ -72,6 +72,22 @@ class StoredOwner:
 def paths(lib, actor):
     owner = actor.digest if isinstance(actor, StoredOwner) else sha256(actor.strip().lower().encode()).hexdigest()
     return f"_monitor_uploads/v1/{lib.bu}/{lib.id}/{owner}"
+
+
+def claim_workflow(storage, lib, actor, batch_id, workflow):
+    """A replacement upload can have only one writer, even across different web revisions supporting the gate."""
+    base = paths(lib, actor)
+    path = f"{base}/replacement-workflows/{UUID(str(batch_id))}.json"
+    marker = {"workflow": workflow, "scope": digest([base, str(batch_id), workflow])}
+    for _ in range(4):
+        stored, version = storage.receipt(path)
+        if stored is not None:
+            if stored != marker:
+                raise UploadIssue(409, "このアップロードは別の登録手続きで受け付けています。元の受付をご確認ください。")
+            return
+        if storage.save_receipt(path, marker, version, {"workflow": workflow}):
+            return
+    raise UploadIssue(503, "受付を確認できませんでした。同じ画面から再試行してください。")
 
 
 def timestamp():
