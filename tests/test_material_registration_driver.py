@@ -1,12 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from app.domain.rag_versions import VersionConflict
 from app.jobs.material_registration import run_registration
+from app.material_registration_contract import job_spec
 from app.repositories.material_catalog import CATALOG
 from app.repositories.rag_worker import LOCATION, RUN, SERVICE, WORKER_ACCOUNT
 from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver, MaterialMutationDriver
@@ -61,6 +63,24 @@ def test_misbound_or_unready_worker_cannot_be_dispatched(monkeypatch, fault):
     monkeypatch.setenv("K_SERVICE", SERVICE)
     api = JobAPI(fault)
     driver = RegistrationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
+    with pytest.raises(VersionConflict):
+        driver.ready()
+    assert not api.executions
+
+
+def test_existing_originals_candidate_requires_the_matching_restricted_worker(monkeypatch):
+    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=False)
+    monkeypatch.setattr("app.services.material_registration_driver.get_settings", lambda: settings)
+    monkeypatch.setenv("K_SERVICE", SERVICE)
+    api = JobAPI()
+    original_get = api.get
+    job = {**job_spec(LocalWorkerControl.image), "generation":"2", "observedGeneration":"2", "etag":"worker-2",
+           "terminalCondition":{"state":"CONDITION_SUCCEEDED"}}
+    api.get = lambda url, **kw: response(200, job) if url == RUN + JOB_RESOURCE else original_get(url, **kw)
+    driver = RegistrationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
+    driver.ready()
+    flags = job["template"]["template"]["containers"][0]["env"]
+    next(e for e in flags if e["name"] == "MATERIAL_STORAGE_UPLOAD_ENABLED")["value"] = "true"
     with pytest.raises(VersionConflict):
         driver.ready()
     assert not api.executions

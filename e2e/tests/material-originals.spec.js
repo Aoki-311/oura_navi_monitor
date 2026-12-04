@@ -5,7 +5,7 @@ const folder = library.folder;
 const features = {uploadEnabled:true, registrationEnabled:true, existingRegistrationEnabled:true,
   registrationBackground:true, maxFileBytes:2000000, maxFiles:8};
 
-async function setup(page) {
+async function setup(page, capabilities = features) {
   const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false, extraFiles:[]};
   const files = ["資料A.pdf","資料B.pdf","登録済み.pdf","要確認.pdf"].map((name,i) =>
     ({name,path:folder+"/"+name,generation:String(100+i), size:80,registrationStatus:["eligible","eligible","registered","review"][i],
@@ -14,7 +14,7 @@ async function setup(page) {
     const req = route.request(), url=new URL(req.url()), path=url.pathname;
     const send=(obj,status=200)=>route.fulfill({status,json:obj});
     if (api.denied) return send({},403);
-    if (path.endsWith("/libraries")) return send({libraries:[library],...features});
+    if (path.endsWith("/libraries")) return send({libraries:[library],...capabilities});
     if (path.endsWith("/originals")) return send({folders:[], files:[...files, ...api.extraFiles].map(f =>
       ({...f,generation:api.changed && f===files[0] ? "200":f.generation})),nextPageToken:""});
     if (path.endsWith("/uploads")) return send({batches:[],nextPageToken:""});
@@ -52,6 +52,27 @@ async function open(page) {
 }
 const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
 const submit = (page) => page.locator("[data-material-original-confirm]");
+
+test("existing originals can be registered and reopened with storage uploads disabled", async ({page}) => {
+  const api = await setup(page, {uploadEnabled:false, registrationEnabled:false, existingRegistrationEnabled:true,
+    registrationBackground:true, mutationEnabled:false, maxFiles:8});
+  const uploads = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname.endsWith("/uploads")) uploads.push(request.method());
+  });
+  await open(page);
+  await expect(original(page,"資料A.pdf")).toBeEnabled();
+  await expect(page.locator("[data-select-files], [data-select-dir], [data-material-mode], [data-material-upload-start]")).toHaveCount(0);
+  await original(page,"資料A.pdf").check();
+  await page.locator("[data-material-original-review]").click();
+  expect(api.post).toHaveLength(0);
+  await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toContainText("取り込み待ち");
+  await open(page);
+  await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-original-receipt",api.receipt.batchId);
+  expect(api.post).toHaveLength(1);
+  expect(uploads).toEqual([]);
+});
 
 test("only a uniquely matched document without version proof receives the registered but unverified label",async({page})=>{
   const api=await setup(page);

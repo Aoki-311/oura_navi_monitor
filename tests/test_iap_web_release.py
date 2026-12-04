@@ -37,7 +37,8 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
     manifest = {"iapAudience": audience, "exportBucket": "test-monitor-exports"}
     monkeypatch.setattr(sys, "argv", ["release_workloads.py", "--audience", audience,
                         "--bucket", manifest["exportBucket"], "--project-number", contract.PROJECT_NUMBER,
-                        "--source", str(web.ROOT / "deploy/cloudrun.env.yaml"), "--output", str(rendered)])
+                        "--source", str(web.ROOT / "deploy/cloudrun.env.yaml"), "--output", str(rendered),
+                        "--existing-original-registration"])
     release_workloads.main()
     env = []
     for line in rendered.read_text().splitlines():
@@ -46,7 +47,17 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
             env.append({"name": name, "value": json.loads(value)})
     assert [row["value"] for row in env if row["name"] == web.FLAG] == [str(enabled).lower()]
     assert [row["value"] for row in env if row["name"] == web.IMAGE] == ([IMAGE] if enabled else [])
-    revision = {"spec": {"containers": [{"env": env}]}}
+    revision = {"spec": {"serviceAccountName": contract.WEB_ACCOUNT, "containers": [{"env": env}]}}
+    release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
+    for name, value in release_workloads.FEATURE_FLAGS.items():
+        row = next(item for item in env if item["name"] == name)
+        row["value"] = str(value != "true").lower()
+        with pytest.raises(ValueError, match=name):
+            release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
+        row["value"] = value
+    revision["spec"]["serviceAccountName"] = contract.JOB_ACCOUNT
+    with pytest.raises(ValueError, match="runtime account"):
+        release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
     release_workloads.verify_web_environment(revision, manifest)
     next(row for row in env if row["name"] == web.FLAG)["value"] = str(not enabled).lower()
     with pytest.raises(ValueError, match=web.FLAG):

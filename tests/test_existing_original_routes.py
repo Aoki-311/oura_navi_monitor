@@ -48,8 +48,7 @@ def test_existing_original_intake_scopes_confirmation_and_schedules_once():
             assert (library, prefix, token) == (lib, lib.folder, "next")
             return {"prefix": prefix, "folders": [], "files": [], "nextPageToken": ""}
 
-    cfg = Settings(_env_file=None, monitor_admin_allowlist=actor,
-                   material_storage_upload_enabled=True, material_registration_enabled=False)
+    cfg = Settings(_env_file=None, monitor_admin_allowlist=actor)
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides.update({material_catalog: Catalog, material_registrations: Registration,
@@ -60,7 +59,13 @@ def test_existing_original_intake_scopes_confirmation_and_schedules_once():
     app.dependency_overrides[require_admin] = lambda: AdminIdentity(actor, "iap", True)
     assert client.post(endpoint, json=body).status_code == 403
     cfg.material_registration_enabled = True
-    assert client.get("/api/admin/materials/libraries?bu=misw").json()["existingRegistrationEnabled"]
+    capabilities = client.get("/api/admin/materials/libraries?bu=misw").json()
+    assert capabilities["existingRegistrationEnabled"]
+    assert not any(capabilities[key] for key in ("registrationEnabled", "uploadEnabled", "mutationEnabled"))
+    upload_path = f"/api/admin/materials/{lib.id}/uploads"
+    assert client.get(upload_path + "?bu=misw").status_code == 403
+    assert client.post(upload_path + f"/{body['batchId']}/registration?bu=misw",
+                       json={"confirm": True, "fileIds": [str(uuid4())]}).status_code == 403
     assert client.get(f"/api/admin/materials/{lib.id}/originals?bu=misw&page_token=next").json()["prefix"] == lib.folder
     assert client.post(path + "?bu=lcs", json=body).status_code == 404
     assert client.post(endpoint, json={**body, "confirmed": False}).status_code == 400

@@ -55,6 +55,11 @@ def test_cloud_build_gates_the_candidate_with_browser_contract_and_immutable_dig
     assert "gcloud artifacts docker images describe" not in cloudbuild
     assert "@$$\u007bdigest}" in cloudbuild
     assert "--no-traffic" in cloudbuild
+    pipeline = " ".join(cloudbuild.replace("\\\n", " ").split())
+    job_apply = 'release_material_registration_job.py deploy --apply --cloud-build --image "$${immutable_image}"'
+    job_readback = 'release_material_registration_job.py verify --cloud-build --image "$${immutable_image}"'
+    assert pipeline.index(job_apply) < pipeline.index('gcloud run deploy "${_SERVICE_NAME}"') < pipeline.index(job_readback)
+    assert cloudbuild.count("--existing-original-registration") == 2
     assert "--no-allow-unauthenticated" not in cloudbuild
     assert "scripts/verify_candidate_readback.py" in cloudbuild
     assert "scripts/verify_service_access_contract.py" not in cloudbuild

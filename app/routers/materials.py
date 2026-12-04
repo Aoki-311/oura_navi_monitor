@@ -45,7 +45,7 @@ def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends
     can_register = settings.material_storage_upload_enabled and settings.material_registration_enabled
     return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
             "uploadEnabled": settings.material_storage_upload_enabled,
-            "registrationEnabled": can_register, "existingRegistrationEnabled": can_register,
+            "registrationEnabled": can_register, "existingRegistrationEnabled": settings.material_registration_enabled,
             "registrationBackground": driver.background,
             "mutationEnabled": settings.material_mutations_enabled and settings.material_storage_upload_enabled,
             "mutationBackground": driver.background,
@@ -172,7 +172,7 @@ def exclude_file(batch_id: UUID, file_id: UUID, lib=Depends(selected_library),
 
 
 def registration_enabled(settings: Settings = Depends(get_settings)):
-    if not (settings.material_storage_upload_enabled and settings.material_registration_enabled):
+    if not settings.material_registration_enabled:
         raise HTTPException(403, "この環境では RAG検索への登録を利用できません。")
 
 
@@ -194,8 +194,8 @@ class AdvanceRegistration(BaseModel):
         return self
 
 
-def material_registrations():
-    return MaterialRegistrations()
+def material_registrations(settings: Settings = Depends(get_settings)):
+    return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled)
 
 
 class OriginalVersion(BaseModel):
@@ -258,7 +258,7 @@ def registration_status(batch_id: UUID, existing_only: bool = False, lib=Depends
     return storage_result(service.get, lib, admin.email, batch_id, existing_only=existing_only)
 
 
-@router.post(REGISTER, dependencies=[Depends(registration_enabled)])
+@router.post(REGISTER, dependencies=[Depends(storage_enabled), Depends(registration_enabled)])
 def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(selected_library),
                          admin=Depends(require_admin), service=Depends(material_registrations),
                          driver=Depends(registration_driver), settings: Settings = Depends(get_settings)):

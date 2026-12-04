@@ -16,9 +16,17 @@ from app.services.rag_versions import public
 from app.security.auth import AdminIdentity, require_admin
 from app.settings import Settings, get_settings
 
+def legacy_readonly_reason(settings):
+    if settings.material_registration_enabled and not settings.material_storage_upload_enabled:
+        return "この画面では従来の受付履歴を確認できます。既存原本のRAG登録は「資料管理」から行ってください。"
+    if settings.material_mutations_enabled and settings.material_storage_upload_enabled:
+        return "新しい資料管理画面で差し替え・削除を行ってください。従来の受付履歴はここで確認できます。"
+    return ""
+
+
 def legacy_writer_available(request: Request, settings: Settings = Depends(get_settings)):
-    if request.method == "POST" and settings.material_mutations_enabled and settings.material_storage_upload_enabled:
-        raise HTTPException(409, "新しい資料管理画面で差し替え・削除を行ってください。従来の受付履歴はここで確認できます。")
+    if request.method == "POST" and (reason := legacy_readonly_reason(settings)):
+        raise HTTPException(409, reason)
 
 
 router = APIRouter(prefix="/api/admin/rag-versions", tags=["資料管理"],
@@ -94,8 +102,8 @@ def resume(command_id: str = Path(pattern=r"^[a-f0-9]{32}$"), admin: AdminIdenti
 
 
 @router.get("/activity")
-def activity(admin: AdminIdentity = Depends(require_admin), svc=Depends(service)):
-    return checked(svc.activity, admin.email)
+def activity(admin: AdminIdentity = Depends(require_admin), svc=Depends(service), settings: Settings = Depends(get_settings)):
+    return checked(svc.activity, admin.email, legacy_readonly_reason(settings))
 
 
 @router.get("/{library}")

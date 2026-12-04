@@ -143,10 +143,11 @@ class RegistrationContext:
 
 
 class MaterialRegistrations(DispatchReceipts):
-    def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time):
+    def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time, *, originals_only=False):
         self.sessions = sessions
         self.cloud_factory = cloud_factory
         self.clock = clock
+        self.originals_only = originals_only
 
     @contextmanager
     def context(self, lib, actor, batch_id):
@@ -156,6 +157,8 @@ class MaterialRegistrations(DispatchReceipts):
             record, _ = cloud.storage.receipt(existing.path)
             if record and record.get("kind") == KIND:
                 yield existing
+            elif self.originals_only:
+                raise UploadIssue(404, "このライブラリに既存原本の登録受付が見つかりません。")
             else:
                 yield RegistrationContext(lib, actor, batch_id, cloud, self.clock)
 

@@ -13,7 +13,7 @@ steps:
           echo 'A full Git COMMIT_SHA is required for candidate provenance' >&2
           exit 2
         }
-        [[ "${_RUNTIME_SERVICE_ACCOUNT}" =~ ^[a-z0-9-]+@${PROJECT_ID}\.iam\.gserviceaccount\.com$ ]] || {
+        [[ "${_RUNTIME_SERVICE_ACCOUNT}" == "lcs-agent@${PROJECT_ID}.iam.gserviceaccount.com" ]] || {
           echo 'A configured Monitor runtime service account is required' >&2
           exit 2
         }
@@ -107,6 +107,8 @@ steps:
 
   - id: cloud-run-deploy
     env:
+      - "REGISTRATION_BUILD_ID=${BUILD_ID}"
+      - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
       - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
@@ -158,10 +160,12 @@ steps:
         worker_image="$$(cat /workspace/monitor-iap-worker-image.txt)"
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" \
-          --output /workspace/monitor-web-env.yaml
+          --existing-original-registration --output /workspace/monitor-web-env.yaml
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="$${current_runtime_service_account}"
+        bash scripts/cloud_sdk_python.sh scripts/release_material_registration_job.py deploy \
+          --apply --cloud-build --image "$${immutable_image}"
         gcloud run deploy "${_SERVICE_NAME}" \
           --project "${PROJECT_ID}" \
           --image "$${immutable_image}" \
@@ -179,6 +183,8 @@ steps:
 
   - id: verify-candidate
     env:
+      - "REGISTRATION_BUILD_ID=${BUILD_ID}"
+      - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
       - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
@@ -222,7 +228,9 @@ steps:
           --poll-seconds 2
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" --verify-revision "$${revision_json}" \
-          --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
+          --existing-original-registration --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
+        bash scripts/cloud_sdk_python.sh scripts/release_material_registration_job.py verify \
+          --cloud-build --image "$${immutable_image}"
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="${_RUNTIME_SERVICE_ACCOUNT}"

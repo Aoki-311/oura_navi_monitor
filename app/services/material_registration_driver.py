@@ -5,15 +5,14 @@ from uuid import UUID
 
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import VersionConflict
+from app.material_registration_contract import JOB_NAME, JOB_RESOURCE, MODULE, verified_registration_job
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.rag_worker import LOCATION, PROJECT_NUMBER, RUN, SERVICE, JobAccessDenied, verified_job
 from app.services.material_dispatch import READY_TOKEN, REASONS
 from app.services.material_upload_batches import paths
+from app.settings import get_settings
 
 
-JOB_NAME = "oura-navi-monitor-rag-register"
-JOB_RESOURCE = f"{LOCATION}/jobs/{JOB_NAME}"
-MODULE = "app.jobs.material_registration"
 ACTIVE = {"preparing", "importing", "verifying"}
 
 
@@ -47,6 +46,12 @@ class RegistrationDriver:
                 raise JobAccessDenied(REASONS["permission"]) from exc
             raise JobServiceUnavailable("処理サービスと通信できません。少し時間をおいて再試行してください。") from exc
         task = job["template"]["template"]
+        settings = get_settings()
+        if self.resource == JOB_RESOURCE and settings.material_registration_enabled and not settings.material_storage_upload_enabled:
+            try:
+                verified_registration_job(job, task["containers"][0]["image"])
+            except ValueError as exc:
+                raise VersionConflict("既存原本の登録 Job の設定を確認してください。") from exc
         flags = [e.get("value") for e in task["containers"][0].get("env", [])
                  if e.get("name") == self.flag]
         if (flags != ["true"] or not job.get("etag") or int(job["template"].get("taskCount", 1)) != 1

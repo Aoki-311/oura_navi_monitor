@@ -115,6 +115,7 @@ def verify_operator_source(sha: str) -> None:
              "scripts/release_workloads.py", "scripts/csv_rollback.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
              "scripts/iap_web_release.py", "scripts/release_iap_job.py", "scripts/release_iap_warm.py",
+             "scripts/release_material_registration_job.py",
              "scripts/validate_refresh_job.py", "scripts/credential_preflight.py", "scripts/monitor_legacy_dts.py",
              "scripts/collect_legacy_pause_evidence.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",

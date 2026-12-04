@@ -111,7 +111,7 @@ def test_real_selection_survives_restart_and_retry_preserves_verified_rows(lib):
     clock = [2_000_000_000.]
     cloud = OriginalsCloud(lib)
     def new_service():
-        return MaterialRegistrations(nullcontext, lambda *args:cloud, lambda:clock[0])
+        return MaterialRegistrations(nullcontext, lambda *args:cloud, lambda:clock[0], originals_only=True)
     svc = new_service()
     batch, actor = str(uuid4()), "admin@example.com"
     files = [cloud.source(n) for n in ("ok.pdf", "retry.pdf", "stale.pdf")]

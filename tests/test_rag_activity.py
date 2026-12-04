@@ -45,6 +45,10 @@ def test_recovery_lists_active_production_runs_and_only_own_pending_receipts():
     unavailable = svc.activity(owner)
     assert not unavailable["workerReady"] and unavailable["workerMessage"] == "資料管理 Job の準備中です"
     assert unavailable["runs"]  # Existing work stays visible while the worker is down.
+    readonly = svc.activity(owner, "履歴のみ表示します。")
+    assert readonly["commands"] == unavailable["commands"] and readonly["runs"] == unavailable["runs"]
+    assert not readonly["workerReady"] and not readonly["openLibraries"]
+    assert readonly["workerMessage"] == "履歴のみ表示します。"
 
 
 def test_status_is_read_only_and_resuming_never_wakes_an_active_worker():

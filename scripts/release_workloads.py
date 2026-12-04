@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 if __package__:
     from .iap_web_release import environment_for_revision, web_iap_environment, verify_source_template, verify_web_readback
@@ -11,10 +12,14 @@ if __package__:
     from .validate_refresh_job import _container, _first, _timeout_seconds
     from .verify_service_access_contract import require_reconciled_ready
 else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from iap_web_release import environment_for_revision, web_iap_environment, verify_source_template, verify_web_readback
     from verify_candidate_service import _require_revision_identity
     from validate_refresh_job import _container, _first, _timeout_seconds
     from verify_service_access_contract import require_reconciled_ready
+
+from app.iap_job_contract import WEB_ACCOUNT
+from app.material_registration_contract import FEATURE_FLAGS
 
 PROJECT = "lcs-developer-483404"
 REGION = "us-central1"
@@ -150,8 +155,15 @@ def has_rag_command_fence(revision):
     return [item.get("value") for item in env if item.get("name") == RAG_FENCE_ENV] == [RAG_FENCE_VERSION]
 
 
-def verify_web_environment(revision, manifest, *, legacy_reader=False, expected_iap=None):
+def verify_web_environment(revision, manifest, *, legacy_reader=False, expected_iap=None,
+                           existing_original_registration=False):
     env = revision["spec"]["containers"][0].get("env") or []
+    if existing_original_registration:
+        if revision["spec"].get("serviceAccountName") != WEB_ACCOUNT:
+            raise ValueError("candidate web runtime account cannot dispatch material registration")
+        for name, value in FEATURE_FLAGS.items():
+            if [item for item in env if item.get("name", "").upper() == name] != [{"name": name, "value": value}]:
+                raise ValueError(f"candidate web runtime {name} differs from the material registration contract")
     if not legacy_reader:
         verify_web_readback(env, expected_iap if expected_iap is not None else environment_for_revision(revision))
     if not has_rag_command_fence(revision):
@@ -200,6 +212,7 @@ def main():
     mode.add_argument("--output", type=Path)
     mode.add_argument("--check-values", action="store_true")
     parser.add_argument("--iap-worker-image")
+    parser.add_argument("--existing-original-registration", action="store_true")
     mode.add_argument("--verify-revision", type=Path)
     args = parser.parse_args()
     validate_web_values(args.audience, args.bucket, args.project_number)
@@ -216,13 +229,18 @@ def main():
             return json.loads(response.stdout)
         verify_ingress(json.loads(args.service_readback.read_text()), json.loads(args.iam_readback.read_text()),
                        args.audience, read_iap_backend(gcloud, args.audience))
-        verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket}, expected_iap=iap_roster)
+        verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket},
+                               expected_iap=iap_roster, existing_original_registration=args.existing_original_registration)
     else:
         source = args.source.read_text().rstrip()
         verify_source_template(source, iap_roster)
         values = {"MONITOR_IAP_AUDIENCE": args.audience, "MONITOR_EXPORT_BUCKET": args.bucket,
                   RAG_FENCE_ENV: RAG_FENCE_VERSION, **iap_roster}
-        if any(re.search(rf"^{name}:", source, flags=re.M) for name in values):
+        if args.existing_original_registration:
+            values.update(FEATURE_FLAGS)
+        defined = {line.partition(":")[0].strip().strip("\"'").upper() for line in source.splitlines()
+                   if line.strip() and not line.lstrip().startswith("#")}
+        if values.keys() & defined:
             raise ValueError("duplicate Web release configuration")
         args.output.write_text(source + "\n" + "".join(f"{key}: {json.dumps(value)}\n" for key, value in values.items()))
 

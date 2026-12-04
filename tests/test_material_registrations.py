@@ -123,6 +123,29 @@ def scenario(names=("a.pdf", "b.pdf")):
     return service, cloud, batch, [f["fileId"] for f in receipt["files"]], clock
 
 
+def test_existing_originals_only_worker_cannot_resume_an_accepted_upload(monkeypatch):
+    import sys
+    from app.jobs import material_registration as job
+    from app.settings import Settings
+
+    full, cloud, batch, ids, _ = scenario()
+    full.confirm(LIB, ACTOR, batch, ids)
+    restricted = MaterialRegistrations(nullcontext, lambda *_: cloud, originals_only=True)
+    owner = paths(LIB, ACTOR).rsplit("/", 1)[1]
+    monkeypatch.setenv("CLOUD_RUN_JOB", job.JOB_NAME)
+    monkeypatch.setattr(sys, "argv", ["worker", "--library", LIB.id, "--owner", owner, "--batch", batch])
+    monkeypatch.setattr(job, "get_settings", lambda: Settings(_env_file=None, material_registration_enabled=True,
+                                                               material_storage_upload_enabled=False))
+    monkeypatch.setattr(job, "MaterialRegistrations", lambda **scope: MaterialRegistrations(nullcontext, lambda *_: cloud, **scope))
+    monkeypatch.setattr(job, "run_registration", lambda service, lib, actor, key, **kwargs: service.advance_owner(lib, actor, key))
+    with pytest.raises(UploadIssue) as denied:
+        job.main()
+    assert denied.value.status == 404 and cloud.imports == []
+    with pytest.raises(UploadIssue) as denied:
+        restricted.get(LIB, ACTOR, batch, existing_only=True)
+    assert denied.value.status == 404
+
+
 def test_explicit_consent_filters_blocked_files_and_scopes_history():
     svc, cloud, batch, ids, _ = scenario()
     cloud.blocked.add("a.pdf")

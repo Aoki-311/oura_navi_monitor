@@ -117,7 +117,7 @@ class Commands:
         status = self.status(command_id, actor)
         return {"commandId": command_id, "state": status["state"]}
 
-    def activity(self, actor):
+    def activity(self, actor, readonly_reason=""):
         """Recover registered runs and this administrator's outstanding commands across browsers."""
         runs = []
         parked = []
@@ -146,6 +146,9 @@ class Commands:
             library = request.get("library")
             if isinstance(library, str) and library in LIBRARIES:
                 commands.append({"library": library, "commandId": doc.id, "kind": kind})
+        if readonly_reason:
+            return {"runs": runs, "commands": commands, "parked": parked, "openLibraries": [],
+                    "workerReady": False, "workerMessage": readonly_reason}
         result = {"runs": runs, "commands": commands, "parked": parked,
                   "openLibraries": self.journal.open_libraries(), "workerReady": True}
         try:

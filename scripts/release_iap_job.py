@@ -70,7 +70,8 @@ def access_token(opener, credential_file):
 
 
 def cloud_request(credential_file, *, endpoint=RUN):
-    if endpoint not in {RUN, "https://cloudtasks.googleapis.com/v2/", "https://cloudscheduler.googleapis.com/v1/"}:
+    if endpoint not in {RUN, "https://cloudtasks.googleapis.com/v2/", "https://cloudscheduler.googleapis.com/v1/",
+                        "https://cloudbuild.googleapis.com/v1/"}:
         raise ValueError("Unexpected Monitor release API endpoint")
     opener = build_opener(NoRedirect())
     token = access_token(opener, credential_file)
@@ -93,26 +94,35 @@ def verified_job(job, image):
 
 
 def deploy(request, image):
-    spec = job_spec(image)
+    return reconcile_job(request, job_spec(image), image, verified_job)
+
+
+def reconcile_job(request, spec, image, verify, *, before_change=None):
+    """Configure one named Job with optimistic concurrency, without starting an execution."""
+    resource = spec["name"]
+    parent, job_name = resource.rsplit("/", 1)
     try:
-        current = request("GET", JOB_RESOURCE)
+        current = request("GET", resource)
     except HTTPError as exc:
         if exc.code != 404:
             raise
-        parent = JOB_RESOURCE.rsplit("/", 1)[0]
+        if before_change:
+            before_change(None)
         # Cloud Run takes the new Job's name only from the jobId query parameter.
         del spec["name"]
-        operation = request("POST", parent + "?jobId=" + JOB_NAME, spec)
+        operation = request("POST", parent + "?jobId=" + job_name, spec)
     else:
         if current.get("reconciling") or current.get("deleteTime"):
-            raise ValueError("IAP Job is being updated or deleted; wait and read it again")
+            raise ValueError(f"{job_name} is being updated or deleted; wait and read it again")
         try:
-            return verified_job(current, image)
+            return verify(current, image)
         except ValueError:
             pass
         etag = current.get("etag")
         if not isinstance(etag, str) or not etag:
-            raise ValueError("existing IAP Job has no usable etag")
+            raise ValueError(f"existing {job_name} has no usable etag")
+        if before_change:
+            before_change(current)
         # Jobs.patch replaces the Job. Retain its admission policy and metadata;
         # execution tokens are requests to start work and must never be copied.
         for key in ("labels", "annotations", "launchStage"):
@@ -123,7 +133,7 @@ def deploy(request, image):
             spec["binaryAuthorization"] = {key: value for key, value in current["binaryAuthorization"].items()
                                            if key != "breakglassJustification"}
         spec["etag"] = etag
-        operation = request("PATCH", JOB_RESOURCE, spec)
+        operation = request("PATCH", resource, spec)
 
     deadline = time.monotonic() + 300
     while not operation.get("done"):
@@ -131,12 +141,12 @@ def deploy(request, image):
         if not re.fullmatch(rf"projects/(?:{PROJECT}|{PROJECT_NUMBER})/locations/{REGION}/operations/[\w.-]+", path):
             raise ValueError("unexpected Cloud Run operation name")
         if time.monotonic() >= deadline:
-            raise ValueError("IAP Job deployment is still pending; verify before retrying")
+            raise ValueError(f"{job_name} deployment is still pending; verify before retrying")
         time.sleep(2)
         operation = request("GET", path)
     if "error" in operation:
-        raise ValueError(f"IAP Job deployment failed (operation code {operation['error'].get('code', 'unknown')})")
-    return verified_job(request("GET", JOB_RESOURCE), image)
+        raise ValueError(f"{job_name} deployment failed (operation code {operation['error'].get('code', 'unknown')})")
+    return verify(request("GET", resource), image)
 
 
 def main(argv=None):

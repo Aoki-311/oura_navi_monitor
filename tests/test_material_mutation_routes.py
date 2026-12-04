@@ -83,6 +83,12 @@ def test_legacy_writer_becomes_read_only_when_new_mutations_open():
     reply = client.post("/api/admin/rag-versions/commands/" + "a" * 32 + "/resume")
     assert reply.status_code == 409
     assert "新しい資料管理画面" in reply.json()["detail"]
+    config.material_storage_upload_enabled = False
+    config.material_mutations_enabled = False
+    config.material_registration_enabled = True
+    assert client.get("/api/admin/rag-versions").is_success
+    reply = client.post("/api/admin/rag-versions/commands/" + "a" * 32 + "/resume")
+    assert reply.status_code == 409 and "受付履歴" in reply.json()["detail"]
 
 
 def test_recovery_route_binds_one_file_and_schedules_only_an_accepted_action():

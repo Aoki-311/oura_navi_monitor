@@ -68,6 +68,7 @@ export class MaterialsPage {
     this.navigationError = "";
     this.listing = null;
     this.uploadLimits = null;
+    this.originalLimits = null;
     this.uploads = new MaterialUploads(this.signal, {
       render: () => this.render(), onAccessDenied: () => this.clearAccess(),
       replacementAction: (batch, busy) => this.replacementAction(batch, busy),
@@ -100,7 +101,7 @@ export class MaterialsPage {
 
   clearAccess() {
     this.navigation++;
-    this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.states.clear();
+    this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.originalLimits=null; this.states.clear();
     this.libraries=[]; this.library=null; this.listing=null; this.navigationBusy=false;
     this.navigationError="ログイン状態と資料管理の権限を確認してください。";
     this.render();
@@ -130,18 +131,20 @@ export class MaterialsPage {
   }
   async selectBu(bu) {
     const seq = ++this.navigation;
-    this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null;
+    this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.originalLimits=null;
     Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:""});
     this.render();
     try {
       const result = await this.get("/libraries",{bu});
       if (seq === this.navigation) {
         this.libraries = result.libraries.filter(row => row.bu === bu);
-        if (result.uploadEnabled === true && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0
-            && Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0)
+        const validFileLimit = Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0;
+        if (result.existingRegistrationEnabled === true && validFileLimit)
+          this.originalLimits = {maxFiles:result.maxFiles, registrationBackground:result.registrationBackground === true};
+        if (result.uploadEnabled === true && validFileLimit && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0)
           this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles, registrationEnabled:result.registrationEnabled === true,
             registrationBackground:result.registrationBackground === true, mutationEnabled:result.mutationEnabled === true,
-            mutationBackground:result.mutationBackground === true, existingRegistrationEnabled:result.existingRegistrationEnabled === true};
+            mutationBackground:result.mutationBackground === true};
       }
     } catch(e) {
       if (seq === this.navigation) this.navigationError = e.message;
@@ -156,7 +159,8 @@ export class MaterialsPage {
     this.library = lib;
     if (!this.states.has(id)) this.states.set(id,newLibrary());
     this.originals?.close();
-    this.originals = this.uploadLimits?.existingRegistrationEnabled ? new MaterialOriginals(lib, this.uploadLimits, this.signal,
+    if (this.originalLimits && !this.uploadLimits) this.state().mode = "add";
+    this.originals = this.originalLimits ? new MaterialOriginals(lib, this.originalLimits, this.signal,
       () => this.render(), () => this.clearAccess(), () => { if (this.library === lib) void this.openFolder(this.state().prefix); }) : null;
     const listing = this.openFolder(this.state().prefix || lib.folder);
     if (this.originals) void this.originals.loadHistory();
@@ -311,9 +315,9 @@ export class MaterialsPage {
       const crumb=parts.map((v,i)=>button('data-material-folder="'+h(parts.slice(0,i+1).join("/"))+'"',v,"linkButton")).join('<span aria-hidden="true"> / </span>');
       body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
         <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
-        <div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>
+        ${this.originals && !this.uploadLimits ? "" : `<div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>
         <fieldset class="materialDraftFields" ${this.uploads.view?.busy || this.mutations?.proposal ? "disabled" : ""}>
-        ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>
+        ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>`}
         ${this.originals && this.listing ? this.folderTable() : ""}
         ${this.originals && state.mode === "add" ? this.originals.historyMarkup() : ""}
         ${state.mode==="delete" ? "" : this.uploads.markup()}

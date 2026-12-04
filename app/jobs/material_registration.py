@@ -76,11 +76,13 @@ def main():
     parser.add_argument("--retry", action="store_true")
     parser.add_argument("--dispatch-token", type=UUID)
     args = parser.parse_args()
-    if os.environ.get("CLOUD_RUN_JOB") != JOB_NAME or not get_settings().material_registration_enabled:
+    settings = get_settings()
+    if os.environ.get("CLOUD_RUN_JOB") != JOB_NAME or not settings.material_registration_enabled:
         parser.error("このジョブでは RAG検索への登録を実行できません。")
     execution = os.environ.get("CLOUD_RUN_EXECUTION")
     launch = {"dispatch_token": args.dispatch_token, "execution": execution} if args.dispatch_token or execution else {}
-    record = run_registration(MaterialRegistrations(), CATALOG[args.library], args.owner.digest,
+    service = MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled)
+    record = run_registration(service, CATALOG[args.library], args.owner.digest,
                               args.batch, retry=args.retry, **launch)
     if record["state"] not in {"completed", "superseded"}:
         raise SystemExit("登録が停止しました。資料管理の受付で理由を確認してください。")
