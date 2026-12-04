@@ -23,13 +23,11 @@ async function main() {
       extraHTTPHeaders: {"x-monitor-admin-email": "admin@example.invalid"},
     });
     page.setDefaultTimeout(90000);
-    await page.goto("/dashboard/materials", {waitUntil:"commit"});
-    await page.locator("[data-material-legacy]").click();
+    await page.goto("/dashboard?page=materials&view=lcs-replacements", {waitUntil:"commit"});
     const results = [];
     for (const control of ["missing", "reconciling", "failed", "other-image", "cannot-run", "ready"]) {
       await fs.writeFile(stateFile, control);
       await page.reload({waitUntil:"commit"});
-      await page.locator("[data-material-legacy]").click();
       await page.locator("[name=library]").selectOption(library);
       let response;
       if (control === "ready") {
@@ -59,7 +57,6 @@ async function main() {
     });
     assert.equal(close.status, 200);
     await page.reload({waitUntil:"commit"});
-    await page.locator("[data-material-legacy]").click();
     await page.locator("[name=library]").selectOption(library);
     await expect(page.locator("#libraryTarget")).toContainText("受付は停止中");
     await expect(page.locator("#preview")).toBeDisabled();

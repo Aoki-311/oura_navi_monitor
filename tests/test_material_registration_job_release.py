@@ -5,13 +5,13 @@ from urllib.error import HTTPError
 import pytest
 
 from app.iap_job_contract import IMAGE_REPOSITORY, JOB_ACCOUNT, WEB_ACCOUNT, WEB_SERVICE
-from app.material_registration_contract import JOB_ENV, JOB_NAME, JOB_PERMISSIONS, JOB_RESOURCE, job_spec, verified_registration_job
+from app.material_registration_contract import IMAGE_ENV, JOB_ENV, JOB_PERMISSIONS, JOB_RESOURCE as ORIGINALS_JOB, job_spec, upload_job_name, verified_registration_job
 from scripts import release_material_registration_job as release
 
 IMAGE = IMAGE_REPOSITORY + "@sha256:" + "a" * 64
 OLD = IMAGE_REPOSITORY + "@sha256:" + "b" * 64
-LIVE = WEB_SERVICE + "-abcdef0-12345678"
-LIVE_PATH = release.SERVICE_RESOURCE + "/revisions/" + LIVE
+JOB_NAME = upload_job_name(IMAGE)
+JOB_RESOURCE = job_spec(IMAGE)["name"]
 
 
 def ready(image=IMAGE):
@@ -19,23 +19,20 @@ def ready(image=IMAGE):
             "terminalCondition": {"state": "CONDITION_SUCCEEDED"}}
 
 
-def service():
-    return {"name": release.SERVICE_RESOURCE, "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
-            "trafficStatuses": [{"revision": LIVE, "percent": 100}, {"revision": "previous-candidate", "tag": "candidate"}]}
-
-
 def test_offline_plan_does_not_contact_metadata_or_run_work(monkeypatch, capsys):
     monkeypatch.setattr(release, "require_web_identity", lambda: pytest.fail("unexpected cloud call"))
     release.main(["plan", "--image", IMAGE])
     spec = json.loads(capsys.readouterr().out)
     task = spec["template"]["template"]
-    assert spec["name"] == JOB_RESOURCE and task["serviceAccount"] == JOB_ACCOUNT
+    assert JOB_NAME.endswith("-rag-add-" + "a" * 16)
+    assert spec["name"] == JOB_RESOURCE != ORIGINALS_JOB and task["serviceAccount"] == JOB_ACCOUNT
+    assert {"name": IMAGE_ENV, "value": IMAGE} in task["containers"][0]["env"]
     assert spec["template"]["parallelism"] == spec["template"]["taskCount"] == 1
     assert task["timeout"] == "3600s" and task["maxRetries"] == 0
     assert task["containers"][0]["command"] == ["python"]
     assert task["containers"][0]["args"] == ["-m", "app.jobs.material_registration"]
-    assert JOB_ENV["MATERIAL_STORAGE_UPLOAD_ENABLED"] == JOB_ENV["MATERIAL_MUTATIONS_ENABLED"] == "false"
-    assert JOB_ENV["MATERIAL_REGISTRATION_ENABLED"] == "true"
+    assert JOB_ENV["MATERIAL_STORAGE_UPLOAD_ENABLED"] == JOB_ENV["MATERIAL_REGISTRATION_ENABLED"] == "true"
+    assert JOB_ENV["MATERIAL_MUTATIONS_ENABLED"] == "false"
     for wrong in (IMAGE.rsplit("@", 1)[0] + ":latest", IMAGE.replace("oura-navi-monitor@", "lcs-rag-app@")):
         with pytest.raises(ValueError):
             release.main(["deploy", "--image", wrong, "--apply", "--cloud-build"])
@@ -44,7 +41,8 @@ def test_offline_plan_does_not_contact_metadata_or_run_work(monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("change", ["job", "generation", "ready", "etag", "image", "account", "entrypoint", "workingDir",
-                                    "taskCount", "parallelism", "retries", "timeout", "container", "volume", "flag", "duplicate"])
+                                    "taskCount", "parallelism", "retries", "timeout", "container", "volume", "upload-off",
+                                    "mutation-on", "duplicate"])
 def test_readback_rejects_drift(change):
     job = ready()
     spec = job["template"]
@@ -76,8 +74,10 @@ def test_readback_rejects_drift(change):
         task["containers"].append({})
     elif change == "volume":
         task["volumes"] = [{"name": "other"}]
-    elif change == "flag":
-        next(e for e in worker["env"] if e["name"] == "MATERIAL_STORAGE_UPLOAD_ENABLED")["value"] = "true"
+    elif change == "upload-off":
+        next(e for e in worker["env"] if e["name"] == "MATERIAL_STORAGE_UPLOAD_ENABLED")["value"] = "false"
+    elif change == "mutation-on":
+        next(e for e in worker["env"] if e["name"] == "MATERIAL_MUTATIONS_ENABLED")["value"] = "true"
     else:
         worker["env"].append(deepcopy(worker["env"][0]))
     with pytest.raises(ValueError):
@@ -85,28 +85,20 @@ def test_readback_rejects_drift(change):
 
 
 @pytest.mark.parametrize("already_exists", [False, True])
-def test_approved_job_creation_or_update_preserves_traffic_without_starting_a_job(already_exists, monkeypatch, capsys):
+def test_approved_candidate_creates_or_reuses_its_immutable_job_without_touching_other_workloads(already_exists, monkeypatch, capsys):
     calls = []
     def request(method, path, payload=None):
         calls.append((method, path))
         if (method, path) == ("GET", JOB_RESOURCE):
-            if len(calls) == 1:
-                if not already_exists:
-                    raise HTTPError("cloud", 404, "missing", {}, None)
-                return ready(OLD)
+            if len(calls) == 1 and not already_exists:
+                raise HTTPError("cloud", 404, "missing", {}, None)
             return ready()
-        if (method, path) == ("GET", release.SERVICE_RESOURCE):
-            return service()
-        if (method, path) == ("GET", LIVE_PATH):
-            return {"name": path, "containers": [{}]}
         if (method, path) == ("POST", JOB_RESOURCE + ":testIamPermissions"):
             assert set(payload["permissions"]) == set(JOB_PERMISSIONS)
             return payload
-        if already_exists:
-            assert (method, path) == ("PATCH", JOB_RESOURCE) and payload["etag"] == "job-2"
-        else:
-            assert (method, path) == ("POST", JOB_RESOURCE.rsplit("/", 1)[0] + "?jobId=" + JOB_NAME)
-            assert "name" not in payload
+        assert not already_exists
+        assert (method, path) == ("POST", JOB_RESOURCE.rsplit("/", 1)[0] + "?jobId=" + JOB_NAME)
+        assert "name" not in payload
         assert not any("execution" in key.lower() for key in payload)
         assert payload["template"] == job_spec(IMAGE)["template"]
         return {"done": True}
@@ -117,26 +109,24 @@ def test_approved_job_creation_or_update_preserves_traffic_without_starting_a_jo
     result = json.loads(capsys.readouterr().out)
     assert result["dispatchAccount"] == WEB_ACCOUNT and result["serviceAccount"] == JOB_ACCOUNT
     assert result["image"] == IMAGE and result["permissions"] == sorted(JOB_PERMISSIONS)
-    assert len(calls) == 6
+    assert len(calls) == (2 if already_exists else 4)
+    assert not any(path.startswith(ORIGINALS_JOB) for _, path in calls)
 
 
-@pytest.mark.parametrize("flags", [
-    [{"name": "MATERIAL_REGISTRATION_ENABLED", "value": "true"}],
-    [{"name": "material_registration_enabled", "value": "true"}],
-    [{"name": "MATERIAL_REGISTRATION_ENABLED", "valueSource": {"secretKeyRef": {}}}],
-    [{"name": "MATERIAL_REGISTRATION_ENABLED", "value": "false"}, {"name": "material_registration_enabled", "value": "true"}],
-])
-def test_candidate_worker_does_not_replace_a_job_used_by_serving_monitor(flags):
+@pytest.mark.parametrize("collision", [True, False])
+def test_mismatched_existing_job_is_never_patched_or_replaced(monkeypatch, collision):
+    # The name is a prefix; the immutable readback must verify all 64 digits.
+    other = ready(IMAGE[:-1] + "b") if collision else ready()
+    if not collision:
+        other["template"]["template"]["serviceAccount"] = WEB_ACCOUNT
+    assert other["name"] == JOB_RESOURCE
     def request(method, path):
-        assert method == "GET"
-        if path == release.SERVICE_RESOURCE:
-            return service()
-        assert path == LIVE_PATH
-        return {"name": path, "containers": [{"env": flags}]}
-    with pytest.raises(ValueError, match="Serving Monitor"):
-        release.reconcile_job(lambda method, path: ready(OLD) if path == JOB_RESOURCE else request(method, path),
-                              job_spec(IMAGE), IMAGE, verified_registration_job,
-                              before_change=lambda current: release.guard_serving_readers(request, current))
+        assert (method, path) == ("GET", JOB_RESOURCE)
+        return other
+    monkeypatch.setattr(release, "require_web_identity", lambda: None)
+    monkeypatch.setattr(release, "cloud_request", lambda _: request)
+    with pytest.raises(ValueError, match="leaving it intact"):
+        release.main(["deploy", "--image", IMAGE, "--cloud-build", "--apply"])
 
 
 def test_wrong_verification_identity_or_missing_dispatch_permission_stops_release(monkeypatch):
@@ -147,7 +137,7 @@ def test_wrong_verification_identity_or_missing_dispatch_permission_stops_releas
     with pytest.raises(ValueError, match="identity"):
         release.main(["verify", "--image", IMAGE, "--cloud-build"])
     with pytest.raises(ValueError, match="run.jobs.runWithOverrides"):
-        release.check_permissions(lambda method, path, body: {"permissions": ["run.jobs.run", "run.jobs.get"]}, {})
+        release.check_permissions(lambda method, path, body: {"permissions": ["run.jobs.run", "run.jobs.get"]}, {"job": JOB_RESOURCE})
 
 
 def test_identity_comes_from_the_regional_build_resource_with_its_attached_credentials(monkeypatch):

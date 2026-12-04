@@ -61,6 +61,9 @@ test("existing originals can be registered and reopened with storage uploads dis
     if (new URL(request.url()).pathname.endsWith("/uploads")) uploads.push(request.method());
   });
   await open(page);
+  await expect(page.getByRole("heading", {name:"保存済みのファイルをRAG検索に登録"})).toBeVisible();
+  await expect(page.getByText("パソコンからのアップロードは現在ご利用いただけません。")).toBeVisible();
+  await expect(page.getByText("「登録可能」のファイルにチェックを入れてください。")).toBeVisible();
   await expect(original(page,"資料A.pdf")).toBeEnabled();
   await expect(page.locator("[data-select-files], [data-select-dir], [data-material-mode], [data-material-upload-start]")).toHaveCount(0);
   await original(page,"資料A.pdf").check();
@@ -72,6 +75,24 @@ test("existing originals can be registered and reopened with storage uploads dis
   await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-original-receipt",api.receipt.batchId);
   expect(api.post).toHaveLength(1);
   expect(uploads).toEqual([]);
+});
+
+test("a registration-only folder leads to its files and explains why a registered file cannot be added", async ({page}) => {
+  await setup(page, {...features, uploadEnabled:false, registrationEnabled:false});
+  const subfolder = folder + "/手順書";
+  await page.route("**/originals?**", route => {
+    const root = new URL(route.request().url()).searchParams.get("prefix") === folder;
+    return route.fulfill({json:root
+      ? {folders:[{path:subfolder, name:"手順書"}], files:[], nextPageToken:""}
+      : {folders:[], files:[{name:"既存.pdf", path:subfolder+"/既存.pdf", size:80,
+          generation:"108", registrationStatus:"registered", documentId:"registered-doc"}], nextPageToken:""}});
+  });
+  await open(page);
+  await expect(page.getByText("フォルダを開いて、登録するファイルを選んでください。")).toBeVisible();
+  await page.getByRole("button", {name:"手順書", exact:true}).click();
+  await expect(page.getByText(/表示中のファイルに登録できるものはありません/)).toBeVisible();
+  await expect(page.getByRole("button", {name:"RAG検索に登録する", exact:true})).toBeDisabled();
+  await expect(page.getByRole("button", {name:"従来のLCS換版手続き"})).toHaveCount(0);
 });
 
 test("only a uniquely matched document without version proof receives the registered but unverified label",async({page})=>{

@@ -17,10 +17,10 @@ from app.security.auth import AdminIdentity, require_admin
 from app.settings import Settings, get_settings
 
 def legacy_readonly_reason(settings):
-    if settings.material_registration_enabled and not settings.material_storage_upload_enabled:
-        return "この画面では従来の受付履歴を確認できます。既存原本のRAG登録は「資料管理」から行ってください。"
     if settings.material_mutations_enabled and settings.material_storage_upload_enabled:
         return "新しい資料管理画面で差し替え・削除を行ってください。従来の受付履歴はここで確認できます。"
+    if settings.material_registration_enabled:
+        return "この画面では従来の受付履歴を確認できます。RAG検索への登録は「資料管理」から行ってください。"
     return ""
 
 

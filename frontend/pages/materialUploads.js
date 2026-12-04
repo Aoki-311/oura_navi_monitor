@@ -103,7 +103,7 @@ export class MaterialUploads {
     }
     const summary = { ...batch, fileCount: batch.files.length, uploadedCount };
     v.history = [summary, ...v.history.filter(b => b.batchId !== batch.batchId)];
-    const canRegister = v.limits.registrationEnabled && batch.state === "awaiting_confirmation"
+    const canRegister = v.limits.registrationEnabled && (batch.mode === "add" || v.limits.mutationEnabled) && batch.state === "awaiting_confirmation"
       && uploadedCount > 0 && batch.files.every(terminal);
     if (!canRegister || v.registration?.batch.batchId !== expectedId) {
       v.registration?.close();
@@ -232,25 +232,40 @@ export class MaterialUploads {
     v.signal.throwIfAborted();
     const xhr = new XMLHttpRequest();
     const abort = () => xhr.abort();
+    const idleTimeout = 120_000;
+    const receiptTimeout = 120_000;
+    let timer, lastLoaded = 0;
+    const armTimer = delay => {
+      clearTimeout(timer);
+      timer = setTimeout(abort, delay);
+    };
     xhr.open("PUT", uploadUrl(v, path));
     xhr.responseType = "json";
-    xhr.timeout = 120000;
     xhr.setRequestHeader("Accept", "application/json");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = event => {
+      if (event.loaded > lastLoaded) {
+        lastLoaded = event.loaded;
+        armTimer(idleTimeout);
+      }
       if (!v.signal.aborted && event.lengthComputable && event.total > 0 && v.activeFile === f.fileId) {
         this.onTransfer(f.fileId, event.loaded, event.total);
       }
     };
+    // Storage validation and the receipt write can continue after the browser sends the last byte.
+    xhr.upload.onload = () => armTimer(receiptTimeout);
     v.signal.addEventListener("abort", abort, {once:true});
     try {
       await new Promise((resolve, reject) => {
         xhr.onload = resolve;
         xhr.onabort = xhr.onerror = xhr.ontimeout = () => reject(new Error(networkMessage));
+        armTimer(idleTimeout);
         xhr.send(file);
       });
       return this.response(v, xhr.status, xhr.response);
     } finally {
+      clearTimeout(timer);
+      xhr.upload.onload = xhr.upload.onprogress = null;
       v.signal.removeEventListener("abort", abort);
     }
   }
@@ -345,6 +360,9 @@ export class MaterialUploads {
   }
 
   receiptMarkup(v, b) {
+    if (b.mode === "replace" && !v.limits.mutationEnabled) {
+      return `<article data-material-batch="${h(b.batchId)}"><strong>差し替え用の新版　${h(b.prefix)}/</strong><p>この受付は差し替え用です。現在、差し替えの手続きは休止しています。</p></article>`;
+    }
     const count = b.files.filter(f => f.status === "uploaded").length;
     const excluded = b.files.filter(f => f.status === "excluded").length;
     const included = b.files.length - excluded;
@@ -353,7 +371,7 @@ export class MaterialUploads {
     const cutover = waiting && b.mode === "replace" && v.limits.mutationEnabled;
     const legacy = registered && !(cutover && registered.receipt?.state === "not_started");
     return `<article data-material-batch="${h(b.batchId)}"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
-      <p class="materialCount" role="status">${included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
+      <p class="materialCount" role="status">${waiting ? `Cloud Storage に${count}件のファイルを保存しました。` : included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
       ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
       <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
       ${waiting ? legacy ? registered.markup(v.busy || !v.historyReady) : cutover ? this.replacementAction(b, v.busy || !v.historyReady) : `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}

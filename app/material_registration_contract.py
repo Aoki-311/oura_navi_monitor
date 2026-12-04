@@ -1,4 +1,4 @@
-"""Release and runtime contract for the existing-originals registration Job."""
+"""Release and runtime contract for registering stored and newly uploaded originals."""
 import re
 
 from app.iap_job_contract import IMAGE_REPOSITORY, JOB_ACCOUNT, PROJECT, PROJECT_NUMBER, REGION, WEB_SERVICE
@@ -6,12 +6,14 @@ from app.iap_job_contract import IMAGE_REPOSITORY, JOB_ACCOUNT, PROJECT, PROJECT
 JOB_NAME = WEB_SERVICE + "-rag-register"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
 JOB_RESOURCE = f"{PARENT}/jobs/{JOB_NAME}"
+IMAGE_ENV = "MATERIAL_REGISTRATION_IMAGE"
 MODULE = "app.jobs.material_registration"
 FEATURE_FLAGS = {
     "MATERIAL_REGISTRATION_ENABLED": "true",
-    "MATERIAL_STORAGE_UPLOAD_ENABLED": "false",
+    "MATERIAL_STORAGE_UPLOAD_ENABLED": "true",
     "MATERIAL_MUTATIONS_ENABLED": "false",
 }
+ORIGINALS_ONLY_FLAGS = {**FEATURE_FLAGS, "MATERIAL_STORAGE_UPLOAD_ENABLED": "false"}
 JOB_ENV = {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_SOURCE_SERVICE": "lcs-rag-app", **FEATURE_FLAGS}
 JOB_PERMISSIONS = ("run.jobs.get", "run.jobs.run", "run.jobs.runWithOverrides")
 
@@ -25,21 +27,33 @@ def validate_image(image):
         raise ValueError("Registration Job requires an immutable Monitor image digest")
 
 
-def job_spec(image):
+def upload_job_name(image):
     validate_image(image)
+    return WEB_SERVICE + "-rag-add-" + image.split("@sha256:")[1][:16]
+
+
+def web_upload_environment(image):
+    validate_image(image)
+    return {**FEATURE_FLAGS, IMAGE_ENV: image}
+
+
+def job_spec(image, *, upload_enabled=True):
+    validate_image(image)
+    name = upload_job_name(image) if upload_enabled else JOB_NAME
+    env = ({**JOB_ENV, IMAGE_ENV: image} if upload_enabled else {**JOB_ENV, **ORIGINALS_ONLY_FLAGS})
     return {
-        "name": JOB_RESOURCE,
+        "name": f"{PARENT}/jobs/{name}",
         "template": {"taskCount": 1, "parallelism": 1, "template": {
             "serviceAccount": JOB_ACCOUNT, "maxRetries": 0, "timeout": "3600s",
             "containers": [{"image": image, "command": ["python"], "args": ["-m", MODULE],
-                            "env": [{"name": key, "value": value} for key, value in JOB_ENV.items()]}],
+                            "env": [{"name": key, "value": value} for key, value in env.items()]}],
         }},
     }
 
 
-def verified_registration_job(job, image):
-    validate_image(image)
-    if not isinstance(job, dict) or not same_resource(job.get("name"), JOB_RESOURCE):
+def verified_registration_job(job, image, *, upload_enabled=True):
+    expected = job_spec(image, upload_enabled=upload_enabled)
+    if not isinstance(job, dict) or not same_resource(job.get("name"), expected["name"]):
         raise ValueError("Unexpected registration Job resource")
     generation = job.get("generation")
     if (job.get("deleteTime") or job.get("reconciling") or not isinstance(job.get("etag"), str)
@@ -61,7 +75,8 @@ def verified_registration_job(job, image):
             or worker.get("workingDir") not in (None, "", "/app") or worker.get("volumeMounts")):
         raise ValueError("Registration Job image or entrypoint differs from the candidate")
     env = worker.get("env")
-    if (not isinstance(env, list) or len(env) != len(JOB_ENV)
-            or not all({"name": key, "value": value} in env for key, value in JOB_ENV.items())):
-        raise ValueError("Registration Job environment differs from the existing-originals configuration")
+    expected_env = expected["template"]["template"]["containers"][0]["env"]
+    if (not isinstance(env, list) or len(env) != len(expected_env)
+            or not all(entry in env for entry in expected_env)):
+        raise ValueError("Registration Job environment differs from the selected registration configuration")
     return {"job": job["name"], "generation": generation, "image": image, "serviceAccount": JOB_ACCOUNT, "ready": True}

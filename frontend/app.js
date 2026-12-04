@@ -7,6 +7,7 @@ import { bindDateRangeControl, jstDate, normalizeDateRange, renderDateRangeContr
 import { moduleMessage, setBusy } from "./components/dom.js";
 import { UserAnalysisPage } from "./pages/userAnalysisPage.js";
 import { MaterialsPage } from "./pages/materialBrowserPage.js";
+import { MaterialsPage as LegacyReplacementsPage } from "./rag-versions.js";
 import { UserManagementPage } from "./pages/userManagementPage.js";
 import { bindUserLogDialog } from "./components/userLogExport.js";
 
@@ -106,6 +107,7 @@ function stateFromUrl() {
   const pageNumber = (key) => Math.max(1, Number.parseInt(params.get(key) || "1", 10) || 1);
   return {
     page,
+    legacyReplacements: page === "materials" && params.get("view") === "lcs-replacements",
     cohort: validCohorts.has(params.get("cohort")) ? params.get("cohort") : "all",
     roster: page === "user" ? (linkableRoster(params.get("roster")) ? params.get("roster") : selectedInTab.get(window.history.state?.[HISTORY_INDEX_KEY]) || "") : "",
     area: page === "overview" ? (params.get("area") || "") : "",
@@ -129,7 +131,8 @@ function stateFromUrl() {
 }
 
 function dashboardUrl(state) {
-  if (state.page === "materials") return "/dashboard?page=materials";
+  if (state.page === "materials") return state.legacyReplacements
+    ? "/dashboard?page=materials&view=lcs-replacements" : "/dashboard?page=materials";
   const params = new URLSearchParams();
   if (state.page !== "overview") params.set("page", state.page);
   if (state.cohort && state.cohort !== "all") params.set("cohort", state.cohort);
@@ -241,6 +244,7 @@ function navigate(page, values = {}, options = {}) {
   const next = {
     ...current,
     page,
+    legacyReplacements: false,
     cohort: values.cohort ?? current.cohort,
     preset: values.preset ?? current.preset,
     start: values.start ?? current.start,
@@ -722,11 +726,12 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
       updateExportControls();
     },
   };
+  const MaterialView = state.legacyReplacements ? LegacyReplacementsPage : MaterialsPage;
   const instance = state.page === "overview"
     ? new OverviewPage(root, shared)
     : state.page === "user"
       ? new UserAnalysisPage(root, { ...shared, rosterId: state.roster })
-      : state.page === "materials" ? new MaterialsPage(root, shared) : new UserManagementPage(root, shared);
+      : state.page === "materials" ? new MaterialView(root, shared) : new UserManagementPage(root, shared);
   activePage = { name: state.page, preset: state.preset, analyticsAsOf, instance, controller, isCurrent };
   try {
     await instance.load();

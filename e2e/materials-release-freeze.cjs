@@ -35,8 +35,7 @@ async function main() {
     await expect.poll(async () => (await (await client.get(api+"/commands/"+oldId)).json()).state,
       {timeout:90000}).toBe("done");
     const result = (await (await client.get(api+"/commands/"+oldId)).json()).result;
-    await page.goto("/dashboard/materials", {waitUntil:"commit"});
-    await page.locator("[data-material-legacy]").click();
+    await page.goto("/dashboard?page=materials&view=lcs-replacements", {waitUntil:"commit"});
     await uploadForm(page);
     const fields = Object.fromEntries(Object.entries({
       contractVersion:"monitor.promotion-lock.v1",project:"lcs-developer-483404",region:"us-central1",

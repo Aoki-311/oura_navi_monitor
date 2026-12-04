@@ -23,9 +23,8 @@ async function main() {
     page.setDefaultTimeout(90000);
     page.on("dialog", dialog => dialog.accept());
     page.on("pageerror", e => errors.push(e.message));
-    await page.goto("/dashboard/materials", {waitUntil:"commit"});
-    await page.locator("[data-material-legacy]").click();
-    await expect(page).toHaveURL(/dashboard\?page=materials$/);
+    await page.goto("/dashboard?page=materials&view=lcs-replacements", {waitUntil:"commit"});
+    await expect(page).toHaveURL(/dashboard\?page=materials&view=lcs-replacements$/);
     await expect(page.locator("button[data-page]").last()).toHaveAttribute("data-page","materials");
     await expect(page.locator("button[data-page]")).toHaveCount(4);
     await expect(page.locator("[name=library] option")).toHaveCount(4);

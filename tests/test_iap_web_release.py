@@ -28,17 +28,20 @@ def test_reviewed_worker_image_is_a_web_only_setting(tmp_path):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize("upload", [False, True])
+def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_path, monkeypatch, enabled, upload):
     config = tmp_path / "iap-roster-sync.json"
     config.write_text(json.dumps({"enabled": enabled, "jobImage": IMAGE if enabled else None}))
     monkeypatch.setattr(web, "CONFIG", config)
     rendered = tmp_path / "web-env.yaml"
     audience = f"/projects/{contract.PROJECT_NUMBER}/locations/{contract.REGION}/services/{contract.WEB_SERVICE}"
     manifest = {"iapAudience": audience, "exportBucket": "test-monitor-exports"}
+    option = ["--upload-and-register", IMAGE] if upload else ["--existing-original-registration"]
+    expected = release_workloads.web_upload_environment(IMAGE) if upload else release_workloads.ORIGINALS_ONLY_FLAGS
     monkeypatch.setattr(sys, "argv", ["release_workloads.py", "--audience", audience,
                         "--bucket", manifest["exportBucket"], "--project-number", contract.PROJECT_NUMBER,
                         "--source", str(web.ROOT / "deploy/cloudrun.env.yaml"), "--output", str(rendered),
-                        "--existing-original-registration"])
+                        *option])
     release_workloads.main()
     env = []
     for line in rendered.read_text().splitlines():
@@ -48,16 +51,16 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
     assert [row["value"] for row in env if row["name"] == web.FLAG] == [str(enabled).lower()]
     assert [row["value"] for row in env if row["name"] == web.IMAGE] == ([IMAGE] if enabled else [])
     revision = {"spec": {"serviceAccountName": contract.WEB_ACCOUNT, "containers": [{"env": env}]}}
-    release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
-    for name, value in release_workloads.FEATURE_FLAGS.items():
+    release_workloads.verify_web_environment(revision, manifest, material_flags=expected)
+    for name, value in expected.items():
         row = next(item for item in env if item["name"] == name)
         row["value"] = str(value != "true").lower()
         with pytest.raises(ValueError, match=name):
-            release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
+            release_workloads.verify_web_environment(revision, manifest, material_flags=expected)
         row["value"] = value
     revision["spec"]["serviceAccountName"] = contract.JOB_ACCOUNT
     with pytest.raises(ValueError, match="runtime account"):
-        release_workloads.verify_web_environment(revision, manifest, existing_original_registration=True)
+        release_workloads.verify_web_environment(revision, manifest, material_flags=expected)
     release_workloads.verify_web_environment(revision, manifest)
     next(row for row in env if row["name"] == web.FLAG)["value"] = str(not enabled).lower()
     with pytest.raises(ValueError, match=web.FLAG):

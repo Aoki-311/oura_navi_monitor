@@ -8,7 +8,7 @@ import pytest
 
 from app.domain.rag_versions import VersionConflict
 from app.jobs.material_registration import run_registration
-from app.material_registration_contract import job_spec
+from app.material_registration_contract import IMAGE_ENV, job_spec
 from app.repositories.material_catalog import CATALOG
 from app.repositories.rag_worker import LOCATION, RUN, SERVICE, WORKER_ACCOUNT
 from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver, MaterialMutationDriver
@@ -22,9 +22,17 @@ LIB = next(iter(CATALOG.values()))
 OWNER = sha256(b"operator@example.invalid").hexdigest()
 
 
+@pytest.fixture(autouse=True)
+def enable_registration(monkeypatch):
+    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=True)
+    monkeypatch.setenv(IMAGE_ENV, LocalWorkerControl.image)
+    monkeypatch.setattr("app.services.material_registration_driver.get_settings", lambda: settings)
+
+
 class JobAPI:
     def __init__(self, fault=None, driver_type=RegistrationDriver):
         self.worker = driver_type
+        self.resource = job_spec(LocalWorkerControl.image)["name"] if driver_type is RegistrationDriver else self.worker.resource
         self.fault = fault
         self.executions = []
 
@@ -32,12 +40,18 @@ class JobAPI:
         web = f"{LOCATION}/services/{SERVICE}/revisions/{SERVICE}-candidate"
         if url == RUN + web:
             return response(200, {"name": web, "containers": [{"image": LocalWorkerControl.image}]})
-        assert url == RUN + self.worker.resource
+        assert url == RUN + self.resource
         if self.fault == "missing":
             return response(404, {})
-        worker = {"command": ["python"], "args": ["-m", self.worker.module], "image": LocalWorkerControl.image,
+        if self.worker.resource == JOB_RESOURCE:
+            spec = job_spec(LocalWorkerControl.image)["template"]
+            task = spec["template"]
+            worker = task["containers"][0]
+        else:
+            worker = {"command": ["python"], "args": ["-m", self.worker.module], "image": LocalWorkerControl.image,
                   "env": [{"name": self.worker.flag, "value": "true"}]}
-        task = {"containers": [worker], "serviceAccount": WORKER_ACCOUNT, "timeout": "3600s"}
+            task = {"containers": [worker], "serviceAccount": WORKER_ACCOUNT, "timeout": "3600s"}
+            spec = {"template": task, "taskCount": 1}
         if self.fault == "account":
             task["serviceAccount"] = "other"
         if self.fault == "disabled":
@@ -46,14 +60,14 @@ class JobAPI:
             worker["image"] = LocalWorkerControl.image[:-1] + "f"
         if self.fault == "short":
             task["timeout"] = "30s"
-        return response(200, {"name": self.worker.resource, "generation": "2", "observedGeneration": "2",
+        return response(200, {"name": self.resource, "generation": "2", "observedGeneration": "2",
                               "terminalCondition": {"state": "CONDITION_SUCCEEDED"}, "etag": "v2",
-                              "template": {"template": task, "taskCount": 1}})
+                              "template": spec})
 
     def post(self, url, *, json, timeout):
-        if url == RUN + self.worker.resource + ":testIamPermissions":
+        if url == RUN + self.resource + ":testIamPermissions":
             return response(200, {"permissions": ["run.jobs.run"] if self.fault == "no-overrides" else json["permissions"]})
-        assert url == RUN + self.worker.resource + ":run"
+        assert url == RUN + self.resource + ":run"
         self.executions.append(json)
         return response(200, {"name": LOCATION + "/operations/test"})
 
@@ -68,22 +82,48 @@ def test_misbound_or_unready_worker_cannot_be_dispatched(monkeypatch, fault):
     assert not api.executions
 
 
-def test_existing_originals_candidate_requires_the_matching_restricted_worker(monkeypatch):
-    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=False)
+@pytest.mark.parametrize("upload_enabled", [False, True])
+def test_registration_candidate_requires_the_matching_upload_mode(monkeypatch, upload_enabled):
+    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=upload_enabled)
     monkeypatch.setattr("app.services.material_registration_driver.get_settings", lambda: settings)
     monkeypatch.setenv("K_SERVICE", SERVICE)
     api = JobAPI()
     original_get = api.get
-    job = {**job_spec(LocalWorkerControl.image), "generation":"2", "observedGeneration":"2", "etag":"worker-2",
+    job = {**job_spec(LocalWorkerControl.image, upload_enabled=upload_enabled), "generation":"2", "observedGeneration":"2", "etag":"worker-2",
            "terminalCondition":{"state":"CONDITION_SUCCEEDED"}}
-    api.get = lambda url, **kw: response(200, job) if url == RUN + JOB_RESOURCE else original_get(url, **kw)
+    api.resource = job["name"]
+    worker_env = job["template"]["template"]["containers"][0]["env"]
+    upload_flag = next(e for e in worker_env if e["name"] == "MATERIAL_STORAGE_UPLOAD_ENABLED")
+    upload_flag["value"] = str(upload_enabled).lower()
+    api.get = lambda url, **kw: response(200, job) if url == RUN + job["name"] else original_get(url, **kw)
     driver = RegistrationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
     driver.ready()
-    flags = job["template"]["template"]["containers"][0]["env"]
-    next(e for e in flags if e["name"] == "MATERIAL_STORAGE_UPLOAD_ENABLED")["value"] = "true"
+    upload_flag["value"] = str(not upload_enabled).lower()
     with pytest.raises(VersionConflict):
         driver.ready()
     assert not api.executions
+
+
+@pytest.mark.parametrize("wrong_name,mutation_enabled", [(False, False), (True, False), (False, True)])
+def test_upload_worker_accepts_only_the_pinned_add_only_configuration(monkeypatch, wrong_name, mutation_enabled):
+    import sys
+    from app.jobs import material_registration as job
+
+    expected = job_spec(LocalWorkerControl.image)["name"].rsplit("/", 1)[1]
+    monkeypatch.setenv("CLOUD_RUN_JOB", job.JOB_NAME if wrong_name else expected)
+    monkeypatch.setattr(sys, "argv", [job.__name__, "--library", LIB.id, "--owner", OWNER, "--batch", str(uuid4())])
+    monkeypatch.setattr(job, "get_settings", lambda: SimpleNamespace(material_registration_enabled=True,
+                        material_storage_upload_enabled=True, material_mutations_enabled=mutation_enabled))
+    calls = []
+    monkeypatch.setattr(job, "MaterialRegistrations", lambda **scope: calls.append(scope))
+    monkeypatch.setattr(job, "run_registration", lambda *_, **__: {"state":"completed"})
+    if wrong_name or mutation_enabled:
+        with pytest.raises(SystemExit):
+            job.main()
+        assert calls == []
+    else:
+        job.main()
+        assert calls == [{"originals_only":False, "allow_replacement_uploads":False}]
 
 
 def test_only_scoped_job_is_started_without_passing_email_or_selectable_runtime_overrides(monkeypatch):

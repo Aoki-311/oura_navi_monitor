@@ -1,5 +1,4 @@
 import { escapeHtml as h } from "../components/dom.js";
-import { MaterialsPage as ExistingReplacements } from "../rag-versions.js";
 import { MaterialMutations, materialPathKey as targetKey } from "./materialMutations.js";
 import { MaterialOriginals } from "./materialOriginals.js";
 import { MaterialUploads } from "./materialUploads.js";
@@ -159,7 +158,7 @@ export class MaterialsPage {
     this.library = lib;
     if (!this.states.has(id)) this.states.set(id,newLibrary());
     this.originals?.close();
-    if (this.originalLimits && !this.uploadLimits) this.state().mode = "add";
+    if (!this.showModeSwitch()) this.state().mode = "add";
     this.originals = this.originalLimits ? new MaterialOriginals(lib, this.originalLimits, this.signal,
       () => this.render(), () => this.clearAccess(), () => { if (this.library === lib) void this.openFolder(this.state().prefix); }) : null;
     const listing = this.openFolder(this.state().prefix || lib.folder);
@@ -238,8 +237,7 @@ export class MaterialsPage {
     const attr = active && active.getAttributeNames().find(name => name.startsWith("data-material-original") || name.startsWith("data-original-"));
     const originalFocus = attr ? `[${attr}="${CSS.escape(active.getAttribute(attr))}"]` : null;
     const cursor=focused && {id:focused.id,start:focused.selectionStart,end:focused.selectionEnd};
-    this.host.innerHTML=`<div class="pageHeading"><div><h2>資料管理</h2></div>
-      ${button("data-material-legacy","従来のLCS換版手続き")}</div>
+    this.host.innerHTML=`<div class="pageHeading"><h2>資料管理</h2></div>
       <div class="materialBrowserBu"><strong>BUを選択</strong>${["lcs","misw"].map(id=>button('data-material-bu="'+id+'" aria-pressed="'+(id===this.bu)+'"',id==="lcs"?"LCS":"MisW")).join("")}</div>
       ${this.bu ? this.libraryLayout(l) : '<section class="panel materialBrowserBlank">資料を確認するBUを選んでください。</section>'}`;
     this.bindFilePickers();
@@ -304,6 +302,10 @@ export class MaterialsPage {
     }
   }
 
+  showModeSwitch() {
+    return this.uploadLimits ? this.uploadLimits.mutationEnabled : !this.originalLimits;
+  }
+
   libraryLayout(l) {
     const nav=this.libraries.map(row=>button('data-material-library="'+h(row.id)+'" aria-pressed="'+(l?.id===row.id)+'"',row.folder,"materialLibrary")).join("");
     let body="";
@@ -315,12 +317,13 @@ export class MaterialsPage {
       const crumb=parts.map((v,i)=>button('data-material-folder="'+h(parts.slice(0,i+1).join("/"))+'"',v,"linkButton")).join('<span aria-hidden="true"> / </span>');
       body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
         <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
-        ${this.originals && !this.uploadLimits ? "" : `<div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>
+        ${this.showModeSwitch() ? `<div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>` : ""}
+        ${this.originals && !this.uploadLimits ? '<section class="materialDraft"><h4>保存済みのファイルをRAG検索に登録</h4><p class="materialHelp">パソコンからのアップロードは現在ご利用いただけません。</p></section>' : `
         <fieldset class="materialDraftFields" ${this.uploads.view?.busy || this.mutations?.proposal ? "disabled" : ""}>
         ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>`}
+        ${state.mode==="delete" ? "" : this.uploads.markup()}
         ${this.originals && this.listing ? this.folderTable() : ""}
         ${this.originals && state.mode === "add" ? this.originals.historyMarkup() : ""}
-        ${state.mode==="delete" ? "" : this.uploads.markup()}
         ${this.mutations && (state.mode !== "add" || this.mutations.proposal || this.mutations.receipt) ? this.mutations.markup() : ""}
         ${this.navigationError?warning(this.navigationError)+button("data-material-retry","一覧を再読み込み"):""}
         ${this.navigationBusy?busy("フォルダを読み込んでいます…"):""}
@@ -333,7 +336,13 @@ export class MaterialsPage {
     const originals = this.originals, select = originals && this.state().mode === "add";
     const rows=folders.map(f=>`<tr><td>${button('data-material-folder="'+h(f.path)+'"',f.name,"linkButton materialFolder")}</td><td>フォルダ</td><td>—</td></tr>`)
       .concat(files.map(f=>originals ? originals.row(f,byteLabel(f.size),select) : `<tr><td>${h(f.name)}</td><td>ファイル</td><td>${byteLabel(f.size)}</td></tr>`));
-    return `<section class="materialDirectory${originals ? " materialDirectoryOriginals" : ""}"><h4>フォルダの内容</h4>${rows.length?`<table><thead><tr><th>名前</th><th>${originals ? "RAG検索" : "種類"}</th><th>サイズ</th></tr></thead><tbody>${rows.join("")}</tbody></table>`:'<p>このフォルダは空です。</p>'}
+    let guidance = "";
+    if (select && !this.uploadLimits) {
+      if (files.some(file => originals.eligible(file))) guidance = "「登録可能」のファイルにチェックを入れてください。";
+      else if (files.length) guidance = "表示中のファイルに登録できるものはありません。各ファイルの「RAG検索」欄をご確認ください。";
+      else if (folders.length) guidance = "フォルダを開いて、登録するファイルを選んでください。";
+    }
+    return `<section class="materialDirectory${originals ? " materialDirectoryOriginals" : ""}"><h4>フォルダの内容</h4>${guidance ? `<p class="materialHelp">${h(guidance)}</p>` : ""}${rows.length?`<table><thead><tr><th>名前</th><th>${originals ? "RAG検索" : "種類"}</th><th>サイズ</th></tr></thead><tbody>${rows.join("")}</tbody></table>`:'<p>このフォルダは空です。</p>'}
       ${nextPageToken?button("data-material-more","続きを表示","ghostButton",this.navigationBusy):""}
       ${select && files.length ? originals.selectionMarkup() : ""}</section>`;
   }
@@ -453,18 +462,6 @@ export class MaterialsPage {
     const b=event.target.closest("button");
     if (!b || !this.host.contains(b)) return;
     const d=b.dataset;
-    if ("materialLegacy" in d) {
-      const shell=document.createElement("div");
-      const back=document.createElement("button");back.type="button";back.className="ghostButton";back.textContent="資料管理に戻る";
-      const page=document.createElement("div");
-      shell.append(back,page);this.root.replaceChildren(shell);
-      const local=new AbortController();
-      back.onclick=()=>{local.abort();this.root.replaceChildren(this.host);this.render();};
-      const legacySignal=AbortSignal.any([this.signal,local.signal]);
-      try { await new ExistingReplacements(page,{signal:legacySignal}).load(); }
-      catch (e) { if (!legacySignal.aborted) page.insertAdjacentHTML("afterbegin",warning("換版状況を取得できませんでした。")); }
-      return;
-    }
     if (d.materialBu) return this.selectBu(d.materialBu);
     if ("materialRetry" in d) return this.library ? this.openFolder(this.state().prefix,!!this.listing?.nextPageToken) : this.selectBu(this.bu);
     if (d.materialLibrary||d.materialOpen) return this.selectLibrary(d.materialLibrary||d.materialOpen);
@@ -513,7 +510,10 @@ export class MaterialsPage {
     if (d.materialUploadRetry) return this.uploads.resume(d.materialUploadRetry);
     if (d.materialFolder) return this.openFolder(d.materialFolder);
     if ("materialMore" in d) return this.openFolder(state.prefix,true);
-    if (d.materialMode) { if (this.mutations?.proposal && !this.mutations.busy) this.mutations.cancel(); state.mode=d.materialMode;this.render();return;}
+    if (d.materialMode && this.showModeSwitch() && Object.hasOwn(modes, d.materialMode)) {
+      if (this.mutations?.proposal && !this.mutations.busy) this.mutations.cancel();
+      state.mode=d.materialMode;this.render();return;
+    }
     if ("selectFiles" in d || "selectDir" in d) {
       this.host.querySelector("selectDir" in d?"[data-material-directory]":"[data-material-files]").click();return;
     }

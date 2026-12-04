@@ -231,8 +231,13 @@ def same_plan(current, candidate):
 
 
 class MaterialUploadBatches:
-    def __init__(self, sessions=authenticated_session):
+    def __init__(self, sessions=authenticated_session, *, allow_replacement_uploads=True):
         self.sessions = sessions
+        self.allow_replacement_uploads = allow_replacement_uploads
+
+    def require_writable_mode(self, mode):
+        if mode == "replace" and not self.allow_replacement_uploads:
+            raise UploadIssue(409, "この環境では資料の差し替えを受け付けていません。")
 
     @staticmethod
     def _receipt_path(lib, actor, batch_id):
@@ -270,6 +275,7 @@ class MaterialUploadBatches:
             return public_receipt(batch)
 
     def create(self, lib, actor, plan):
+        self.require_writable_mode(plan.mode)
         candidate = prepare(lib, plan)
         candidate["_owner"] = paths(lib, actor).rsplit("/", 1)[1]
         path = self._receipt_path(lib, actor, plan.batchId)
@@ -306,6 +312,7 @@ class MaterialUploadBatches:
     def _update(self, storage, path, lib, actor, file_id, change):
         for _ in range(12):
             batch, version = self._read(storage, path, lib, actor)
+            self.require_writable_mode(batch["mode"])
             row = self._file(batch, file_id)
             if not change(row):
                 return public_receipt(batch)
@@ -373,6 +380,7 @@ class MaterialUploadBatches:
         with self.sessions() as http:
             storage = MaterialStorage(http, lib)
             batch, _ = self._read(storage, path, lib, actor)
+            self.require_writable_mode(batch["mode"])
             row = self._file(batch, file_id)
             if row["status"] == "excluded":
                 raise UploadIssue(409, "このファイルは今回の対象から除外されています。")

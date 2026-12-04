@@ -36,7 +36,7 @@ async function catalogRequest(route) {
   return false;
 }
 
-test("the fourth tab verifies the upload, then sends one confirmed replacement and displays its result", async ({ page }) => {
+test("the LCS replacement link verifies the upload, then sends one confirmed replacement and displays its result", async ({ page }) => {
   const ids = ["1".repeat(32), "2".repeat(32)];
   const commands = [];
   let current = null;
@@ -56,8 +56,7 @@ test("the fourth tab verifies the upload, then sends one confirmed replacement a
     }
     return json(route, current);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await fill(page);
   await page.locator("#preview").click();
   await expect(page.locator("#register")).toBeEnabled();
@@ -94,8 +93,7 @@ test("a lost acknowledgement is recovered from the server after reload without s
     if (pathname === api + "/commands/" + id) return json(route, {state: "done", result: preview});
     return json(route, null);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await fill(page);
   await page.locator("#preview").click();
   await expect(page.locator("#notice")).toContainText("再読込");
@@ -103,7 +101,6 @@ test("a lost acknowledgement is recovered from the server after reload without s
   const saved = await page.evaluate(() => JSON.stringify(sessionStorage));
   expect(saved).not.toContain(input.old_manifest);
   await page.reload();
-  await page.locator("[data-material-legacy]").click();
   await expect(page.locator("#register")).toBeEnabled();
   await expect(page.locator("#comparison")).toContainText("旧資料.pdf");
   expect(posts).toBe(1);
@@ -124,8 +121,7 @@ test("an unavailable receipt from a different administrator never blocks the nex
     if (pathname.includes("/commands/")) return json(route, {detail: "not found"}, 404);
     return json(route, null);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await expect(page.locator("#notice")).toContainText("現在のアカウント");
   await expect(page.locator("[name=oldDocument]")).toBeEnabled();
   await expect(page.locator("#preview")).toBeDisabled();
@@ -160,8 +156,7 @@ for (const [failed, retryLabel, running] of [
       if (path === api + "/" + other.id) return json(route, current);
       throw new Error("Unexpected endpoint: " + path);
     });
-    await page.goto("/dashboard/materials");
-    await page.locator("[data-material-legacy]").click();
+    await page.goto("/dashboard?page=materials&view=lcs-replacements");
     await expect(page.locator("[name=library]")).toHaveValue(other.id);
     await expect(page.locator("#details")).toContainText("失敗");
     await expect(page.locator("#details")).toContainText("旧資料.pdf");
@@ -186,8 +181,7 @@ test("an empty browser session finds a queued registration and wakes the same co
     if (path === api + "/" + lib && route.request().method() === "GET") return json(route, woken ? prepared : null);
     throw new Error("Unexpected endpoint: " + path);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await expect(page.locator("#notice")).toContainText("登録済みの処理は実行待ち");
   await expect(page.locator("#preview")).toBeDisabled();
   await page.locator("#reload").click();
@@ -222,8 +216,7 @@ test("multiple server receipts keep new actions locked until the current run is 
     if (path === api + "/" + lib) return json(route, current);
     throw new Error("Unexpected endpoint: " + path);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await expect(page.locator("#notice")).toContainText("別の登録済み操作");
   await expect(page.locator("#next")).toBeDisabled();
   await page.locator("#reload").click();
@@ -246,8 +239,7 @@ test("a stored run without a revision remains viewable and requests a reload bef
     if (path === api + "/activity") return json(route, {workerReady:true,runs: [{library: lib, stage: snapshot.stage}], commands: []});
     return json(route, snapshot);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await expect(page.locator("#details")).toContainText("画面を再読み込み");
   await expect(page.locator("#next")).toBeDisabled();
   await expect(page.locator("#restore")).toBeDisabled();
@@ -273,8 +265,7 @@ test("materials selection, paging and all four navigation buttons work on a narr
     }
     return json(route, null);
   });
-  await page.goto("/dashboard/materials");
-  await page.locator("[data-material-legacy]").click();
+  await page.goto("/dashboard?page=materials&view=lcs-replacements");
   await expect(page.locator("[name=library] option")).toHaveCount(1);
   await expect(page.locator("[name=oldDocument] option[value=missing]")).toHaveJSProperty("disabled", true);
   await page.locator("[name=documentSearch]").fill("資料B");
@@ -287,7 +278,9 @@ test("materials selection, paging and all four navigation buttons work on a narr
     await expect(tab).toHaveAttribute("aria-current", "page");
     if (name === "materials") {
       await expect(page.locator("[data-material-bu=misw]")).toBeVisible();
-      await page.locator("[data-material-legacy]").click();
+      await expect(page.locator("#replacement")).toHaveCount(0);
+      await expect(page.getByRole("button", {name: "従来のLCS換版手続き"})).toHaveCount(0);
+      await page.goto("/dashboard?page=materials&view=lcs-replacements");
     }
     await expect(page.locator("#replacement")).toHaveCount(name === "materials" ? 1 : 0);
   }

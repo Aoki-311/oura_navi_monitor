@@ -77,7 +77,7 @@ export class MaterialsPage {
     const host = document.createElement("div");
     host.className = "materialsPage";
     host.innerHTML = `
-<div class="pageHeading"><div><h2>資料管理</h2><p>本番の LCS 検索で使用する資料を差し替えます。</p></div>
+<div class="pageHeading"><div><h2>LCS 資料の差し替え（旧画面）</h2><a href="/dashboard?page=materials">資料管理に戻る</a></div>
 <button type="button" id="reload" class="ghostButton">再読込</button></div>
 <div class="materialsGrid">
 <form id="replacement" class="panel"><div class="panelHead"><h3>資料の換版</h3></div>

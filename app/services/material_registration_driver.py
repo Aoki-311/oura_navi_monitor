@@ -5,7 +5,7 @@ from uuid import UUID
 
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import VersionConflict
-from app.material_registration_contract import JOB_NAME, JOB_RESOURCE, MODULE, verified_registration_job
+from app.material_registration_contract import IMAGE_ENV, JOB_RESOURCE, MODULE, PARENT, upload_job_name, verified_registration_job
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.rag_worker import LOCATION, PROJECT_NUMBER, RUN, SERVICE, JobAccessDenied, verified_job
 from app.services.material_dispatch import READY_TOKEN, REASONS
@@ -37,6 +37,17 @@ class RegistrationDriver:
             return
         if os.environ.get("K_SERVICE") != SERVICE or not re.fullmatch(SERVICE + r"-[a-z0-9-]+", self.revision):
             raise VersionConflict("この環境では RAG登録 Job を起動できません。")
+        self.etag = None
+        if self.module == MODULE:
+            settings = get_settings()
+            if not settings.material_registration_enabled:
+                raise VersionConflict("この環境では RAG登録を利用できません。")
+            pin = os.getenv(IMAGE_ENV, "")
+            if settings.material_storage_upload_enabled:
+                try:
+                    self.resource = f"{PARENT}/jobs/{upload_job_name(pin)}"
+                except ValueError as exc:
+                    raise VersionConflict("RAG登録用の Job が設定されていません。") from exc
         try:
             with self.sessions() as http:
                 job = verified_job(http, self.revision, resource=self.resource, module=self.module,
@@ -46,12 +57,15 @@ class RegistrationDriver:
                 raise JobAccessDenied(REASONS["permission"]) from exc
             raise JobServiceUnavailable("処理サービスと通信できません。少し時間をおいて再試行してください。") from exc
         task = job["template"]["template"]
-        settings = get_settings()
-        if self.resource == JOB_RESOURCE and settings.material_registration_enabled and not settings.material_storage_upload_enabled:
+        if self.module == MODULE:
             try:
-                verified_registration_job(job, task["containers"][0]["image"])
+                image = pin if settings.material_storage_upload_enabled else task["containers"][0]["image"]
+                verified_registration_job(job, image,
+                                          upload_enabled=settings.material_storage_upload_enabled)
             except ValueError as exc:
-                raise VersionConflict("既存原本の登録 Job の設定を確認してください。") from exc
+                raise VersionConflict("RAG登録用の Job の設定が、この画面と一致していません。") from exc
+            self.etag = job["etag"]
+            return
         flags = [e.get("value") for e in task["containers"][0].get("env", [])
                  if e.get("name") == self.flag]
         if (flags != ["true"] or not job.get("etag") or int(job["template"].get("taskCount", 1)) != 1

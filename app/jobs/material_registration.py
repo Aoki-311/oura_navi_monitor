@@ -6,7 +6,8 @@ from uuid import UUID
 
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS
 from app.services.material_dispatch import DispatchSuperseded, HEARTBEAT_SECONDS
-from app.services.material_registration_driver import ACTIVE, JOB_NAME
+from app.material_registration_contract import IMAGE_ENV, JOB_NAME, upload_job_name
+from app.services.material_registration_driver import ACTIVE
 from app.services.material_registrations import MaterialRegistrations
 from app.services.material_upload_batches import StoredOwner, UploadIssue
 from app.settings import get_settings
@@ -77,11 +78,17 @@ def main():
     parser.add_argument("--dispatch-token", type=UUID)
     args = parser.parse_args()
     settings = get_settings()
-    if os.environ.get("CLOUD_RUN_JOB") != JOB_NAME or not settings.material_registration_enabled:
+    try:
+        expected_job = upload_job_name(os.getenv(IMAGE_ENV, "")) if settings.material_storage_upload_enabled else JOB_NAME
+    except ValueError:
+        parser.error("RAG登録用の Job が設定されていません。")
+    if (os.environ.get("CLOUD_RUN_JOB") != expected_job or not settings.material_registration_enabled
+            or settings.material_mutations_enabled):
         parser.error("このジョブでは RAG検索への登録を実行できません。")
     execution = os.environ.get("CLOUD_RUN_EXECUTION")
     launch = {"dispatch_token": args.dispatch_token, "execution": execution} if args.dispatch_token or execution else {}
-    service = MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled)
+    service = MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
+                                    allow_replacement_uploads=False)
     record = run_registration(service, CATALOG[args.library], args.owner.digest,
                               args.batch, retry=args.retry, **launch)
     if record["state"] not in {"completed", "superseded"}:

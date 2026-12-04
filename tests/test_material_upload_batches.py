@@ -76,8 +76,9 @@ def setup(monkeypatch):
     monkeypatch.setattr(batches.MaterialCatalog, "_scan", lambda *_args, index: (store.index if index else store.data, True, False))
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[material_uploads] = lambda: batches.MaterialUploadBatches(sessions=nullcontext)
-    cfg = Settings(_env_file=None, material_storage_upload_enabled=True)
+    cfg = Settings(_env_file=None, material_storage_upload_enabled=True, material_mutations_enabled=True)
+    app.dependency_overrides[material_uploads] = lambda: batches.MaterialUploadBatches(
+        sessions=nullcontext, allow_replacement_uploads=cfg.material_mutations_enabled)
     app.dependency_overrides[get_settings] = lambda: cfg
     app.dependency_overrides[require_admin] = lambda: AdminIdentity("admin@example.com", "iap", True)
     return TestClient(app), store, cfg
@@ -161,6 +162,20 @@ def test_replacement_verifies_live_pair_and_stages_same_name_outside_business_di
     assert not file["uri"].startswith(f"gs://{LIB.bucket}/{LIB.folder}/")
     assert store.data[path] == (b"old", {}) and store.index == {path: {"old-id"}}
     assert len(store.data) == 2
+
+
+def test_add_only_release_rejects_new_and_previous_replacement_uploads(setup):
+    client, store, cfg = setup
+    path = LIB.folder + "/sub/旧版.txt"
+    old = {"docId": "old-id", "path": path, "generation": "2"}
+    previous = plan("新版.txt", mode="replace", old=old)
+    store.data[path] = (b"old", {})
+    store.index[path] = {"old-id"}
+    assert create(client, previous).is_success
+    cfg.material_mutations_enabled = False
+    assert create(client, plan("新版.txt", mode="replace", old=old)).status_code == 409
+    assert put(client, previous).status_code == 409
+    assert list(store.data) == [path]
 
 
 @pytest.mark.parametrize("paths", [("../x.txt",),("x/../file.txt",),("x/.hidden.txt",),

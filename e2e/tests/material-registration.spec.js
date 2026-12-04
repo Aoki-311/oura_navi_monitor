@@ -1,10 +1,10 @@
 const { test, expect } = require("@playwright/test");
 
 const lib = { id: "misw-product-base_1795660923957", bu: "misw", folder: "01_Product_base", bucket: "misw_rag_source" };
-const upload = { batchId: "selected-batch", library: lib.id, bu: lib.bu, mode: "replace", prefix: lib.folder,
+const upload = { batchId: "selected-batch", library: lib.id, bu: lib.bu, mode: "add", prefix: lib.folder,
   state: "awaiting_confirmation", files: ["新版.pdf", "旧A.pdf"].map((name, i) =>
     ({ fileId: "file-" + i, relativePath: name, targetPath: lib.folder + "/" + name, status: "uploaded" })) };
-const blockedReason = "旧版と同じファイル名です。別のファイル名で新版をアップロードしてください。";
+const blockedReason = "同じ引用先が別の資料に登録されています。";
 const header = '[data-material-registration-state]';
 
 async function open(page) {
@@ -75,6 +75,8 @@ async function registrationApi(page, options = {}) {
 test("background registration confirms only eligible files and completes only after search verification", async ({ page }) => {
   const api = await registrationApi(page, { background: true });
   await open(page);
+  await expect(page.locator("[data-material-mode=replace], [data-material-mode=delete]")).toHaveCount(0);
+  await expect(page.getByText("Cloud Storage に2件のファイルを保存しました。")).toBeVisible();
   const region = page.locator(header);
   await expect(region).toContainText("アップロードした2件のうち、1件をRAG検索用に登録しますか？");
   await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText(blockedReason);

@@ -2,7 +2,9 @@
 
 ## 「資料管理」中的原文上传
 
-当前候选发布只开放桶里已有原文的 RAG 补登。管理员在目标文件夹勾选「登録可能」的原文，核对目标库和件数，确认后才会启动登记。Cloud Build 会把同一镜像部署到 0% 候选网页和 `oura-navi-monitor-rag-register`。两端只打开 `MATERIAL_REGISTRATION_ENABLED`，上传和换版／删除两个开关均关闭。构建会核对网页账号的 Job 权限，部署本身不会启动登记。以下上传和换版操作适用于单独启用这些功能的环境。
+候选版支持 LCS 四库和 MisW 五库。管理员选定目标文件夹后，可以从电脑上传文件或整个文件夹。原文保存到 Cloud Storage 后，管理员再次确认，系统才生成 `manifest.jsonl` 并提交元数据导入。每份资料在目标库中能搜到对应文档 ID 后显示完成。桶里已有的原文仍可在文件夹中勾选「登録可能」后补登。换版和删除保持关闭。
+
+Cloud Build 用同一镜像创建 0% 候选网页和 `oura-navi-monitor-rag-add-<镜像摘要前16位>`。两端均开启 `MATERIAL_STORAGE_UPLOAD_ENABLED` 和 `MATERIAL_REGISTRATION_ENABLED`，关闭 `MATERIAL_MUTATIONS_ENABLED`。网页运行账号是 `lcs-agent`，Job 运行账号是 `oura-navi-monitor`。两端使用 `MATERIAL_REGISTRATION_IMAGE` 绑定完整镜像摘要。已有同名 Job 与完整摘要、运行账号、入口和开关相符时才会复用。正式网页原有的 `oura-navi-monitor-rag-register` 继续服务。
 
 选择 BU 和资料库后，进入目标文件夹，使用「新規追加」上传文件或整个文件夹。分几次选择的文件可以合并为一次上传。每批最多 100 份，每份最多 30 MiB，其中 TXT 最多 2.5 MB。支持 PDF、DOCX、PPTX、XLSX 和 TXT。原文若已占用同一路径，页面会保留原件并提示处理同名文件。
 
@@ -16,7 +18,7 @@
 
 新增资料直接使用已上传的原文。不同文件名的新版先核对旧版和暂存件，再在目标文件夹创建新版。旧版仍可搜索，最终移除属于后续的换版步骤。旧登记入口会提示同名占用及归属冲突。启用下述换版功能后，新办理的差し替え使用专用流程，已受理的登记仍从原回执查看。后台只根据既有规则生成引用地址。SharePoint 原件须已由相应团队放到该路径。MisW 问答读端另有获准 manifest，资料库登记完成后，还需在读端接纳相应条目才能用于回答。
 
-网页另需开启 `MATERIAL_REGISTRATION_ENABLED=true`，默认关闭。在 Cloud Run 上，网页会在首次受理和人工续跑前核对专用 Job `oura-navi-monitor-rag-register` 与网页的镜像摘要、运行账号、入口和权限。Job 位于 `lcs-developer-483404/us-central1`，运行账号为 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`，镜像入口为 `python -m app.jobs.material_registration`，需开启相同登记开关，单任务且超时至少 3600 秒。网页账号需要读取自己的 revision、读取该 Job、普通启动和带参数启动权限。预览需要读取各来源对象、回执和指定库的文档。Job 需要读取已登记版本、在指定业务目录新建文件、在回执目录读写状态及创建 manifest，并在指定 datastore 增量导入、读取导入结果、获取及检索文档。
+网页另需开启 `MATERIAL_REGISTRATION_ENABLED=true`，默认关闭。在 Cloud Run 上，网页会在首次受理和人工续跑前核对专用 Job `oura-navi-monitor-rag-add-<digest>` 与网页的镜像摘要、运行账号、入口和权限。Job 位于 `lcs-developer-483404/us-central1`，运行账号为 `oura-navi-monitor@lcs-developer-483404.iam.gserviceaccount.com`，镜像入口为 `python -m app.jobs.material_registration`，需开启相同登记开关，单任务且超时至少 3600 秒。网页账号需要读取自己的 revision、读取该 Job、普通启动和带参数启动权限。预览需要读取各来源对象、回执和指定库的文档。Job 需要读取已登记版本、在指定业务目录新建文件、在回执目录读写状态及创建 manifest，并在指定 datastore 增量导入、读取导入结果、获取及检索文档。
 
 关闭网页后，已启动的 Job 会继续处理这批文件。重新打开同一库可以查看进度。可重试的失败从原回执继续，维持文档 ID，并复核已经入库的资料。搜索索引仍在更新时会显示等待。
 
@@ -33,9 +35,11 @@
 新入口默认关闭。启用前，先让旧版资料写任务全部结束，并关闭旧入口的新受理。开关生效后，当前网页版本的旧换版入口仅可查看历史。旧版本网页和其他会导入或删除资料的工具须在切换期间避开相同的文件和文档 ID。Vertex 的按 ID 删除接口未提供旧元数据版本的条件删除参数，Monitor 会在删除前重读文档。随后核对专用 Cloud Run Job `oura-navi-monitor-rag-mutate` 和网页使用同一镜像。Job 项目、地区、账号、单任务和超时条件与登记 Job 相同，入口为 `python -m app.jobs.material_mutations`，Job 上开启 `MATERIAL_MUTATIONS_ENABLED=true`。网页启用该开关及 `MATERIAL_STORAGE_UPLOAD_ENABLED=true` 后才接受新的换版／删除。建议同时保留登记开关，以便新增资料及查看过去的登记。
 网页账号需要读取本网页 revision、读取目标 Job、执行该 Job 并覆盖参数，以及读写本操作的回执。后台账号需要读取指定桶配置、以指定版本读取原文、保存恢复副本、更新回执和预约、按原文版本条件写入或删除，以及在指定 datastore 导入元数据、取导入结果、读取／搜索文档和按 ID 删除。开通时须核实原文桶使用统一的桶级访问控制，审核恢复目录的实际可见范围。正式开通前应分别用获批的验证资料测试 LCS 与 MisW 的索引延迟、删除延迟以及实际引用。问答端的认可清单和 SharePoint 原件同步另行办理。[Cloud Storage 版本复制](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/rewrite) · [Vertex 单文档删除](https://docs.cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.collections.dataStores.branches.documents/delete)
 
-## 「従来のLCS換版手続き」入口
+## 管理员查看旧 LCS 换版申请
 
-Monitor 的「資料管理」操作生产 `lcs-rag-app` 已核实的四个 Vertex AI Search datastore。读端基线是 `e4e74d4`，对应归档的生产版本 `lcs-rag-app-00280-tey`。四库均在 `lcs-general/global`，原文桶为 `lcs_rag_source`。
+管理员从 `/dashboard?page=materials&view=lcs-replacements` 查看旧申请。日常「資料管理」标签打开 Cloud Storage 文件夹。直达旧画面沿用相同的管理员鉴权和后端写入开关。
+
+旧画面操作生产 `lcs-rag-app` 已核实的四个 Vertex AI Search datastore。读端基线是 `e4e74d4`，对应归档的生产版本 `lcs-rag-app-00280-tey`。四库均在 `lcs-general/global`，原文桶为 `lcs_rag_source`。
 
 | 页面用途 | Datastore ID | 原文目录 |
 | --- | --- | --- |

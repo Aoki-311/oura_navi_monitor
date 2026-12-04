@@ -19,7 +19,7 @@ else:
     from verify_service_access_contract import require_reconciled_ready
 
 from app.iap_job_contract import WEB_ACCOUNT
-from app.material_registration_contract import FEATURE_FLAGS
+from app.material_registration_contract import ORIGINALS_ONLY_FLAGS, web_upload_environment
 
 PROJECT = "lcs-developer-483404"
 REGION = "us-central1"
@@ -156,12 +156,12 @@ def has_rag_command_fence(revision):
 
 
 def verify_web_environment(revision, manifest, *, legacy_reader=False, expected_iap=None,
-                           existing_original_registration=False):
+                           material_flags=None):
     env = revision["spec"]["containers"][0].get("env") or []
-    if existing_original_registration:
+    if material_flags:
         if revision["spec"].get("serviceAccountName") != WEB_ACCOUNT:
             raise ValueError("candidate web runtime account cannot dispatch material registration")
-        for name, value in FEATURE_FLAGS.items():
+        for name, value in material_flags.items():
             if [item for item in env if item.get("name", "").upper() == name] != [{"name": name, "value": value}]:
                 raise ValueError(f"candidate web runtime {name} differs from the material registration contract")
     if not legacy_reader:
@@ -212,7 +212,11 @@ def main():
     mode.add_argument("--output", type=Path)
     mode.add_argument("--check-values", action="store_true")
     parser.add_argument("--iap-worker-image")
-    parser.add_argument("--existing-original-registration", action="store_true")
+    materials = parser.add_mutually_exclusive_group()
+    materials.add_argument("--existing-original-registration", dest="material_flags", action="store_const",
+                           const=ORIGINALS_ONLY_FLAGS)
+    materials.add_argument("--upload-and-register", dest="material_flags", type=web_upload_environment,
+                           metavar="IMMUTABLE_IMAGE")
     mode.add_argument("--verify-revision", type=Path)
     args = parser.parse_args()
     validate_web_values(args.audience, args.bucket, args.project_number)
@@ -230,14 +234,14 @@ def main():
         verify_ingress(json.loads(args.service_readback.read_text()), json.loads(args.iam_readback.read_text()),
                        args.audience, read_iap_backend(gcloud, args.audience))
         verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket},
-                               expected_iap=iap_roster, existing_original_registration=args.existing_original_registration)
+                               expected_iap=iap_roster, material_flags=args.material_flags)
     else:
         source = args.source.read_text().rstrip()
         verify_source_template(source, iap_roster)
         values = {"MONITOR_IAP_AUDIENCE": args.audience, "MONITOR_EXPORT_BUCKET": args.bucket,
                   RAG_FENCE_ENV: RAG_FENCE_VERSION, **iap_roster}
-        if args.existing_original_registration:
-            values.update(FEATURE_FLAGS)
+        if args.material_flags:
+            values.update(args.material_flags)
         defined = {line.partition(":")[0].strip().strip("\"'").upper() for line in source.splitlines()
                    if line.strip() and not line.lstrip().startswith("#")}
         if values.keys() & defined:

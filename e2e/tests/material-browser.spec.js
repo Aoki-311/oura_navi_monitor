@@ -33,7 +33,7 @@ async function openBrowser(page) {
 async function selectLibrary(page, bu) {
   await page.locator('[data-material-bu="' + bu + '"]').click();
   await page.locator('[data-material-library="' + libraries[bu].id + '"]').click();
-  await expect(page.locator("[data-material-mode=replace]")).toBeVisible();
+  await expect(page.getByRole("heading", {name:libraries[bu].folder, exact:true})).toBeVisible();
 }
 
 function file(name) {

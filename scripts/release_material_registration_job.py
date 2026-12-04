@@ -11,14 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.iap_job_contract import PROJECT, WEB_ACCOUNT, WEB_SERVICE
+from app.iap_job_contract import PROJECT, WEB_ACCOUNT
 from app.material_registration_contract import (
-    JOB_PERMISSIONS, JOB_RESOURCE, PARENT, job_spec, same_resource, validate_image, verified_registration_job,
+    JOB_PERMISSIONS, PARENT, job_spec, same_resource, validate_image, verified_registration_job,
 )
 from scripts.release_iap_job import cloud_request, reconcile_job
-
-SERVICE_RESOURCE = f"{PARENT}/services/{WEB_SERVICE}"
-
 
 def require_web_identity():
     # BUILD_ID is assigned by Cloud Build. Read the actual Build as well as
@@ -34,39 +31,15 @@ def require_web_identity():
         raise ValueError("Current build does not use the Monitor web account for permission verification")
 
 
-def guard_serving_readers(request, current):
-    if current is not None and not same_resource(current.get("name"), JOB_RESOURCE):
-        raise ValueError("Unexpected Job returned before candidate deployment")
-    # This Job has one live configuration. Moving it must not disable a
-    # registration-enabled web revision which is still serving regular traffic.
-    service = request("GET", SERVICE_RESOURCE)
-    traffic = service.get("trafficStatuses") or []
-    if (not same_resource(service.get("name"), SERVICE_RESOURCE) or service.get("reconciling")
-            or service.get("deleteTime") or (service.get("terminalCondition") or {}).get("state") != "CONDITION_SUCCEEDED"
-            or any(type(row.get("percent", 0)) is not int or not 0 <= row.get("percent", 0) <= 100 for row in traffic)
-            or sum(row.get("percent", 0) for row in traffic) != 100):
-        raise ValueError("Could not verify the serving Monitor revision before changing the registration Job")
-    for row in traffic:
-        if not row.get("percent"):
-            continue
-        revision = row.get("revision", "")
-        suffix = revision.rsplit("/", 1)[-1]
-        path = f"{SERVICE_RESOURCE}/revisions/{suffix}"
-        if (not re.fullmatch(re.escape(WEB_SERVICE) + r"-[a-z0-9-]+", suffix)
-                or ("/" in revision and not same_resource(revision, path))):
-            raise ValueError("Unexpected serving revision before changing the registration Job")
-        reader = request("GET", path)
-        containers = reader.get("containers") or []
-        if not same_resource(reader.get("name"), path) or len(containers) != 1:
-            raise ValueError("Could not identify the live Monitor reader")
-        flags = [e.get("value") for e in containers[0].get("env", [])
-                 if str(e.get("name", "")).upper() == "MATERIAL_REGISTRATION_ENABLED"]
-        if flags not in ([], ["false"]):
-            raise ValueError("Serving Monitor already uses the registration Job; preserve its worker before changing the candidate")
+def preserve_existing_worker(current):
+    # A serving or previously approved revision may still own this name.
+    # reconcile_job already returns an exact readback without entering here.
+    if current is not None:
+        raise ValueError("An existing registration Job has a different image or configuration; leaving it intact")
 
 
 def check_permissions(request, receipt):
-    access = request("POST", JOB_RESOURCE + ":testIamPermissions", {"permissions": list(JOB_PERMISSIONS)})
+    access = request("POST", receipt["job"] + ":testIamPermissions", {"permissions": list(JOB_PERMISSIONS)})
     missing = set(JOB_PERMISSIONS) - set(access.get("permissions") or [])
     if missing:
         raise ValueError("Monitor web account lacks registration Job permissions: " + ", ".join(sorted(missing)))
@@ -83,16 +56,17 @@ def main(argv=None):
     if args.apply != (args.mode == "deploy") or args.cloud_build != (args.mode != "plan"):
         parser.error("plan is offline; verify requires --cloud-build; deploy requires --apply and --cloud-build")
     validate_image(args.image)
+    spec = job_spec(args.image)
     if args.mode == "plan":
-        result = job_spec(args.image)
+        result = spec
     else:
         require_web_identity()
         request = cloud_request(None)
         if args.mode == "deploy":
-            receipt = reconcile_job(request, job_spec(args.image), args.image, verified_registration_job,
-                                    before_change=lambda current: guard_serving_readers(request, current))
+            receipt = reconcile_job(request, spec, args.image, verified_registration_job,
+                                    before_change=preserve_existing_worker)
         else:
-            receipt = verified_registration_job(request("GET", JOB_RESOURCE), args.image)
+            receipt = verified_registration_job(request("GET", spec["name"]), args.image)
         result = check_permissions(request, receipt)
     print(json.dumps(result, indent=2))
     return 0

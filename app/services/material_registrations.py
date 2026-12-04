@@ -143,11 +143,13 @@ class RegistrationContext:
 
 
 class MaterialRegistrations(DispatchReceipts):
-    def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time, *, originals_only=False):
+    def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time, *,
+                 originals_only=False, allow_replacement_uploads=True):
         self.sessions = sessions
         self.cloud_factory = cloud_factory
         self.clock = clock
         self.originals_only = originals_only
+        self.allow_replacement_uploads = allow_replacement_uploads
 
     @contextmanager
     def context(self, lib, actor, batch_id):
@@ -160,7 +162,10 @@ class MaterialRegistrations(DispatchReceipts):
             elif self.originals_only:
                 raise UploadIssue(404, "このライブラリに既存原本の登録受付が見つかりません。")
             else:
-                yield RegistrationContext(lib, actor, batch_id, cloud, self.clock)
+                ctx = RegistrationContext(lib, actor, batch_id, cloud, self.clock)
+                if ctx.mode == "replace" and not self.allow_replacement_uploads:
+                    raise UploadIssue(409, "この環境では差し替え用の資料をRAG検索に登録できません。")
+                yield ctx
 
     @contextmanager
     def dispatch_context(self, lib, actor, batch_id):

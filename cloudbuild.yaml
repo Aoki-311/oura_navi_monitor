@@ -160,7 +160,7 @@ steps:
         worker_image="$$(cat /workspace/monitor-iap-worker-image.txt)"
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" \
-          --existing-original-registration --output /workspace/monitor-web-env.yaml
+          --upload-and-register "$${immutable_image}" --output /workspace/monitor-web-env.yaml
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="$${current_runtime_service_account}"
@@ -228,7 +228,7 @@ steps:
           --poll-seconds 2
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" --verify-revision "$${revision_json}" \
-          --existing-original-registration --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
+          --upload-and-register "$${immutable_image}" --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
         bash scripts/cloud_sdk_python.sh scripts/release_material_registration_job.py verify \
           --cloud-build --image "$${immutable_image}"
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \

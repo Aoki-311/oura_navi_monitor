@@ -97,8 +97,8 @@ def upload_slot():
         _upload_slots.release()
 
 
-def material_uploads():
-    return MaterialUploadBatches()
+def material_uploads(settings: Settings = Depends(get_settings)):
+    return MaterialUploadBatches(allow_replacement_uploads=settings.material_mutations_enabled)
 
 
 def storage_result(operation, *args, **kwargs):
@@ -195,7 +195,8 @@ class AdvanceRegistration(BaseModel):
 
 
 def material_registrations(settings: Settings = Depends(get_settings)):
-    return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled)
+    return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
+                                 allow_replacement_uploads=settings.material_mutations_enabled)
 
 
 class OriginalVersion(BaseModel):
@@ -266,7 +267,7 @@ def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(
         raise HTTPException(400, "登録するファイルを確認してください。")
     record, created = storage_result(service.accept_once, lib, admin.email, batch_id, body.fileIds,
                                      before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True),
-                                     allow_new_replacement=not settings.material_mutations_enabled)
+                                     allow_new_replacement=False)
     if not created:
         return record
     return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record,
