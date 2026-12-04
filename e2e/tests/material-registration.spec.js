@@ -3,7 +3,7 @@ const { test, expect } = require("@playwright/test");
 const lib = { id: "misw-product-base_1795660923957", bu: "misw", folder: "01_Product_base", bucket: "misw_rag_source" };
 const upload = { batchId: "selected-batch", library: lib.id, bu: lib.bu, mode: "add", prefix: lib.folder,
   state: "awaiting_confirmation", files: ["新版.pdf", "旧A.pdf"].map((name, i) =>
-    ({ fileId: "file-" + i, relativePath: name, targetPath: lib.folder + "/" + name, status: "uploaded" })) };
+    ({ fileId: "file-" + i, relativePath: name, targetPath: lib.folder + "/" + name, generation:String(101 + i), status: "uploaded" })) };
 const blockedReason = "同じ引用先が別の資料に登録されています。";
 const header = '[data-material-registration-state]';
 
@@ -35,7 +35,10 @@ async function registrationApi(page, options = {}) {
     if (parts[0] === "libraries") return reply({ libraries: [lib], uploadEnabled: true, registrationEnabled: api.enabled,
       registrationBackground: api.background, maxFileBytes: 31457280, maxFiles: 100 });
     expect(parts[0]).toBe(lib.id);
-    if (parts[1] === "folders") return reply({ prefix: lib.folder, folders: [], files: [], nextPageToken: "" });
+    if (parts[1] === "folders") {
+      api.folderReads = (api.folderReads || 0) + 1;
+      return reply({ prefix: lib.folder, folders: [], files: [], nextPageToken: "" });
+    }
     expect(parts[1]).toBe("uploads");
     if (!parts[2]) return reply({ batches: [{ ...upload, fileCount: 2, uploadedCount: 2 }], nextPageToken: "" });
     expect(parts[2]).toBe(upload.batchId);
@@ -44,6 +47,11 @@ async function registrationApi(page, options = {}) {
     if (request.method() === "GET") {
       api.reads++;
       if (api.denied) return reply({ detail: "forbidden" }, 403);
+      if (api.nextRead) {
+        const next = api.nextRead;
+        delete api.nextRead;
+        return next(route, status());
+      }
     } else {
       expect(request.method()).toBe("POST");
       const body = request.postDataJSON();
@@ -185,5 +193,105 @@ test("rejects another BU's status and refuses to display completion for unverifi
   delete api.transform;
   await area.locator("[data-material-register-refresh]").click();
   await expect(area.locator("[data-material-register]")).toBeVisible();
+  expect(api.writes).toEqual([]);
+});
+
+for (const oldResponse of ["old progress", "old error"]) {
+  test(`an older background read cannot cover completed registration (${oldResponse})`, async ({page}) => {
+    const api = await registrationApi(page, {background:true, state:"verifying"});
+    await open(page);
+    const panel = page.locator(header);
+    await expect(panel).toHaveAttribute("data-material-registration-state", "verifying");
+    let started, release;
+    const firstRead = new Promise(resolve => { started = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    api.nextRead = async (route, receipt) => {
+      started();
+      await gate;
+      return oldResponse === "old error"
+        ? route.fulfill({status:503, json:{detail:"古い照会エラー"}})
+        : route.fulfill({json:receipt});
+    };
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await firstRead;
+    const readsBefore = api.folderReads;
+    api.state = "completed";
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(panel).toContainText("1件の登録が完了しました");
+    await expect.poll(() => api.folderReads).toBe(readsBefore + 1);
+    const delivered = page.waitForResponse(r => r.url().includes("/registration?"));
+    release();
+    await (await delivered).finished();
+    await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
+    await expect(panel).toContainText("1件の登録が完了しました");
+    await expect(panel.locator("[data-material-register-refresh]")).toHaveCount(0);
+    expect(api.writes).toEqual([]);
+  });
+}
+
+test("background status polling recovers after a network error without resubmission", async ({page}) => {
+  const api = await registrationApi(page, {background:true, state:"verifying"});
+  await open(page);
+  await expect(page.locator(header)).toHaveAttribute("data-material-registration-state", "verifying");
+  api.nextRead = route => route.fulfill({status:503, json:{detail:"一時的に接続できません"}});
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator(header)).toContainText("一時的に接続できません");
+  api.state = "completed";
+  await expect(page.locator(header)).toContainText("1件の登録が完了しました", {timeout:15000});
+  expect(api.writes).toEqual([]);
+});
+
+
+test("ordinary per-file registration preserves verified siblings and rejects a mismatched generation", async ({page}) => {
+  const api = await registrationApi(page, {background:true, state:"importing", blocked:[]});
+  const perFile = receipt => ({...receipt,kind:"uploaded_files",files:receipt.files.map((f,i) =>
+    ({...f,generation:upload.files[i].generation,documentId:"doc-"+i,status:i===0 ? "verified" : "importing"}))});
+  api.transform=perFile;
+  await open(page);
+  const panel=page.locator(header);
+  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG検索で確認済み");
+  await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText("取り込み中");
+  api.state="failed";
+  api.transform=receipt => {
+    const data=perFile(receipt);
+    Object.assign(data.files[1],{status:"failed",error:"受付番号を確認できません。"});
+    return data;
+  };
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(panel).toContainText("2件中1件を検索結果で確認済み");
+  await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText("受付番号を確認できません");
+  api.state="completed";
+  api.transform=receipt=>({...perFile(receipt),files:perFile(receipt).files.map((f,i)=>({...f,status:"verified",generation:i?"incorrect":f.generation}))});
+  await page.locator("[data-material-upload-refresh]").click();
+  await expect(panel).toContainText("登録状況を確認してください");
+  await expect(panel).not.toContainText("登録が完了しました");
+  expect(api.writes).toEqual([]);
+});
+
+
+test("leaving a library discards its in-flight receipt and reopening loads the saved result", async ({page}) => {
+  const api=await registrationApi(page,{background:true,state:"verifying"});
+  await page.route("**/libraries?bu=lcs",route => route.fulfill({json:{libraries:[],uploadEnabled:false,registrationEnabled:false}}));
+  await open(page);
+  await expect(page.locator(header)).toHaveAttribute("data-material-registration-state","verifying");
+  let started, release;
+  const readStarted = new Promise(ok => { started = ok; });
+  const gate = new Promise(ok => { release = ok; });
+  api.nextRead = async (route,receipt) => {
+    started();
+    await gate;
+    await route.fulfill({json:receipt});
+  };
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await readStarted;
+  await page.locator("[data-material-bu=lcs]").click();
+  await expect(page.locator(header)).toHaveCount(0);
+  const oldFolderReads=api.folderReads;
+  api.state="completed";release();
+  await expect(page.locator("[data-material-bu=lcs]")).toHaveAttribute("aria-pressed","true");
+  expect(api.folderReads).toBe(oldFolderReads);
+  await page.locator("[data-material-bu=misw]").click();
+  await page.locator('[data-material-library="'+lib.id+'"]').click();
+  await expect(page.locator(header)).toContainText("1件の登録が完了しました");
   expect(api.writes).toEqual([]);
 });

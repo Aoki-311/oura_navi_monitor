@@ -475,15 +475,13 @@ class MaterialMutations(DispatchReceipts):
                     if "uploadBatch" in previous:
                         free = MaterialUploadBatches.can_release_upload(cloud.storage, lib, key, previous)
                     elif "uploadRegistration" in previous:
-                        from app.services.material_registrations import RegistrationContext
+                        from app.services.material_registrations import RegistrationContext, upload_path_released
                         ctx = RegistrationContext(lib, StoredOwner(previous["owner"]), UUID(previous["uploadRegistration"]), cloud)
                         registration, _ = ctx.read()
                         item = ctx.items[previous["fileId"]]
                         if ctx.mode != "add" or path_reservation(lib, item["targetPath"]) != key:
                             raise ValueError("wrong upload registration resource")
-                        free = registration["phase"] == "completed" or (
-                            registration["phase"] == "failed" and not registration.get("unknown")
-                            and registration["resume"] not in {"submitting", "importing"})
+                        free = upload_path_released(registration, previous["fileId"])
                     elif "existingBatch" in previous:
                         from app.services.existing_material_registrations import released_existing_path
                         free = released_existing_path(cloud.storage, lib, key, previous)

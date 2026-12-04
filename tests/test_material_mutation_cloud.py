@@ -148,6 +148,11 @@ def test_same_name_conditional_promotion_recovers_lost_ack_and_waits_for_stale_h
     c.index.docs[row["id"]] = {**row, "name": LIB.resource + "/branches/0/documents/" + row["id"]}
     assert not c.new_visible(f)
     c.index.hits.add(row["id"])
+    c.index.docs[row["id"]]["parentDocumentId"] = row["id"]
+    with pytest.raises(VersionConflict):
+        c.new_visible(f)
+    assert old["docId"] in c.index.docs
+    del c.index.docs[row["id"]]["parentDocumentId"]
     assert c.new_visible(f)
     c.remove_old_doc(f)
     c.remove_old_source(f)

@@ -19,9 +19,21 @@ LIB = CATALOG["misw-product-base_1795660923957"]
 ACTOR = "a@example.com"
 
 
+def directory_inventory(lib, generations, documents, *, complete=True):
+    from app.domain.material_originals import OriginalInventory
+    from app.repositories.material_catalog import MaterialCatalog
+    catalog = MaterialCatalog(sessions=nullcontext)
+    catalog._objects = lambda *_: {"items": [{"name": path, "size": "4", "generation": version}
+                                              for path, version in generations.items()]}
+    catalog._documents = lambda *_: {"documents": [{"name": f"{lib.resource}/branches/0/documents/{doc['id']}", **doc}
+                                                    for doc in documents]}
+    sources, source_complete, refs, index_complete, unlinked = catalog._snapshot(lib, fresh=True)
+    return OriginalInventory((sources, source_complete, refs, complete and index_complete, unlinked))
+
+
 class Store:
     def __init__(self):
-        self.receipts, self.generations = {}, {}
+        self.receipts, self.generations, self.holds = {}, {}, {}
         self.lock = Lock()
 
     def receipt(self, path):
@@ -35,6 +47,15 @@ class Store:
             self.receipts[path] = deepcopy(value), str(int(version) + 1)
             return True
 
+    def set_import_hold(self, path, generation, token, *, enabled):
+        with self.lock:
+            if enabled:
+                if self.generations.get(path) != generation or self.holds.get(path, token) != token:
+                    raise VersionConflict("原本の版または保護状態が変わりました。")
+                self.holds[path] = token
+            elif self.holds.get(path) == token:
+                del self.holds[path]
+
     def metadata(self, path):
         return {"generation": self.generations[path]} if path in self.generations else None
 
@@ -46,7 +67,12 @@ class Cloud:
         self.rows, self.docs, self.imports, self.search_hits = {}, {}, [], set()
         self.op_state = "waiting"
         self.lose_ack = False
+        self.ack_state = "unknown"
+        self.observations = []
         self.blocked = set()
+
+    def final_inventory(self):
+        return directory_inventory(LIB, self.storage.generations, self.docs.values())
 
     def source_paths(self):
         return self.storage.generations
@@ -82,17 +108,24 @@ class Cloud:
         MaterialUploadBatches.reserve_add(self.storage, None, LIB, path_reservation(LIB, item["targetPath"]),
                                           {"owner":owner, "uploadRegistration":batch_id, "fileId":item["fileId"]})
 
-    def current_document(self, row):
+    def current_document(self, row, *, allow_self_parent=False):
         doc = self.docs.get(row["id"])
         if doc and doc != row:
             raise VersionConflict("wrong existing record")
         return doc is not None
 
-    def submit_manifest(self, uri):
+    def prepare_submission(self, uri, attempt_token):
+        pass
+
+    def submit_manifest(self, uri, *, attempt_token):
         self.imports.append(uri)
         if self.lose_ack:
             raise ConnectionError("after acceptance")
         return "test-operation"
+
+    def submission_state(self, uri, attempt_token):
+        self.observations.append((uri, attempt_token))
+        return self.ack_state if attempt_token else "unknown"
 
     def valid_operation(self, name):
         return name == "test-operation"
@@ -121,6 +154,15 @@ def scenario(names=("a.pdf", "b.pdf")):
         cloud.storage.generations[item["targetPath"]] = "101"
     cloud.storage.save_receipt(f"{paths(LIB, ACTOR)}/batches/{batch}.json", receipt,"0",{})
     return service, cloud, batch, [f["fileId"] for f in receipt["files"]], clock
+
+
+def legacy_consent(svc, batch, ids):
+    """Receipt saved by the previously deployed multi-row manifest implementation."""
+    from app.domain.rag_versions import digest
+    with svc.context(LIB, ACTOR, batch) as ctx:
+        record = svc.preview(ctx)
+        record.update(phase="preparing", selection=digest(sorted(ids)))
+        assert ctx.write(record, "0")
 
 
 def test_existing_originals_only_worker_cannot_resume_an_accepted_upload(monkeypatch):
@@ -171,7 +213,7 @@ def test_explicit_consent_filters_blocked_files_and_scopes_history():
 
 def test_verify_each_row_after_lro_partial_then_retry_and_late_search():
     svc, cloud, batch, ids, _ = scenario()
-    svc.confirm(LIB,ACTOR,batch,ids)
+    legacy_consent(svc, batch, ids)
     for _ in range(3):
         svc.advance(LIB,ACTOR,batch)
     assert len(cloud.imports)==1
@@ -210,9 +252,14 @@ def test_unknown_ack_checks_visibility_without_blind_duplicate_and_all_blocked()
     clock[0]+=INDEX_WAIT+1
     assert svc.advance(LIB,ACTOR,batch)["state"]=="failed"
     assert len(cloud.imports)==1
-    cloud.lose_ack=False
-    svc.advance(LIB,ACTOR,batch,retry=True)
-    assert cloud.imports[0]==cloud.imports[1]
+    cloud.lose_ack = False
+    assert svc.advance(LIB, ACTOR, batch, retry=True)["state"] == "verifying"
+    assert len(cloud.imports) == 1 and cloud.observations[-1][0] == cloud.imports[0]
+    cloud.ack_state = "succeeded"
+    svc.advance(LIB, ACTOR, batch)
+    cloud.docs.update(cloud.rows)
+    cloud.search_hits.update(cloud.rows)
+    assert svc.advance(LIB, ACTOR, batch)["state"] == "completed" and len(cloud.imports) == 1
 
 
 def test_generation_change_between_manifest_and_import_stops_before_submission():
@@ -227,7 +274,7 @@ def test_generation_change_between_manifest_and_import_stops_before_submission()
 
 def test_index_probe_rotates_past_first_six_and_rechecks_originals():
     svc, cloud, batch, ids, _ = scenario([f"{n}.txt" for n in range(8)])
-    svc.confirm(LIB, ACTOR, batch, ids)
+    legacy_consent(svc, batch, ids)
     for _ in range(9):
         svc.advance(LIB, ACTOR, batch)
     cloud.op_state = "done"
@@ -291,10 +338,11 @@ def test_document_metadata_jsonl_transport_and_ambiguous_operation_response(monk
     svc, cloud, batch, ids, _ = scenario(("only.txt",))
     svc.confirm(LIB, ACTOR, batch, ids)
     svc.advance(LIB, ACTOR, batch)
-    def unknown(uri):
+    def unknown(uri, *, attempt_token):
         cloud.imports.append(uri)
         raise VersionConflict("operator name missing after POST")
     cloud.submit_manifest = unknown
+    cloud.ack_state = "succeeded"
     assert svc.advance(LIB, ACTOR, batch)["state"] == "verifying"
     cloud.docs.update(cloud.rows)
     cloud.search_hits.update(cloud.rows)
@@ -385,3 +433,158 @@ def test_http_feature_gate_and_only_one_dispatch_on_duplicate_consent_and_retry(
         retried = list(pool.map(lambda _:post({"retry":True},url+"/advance"),range(2)))
     assert all(r.status_code == 200 and r.json()["state"] == "importing" for r in retried)
     assert driver.kicks == ["preparing","importing"]
+
+
+def test_first_completion_reprobes_search_for_earlier_verified_file():
+    svc, cloud, batch, ids, _ = scenario()
+    legacy_consent(svc, batch, ids)
+    cloud.op_state = "done"
+    for _ in range(4):
+        svc.advance(LIB, ACTOR, batch)
+    first, last = cloud.rows
+    cloud.docs.update(cloud.rows)
+    cloud.search_hits.add(first)
+    assert [r["status"] for r in svc.advance(LIB, ACTOR, batch)["files"]] == ["verified", "prepared"]
+    cloud.search_hits = {last}
+    partial = svc.advance(LIB, ACTOR, batch)
+    assert partial["state"] == "verifying" and partial["files"][0]["status"] == "prepared"
+    assert svc.get(LIB, ACTOR, batch) == partial
+    cloud.search_hits.add(first)
+    assert svc.advance(LIB, ACTOR, batch)["state"] == "completed" and len(cloud.imports) == 1
+
+
+def test_ordinary_unknown_with_changed_source_retains_only_unresolved_work_until_receipt():
+    from app.domain.material_paths import path_reservation
+    from app.services.material_upload_batches import MaterialUploadBatches
+    svc, cloud, batch, ids, clock = scenario()
+    legacy_consent(svc, batch, ids)
+    cloud.lose_ack = True
+    for _ in range(3):
+        svc.advance(LIB, ACTOR, batch)
+    first, last = cloud.rows.values()
+    other_path = LIB.folder + "/b.pdf"
+    foreign = {"owner": "another-holder"}
+    # Simulate the historical loss of the acknowledgement followed by a source change.
+    cloud.storage.generations[LIB.folder + "/a.pdf"] = "102"
+    cloud.docs[last["id"]] = last
+    cloud.search_hits.add(last["id"])
+    seen = svc.advance(LIB, ACTOR, batch)
+    assert [f["status"] for f in seen["files"]] == ["failed", "verified"]
+    assert seen["state"] == "verifying" and len(cloud.imports) == 1
+    clock[0] += INDEX_WAIT + 1
+    assert svc.advance(LIB, ACTOR, batch)["retryable"]
+    with pytest.raises(UploadIssue, match="処理中"):
+        MaterialUploadBatches.reserve_add(cloud.storage, None, LIB, path_reservation(LIB, other_path), foreign)
+    assert svc.request_retry(LIB, ACTOR, batch)["state"] == "verifying"
+    assert svc.advance(LIB, ACTOR, batch)["state"] == "verifying" and len(cloud.imports) == 1
+    cloud.ack_state = "failed"
+    stopped = svc.advance(LIB, ACTOR, batch)
+    assert stopped["state"] == "failed" and not stopped["retryable"]
+    assert [f["status"] for f in stopped["files"]] == ["failed", "verified"]
+    for path in (LIB.folder + "/a.pdf", other_path):
+        MaterialUploadBatches.reserve_add(cloud.storage, None, LIB, path_reservation(LIB, path), foreign)
+    assert len(cloud.imports) == 1
+
+
+@pytest.mark.parametrize("old_phase", ["failed", "submit", "submitting"])
+def test_old_ambiguous_retry_or_crash_cannot_replay_without_original_attempt(old_phase):
+    svc, cloud, batch, ids, clock = scenario(("old.pdf",))
+    svc.confirm(LIB, ACTOR, batch, ids)
+    svc.advance(LIB, ACTOR, batch)
+    receipt_path = f"{paths(LIB, ACTOR)}/registrations/{batch}.json"
+    receipt, version = cloud.storage.receipt(receipt_path)
+    receipt.update(phase=old_phase, unknown=True, observeSince=clock[0] - INDEX_WAIT - 2)
+    if old_phase == "failed":
+        receipt.update(resume="submit", retryable=False, error="old failure")
+    if old_phase == "submitting":
+        receipt["operation"] = "test-operation"  # belongs to a previous attempt
+        cloud.op_state = "failed"
+    assert cloud.storage.save_receipt(receipt_path, receipt, version, {})
+    if old_phase == "failed":
+        assert svc.retry_once(LIB, ACTOR, batch)[1]
+    for _ in range(2):
+        result = svc.advance(LIB, ACTOR, batch, retry=True)
+        assert result["state"] in {"verifying", "failed"} and not cloud.imports
+        clock[0] += INDEX_WAIT + 1
+    assert cloud.observations and cloud.observations[-1][1] is None
+
+
+def test_partial_failure_retries_only_missing_and_never_a_changed_source():
+    svc, cloud, batch, ids, clock = scenario(("changed.pdf", "already.pdf", "missing.pdf"))
+    legacy_consent(svc, batch, ids)
+    cloud.lose_ack = True
+    for _ in range(4):
+        svc.advance(LIB, ACTOR, batch)
+    changed, already, missing = cloud.rows.values()
+    cloud.storage.generations[LIB.folder+"/changed.pdf"] = "102"
+    cloud.docs[already["id"]] = already
+    cloud.search_hits.add(already["id"])
+    cloud.ack_state = "failed"
+    partial = svc.advance(LIB, ACTOR, batch)
+    assert partial["state"] == "failed" and partial["retryable"]
+    assert len(cloud.imports) == 1 and not cloud.storage.holds
+    cloud.lose_ack = False
+    assert svc.advance(LIB, ACTOR, batch, retry=True)["state"] == "importing"
+    import json
+    assert [json.loads(line)["id"] for line in cloud.manifest.splitlines()] == [missing["id"]]
+    cloud.docs[missing["id"]] = missing
+    cloud.search_hits.add(missing["id"])
+    cloud.op_state = "done"
+    svc.advance(LIB, ACTOR, batch)
+    closed = svc.advance(LIB, ACTOR, batch)
+    assert closed["state"] == "failed" and not closed["retryable"]
+    assert [row["status"] for row in closed["files"]] == ["failed", "verified", "verified"]
+
+
+def test_new_batch_keeps_other_original_available_while_first_ack_is_unknown():
+    from app.domain.material_paths import path_reservation
+    from app.services.material_upload_batches import MaterialUploadBatches
+    import json
+
+    svc, cloud, batch, ids, clock = scenario(("first.pdf", "second.pdf"))
+    manifest_rows = {}
+    write_manifest = cloud.write_manifest
+
+    def store_manifest(path, data, batch_id):
+        row, = [json.loads(line) for line in data.splitlines()]
+        manifest_rows[f"gs://{LIB.bucket}/{path}"] = row
+        return write_manifest(path, data, batch_id)
+
+    def submit(uri, *, attempt_token):
+        cloud.imports.append(uri)
+        row = manifest_rows[uri]
+        if row["structData"]["title"] == "first.pdf":
+            raise ConnectionError("response lost")
+        cloud.docs[row["id"]] = row
+        cloud.search_hits.add(row["id"])
+        return "test-operation"
+
+    cloud.write_manifest, cloud.submit_manifest, cloud.op_state = store_manifest, submit, "done"
+    receipt, accepted = svc.accept_once(LIB, ACTOR, batch, ids)
+    assert accepted and receipt["kind"] == "uploaded_files"
+    assert svc.accept_once(LIB, ACTOR, batch, ids) == (receipt, False)
+    for _ in range(15):
+        current = svc.advance(LIB, ACTOR, batch)
+        if current["files"][1]["status"] == "verified":
+            break
+    assert current["state"] == "verifying"
+    assert [f["status"] for f in current["files"]] == ["verifying", "verified"]
+    assert len(set(cloud.imports)) == len(cloud.imports) == 2
+    assert set(cloud.storage.holds) == {LIB.folder+"/first.pdf", cloud.imports[0].split("/", 3)[-1]}
+    # Another operation may immediately use the successful sibling's path.
+    MaterialUploadBatches.reserve_add(cloud.storage, None, LIB, path_reservation(LIB, LIB.folder+"/second.pdf"),
+                                      {"owner": "another-holder"})
+    with pytest.raises(UploadIssue, match="処理中"):
+        MaterialUploadBatches.reserve_add(cloud.storage, None, LIB, path_reservation(LIB, LIB.folder+"/first.pdf"),
+                                          {"owner": "another-holder"})
+    clock[0] += INDEX_WAIT + 1
+    assert svc.advance(LIB, ACTOR, batch)["retryable"]
+    assert svc.get(LIB, ACTOR, batch)["files"][1]["status"] == "verified"
+    assert svc.request_retry(LIB, ACTOR, batch)["state"] == "verifying"
+    assert svc.advance(LIB, ACTOR, batch)["state"] == "verifying" and len(cloud.imports) == 2
+    first = manifest_rows[cloud.imports[0]]
+    cloud.docs[first["id"]] = first
+    cloud.search_hits.add(first["id"])
+    cloud.ack_state = "succeeded"
+    assert svc.advance(LIB, ACTOR, batch)["state"] == "completed"
+    assert len(cloud.imports) == 2 and not cloud.storage.holds

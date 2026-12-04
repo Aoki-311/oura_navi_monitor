@@ -13,7 +13,9 @@ from requests import RequestException
 
 from app.domain.material_originals import GENERATION, VERSION_MISMATCH, LegacyReceiptPointer, OriginalIndex, OriginalInventory
 from app.domain.material_paths import citation_paths, comparison_path
-from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict
+from app.domain.rag_versions import (
+    LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, replacement_metadata_supported, stored_document_metadata,
+)
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,8 @@ class MaterialCatalog:
 
     @staticmethod
     def _documents(http, lib, token):
-        params = {"pageSize": 1000, "fields": "documents(name,id,content/uri,structData),nextPageToken"}
+        params = {"pageSize": 1000,
+                  "fields": "documents(name,id,content/uri,structData,jsonData,parentDocumentId,aclInfo,schemaId),nextPageToken"}
         if token:
             params["pageToken"] = token
         response = http.get(f"https://discoveryengine.googleapis.com/v1/{lib.resource}/branches/default_branch/documents",
@@ -152,6 +155,7 @@ class MaterialCatalog:
                         for doc in page.get("documents", []):
                             if not isinstance(doc, dict):
                                 unlinked = True
+                                values.unlinked_documents = True
                                 continue
                             content = doc.get("content")
                             uri = content.get("uri") if isinstance(content, dict) else None
@@ -160,16 +164,24 @@ class MaterialCatalog:
                             parent, _, tail = name.rpartition("/")
                             doc_id = doc.get("id") if isinstance(doc.get("id"), str) else tail
                             source = uri[len(bucket_prefix):] if uri.startswith(bucket_prefix) else None
-                            meta = doc.get("structData") or {}
-                            metadata = meta if isinstance(meta, dict) else {}
+                            issue = ""
+                            try:
+                                metadata = stored_document_metadata(doc)
+                            except VersionConflict:
+                                metadata = {}
+                                issue = "検索登録のメタデータを読み取れません。引用先と文書IDを確認してください。"
+                                values.unreadable_metadata = True
+                            if not issue and not replacement_metadata_supported({**doc, "id": doc_id}, allowed_self_parent=doc_id):
+                                issue = "親文書、アクセス制限、または検索スキーマが通常の登録と異なります。登録先を確認してください。"
                             citations = citation_paths(lib, metadata)
                             valid_name = bool(tail and parent + "/" in expected_parents and tail == doc.get("id", tail))
                             values.observe(lib, source, uri, doc_id, metadata, citations,
-                                           valid_name=valid_name and isinstance(meta, dict))
+                                           valid_name=valid_name, metadata_issue=issue)
                             for key in citations:
                                 values.citations.setdefault(key, set()).add((source, doc_id))
                             if not uri:
                                 unlinked = True
+                                values.unlinked_documents = True
                                 continue
                             if not uri.startswith(bucket_prefix):
                                 continue

@@ -1,4 +1,4 @@
-"""Durable, operator-scoped registration of confirmed uploads via one JSONL import."""
+"""Durable, operator-scoped registration of confirmed uploads via metadata imports."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
@@ -7,19 +7,21 @@ import re
 from time import time
 from uuid import UUID, uuid4
 
-from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, destination
+from app.domain.material_paths import check_new_source_reference, check_path_owners, citation_paths, comparison_path, destination
 from app.domain.rag_diagnostics import import_guidance
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
+from app.repositories.material_storage import ImportProtectionUnavailable
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
-from app.services.existing_material_registrations import KIND, ExistingRegistration, fingerprint
+from app.services.existing_material_registrations import KIND, ExistingRegistration, fingerprint, previous_import, state_of, verified_now
 from app.services.material_dispatch import DispatchReceipts, dispatch_view, require_dispatch_worker, validate_dispatch
+from app.services.material_import_holds import LEASE_SECONDS, release_sources, submit_protected, validate_protection
 from app.services.material_manifests import build_registration_row, encode_registration_manifest, matches_confirmed_row
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, claim_workflow, paths
 
 
 INDEX_WAIT = 900
-LEASE_SECONDS = 600
+PER_FILE = "uploaded_files"
 
 
 def check_references(lib, sources, refs, item, row):
@@ -27,6 +29,8 @@ def check_references(lib, sources, refs, item, row):
     if ids is None or ids - {row["id"]}:
         raise VersionConflict("この原本は別の文書IDで登録されています。登録内容を確認してください。")
     old = item.get("old")
+    if not old:
+        check_new_source_reference(refs, item["targetPath"])
     if old and refs.get(old["path"]) != {old["docId"]}:
         raise VersionConflict("旧資料の文書IDを一つに特定できません。旧資料を選び直してください。")
     allowed = {(item["targetPath"], row["id"])}
@@ -35,6 +39,25 @@ def check_references(lib, sources, refs, item, row):
     keys = {comparison_path(item["targetPath"]), *citation_paths(lib, row["structData"])}
     check_path_owners(keys, sources, refs, {path for path, _ in allowed}, allowed)
 
+
+
+def upload_path_released(record, file_id):
+    if record.get("kind") == PER_FILE:
+        if file_id in record["excluded"]:
+            return True
+        entry = record["entries"][file_id]
+        return not entry.get("holdingSources") and (entry["status"] == "verified" or (
+            entry["status"] == "failed" and not entry.get("uncertain")
+            and entry["resume"] not in {"submitting", "importing"}))
+    entry = record["entries"][file_id]
+    if record["phase"] == "completed" or entry["status"] == "blocked":
+        return True
+    if record.get("holdingSources") or record.get("unknown") or record["phase"] in {"submitting", "importing"}:
+        # A partial retry's manifest never writes a document outside its attempt.
+        return file_id not in record.get("attemptIds", record["entries"]) and entry["status"] in {"verified", "conflict"}
+    if record["phase"] == "failed":
+        return record["resume"] not in {"submitting", "importing"}
+    return entry["status"] == "conflict"
 
 
 class RegistrationContext:
@@ -60,12 +83,25 @@ class RegistrationContext:
         if record is not None:
             try:
                 self.validate(record)
+                if record.get("kind") == PER_FILE:
+                    return record, version
+                # Old workers persisted a permanent batch failure when one source changed
+                # after a lost ACK. Its original import must still be observed.
+                if record["phase"] == "failed" and record.get("unknown") and record["resume"] in {"verifying", "submit"}:
+                    record.update(resume="verifying", retryable=True)
+                if record["phase"] == "submit" and record.get("unknown"):
+                    record.update(phase="verifying", recheckAcknowledgement=True)
+                    record.setdefault("observeSince", self.clock())
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise VersionConflict("登録履歴とアップロード内容が一致しません。") from exc
         return record, version
 
     def validate(self, record):
+        if record.get("kind") == PER_FILE:
+            UploadedFiles(self).validate(record)
+            return
         validate_dispatch(record)
+        validate_protection(record)
         entries = record["entries"]
         phases = {"preparing", "submit", "submitting", "importing", "verifying", "failed", "completed"}
         if (record["binding"] != self.binding or not isinstance(entries, dict) or entries.keys() != self.items.keys()
@@ -79,7 +115,9 @@ class RegistrationContext:
                     raise ValueError("blocked file")
                 continue
             accepted.append(key)
-            if status not in {"pending", "prepared", "verified"}:
+            if status == "conflict" and (not isinstance(entry.get("error"), str) or not entry["error"]):
+                raise ValueError("invalid file conflict")
+            if status not in {"pending", "prepared", "verified", "conflict"}:
                 raise ValueError("unknown file state")
             item = self.items[key]
             old = item.get("old")
@@ -118,6 +156,8 @@ class RegistrationContext:
             raise ValueError("invalid observation time")
 
     def write(self, record, version):
+        if record.get("kind") == PER_FILE:
+            return UploadedFiles(self).write(record, version)
         if record["phase"] in {"completed", "failed"}:
             record.pop("dispatch", None)
         return self.storage.save_receipt(self.path, record, version, {
@@ -125,14 +165,26 @@ class RegistrationContext:
         })
 
     def public(self, record):
+        if record.get("kind") == PER_FILE:
+            return UploadedFiles(self).public(record)
         phase = record["phase"]
         launch = ({"dispatch": dispatch_view(record, self.clock())}
                   if phase not in {"completed", "failed", "not_started"} else {})
         return {**launch, "batchId": self.batch_id, "library": self.lib.id, "bu": self.lib.bu,
                 "state": "importing" if phase in {"submit","submitting"} else phase,
-                "files": [{"fileId": key, "path": destination(self.items[key]["targetPath"], self.items[key].get("old")), "status": value["status"],
+                "files": [{"fileId": key, "path": destination(self.items[key]["targetPath"], self.items[key].get("old")), "status": "failed" if value["status"] == "conflict" else value["status"],
                            "error": value.get("error", "")} for key, value in record["entries"].items()],
                 "error": record.get("error", ""), "retryable": phase == "failed" and record.get("retryable", False)}
+
+    def import_targets(self, record):
+        keys = record.get("attemptIds", [k for k,e in record["entries"].items() if e["status"] != "blocked"])
+        path, _ = self.manifest(record)
+        return [(self.items[key]["targetPath"], record["entries"][key]["generation"]) for key in keys] + [
+            (path, record["manifestGeneration"])]
+
+    def release_attempt(self, record):
+        if record.get("holdingSources"):
+            release_sources(self.storage, self.import_targets(record), record)
 
     def manifest(self, record):
         keys = record.get("attemptIds", [k for k,e in record["entries"].items() if e["status"] != "blocked"])
@@ -140,6 +192,85 @@ class RegistrationContext:
         data = encode_registration_manifest(rows)
         path = f"{self.base}/registrations/{self.batch_id}/{sha256(data).hexdigest()}/manifest.jsonl"
         return path, data
+
+
+class UploadedFiles(ExistingRegistration):
+    """One consent, independently recoverable manifests and operations for each new original."""
+
+    def __init__(self, upload, verification_cloud=None):
+        super().__init__(upload.lib, StoredOwner(upload.owner), upload.batch_id, upload.cloud, upload.clock,
+                         verification_cloud=verification_cloud)
+        self.upload = upload
+
+    def new(self, preview):
+        entries, excluded = {}, {}
+        for key, source in preview["entries"].items():
+            if source["status"] == "blocked":
+                excluded[key] = source
+                continue
+            item = self.upload.items[key]
+            entries[key] = {"path": item["targetPath"], "generation": item["generation"], "size": item["size"],
+                            "sha256": item["sha256"], "row": source["row"], "status": "queued", "manifestFormat": 2}
+        record = {"kind": PER_FILE, "binding": self.upload.binding, "selection": digest(sorted(entries)),
+                  "entries": entries, "excluded": excluded}
+        self.validate(record)
+        return record
+
+    def validate_scope(self, record):
+        entries, excluded = record["entries"], record["excluded"]
+        if (self.upload.mode != "add" or record["kind"] != PER_FILE or record["binding"] != self.upload.binding
+                or entries.keys() & excluded.keys() or entries.keys() | excluded.keys() != self.upload.items.keys()
+                or record["selection"] != digest(sorted(entries))):
+            raise ValueError("invalid upload confirmation")
+        for entry in excluded.values():
+            if set(entry) != {"status", "error"} or entry["status"] != "blocked" or not isinstance(entry["error"], str):
+                raise ValueError("invalid excluded upload")
+
+    def validate_identity(self, key, entry):
+        item = self.upload.items[key]
+        if (entry["path"], entry["generation"], entry["size"], entry["sha256"]) != (
+                item["targetPath"], item["generation"], item["size"], item["sha256"]):
+            raise ValueError("changed upload")
+        row = build_registration_row(self.lib, item, item["targetPath"], source_generation=item["generation"])
+        if not matches_confirmed_row(row, entry["row"]):
+            raise ValueError("changed upload metadata")
+
+    def row(self, entry):
+        return entry["row"]
+
+    def reserve(self, key, entry):
+        self.cloud.reserve_uploaded_registration(self.upload.items[key], self.batch_id, self.owner)
+
+    def prepare_source(self, key, entry):
+        generation = self.cloud.prepare(self.upload.items[key], self.batch_id, self.owner, self.row(entry))
+        if generation != entry["generation"]:
+            raise VersionConflict("原本が確認時の版から変わりました。フォルダで選び直してください。")
+        return entry["sha256"]
+
+    def check_registration(self, key, entry, row):
+        item = self.upload.items[key]
+        self.cloud.check_file(item, self.batch_id, self.owner)
+        if not matches_confirmed_row(self.cloud.row(item), row):
+            raise VersionConflict("登録前のメタデータが確認時と異なります。")
+        check_references(self.lib, self.cloud.source_paths(), self.cloud.references(), item, row)
+        self.cloud.current_document(row, allow_self_parent=True)
+
+    def public(self, record):
+        view = super().public(record)
+        # The browser must keep using the upload's own receipt and upload history.
+        view["kind"] = PER_FILE
+        by_id = {row["fileId"]: row for row in view["files"]}
+        by_id.update({key: {"fileId": key, "path": self.upload.items[key]["targetPath"], **entry}
+                      for key, entry in record["excluded"].items()})
+        view["files"] = [by_id[key] for key in self.upload.items]
+        return view
+
+    def write(self, record, version):
+        phase = state_of(record["entries"])
+        if phase in {"failed", "completed"}:
+            record.pop("dispatch", None)
+        return self.storage.save_receipt(self.path, record, version,
+                                         {"batchId": self.batch_id, "state": phase, "library": self.lib.id})
 
 
 class MaterialRegistrations(DispatchReceipts):
@@ -152,10 +283,16 @@ class MaterialRegistrations(DispatchReceipts):
         self.allow_replacement_uploads = allow_replacement_uploads
 
     @contextmanager
+    def verification_cloud(self, lib):
+        with self.sessions() as http:
+            yield self.cloud_factory(http, lib)
+
+    @contextmanager
     def context(self, lib, actor, batch_id):
         with self.sessions() as http:
             cloud = self.cloud_factory(http, lib)
-            existing = ExistingRegistration(lib, actor, batch_id, cloud, self.clock)
+            existing = ExistingRegistration(lib, actor, batch_id, cloud, self.clock,
+                                            verification_cloud=self.verification_cloud)
             record, _ = cloud.storage.receipt(existing.path)
             if record and record.get("kind") == KIND:
                 yield existing
@@ -165,7 +302,10 @@ class MaterialRegistrations(DispatchReceipts):
                 ctx = RegistrationContext(lib, actor, batch_id, cloud, self.clock)
                 if ctx.mode == "replace" and not self.allow_replacement_uploads:
                     raise UploadIssue(409, "この環境では差し替え用の資料をRAG検索に登録できません。")
-                yield ctx
+                if record and record.get("kind") == PER_FILE:
+                    yield UploadedFiles(ctx, self.verification_cloud)
+                else:
+                    yield ctx
 
     @contextmanager
     def dispatch_context(self, lib, actor, batch_id):
@@ -234,7 +374,7 @@ class MaterialRegistrations(DispatchReceipts):
                 cloud.check_file(item, ctx.batch_id, ctx.owner)
                 row = cloud.row(item)
                 check_references(ctx.lib, sources, refs, item, row)
-                cloud.current_document(row)  # Detect pre-existing IDs with conflicting metadata.
+                cloud.current_document(row, allow_self_parent=ctx.mode == "add")
                 return {"status": "pending", "row": row}
             except VersionConflict as exc:
                 return {"status": "blocked", "error": str(exc)}
@@ -260,6 +400,11 @@ class MaterialRegistrations(DispatchReceipts):
         """Only the request that persists the consent should dispatch the initial Job."""
         with self.context(lib, actor, batch_id) as ctx:
             for _ in range(4):
+                if isinstance(ctx, UploadedFiles):
+                    record, _ = ctx.read()
+                    if sorted(str(key) for key in file_ids) != sorted(record["entries"]):
+                        raise UploadIssue(409, "登録対象が変わりました。件数とファイルを再確認してください。")
+                    return ctx.public(record), False
                 if isinstance(ctx, ExistingRegistration):
                     raise UploadIssue(409, "保存済み原本の登録受付とアップロードの受付が異なります。")
                 saved, version = ctx.read()
@@ -270,11 +415,19 @@ class MaterialRegistrations(DispatchReceipts):
                 if not allowed or sorted(str(key) for key in file_ids) != allowed:
                     raise UploadIssue(409, "登録対象が変わりました。件数とファイルを再確認してください。")
                 if saved:
+                    if saved.get("kind") == PER_FILE:
+                        return UploadedFiles(ctx).public(saved), False
                     return ctx.public(saved), False
                 if before_accept is not None:
                     before_accept()
                 if ctx.mode == "replace":
                     claim_workflow(ctx.storage, lib, actor, batch_id, "registration")
+                if ctx.mode == "add" and len(allowed) > 1:
+                    batch = UploadedFiles(ctx, self.verification_cloud)
+                    record = batch.new(record)
+                    if batch.write(record, version):
+                        return batch.public(record), True
+                    continue
                 record.update(phase="preparing", selection=digest(allowed))
                 if ctx.write(record, version):
                     return ctx.public(record), True
@@ -285,6 +438,8 @@ class MaterialRegistrations(DispatchReceipts):
         record.pop("error", None)
         record["retryable"] = False
         record["observeSince"] = self.clock()
+        if record.get("unknown"):
+            record["recheckAcknowledgement"] = True
 
     def request_retry(self, lib, actor, batch_id):
         record, _ = self.retry_once(lib, actor, batch_id)
@@ -317,6 +472,9 @@ class MaterialRegistrations(DispatchReceipts):
             record, version = ctx.read()
             if not record:
                 raise UploadIssue(409, "登録するファイルを確認してから開始してください。")
+            if record.get("kind") == PER_FILE:
+                # The first confirmation may have completed between the context and receipt reads.
+                return UploadedFiles(ctx, self.verification_cloud).advance(worker, retry, LEASE_SECONDS, INDEX_WAIT)
             if record["phase"] == "completed":
                 return ctx.public(record)
             require_dispatch_worker(record, worker)
@@ -327,8 +485,6 @@ class MaterialRegistrations(DispatchReceipts):
                 if not retry or not record["retryable"]:
                     return ctx.public(record)
                 self.reset_failure(record)
-                # An explicit retry after an unknown acknowledgement may replay
-                # only the exact frozen manifest and IDs, never new documents.
             if record["phase"] == "submitting":
                 self.unknown_submission(record, now)
             lease = str(uuid4())
@@ -339,6 +495,8 @@ class MaterialRegistrations(DispatchReceipts):
                 self.step(ctx, record)
             except UploadIssue as exc:
                 self.fail(record, str(exc), retryable=exc.status in (409, 429, 503))
+            except ImportProtectionUnavailable as exc:
+                self.fail(record, str(exc), retryable=True)
             except ImportRejected as exc:
                 self.fail(record, str(exc), retryable=True, resume="submit")
             except VersionConflict as exc:
@@ -370,8 +528,10 @@ class MaterialRegistrations(DispatchReceipts):
 
     @staticmethod
     def unknown_submission(record, now):
+        if record["phase"] != "importing":
+            # Pre-upgrade submitting receipts could still contain the prior attempt's ID.
+            record.pop("operation", None)
         record.update(phase="verifying", unknown=True, observeSince=now)
-        record.pop("operation", None)
 
     def step(self, ctx, record):
         entries = {k:v for k,v in record["entries"].items() if v["status"] != "blocked"}
@@ -388,12 +548,24 @@ class MaterialRegistrations(DispatchReceipts):
                 record["manifestGeneration"] = ctx.cloud.write_manifest(path, data, ctx.batch_id)
                 record["phase"] = "submit"
             return
+        if phase == "submit":
+            # A previous worker may have stopped between pinning and persisting
+            # its submission intent. This phase proves it had not sent the RPC.
+            ctx.release_attempt(record)
         path, _ = ctx.manifest(record)
         info = ctx.storage.metadata(path)
-        if not info or str(info["generation"]) != record["manifestGeneration"]:
-            raise VersionConflict("確認した manifest が変更されています。登録を停止しました。")
+        manifest_current = info and str(info["generation"]) == record["manifestGeneration"]
+        if not manifest_current:
+            reason = "確認した manifest が変更されています。登録内容を確認してください。"
+            if phase == "submit":
+                raise VersionConflict(reason)
+            # Observe the running operation even if the manifest changed externally.
+            # Stopping before resolving its receipt could strand its protected files.
+            for key in record.get("attemptIds", entries):
+                entries[key].update(status="conflict", error=reason)
 
         if phase == "submit":
+            entries = {key: entry for key, entry in entries.items() if entry["status"] != "conflict"}
             if ctx.mode == "add":
                 for key in sorted(entries):
                     ctx.cloud.reserve_uploaded_registration(ctx.items[key], ctx.batch_id, ctx.owner)
@@ -406,30 +578,21 @@ class MaterialRegistrations(DispatchReceipts):
                 if not matches_confirmed_row(cloud.row(item), entry["row"]):
                     raise VersionConflict("登録前のメタデータが確認時と異なります。")
                 check_references(ctx.lib, sources, refs, item, entry["row"])
-                return cloud.current_document(entry["row"])
+                return cloud.current_document(entry["row"], allow_self_parent=ctx.mode == "add")
             present = self.map_items(ctx, entries, check)
             missing = [key for key, exists in present.items() if not exists]
             if not missing:
                 record.update(phase="verifying", observeSince=self.clock(), unknown=False)
                 return
-            if set(missing) != set(record.get("attemptIds", list(entries))):
+            prior_attempt = record.get("attemptIds", [k for k,e in record["entries"].items() if e["status"] != "blocked"])
+            if set(missing) != set(prior_attempt):
                 record["attemptIds"] = missing
                 path, data = ctx.manifest(record)
                 record["manifestGeneration"] = ctx.cloud.write_manifest(path, data, ctx.batch_id)
-            # Persist the ambiguous window before dispatch. If the process dies
-            # here, the next holder verifies the index before offering a retry.
-            saved, version = ctx.read()
-            if saved.get("lease") != record["lease"]:
-                return
             launch = record.get("dispatch")
-            require_dispatch_worker(saved, (launch["token"], launch["execution"]) if launch else None)
-            if launch:
-                record["dispatch"] = saved["dispatch"]
-            record["phase"] = "submitting"
-            if not ctx.write(record, version):
-                return
-            uri = f"gs://{ctx.lib.bucket}/{path}"
-            record["operation"] = ctx.cloud.index.submit_manifest(uri)
+            worker = (launch["token"], launch["execution"]) if launch else None
+            record["operation"] = submit_protected(ctx, record, record, "phase",
+                                                    ctx.import_targets(record), path, worker)
             record.update(phase="importing", unknown=False)
             return
         if phase == "importing":
@@ -439,6 +602,7 @@ class MaterialRegistrations(DispatchReceipts):
             if state == "missing":
                 self.unknown_submission(record, self.clock())
                 return
+            ctx.release_attempt(record)
             if state == "failed":
                 count = (diagnostic or {}).get("failureCount")
                 message = "RAG検索に登録できませんでした。" + import_guidance((diagnostic or {}).get("category"))
@@ -451,34 +615,68 @@ class MaterialRegistrations(DispatchReceipts):
         if phase != "verifying":
             raise VersionConflict("登録の進捗を確認できません。")
 
-        outstanding = dict((k, v) for k, v in entries.items() if v["status"] != "verified")
+        inventory = None
+
+        def probe(cloud, item, entry):
+            try:
+                if inventory is not None and not inventory.confirms_registration(
+                        item["targetPath"], entry["generation"], entry["row"]):
+                    return "prepared", ""
+                found = verified_now(cloud, item["targetPath"], entry["generation"], entry["row"],
+                                     allow_self_parent=ctx.mode == "add")
+                return ("verified" if found else "prepared"), ""
+            except VersionConflict as exc:
+                return "conflict", str(exc)
+
+        def inspect(selected):
+            for key, (status, reason) in self.map_items(ctx, selected, probe).items():
+                entries[key]["status"] = status
+                if reason:
+                    entries[key]["error"] = reason
+
+        outstanding = {k for k,v in entries.items() if v["status"] == "prepared"}
         keys = list(entries)
         start = keys.index(record["lastProbe"]) + 1 if record.get("lastProbe") in entries else 0
         window = [key for key in keys[start:] + keys[:start] if key in outstanding][:6]
         if window:
             record["lastProbe"] = window[-1]
-        def visible(cloud, item, entry):
-            cloud.check_generation(item, entry["generation"])
-            return cloud.current_document(entry["row"]) and cloud.index.searchable(entry["row"])
-        results = self.map_items(ctx, {key: entries[key] for key in window}, visible)
-        for key, ok in results.items():
-            if ok:
-                entries[key]["status"] = "verified"
-        if all(e["status"] == "verified" for e in entries.values()):
-            # Earlier search probes may have run in previous calls. Verify the
-            # original generations and indexed metadata still identify this batch.
-            def still_current(cloud, item, entry):
-                cloud.check_generation(item, entry["generation"])
-                return cloud.current_document(entry["row"])
-            for key, exists in self.map_items(ctx, entries, still_current).items():
-                if not exists:
-                    entries[key]["status"] = "prepared"
-            if all(e["status"] == "verified" for e in entries.values()):
-                record.update(phase="completed", retryable=False)
-        elif self.clock() - record["observeSince"] >= INDEX_WAIT:
-            if record.get("unknown"):
-                self.fail(record, "受付結果が届かず、全件の検索登録を確認できません。同じ資料で再試行できます。",
-                          retryable=True, resume="submit")
+            inspect({key: entries[key] for key in window})
+        if all(e["status"] in {"verified", "conflict"} for e in entries.values()):
+            verified = {key: entry for key, entry in entries.items() if entry["status"] == "verified"}
+            if verified:
+                if ctx.mode == "add":
+                    inventory = ctx.cloud.final_inventory()
+                inspect(verified)
+
+        conflicts = [e["error"] for e in entries.values() if e["status"] == "conflict"]
+        expired = self.clock() - record["observeSince"] >= INDEX_WAIT
+        all_observed = all(e["status"] in {"verified", "conflict"} for e in entries.values())
+        if record.get("unknown"):
+            uri = f"gs://{ctx.lib.bucket}/{path}"
+            if all_observed or expired or conflicts or record.get("recheckAcknowledgement"):
+                state = previous_import(ctx.cloud.index, uri, record)
+                if state in {"pending", "unknown"}:
+                    if expired:
+                        self.fail(record, "前の登録の終了を確認できていません。この受付から状況を再確認してください。",
+                                  retryable=True, resume="verifying")
+                    return
+                if state not in {"succeeded", "failed"}:
+                    raise VersionConflict("前の登録結果を確認できません。")
+                ctx.release_attempt(record)
+                record["unknown"] = False
+                record.pop("recheckAcknowledgement", None)
+                if state == "failed" and not all_observed:
+                    # Only an explicit retry may resubmit documents still absent.
+                    self.fail(record, "前の登録は終了しました。未登録の資料を再試行できます。",
+                              retryable=True, resume="submit")
+                    return
             else:
-                self.fail(record, "検索への反映を待っています。少し時間をおいて再確認してください。",
-                          retryable=True, resume="verifying")
+                return
+        if all_observed:
+            if conflicts:
+                self.fail(record, conflicts[0], retryable=False, resume="verifying")
+            else:
+                record.update(phase="completed", retryable=False)
+        elif expired:
+            self.fail(record, "検索への反映を待っています。少し時間をおいて再確認してください。",
+                      retryable=True, resume="verifying")

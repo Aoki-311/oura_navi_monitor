@@ -104,7 +104,7 @@ export class MaterialOriginals {
         this.signal.throwIfAborted();
         if (error.status === 409) {
           this.selected.clear(); this.proposal = null;
-          this.reloadFolder();
+          this.reloadFolder(proposal.files);
           throw error;
         }
         // Consent may already be durable. Read the same receipt before offering another submit.
@@ -132,30 +132,15 @@ export class MaterialOriginals {
     if (expected && (expected.length !== byPath.size || expected.some(f => byPath.get(f.path) !== f.generation)))
       throw new Error("確認した原本と受付内容が一致しません。受付履歴を確認してください。");
 
-    if (this.progress?.batch.batchId === id) {
-      this.progress.epoch++;
-      this.progress.error = "";
-      this.progress.accept(receipt);
-      this.progress.watch();
-      return;
-    }
     const batch = {...receipt, mode: "existing", files:receipt.files.map(f => ({...f, targetPath:f.path}))};
     const progress = new MaterialRegistration(batch, this.limits.registrationBackground, this.signal,
-      (path, options) => this.request("/uploads" + path, options), () => {
-        if (this.progress !== progress) return;
-        const terminal = ["completed", "failed"].includes(progress.receipt?.state);
-        if (terminal && !wasTerminal) this.reloadFolder();
-        wasTerminal = terminal;
-        this.render();
-      });
-    let wasTerminal = ["completed","failed"].includes(receipt.state) && !expected;
+      (path, options) => this.request("/uploads" + path, options), () => this.render(), settled => this.reloadFolder(settled.files));
     try { progress.accept(receipt); }
     catch (e) { progress.close(); throw e; }
     this.progress?.close();
     this.progress = progress;
     if (!this.history.some(row => row.batchId === id)) this.history.unshift({batchId:id, state:receipt.state,
       fileCount:receipt.files.length, firstFilename:receipt.files[0].path.split("/").pop()});
-    if (expected && ["completed","failed"].includes(receipt.state)) this.reloadFolder();
     progress.watch();
   }
 
@@ -178,8 +163,11 @@ export class MaterialOriginals {
       }
       const next = id || this.progress?.batch.batchId || this.history[0]?.batchId;
       if (next && (!more || !this.progress)) {
-        const record = await this.readReceipt(next);
-        if (this.historyEpoch === epoch) this.attach(record, next);
+        if (this.progress?.batch.batchId === next) await this.progress.refresh();
+        else {
+          const record = await this.readReceipt(next);
+          if (this.historyEpoch === epoch) this.attach(record, next);
+        }
       }
     } catch (e) { if (!this.signal.aborted && this.historyEpoch === epoch) this.error = e.message; }
     finally { if (!this.signal.aborted && this.historyEpoch === epoch) { this.reading = false; this.render(); } }

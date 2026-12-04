@@ -187,3 +187,32 @@ test("a receipt claiming completion for the wrong document cannot mark an origin
   await expect(progress).not.toContainText("登録が完了しました");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });
+
+
+test("registration updates loaded folder pages without clearing unrelated checked files", async ({page}) => {
+  const api = await setup(page);
+  const first = {name:"選択済み.pdf", path:folder+"/選択済み.pdf", generation:"11", size:10,registrationStatus:"eligible"};
+  const second = {...first,name:"二頁目.pdf",path:folder+"/二頁目.pdf",generation:"22"};
+  let pageReads = 0;
+  await page.route("**/originals?**", route => {
+    pageReads++;
+    const more = new URL(route.request().url()).searchParams.has("page_token");
+    const row = more && api.receipt?.state === "completed" ? {...second,registrationStatus:"registered",documentId:"doc-0"} : second;
+    return route.fulfill({json:{folders:[],files:[more?row:first],nextPageToken:more?"":"page-2"}});
+  });
+  await open(page);
+  await page.locator("[data-material-more]").click();
+  await original(page,second.name).check();
+  await page.locator("[data-material-original-review]").click();
+  await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toBeVisible();
+  await original(page,first.name).check();
+  const before = pageReads;
+  api.receipt.state="completed";api.receipt.files[0].status="verified";
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator("[data-original-receipt]")).toContainText("1 / 1 件完了");
+  await expect(original(page,second.name)).toBeDisabled();
+  await expect(original(page,first.name)).toBeChecked();
+  expect(pageReads).toBe(before+2);
+  expect(api.post).toHaveLength(1);
+});

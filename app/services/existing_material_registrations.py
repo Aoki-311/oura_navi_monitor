@@ -1,4 +1,5 @@
 """Register a confirmed generation already in GCS without writing the source object."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from hashlib import sha256
 from math import isfinite
@@ -11,8 +12,10 @@ from app.domain.material_paths import MaterialPathConflict, comparison_path, pat
 from app.domain.rag_diagnostics import import_guidance
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, business_file
+from app.repositories.material_storage import ImportProtectionUnavailable
 from app.repositories.material_registration import ImportRejected
 from app.services.material_dispatch import dispatch_view, require_dispatch_worker, validate_dispatch
+from app.services.material_import_holds import release_sources, submit_protected, validate_protection
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, paths
 
@@ -50,11 +53,36 @@ def row_for(lib, entry):
                                   legacy_ownership_fields="manifestFormat" not in entry)
 
 
+def previous_import(index, uri, receipt):
+    operation = receipt.get("operation")
+    if operation and index.valid_operation(operation):
+        state, _ = index.operation(operation)
+        if state != "missing":
+            return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state]
+    state = index.submission_state(uri, receipt.get("attemptToken"))
+    if state not in {"pending", "unknown", "succeeded", "failed"}:
+        raise VersionConflict("前の登録結果を確認できません。")
+    return state
+
+
+def verified_now(cloud, path, generation, row, *, allow_self_parent):
+    """Read the exact current source, indexed metadata/ownership and search hit together."""
+    item = {"targetPath": path}
+    cloud.check_generation(item, generation)
+    if not cloud.current_document(row, allow_self_parent=allow_self_parent):
+        return False
+    if not cloud.index.searchable(row):
+        return False
+    cloud.check_generation(item, generation)
+    return True
+
+
 class ExistingRegistration:
     """Same Job envelope as uploads; independent file state, manifest and operation IDs."""
 
-    def __init__(self, lib, actor, batch_id, cloud, clock=time):
+    def __init__(self, lib, actor, batch_id, cloud, clock=time, *, verification_cloud=None):
         self.lib, self.cloud, self.storage, self.clock = lib, cloud, cloud.storage, clock
+        self.verification_cloud = verification_cloud
         self.base = paths(lib, actor)
         self.owner = self.base.rsplit("/", 1)[-1]
         self.batch_id = str(UUID(str(batch_id)))
@@ -70,17 +98,31 @@ class ExistingRegistration:
         self.validate(record)
         return record
 
+    def validate_scope(self, record):
+        if (record["kind"] != KIND or
+                record["binding"] != fingerprint(self.base, self.batch_id, record["entries"].values())):
+            raise ValueError("invalid existing-source scope")
+
+    def validate_identity(self, key, entry):
+        if str(uuid5(UUID(self.batch_id), entry["path"])) != key:
+            raise ValueError("invalid original ID")
+
+    def row(self, entry):
+        return row_for(self.lib, entry)
+
     def validate(self, record):
         validate_dispatch(record)
+        self.validate_scope(record)
         entries = record["entries"]
-        if (record["kind"] != KIND or not 1 <= len(entries) <= 100 or
-                record["binding"] != fingerprint(self.base, self.batch_id, entries.values())):
-            raise ValueError("invalid existing-source receipt")
+        if not 1 <= len(entries) <= 100:
+            raise ValueError("invalid number of files")
         distinct = set()
         for key, f in entries.items():
+            validate_protection(f)
             path, version = f["path"], f["generation"]
             canonical = comparison_path(path)
-            if (not selection_path(self.lib, path) or str(uuid5(UUID(self.batch_id), path)) != key or
+            self.validate_identity(key, f)
+            if (not selection_path(self.lib, path) or
                     canonical in distinct or not re.fullmatch(r"[1-9][0-9]{0,19}", version) or
                     type(f["size"]) is not int or f["size"] < 1):
                 raise ValueError("invalid original identity")
@@ -122,7 +164,7 @@ class ExistingRegistration:
         for key, f in rows.items():
             status = {"prepared":"queued", "submitting":"importing"}.get(f["status"], f["status"])
             files.append({"fileId":key, "path":f["path"], "generation":f["generation"], "status":status,
-                          "documentId":row_for(self.lib, f)["id"] if "sha256" in f else "",
+                          "documentId":self.row(f)["id"] if "sha256" in f else "",
                           "stage":f["status"], "error":f.get("error",""), "retryable":f.get("retryable",False)})
         failed = [f for f in files if f["status"] == "failed"]
         result = {"batchId":self.batch_id, "kind":KIND, "library":self.lib.id, "bu":self.lib.bu, "state":phase,
@@ -149,20 +191,36 @@ class ExistingRegistration:
         for f in record["entries"].values():
             if f["status"] == "failed" and f["retryable"]:
                 f["status"] = f.pop("resume")
+                f.pop("finalCheckSince", None)
                 f.pop("retryable")
                 f.pop("error")
                 if f["status"] == "verifying":
                     f.pop("since", None)
 
     def manifest(self, f):
-        row = row_for(self.lib, f)
+        row = self.row(f)
         data = encode_registration_manifest([row])
         return row, f"{self.base}/registrations/{self.batch_id}/{sha256(data).hexdigest()}/manifest.jsonl", data
+
+    def import_targets(self, f):
+        _, manifest_path, _ = self.manifest(f)
+        return [(f["path"], f["generation"]), (manifest_path, f["manifestGeneration"])]
+
+    def release_attempt(self, f):
+        if f.get("holdingSources"):
+            release_sources(self.storage, self.import_targets(f), f)
 
     def reserve(self, key, f):
         lock = path_reservation(self.lib, f["path"])
         marker = {"owner":self.owner, "existingBatch":self.batch_id, "fileId":key}
         MaterialUploadBatches.reserve_add(self.storage, self.cloud.storage.http, self.lib, lock, marker)
+
+    def prepare_source(self, key, f):
+        self.cloud.check_generation({"targetPath": f["path"]}, f["generation"])
+        return self.cloud.hash_original(f)
+
+    def check_registration(self, key, f, row):
+        self.cloud.check_original_registration(f, row)
 
     @staticmethod
     def fail(f, error, *, retryable, resume):
@@ -192,6 +250,8 @@ class ExistingRegistration:
         f = entries[key]
         try:
             self.step(record, key, f, worker, index_wait)
+        except ImportProtectionUnavailable as exc:
+            self.fail(f, str(exc), retryable=True, resume=f["status"])
         except ImportRejected as exc:
             self.fail(f, str(exc), retryable=True, resume="prepared")
         except (VersionConflict, UploadIssue) as exc:
@@ -207,6 +267,8 @@ class ExistingRegistration:
                 self.observe(f, unknown=True)
             else:
                 self.fail(f, TRY_LATER, retryable=True, resume=f["status"])
+        if state_of(entries) == "completed":
+            self.check_batch(entries, index_wait)
         saved, version = self.read()
         if saved.get("lease") != lease:
             return self.public(saved)
@@ -217,6 +279,50 @@ class ExistingRegistration:
         record.pop("leaseUntil")
         return self.public(record if self.write(record, version) else self.read()[0])
 
+    def check_batch(self, entries, index_wait):
+        # A file can change while another file in the same request waits for the index.
+        # Revisit every member in this transition, before persisting the first completion.
+        try:
+            inventory = self.cloud.final_inventory()
+        except CLOUD_ERRORS:
+            inventory = None  # A failed listing follows the same bounded wait as an incomplete page.
+
+        def check(cloud, entry):
+            try:
+                _, manifest_path, _ = self.manifest(entry)
+                manifest = cloud.storage.metadata(manifest_path)
+                if not manifest or str(manifest["generation"]) != entry["manifestGeneration"]:
+                    raise VersionConflict("確認した manifest が変更されています。登録内容を確認してください。")
+                row = self.row(entry)
+                listed = inventory is not None and inventory.confirms_registration(entry["path"], entry["generation"], row)
+                if listed and verified_now(cloud, entry["path"], entry["generation"], row, allow_self_parent=True):
+                    entry.pop("finalCheckSince", None)
+                    return
+                self.observe(entry)
+                started = entry.setdefault("finalCheckSince", self.clock())
+                if self.clock() - started >= index_wait:
+                    self.fail(entry, "検索登録の一覧と検索結果への反映を待っています。この受付から再確認してください。",
+                              retryable=True, resume="verifying")
+            except VersionConflict as exc:
+                entry.setdefault("since", self.clock())
+                self.fail(entry, str(exc), retryable=False, resume="verifying")
+            except CLOUD_ERRORS:
+                entry.setdefault("since", self.clock())
+                self.fail(entry, TRY_LATER, retryable=True, resume="verifying")
+
+        if len(entries) == 1 or self.verification_cloud is None:
+            for entry in entries.values():
+                check(self.cloud, entry)
+            return
+
+        def verify(entry):
+            with self.verification_cloud(self.lib) as cloud:
+                check(cloud, entry)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(entries))) as pool:
+            # Each worker owns an HTTP session and updates exactly one receipt row.
+            list(pool.map(verify, entries.values()))
+
     def reconcile_conflict(self, f, message, index_wait):
         # The confirmed version can disappear while an unacknowledged import is
         # still running. Only observe the outcome. Never import either version
@@ -225,15 +331,22 @@ class ExistingRegistration:
         f["status"] = "verifying"
         f.setdefault("since", self.clock())
         try:
-            pending = self.cloud.index.imports_pending()
+            resolved = self.resolve_unknown(f)
         except (*CLOUD_ERRORS, VersionConflict):
-            pending = True
-        if not pending:
-            f["uncertain"] = False
+            resolved = "unknown"
+        if resolved in {"succeeded", "failed"}:
             self.fail(f, message, retryable=False, resume="verifying")
         elif self.clock() - f["since"] >= index_wait:
             self.fail(f, "前の登録処理の終了を確認できません。この受付から状況を再確認してください。",
                       retryable=True, resume="verifying")
+
+    def resolve_unknown(self, f):
+        _, path, _ = self.manifest(f)
+        state = previous_import(self.cloud.index, f"gs://{self.lib.bucket}/{path}", f)
+        if state in {"succeeded", "failed"}:
+            self.release_attempt(f)
+            f["uncertain"] = False
+        return state
 
     def reset(self, record):
         self.retry(record)
@@ -242,8 +355,9 @@ class ExistingRegistration:
                 f["since"] = self.clock()
 
     def observe(self, f, *, unknown=False):
+        if not unknown or f["status"] != "importing":
+            f.pop("operation", None)
         f.update(status="verifying", since=self.clock(), uncertain=unknown)
-        f.pop("operation", None)
 
     def step(self, record, key, f, worker, index_wait):
         cloud = self.cloud
@@ -251,59 +365,50 @@ class ExistingRegistration:
         if f.get("conflict"):
             self.reconcile_conflict(f, f["conflict"], index_wait)
             return
+        if status == "prepared" and f.get("uncertain"):
+            # Repair pre-upgrade retry receipts that resumed directly at import.
+            self.observe(f, unknown=True)
+            return
         if status == "submitting":
             # An intent was durable before the RPC, but its result was never saved.
             self.observe(f, unknown=True)
             return
         if status == "queued":
             self.reserve(key, f)
-            cloud.check_generation({"targetPath":f["path"]}, f["generation"])
-            checksum = cloud.hash_original(f)
+            checksum = self.prepare_source(key, f)
             # A queued file has not yet pinned a manifest, even on an older receipt.
             f["manifestFormat"] = 2
             row, manifest_path, data = self.manifest({**f, "sha256":checksum})
-            cloud.check_original_registration(f, row)
+            self.check_registration(key, f, row)
             generation = cloud.write_manifest(manifest_path, data, self.batch_id)
             f.update(status="prepared", sha256=checksum, manifestGeneration=generation)
             return
         row, manifest_path, _ = self.manifest(f)
         if status == "prepared":
+            self.release_attempt(f)
             self.reserve(key, f)
             meta = self.storage.metadata(manifest_path)
             if not meta or str(meta["generation"]) != f["manifestGeneration"]:
                 raise VersionConflict("確認した manifest が変更されています。管理者に確認してください。")
-            cloud.check_original_registration(f, row)
-            if cloud.current_document(row):
+            self.check_registration(key, f, row)
+            if cloud.current_document(row, allow_self_parent=True):
                 self.observe(f)
                 return
-            if f.get("uncertain") and cloud.index.imports_pending():
-                # A lost acknowledgement has no operation ID to poll. Restrict this
-                # check to this ambiguous file; ordinary receipts run independently.
-                self.observe(f, unknown=True)
-                return
-            # Even if a change occurred while reading the datastore inventory, catch
-            # it before submission. An external replacement during import is checked
-            # again before the result can be marked verified.
-            cloud.check_generation({"targetPath":f["path"]}, f["generation"])
-            saved, version = self.read()
-            require_dispatch_worker(saved, worker)
-            if saved.get("lease") != record["lease"]:
-                return
-            if saved.get("dispatch"):
-                record["dispatch"] = saved["dispatch"]
-            f["status"] = "submitting"
-            if not self.write(record, version):
-                f["status"] = "prepared"
-                return
-            f["operation"] = cloud.index.submit_manifest(f"gs://{self.lib.bucket}/{manifest_path}")
+            f["operation"] = submit_protected(self, record, f, "status", self.import_targets(f),
+                                                manifest_path, worker)
             f.update(status="importing", uncertain=False)
             return
         if status == "importing":
             phase, diagnostic = cloud.index.operation(f["operation"])
             if phase == "waiting":
                 return
+            if phase != "missing":
+                self.release_attempt(f)
             if phase == "failed":
-                if cloud.current_document(row):
+                # The operation ended. A conflicting document found by the following
+                # GET must not leave this path reserved as though it were still importing.
+                f["status"] = "prepared"
+                if cloud.current_document(row, allow_self_parent=True):
                     self.observe(f)
                 else:
                     reason = import_guidance((diagnostic or {}).get("category"))
@@ -311,17 +416,24 @@ class ExistingRegistration:
                 return
             self.observe(f, unknown=phase == "missing")
             return
-        cloud.check_generation({"targetPath":f["path"]}, f["generation"])
-        if cloud.current_document(row) and cloud.index.searchable(row):
-            cloud.check_generation({"targetPath":f["path"]}, f["generation"])
-            f.update(status="verified", uncertain=False)
-        elif self.clock() - f["since"] >= index_wait:
-            if f.get("uncertain"):
-                self.fail(f, "登録の受付結果を確認できません。この受付から登録状態を再確認してください。",
+        visible = verified_now(cloud, f["path"], f["generation"], row, allow_self_parent=True)
+        expired = self.clock() - f["since"] >= index_wait
+        if f.get("uncertain"):
+            state = self.resolve_unknown(f)
+            if state in {"pending", "unknown"}:
+                if expired:
+                    self.fail(f, "前の登録の終了を確認できていません。この受付から状況を再確認してください。",
+                              retryable=True, resume="verifying")
+                return
+            if state == "failed" and not visible and not cloud.current_document(row, allow_self_parent=True):
+                self.fail(f, "前の登録は終了しました。この資料の登録を再試行できます。",
                           retryable=True, resume="prepared")
-            else:
-                self.fail(f, "検索への反映を待っています。この受付から再確認してください。",
-                          retryable=True, resume="verifying")
+                return
+        if visible:
+            f.update(status="verified", uncertain=False)
+        elif expired:
+            self.fail(f, "検索への反映を待っています。この受付から再確認してください。",
+                      retryable=True, resume="verifying")
 
 
 def released_existing_path(storage, lib, key, marker):
@@ -333,5 +445,5 @@ def released_existing_path(storage, lib, key, marker):
     if (record["kind"] != KIND or record["binding"] != fingerprint(base, batch, record["entries"].values())
             or str(uuid5(UUID(batch), f["path"])) != marker["fileId"] or path_reservation(lib, f["path"]) != key):
         raise ValueError("invalid existing source reservation")
-    return f["status"] == "verified" or (f["status"] == "failed" and not f.get("uncertain")
-                                         and f["resume"] not in {"submitting", "importing"})
+    return not f.get("holdingSources") and (f["status"] == "verified" or (
+        f["status"] == "failed" and not f.get("uncertain") and f["resume"] not in {"submitting", "importing"}))

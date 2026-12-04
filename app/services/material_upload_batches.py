@@ -10,7 +10,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.domain.material_paths import check_path_owners, comparison_path, destination, path_reservation
+from app.domain.material_paths import check_new_source_reference, check_path_owners, comparison_path, destination, path_reservation
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, MaterialCatalog, authenticated_session, business_file, safe_path
 from app.repositories.material_storage import MaterialStorage
@@ -372,6 +372,7 @@ class MaterialUploadBatches:
             raise UploadIssue(503, "保存先と登録済みの引用リンクを照合できません。時間をおいて再試行してください。")
         target = row["targetPath"]
         # An add writes its index only after the user confirms a completed upload.
+        check_new_source_reference(refs, target)
         check_path_owners({comparison_path(target)}, sources, refs, {target}, set())
 
     def put(self, lib, actor, batch_id, file_id, data):

@@ -30,11 +30,12 @@ function uploadUrl(v, path, params = {}) {
 }
 
 export class MaterialUploads {
-  constructor(signal, { render, onAccessDenied, onStored, onTransfer, replacementAction }) {
+  constructor(signal, { render, onAccessDenied, onStored, onSettled, onTransfer, replacementAction }) {
     this.pageSignal = signal;
     this.render = render;
     this.onAccessDenied = onAccessDenied;
     this.onStored = onStored;
+    this.onSettled = onSettled;
     this.onTransfer = onTransfer;
     this.replacementAction = replacementAction;
     this.view = null;
@@ -110,7 +111,9 @@ export class MaterialUploads {
       v.registration = null;
       if (canRegister) {
         v.registration = new MaterialRegistration(batch, v.limits.registrationBackground, v.signal, (path, options) =>
-          this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), this.render);
+          this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), this.render, receipt => {
+            if (batch.mode === "add" && this.view === v && v.batch?.batchId === receipt.batchId) this.onSettled(v.library, receipt.files);
+          });
         void v.registration.refresh();
       }
     } else if (refreshRegistration) void v.registration.refresh();

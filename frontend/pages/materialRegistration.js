@@ -3,8 +3,13 @@ import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 
 const active = new Set(["preparing", "importing", "verifying"]);
 const states = new Set(["not_started", ...active, "completed", "failed"]);
-const fileStates = new Set(["pending", "prepared", "verified", "blocked"]);
+const uploadFileLabels = {
+  pending: "登録準備待ち", queued: "取り込み待ち", prepared: "メタデータ準備済み", importing: "取り込み中",
+  verifying: "検索への反映待ち", verified: "RAG検索で確認済み", failed: "登録できませんでした", blocked: "今回の登録対象外",
+};
+const fileStates = new Set(Object.keys(uploadFileLabels));
 const originalFileStates = new Set(["queued", "importing", "verifying", "verified", "failed"]);
+const uploadedFileStates = new Set([...originalFileStates, "blocked"]);
 const statusError = "この受付の登録状況を確認できません。状況を再読み込みしてください。";
 const stages = {
   preparing: "原本を照合し、登録用のメタデータを準備しています",
@@ -22,11 +27,12 @@ function waitForNextCheck(ms, signal) {
 }
 
 export class MaterialRegistration {
-  constructor(batch, background, parentSignal, request, render) {
+  constructor(batch, background, parentSignal, request, render, onSettled = () => {}) {
     this.batch = batch;
     this.background = background;
     this.request = request;
     this.render = render;
+    this.onSettled = onSettled;
     this.controller = new AbortController();
     this.signal = AbortSignal.any([parentSignal, this.controller.signal]);
     this.path = "/" + encodeURIComponent(batch.batchId) + "/registration";
@@ -56,48 +62,56 @@ export class MaterialRegistration {
 
   accept(receipt) {
     const existing = this.batch.mode === "existing";
-    const acceptedStates = existing ? originalFileStates : fileStates;
-    if (!receipt || existing && receipt.kind !== "existing_originals" || receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
+    const uploadedFiles = !existing && receipt?.kind === "uploaded_files";
+    const acceptedStates = existing ? originalFileStates : uploadedFiles ? uploadedFileStates : fileStates;
+    if (!receipt || (existing ? receipt.kind !== "existing_originals" : receipt.kind && !uploadedFiles) || receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
         || !states.has(receipt.state) || !Array.isArray(receipt.files) || !validDispatch(receipt.dispatch)) throw new Error(statusError);
     const items = new Map(receipt.files.map(row => [row.fileId, row]));
     if (items.size !== this.files.length || receipt.files.length !== items.size
         || this.files.some(file => {
           const result = items.get(file.fileId);
-          return !acceptedStates.has(result?.status) || result.path !== file.targetPath || existing && (
-            result.generation !== file.generation || result.status === "verified" && !result.documentId);
+          if (!acceptedStates.has(result?.status) || result.path !== file.targetPath) return true;
+          if (!(existing || uploadedFiles) || result.status === "blocked") return false;
+          return typeof result.generation !== "string" || !/^\d+$/.test(result.generation)
+            || result.generation !== file.generation || result.status === "verified" && !result.documentId;
         })) throw new Error(statusError);
-    if (existing) {
-      const ids = receipt.files.map(row => row.documentId).filter(Boolean);
-      if (ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length ||
-          receipt.files.some(row => this.items.get(row.fileId)?.documentId && this.items.get(row.fileId).documentId !== row.documentId))
-        throw new Error(statusError);
-    }
+    const ids = receipt.files.map(row => row.documentId).filter(Boolean);
+    if (ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length ||
+        receipt.files.some(row => this.items.get(row.fileId)?.documentId && this.items.get(row.fileId).documentId !== row.documentId))
+      throw new Error(statusError);
     const eligible = receipt.files.filter(row => row.status !== "blocked");
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
-    const changed = JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
+    const previousState = this.receipt?.state;
+    const changed = Boolean(this.error) || JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
       || this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
       || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
         const previous = this.items.get(row.fileId);
-        return previous?.status !== row.status || previous?.error !== row.error;
+        return previous?.status !== row.status || previous?.stage !== row.stage || previous?.error !== row.error;
       });
+    this.error = "";
     this.receipt = receipt;
     this.items = items;
     if (changed) { this.recheck = ""; this.render(); }
+    if (previousState !== receipt.state && ["completed", "failed"].includes(receipt.state)) this.onSettled(receipt);
     return changed;
   }
 
   watch(wait = this.pollDelay) {
     clearTimeout(this.timer);
-    if (!this.background || this.signal.aborted || document.hidden || this.busy || this.error || !active.has(this.receipt?.state)) return;
-    const epoch = this.epoch;
+    if (!this.background || this.signal.aborted || document.hidden || this.busy || !active.has(this.receipt?.state)) return;
     this.timer = setTimeout(async () => {
+      const epoch = ++this.epoch;
       try {
         const changed = await this.read("", undefined, epoch);
         if (epoch !== this.epoch || this.signal.aborted) return;
         this.pollDelay = changed ? 1000 : Math.min(this.pollDelay * 2, 10000);
         this.watch();
       } catch (e) {
-        if (epoch === this.epoch && !this.signal.aborted) { this.error = e.message; this.render(); }
+        if (epoch !== this.epoch || this.signal.aborted) return;
+        this.error = e.message;
+        this.pollDelay = Math.min(this.pollDelay * 2, 10000);
+        this.render();
+        this.watch();
       }
     }, wait);
   }
@@ -108,7 +122,7 @@ export class MaterialRegistration {
     this.busy = true;
     this.error = "";
     try { await this.read(); }
-    catch (e) { if (!this.signal.aborted) { this.receipt = null; this.items.clear(); this.error = e.message; } }
+    catch (e) { if (!this.signal.aborted) this.error = e.message; }
     finally { this.busy = false; if (!this.signal.aborted) { this.render(); this.watch(); } }
   }
 
@@ -161,7 +175,7 @@ export class MaterialRegistration {
   fileMarkup(file) {
     const item = this.items.get(file.fileId);
     if (!item || (this.receipt.state === "not_started" && item.status === "pending")) return "";
-    const label = {pending:"登録準備待ち", prepared:"メタデータ準備済み", verified:"RAG検索で確認済み", blocked:"今回の登録対象外"}[item.status];
+    const label = uploadFileLabels[item.status];
     return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}">${label}${item.error ? " · " + h(item.error) : ""}</small>`;
   }
 
@@ -196,6 +210,8 @@ export class MaterialRegistration {
     } else if (state === "failed") {
       heading = "登録を完了できませんでした";
       detail = h(r.error || "登録状況を再読み込みしてください。");
+      const verified = r.files.filter(row => row.status === "verified").length;
+      if (verified) progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
       if (r.retryable) control = button("data-material-register-retry", "登録を再試行", true);
     } else if (launch && (launch.state !== "running" || launch.resume)) {
       heading = launch.title;
@@ -203,7 +219,7 @@ export class MaterialRegistration {
     } else {
       heading = stages[state];
       if (state === "preparing") {
-        const prepared = r.files.filter(row => row.status === "prepared" || row.status === "verified").length;
+        const prepared = r.files.filter(row => row.stage === "prepared" || ["prepared","importing","verifying","verified"].includes(row.status)).length;
         progress = `<p>${eligible}件中${prepared}件のメタデータを準備済み</p>`;
       } else if (state === "verifying") {
         const verified = r.files.filter(row => row.status === "verified").length;

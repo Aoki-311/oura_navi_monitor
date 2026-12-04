@@ -50,8 +50,17 @@ class MaterialPathConflict(VersionConflict):
     """Another exact GCS object or Vertex document occupies this logical path."""
 
 
+def check_new_source_reference(refs, path):
+    if getattr(refs, "unlinked_documents", False) and not refs.get(path):
+        raise MaterialPathConflict("原本の保存先が記録されていない検索資料があり、登録の有無を確認できません。")
+
+
 def check_path_owners(identities, sources, refs, allowed_sources, allowed_docs):
     """Exact owners alone may occupy an equivalent object or citation path."""
+    if getattr(refs, "unreadable_metadata", False):
+        raise MaterialPathConflict("読み取れない検索登録があり、引用先の重複を照合できません。")
+    if identities & getattr(refs, "conflicting_paths", set()):
+        raise MaterialPathConflict("登録済み資料の原本のパスまたはバケットが一致しません。")
     for path in sources:
         if comparison_path(path) in identities and path not in allowed_sources:
             raise MaterialPathConflict("同じ保存先または引用リンクを使用する原本があります：" + path)

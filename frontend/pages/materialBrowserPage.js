@@ -77,8 +77,9 @@ export class MaterialsPage {
           ? "アップロード中　" + Math.floor(loaded / total * 100) + "%"
           : "転送済み・保存を確認しています…";
       },
+      onSettled: (library, files) => this.refreshRegisteredFiles(library, files),
       onStored: (library, prefix) => {
-        if (this.library === library && this.state()?.prefix === prefix) void this.openFolder(prefix);
+        if (this.library === library && this.state()?.prefix === prefix) void this.openFolder(prefix, false, this.folderPages || 1);
       }
     });
   }
@@ -160,7 +161,7 @@ export class MaterialsPage {
     this.originals?.close();
     if (!this.showModeSwitch()) this.state().mode = "add";
     this.originals = this.originalLimits ? new MaterialOriginals(lib, this.originalLimits, this.signal,
-      () => this.render(), () => this.clearAccess(), () => { if (this.library === lib) void this.openFolder(this.state().prefix); }) : null;
+      () => this.render(), () => this.clearAccess(), files => this.refreshRegisteredFiles(lib, files)) : null;
     const listing = this.openFolder(this.state().prefix || lib.folder);
     if (this.originals) void this.originals.loadHistory();
     this.uploads.open(lib, this.uploadLimits, this.state().uploads);
@@ -176,24 +177,40 @@ export class MaterialsPage {
     }
     return listing;
   }
-  async openFolder(path, more = false) {
+  refreshRegisteredFiles(library, files) {
+    const prefix = this.state()?.prefix;
+    if (this.signal.aborted || this.library !== library || !prefix || !files.some(file => parentPath(file.path) === prefix)) return;
+    void this.openFolder(prefix, false, this.folderPages || 1);
+  }
+
+  async openFolder(path, more = false, pages = 1) {
     const l = this.library;
     if (!l || !(path === l.folder || path.startsWith(l.folder + "/"))) return;
-    const seq = ++this.navigation;
     const token = more ? this.listing?.nextPageToken : "";
     if (more && !token) return;
+    const seq = ++this.navigation;
+    this.folderPages = more ? (this.listing?.pageCount || 0) + 1 : pages;
     this.state().prefix = path;
     this.originals?.folder(path);
     if (!more) this.listing = null;
     this.navigationBusy = true; this.navigationError = ""; this.render();
     try {
-      const args = {bu:l.bu,prefix:path};
-      if (token) args.page_token = token;
-      const page = await this.get("/"+encodeURIComponent(l.id)+(this.originals ? "/originals" : "/folders"), args);
-      if (seq !== this.navigation) return;
-      const uniquePaths = rows => [...new Map(rows.map(row => [row.path,row])).values()];
-      this.listing = {folders:uniquePaths([...(this.listing?.folders || []),...page.folders]),
-        files:uniquePaths([...(this.listing?.files || []),...page.files]),nextPageToken:page.nextPageToken};
+      let nextPageToken = token || "", pageCount = this.listing?.pageCount || 0;
+      const folders = new Map((this.listing?.folders || []).map(row => [row.path,row]));
+      const files = new Map((this.listing?.files || []).map(row => [row.path,row]));
+      for (let i = 0; i < pages; i++) {
+        const args = {bu:l.bu,prefix:path};
+        if (nextPageToken) args.page_token = nextPageToken;
+        const page = await this.get("/"+encodeURIComponent(l.id)+(this.originals ? "/originals" : "/folders"), args);
+        if (seq !== this.navigation || this.signal.aborted) return;
+        for (const row of page.folders) folders.set(row.path,row);
+        for (const row of page.files) files.set(row.path,row);
+        pageCount++;
+        nextPageToken = page.nextPageToken;
+        if (!nextPageToken) break;
+      }
+      this.folderPages = pageCount;
+      this.listing = {folders:[...folders.values()], files:[...files.values()], nextPageToken, pageCount};
       this.originals?.reconcile(this.listing.files);
     } catch(e) {
       if (seq === this.navigation) this.navigationError=e.message;

@@ -10,8 +10,8 @@ from app.domain.rag_versions import (
 from app.repositories.rag_versions import COMPLETE, FREE_SLOT, VertexLibrary
 
 
-def matches(document, row):
-    if not document or not replacement_metadata_supported(document):
+def matches(document, row, *, allowed_self_parent=None):
+    if not document or not replacement_metadata_supported(document, allowed_self_parent=allowed_self_parent):
         return False
     actual = {key: document.get(key) for key in ("id", "content", "structData")}
     return canonical_lcs_document(actual) == canonical_lcs_document(row)

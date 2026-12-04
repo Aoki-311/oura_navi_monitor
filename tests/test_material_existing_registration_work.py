@@ -13,7 +13,7 @@ from app.domain.rag_versions import VersionConflict
 from app.repositories.material_catalog import CATALOG
 from app.services.material_registrations import INDEX_WAIT, MaterialRegistrations
 from app.services.material_upload_batches import UploadIssue
-from test_material_registrations import Store
+from test_material_registrations import Store, directory_inventory
 
 
 class OriginalsCloud:
@@ -32,7 +32,12 @@ class OriginalsCloud:
         path = self.lib.folder + "/" + name
         row = {"path":path, "generation":"12", "size":12}
         self.sources[path] = row
+        self.storage.generations.setdefault(path, row["generation"])
         return {"path":path, "generation":"12"}
+
+    def final_inventory(self):
+        generations = {path: source["generation"] for path, source in self.sources.items()}
+        return directory_inventory(self.lib, generations, self.docs.values())
 
     def original_selection(self, files):
         selected = {}
@@ -53,9 +58,9 @@ class OriginalsCloud:
 
     def check_original_registration(self, src, row):
         self.check_generation({"targetPath":src["path"]}, src["generation"])
-        self.current_document(row)
+        self.current_document(row, allow_self_parent=True)
 
-    def current_document(self, row):
+    def current_document(self, row, *, allow_self_parent=False):
         if row["id"] not in self.docs:
             return False
         if self.docs[row["id"]] != row:
@@ -68,7 +73,10 @@ class OriginalsCloud:
         self.storage.generations[path] = "99"
         return "99"
 
-    def submit_manifest(self, uri):
+    def prepare_submission(self, uri, attempt_token):
+        pass
+
+    def submit_manifest(self, uri, *, attempt_token):
         op = "op-" + str(len(self.ops))
         self.ops[op] = self.manifests[uri.split("/",3)[-1]]
         if self.ambiguous:
@@ -76,9 +84,10 @@ class OriginalsCloud:
             raise ConnectionError("accepted but response lost")
         return op
 
-    def imports_pending(self):
+    def submission_state(self, uri, attempt_token):
+        assert uri.startswith(f"gs://{self.lib.bucket}/") and attempt_token
         self.pending_checks += 1
-        return self.waiting
+        return "pending" if self.waiting else "succeeded"
 
     def valid_operation(self, op):
         return op in self.ops
@@ -183,15 +192,16 @@ def test_lost_import_receipt_waits_for_index_and_only_its_own_file():
     assert run(svc,lib,*unknown,terminal)["retryable"]
     svc.retry_once(lib,*unknown)
     assert run(svc,lib,*unknown,lambda r:r["state"] == "verifying")
-    assert len(cloud.ops) == 1 and cloud.pending_checks == 1
+    assert len(cloud.ops) == 1 and cloud.pending_checks >= 1
     svc.confirm_existing(lib,*other,[cloud.source("other.pdf")])
     cloud.search_hits.add("other.pdf")
     assert run(svc,lib,*other,terminal)["state"] == "completed"
+    cloud.waiting = False
     op = cloud.ops["op-0"]
     cloud.docs[op["id"]] = op
     cloud.search_hits.add("first.pdf")
     assert run(svc,lib,*unknown,terminal)["state"] == "completed"
-    assert cloud.pending_checks == 1 and len(cloud.ops) == 2
+    assert cloud.pending_checks >= 1 and len(cloud.ops) == 2
 
 
 def test_accepted_legacy_upload_is_detected_before_any_backfill_import(monkeypatch):
@@ -314,6 +324,7 @@ def test_ordinary_upload_confirmation_and_other_admin_backfill_share_one_import(
     selected = original_cloud.source("mixed.pdf")
     selected["generation"] = "101"
     original_cloud.sources[selected["path"]]["generation"] = "101"
+    original_cloud.storage.generations[selected["path"]] = "101"
     monkeypatch.setattr(original_cloud,"hash_original",lambda src:sha256(b"mixed.pdf").hexdigest())
     monkeypatch.setattr(upload_cloud,"row",RegistrationCloud(None, LIB).row)
     assert original.confirm_existing(LIB,person,batch,[selected])[1]
@@ -327,3 +338,215 @@ def test_ordinary_upload_confirmation_and_other_admin_backfill_share_one_import(
     assert normal.retry_once(LIB,ACTOR,upload_batch)[1]
     assert run(normal,LIB,ACTOR,upload_batch,terminal)["state"] == "completed"
     assert len(original_cloud.ops) == 1 and not upload_cloud.imports
+
+
+@pytest.fixture(params=["upload", "existing_original"])
+def registration_at_index_readback(request, monkeypatch):
+    from app.repositories.material_registration import RegistrationCloud
+    from test_material_registrations import ACTOR, LIB, scenario
+
+    reader = RegistrationCloud(None, LIB)
+    filename = "registration-check.txt"
+    if request.param == "upload":
+        service, cloud, batch, ids, _ = scenario((filename,))
+        monkeypatch.setattr(cloud, "row", reader.row)
+        service.confirm(LIB, ACTOR, batch, ids)
+        cloud.op_state = "done"
+    else:
+        cloud = OriginalsCloud(LIB)
+        service = MaterialRegistrations(nullcontext, lambda *_: cloud)
+        batch = str(uuid4())
+        service.confirm_existing(LIB, ACTOR, batch, [cloud.source(filename)])
+
+    run(service, LIB, ACTOR, batch, lambda receipt: receipt["state"] == "verifying")
+    if request.param == "upload":
+        manifest = json.loads(cloud.manifest)
+    else:
+        manifest, = cloud.manifests.values()
+
+    # Match the Vertex document shape that produced the MisW false failure.
+    # Search is a separate endpoint and may lag behind document GET.
+    resource = f"{LIB.resource}/branches/0/documents/{manifest['id']}"
+    document = {**deepcopy(manifest), "name": resource, "schemaId": "default_schema",
+                "parentDocumentId": manifest["id"]}
+    search_results = []
+
+    def vertex_response(method, path, **kwargs):
+        if method == "GET":
+            assert path == f"{reader.index.docs}/{manifest['id']}"
+            return deepcopy(document)
+        assert method == "POST" and path == LIB.resource + "/servingConfigs/default_config:search"
+        assert kwargs["json"]["query"] == filename
+        return {"results": search_results}
+
+    monkeypatch.setattr(reader.index, "_api", vertex_response)
+    monkeypatch.setattr(cloud, "final_inventory", lambda: directory_inventory(
+        LIB, {document["content"]["uri"].removeprefix(f"gs://{LIB.bucket}/"): manifest["structData"]["source_generation"]},
+        [document]))
+    monkeypatch.setattr(cloud, "current_document", reader.current_document)
+    monkeypatch.setattr(cloud.index, "searchable", reader.index.searchable)
+    return lambda: service.advance(LIB, ACTOR, batch), document, search_results
+
+
+def test_self_parent_registration_waits_for_exact_search_hit(registration_at_index_readback):
+    advance, document, results = registration_at_index_readback
+    assert advance()["state"] == "verifying"
+    other = document["name"].rsplit("/", 1)[0] + "/unrelated"
+    results.append({"chunk": {"name": other + "/chunks/1"}})
+    waiting = advance()
+    assert waiting["state"] == "verifying"
+    assert waiting["files"][0]["status"] != "verified"
+
+    results.append({"chunk": {"name": document["name"] + "/chunks/1"}})
+    completed = advance()
+    assert completed["state"] == "completed" and completed["files"][0]["status"] == "verified"
+    assert advance()["state"] == "completed"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("parentDocumentId", "another-parent"),
+    ("aclInfo", {}),
+    ("schemaId", "custom-schema"),
+    ("content_sha256", "0" * 64),
+])
+def test_registration_rejects_conflicting_searchable_document(registration_at_index_readback, field, value):
+    advance, document, results = registration_at_index_readback
+    target = document["structData"] if field == "content_sha256" else document
+    target[field] = value
+    results.append({"chunk": {"name": document["name"] + "/chunks/1"}})
+    rejected = advance()
+    assert rejected["state"] == "failed" and not rejected["retryable"]
+    assert rejected["files"][0]["status"] != "verified"
+
+
+@pytest.mark.parametrize("change", ["generation", "ownership", "document", "search"])
+def test_batch_completion_rechecks_earlier_existing_original(change):
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    svc = MaterialRegistrations(nullcontext, lambda *_: cloud)
+    who = ("admin@example.org", str(uuid4()))
+    files = [cloud.source(name) for name in ("first.pdf", "last.pdf")]
+    svc.confirm_existing(lib, *who, files)
+    cloud.search_hits.add("first.pdf")
+    first = run(svc, lib, *who, lambda r: r["files"][0]["status"] == "verified")
+    document_id = first["files"][0]["documentId"]
+    if change == "generation":
+        cloud.sources[files[0]["path"]]["generation"] = "13"
+    elif change == "ownership":
+        cloud.docs[document_id] = {**cloud.docs[document_id], "parentDocumentId": "another-doc"}
+    elif change == "document":
+        del cloud.docs[document_id]
+    else:
+        cloud.search_hits.remove("first.pdf")
+    cloud.search_hits.add("last.pdf")
+    snapshot = run(svc, lib, *who, lambda r: r["files"][1]["status"] == "verified")
+    if change in {"generation", "ownership"}:
+        assert snapshot["state"] == "failed" and not snapshot["retryable"]
+    else:
+        assert snapshot["state"] == "verifying"
+    assert snapshot["files"][0]["status"] != "verified" and svc.get(lib, *who) == snapshot
+    assert len(cloud.ops) == 2
+
+
+def test_failed_existing_preparation_keeps_path_until_its_protection_is_released():
+    from app.domain.material_paths import path_reservation
+    from app.services.existing_material_registrations import ExistingRegistration, released_existing_path
+
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    owner, batch = "admin@example.org", str(uuid4())
+    ctx = ExistingRegistration(lib, owner, batch, cloud)
+    src = cloud.source("protected.pdf")
+    record = ctx.new([cloud.sources[src["path"]]])
+    key, entry = next(iter(record["entries"].items()))
+    entry.update(status="failed", resume="prepared", retryable=True, error="cleanup pending",
+                 holdingSources=True, attemptToken=str(uuid4()))
+    assert cloud.storage.save_receipt(ctx.path, record, "0", {})
+    marker = {"existingBatch":batch, "owner":ctx.owner, "fileId":key}
+    path = path_reservation(lib, src["path"])
+    assert not released_existing_path(cloud.storage, lib, path, marker)
+    entry.pop("holdingSources")
+    assert cloud.storage.save_receipt(ctx.path, record, "1", {})
+    assert released_existing_path(cloud.storage, lib, path, marker)
+
+
+def test_failed_operation_with_conflicting_document_releases_its_path():
+    from app.domain.material_paths import path_reservation
+    from app.services.existing_material_registrations import ExistingRegistration, released_existing_path
+
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    who = ("admin@example.org", str(uuid4()))
+    svc = MaterialRegistrations(nullcontext, lambda *_: cloud)
+    src = cloud.source("conflict.pdf")
+    svc.confirm_existing(lib, *who, [src])
+    run(svc, lib, *who, lambda r: r["files"][0]["stage"] == "importing")
+    row, = cloud.ops.values()
+    cloud.docs[row["id"]] = {**row, "parentDocumentId": "some-other-parent"}
+    cloud.rejections.add("conflict.pdf")
+    terminal_view = run(svc, lib, *who, terminal)
+    assert not terminal_view["retryable"] and not cloud.storage.holds
+    ctx = ExistingRegistration(lib, *who, cloud)
+    key = terminal_view["files"][0]["fileId"]
+    assert released_existing_path(cloud.storage, lib, path_reservation(lib, src["path"]),
+                                  {"existingBatch":who[1], "owner":ctx.owner, "fileId":key})
+
+
+@pytest.mark.parametrize("workflow", ["existing", "uploaded", "old_upload"])
+@pytest.mark.parametrize("directory_case", ["duplicate_id", "duplicate_citation", "incomplete", "not_listed"])
+def test_first_batch_completion_uses_one_live_directory_for_every_file(workflow, directory_case, monkeypatch):
+    import test_material_registrations as ordinary
+    lib, actor = ordinary.LIB, ordinary.ACTOR
+    names = ("first.pdf", "last.pdf")
+    if workflow == "existing":
+        batch = str(uuid4())
+        cloud = OriginalsCloud(lib)
+        svc = MaterialRegistrations(nullcontext, lambda *_: cloud)
+        svc.confirm_existing(lib, actor, batch, [cloud.source(name) for name in names])
+        run(svc, lib, actor, batch, lambda r: all(f["stage"] == "verifying" for f in r["files"]))
+        first, last = cloud.docs.values()
+        first_hit, last_hit = names
+        generations = {path: src["generation"] for path, src in cloud.sources.items()}
+    else:
+        svc, cloud, batch, ids, _ = ordinary.scenario(names)
+        if workflow == "old_upload":
+            ordinary.legacy_consent(svc, batch, ids)
+        else:
+            svc.confirm(lib, actor, batch, ids)
+        cloud.op_state = "done"
+        run(svc, lib, actor, batch, lambda r: r["state"] == "verifying" and
+            (workflow == "old_upload" or all(f["stage"] == "verifying" for f in r["files"])))
+        cloud.docs.update(cloud.rows)
+        first, last = cloud.rows.values()
+        first_hit, last_hit = first["id"], last["id"]
+        generations = cloud.storage.generations
+    cloud.search_hits.add(first_hit)
+    run(svc, lib, actor, batch, lambda r: r["files"][0]["status"] == "verified")
+    cloud.search_hits.add(last_hit)
+    documents = list(cloud.docs.values())
+    if directory_case.startswith("duplicate"):
+        other = {**deepcopy(first), "id": "external-extra-doc"}
+        if directory_case == "duplicate_citation":
+            other["content"]["uri"] = f"gs://{lib.bucket}/{lib.folder}/another.pdf"
+        documents.append(other)
+    elif directory_case == "not_listed":
+        documents.remove(first)
+    calls = []
+    def final_inventory():
+        calls.append(1)
+        return directory_inventory(lib, generations, documents, complete=directory_case != "incomplete")
+    monkeypatch.setattr(cloud, "final_inventory", final_inventory)
+    view = run(svc, lib, actor, batch, lambda _: bool(calls))
+    assert len(calls) == 1 and view["state"] != "completed" and svc.get(lib, actor, batch) == view
+    if directory_case.startswith("duplicate"):
+        assert view["state"] == "failed" and view["files"][0]["status"] == "failed"
+        expected = "複数の文書ID" if directory_case == "duplicate_id" else "SharePoint"
+        assert expected in view["files"][0]["error"]
+        assert view["files"][1]["status"] == "verified"
+    else:
+        assert view["state"] == "verifying"
+        old_count = len(cloud.ops if workflow == "existing" else cloud.imports)
+        monkeypatch.setattr(cloud, "final_inventory", lambda: directory_inventory(lib, generations, cloud.docs.values()))
+        recovered = run(svc, lib, actor, batch, terminal)
+        assert recovered["state"] == "completed"
+        assert len(cloud.ops if workflow == "existing" else cloud.imports) == old_count

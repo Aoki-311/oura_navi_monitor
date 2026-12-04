@@ -32,10 +32,26 @@ class VersionPending(VersionConflict):
     """A transient operation or lease is still in progress."""
 
 
-def replacement_metadata_supported(document):
+def stored_document_metadata(document):
+    """Decode the importer's metadata, without substituting search-derived fields."""
+    data = document.get("structData", {})
+    if "jsonData" in document:
+        try:
+            if "structData" in document:
+                raise ValueError("multiple metadata representations")
+            data = json.loads(document["jsonData"])
+        except (ValueError, TypeError) as exc:
+            raise VersionConflict("索引の jsonData を照合できません") from exc
+    if not isinstance(data, dict):
+        raise VersionConflict("索引のメタデータを照合できません")
+    return data
+
+
+def replacement_metadata_supported(document, *, allowed_self_parent=None):
     # The three-field replacement manifest cannot carry document ACLs,
     # hierarchical parents, or a non-default indexing schema.
-    return ("aclInfo" not in document and not document.get("parentDocumentId")
+    parent = document.get("parentDocumentId")
+    return ("aclInfo" not in document and (not parent or parent == allowed_self_parent == document.get("id"))
             and document.get("schemaId") in (None, "", "default_schema"))
 
 

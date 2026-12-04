@@ -3,10 +3,25 @@ import base64
 from hashlib import md5
 import json
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from app.domain.rag_versions import SEARCH_PROJECT_NUMBER
+from app.domain.rag_versions import SEARCH_PROJECT_NUMBER, VersionConflict
 from app.repositories.material_catalog import InventoryUnavailable
+
+
+IMPORT_HOLD_OWNER = "monitor-import-hold"
+
+
+class ImportProtectionUnavailable(VersionConflict):
+    """A storage setting, permission or prior hold needs attention before retry."""
+
+
+def upload_metadata(info):
+    tags = (info.get("metadata") or {}).copy()
+    if info.get("temporaryHold") and IMPORT_HOLD_OWNER in tags:
+        # A registration hold is operational metadata, independent of the upload receipt.
+        tags.pop(IMPORT_HOLD_OWNER)
+    return tags
 
 
 class MaterialStorage:
@@ -28,6 +43,53 @@ class MaterialStorage:
         if item.get("name") != path or not str(item.get("generation", "")).isdecimal():
             raise InventoryUnavailable("invalid object identity")
         return item
+
+    def set_import_hold(self, path, generation, token, *, enabled):
+        """Protect the live URI Vertex will fetch, without releasing another owner's hold."""
+        if str(UUID(token)) != token:
+            raise ValueError("invalid import hold owner")
+        for _ in range(4):
+            info = self.metadata(path)
+            if not info or str(info["generation"]) != generation:
+                if enabled:
+                    raise VersionConflict("原本または manifest が確認時の版から変わりました。資料を選び直してください。")
+                return
+            active = info.get("temporaryHold", False)
+            owner = (info.get("metadata") or {}).get(IMPORT_HOLD_OWNER)
+            if enabled:
+                if active is True and owner == token:
+                    return
+                if active or owner is not None:
+                    raise ImportProtectionUnavailable("別の処理で資料を保護しています。保護を解除できるか管理者に確認してください。")
+            elif owner != token:
+                return
+            meta = str(info.get("metageneration", ""))
+            if not meta.isdecimal():
+                raise InventoryUnavailable("missing object metageneration")
+            # Do not address a historical generation. Both preconditions must
+            # hold on the live object named by the unchanged manifest URI.
+            # Keep every upload/ownership tag from the same metageneration.
+            # JSON PATCH removes only a custom metadata key whose value is null.
+            tags = {**(info.get("metadata") or {}), IMPORT_HOLD_OWNER: token if enabled else None}
+            response = self.http.patch(self.object_url(path), params={
+                "ifGenerationMatch": generation, "ifMetagenerationMatch": meta,
+            }, json={"temporaryHold": enabled, "metadata": tags},
+                timeout=(3, 15))
+            if response.status_code in (404, 412):
+                continue
+            if response.status_code == 403:
+                raise ImportProtectionUnavailable("原本の保護設定を更新する権限がありません。管理者に確認してください。")
+            if response.status_code == 400:
+                raise ImportProtectionUnavailable("原本の保護設定を更新できません。バケットの設定を管理者に確認してください。")
+            response.raise_for_status()
+            updated = response.json()
+            expected_tags = {key: value for key, value in tags.items() if value is not None}
+            if (updated.get("name") == path and str(updated.get("generation")) == generation
+                    and updated.get("temporaryHold", False) is enabled
+                    and (updated.get("metadata") or {}) == expected_tags):
+                return
+            raise InventoryUnavailable("GCS did not confirm the expected import hold")
+        raise InventoryUnavailable("object metadata changed while updating import protection")
 
     def receipt(self, path):
         # Pin the media read to the metadata generation. A concurrent update
@@ -152,7 +214,7 @@ class MaterialStorage:
         current = self.metadata(name)
         if current is None:
             return None
-        if current.get("metadata") != tags:
+        if upload_metadata(current) != tags:
             return False, str(current["generation"])
         expected_md5 = base64.b64encode(md5(data, usedforsecurity=False).digest()).decode()
         if str(current.get("size")) != str(len(data)) or current.get("md5Hash") != expected_md5:

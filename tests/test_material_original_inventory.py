@@ -1,4 +1,6 @@
 """Realistic paged bucket and datastore responses for pre-existing object selection."""
+import json
+
 import pytest
 from requests import Timeout
 
@@ -22,6 +24,67 @@ def rows(catalog):
 
 def select(catalog, name, version="980123"):
     return catalog.select_originals(LIB, [{"path": ROOT + "/" + name, "generation": version}])
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_directory_and_direct_get_agree_on_metadata_and_document_parent(encoded):
+    from app.domain.rag_versions import replacement_metadata_supported
+    from app.repositories.material_registration import RegistrationIndex
+    from app.domain.material_paths import MaterialPathConflict, check_path_owners, comparison_path
+
+    files = ["a.pdf", "b.pdf", "other.pdf", "restricted.pdf", "schema.pdf", "link.pdf"]
+    docs = [tagged(name, "d-" + str(i)) for i, name in enumerate(files[:-1])]
+    docs[0]["parentDocumentId"] = docs[0]["id"]
+    docs[1]["structData"]["url"] = "https://" + SHAREPOINT_HOST + MISW_SHAREPOINT_PATH + ROOT + "/link.pdf"
+    docs[2]["parentDocumentId"] = "different"
+    docs[3]["aclInfo"] = {}
+    docs[4]["schemaId"] = "custom"
+    if encoded:
+        for d in docs:
+            d["jsonData"] = json.dumps(d.pop("structData"))
+    catalog = page(files, docs)
+    result = rows(catalog)
+    # Both the owner of the mismatched URL and the object it claims require review.
+    assert [result[n]["registrationStatus"] for n in files] == ["registered"] + ["review"] * 5
+    index = RegistrationIndex(LIB)
+    for i, d in enumerate(docs):
+        record = index._document_record(dict(d), d["id"])
+        assert replacement_metadata_supported(record, allowed_self_parent=d["id"]) == (i < 2)
+    assert "SharePoint" in result["link.pdf"]["reason"]
+    with pytest.raises(VersionConflict, match="SharePoint"):
+        select(catalog, "link.pdf")
+    refs, _, _ = catalog._scan(LIB, index=True)
+    with pytest.raises(MaterialPathConflict, match="SharePoint"):
+        check_path_owners({comparison_path(ROOT + "/link.pdf")}, {}, refs, set(), set())
+
+
+@pytest.mark.parametrize("bad", [{"jsonData": "{"}, {"jsonData": "{}", "structData": {}}, {"structData": []}])
+def test_unreadable_wire_metadata_does_not_silently_become_eligible(bad):
+    from app.repositories.material_registration import RegistrationIndex
+
+    record = {**doc("bad.pdf", "opaque"), **bad}
+    catalog = page(["bad.pdf", "new.pdf"], [record])
+    assert all(row["registrationStatus"] == "review" for row in rows(catalog).values())
+    with pytest.raises(VersionConflict):
+        select(catalog, "new.pdf")
+    with pytest.raises(VersionConflict):
+        RegistrationIndex(LIB)._document_record(record, "opaque")
+
+
+def test_unlinked_document_requires_the_same_review_during_upload_and_folder_selection():
+    from app.domain.material_paths import MaterialPathConflict, check_new_source_reference
+    from app.services.material_registrations import check_references
+
+    svc = page(["new.pdf", "known.pdf"], [{"id": "orphan"}, tagged("known.pdf", "known")])
+    refs, _, _ = svc._scan(LIB, index=True)
+    target = ROOT + "/new.pdf"
+    assert rows(svc)["new.pdf"]["registrationStatus"] == "review"
+    assert rows(svc)["known.pdf"]["registrationStatus"] == "registered"
+    with pytest.raises(MaterialPathConflict, match="保存先"):
+        check_new_source_reference(refs, target)
+    with pytest.raises(MaterialPathConflict, match="保存先"):
+        check_references(LIB, {}, refs, {"targetPath": target}, {"id": "new", "structData": {}})
+    check_new_source_reference(refs, ROOT + "/known.pdf")
 
 
 def test_folder_rows_and_confirmation_use_immutable_source_generation_not_a_filename():

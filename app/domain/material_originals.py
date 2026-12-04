@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.domain.material_paths import IndexedPaths, comparison_path
 from app.domain.production_rag.wire import SourceOwnership
-from app.domain.rag_versions import LIBRARIES, MIME_TYPES, digest
+from app.domain.rag_versions import LIBRARIES, MIME_TYPES, VersionConflict, digest
 
 
 GENERATION = re.compile(r"[1-9][0-9]{0,19}")
@@ -24,6 +24,7 @@ class DocumentEvidence:
     scope_matches: bool
     ownership_valid: bool
     citation_keys: frozenset
+    metadata_issue: str
 
 
 class OriginalIndex(IndexedPaths):
@@ -31,8 +32,10 @@ class OriginalIndex(IndexedPaths):
         super().__init__()
         self.documents = {}
         self.conflicting_paths = set()
+        self.unreadable_metadata = False
+        self.unlinked_documents = False
 
-    def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name):
+    def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name, metadata_issue=""):
         claimed = metadata.get("source_relative_path")
         if isinstance(claimed, str) and claimed.startswith(lib.folder + "/") and claimed != path:
             self.conflicting_paths.add(comparison_path(claimed))
@@ -68,7 +71,7 @@ class OriginalIndex(IndexedPaths):
         checksum = metadata.get("content_sha256", "")
         evidence = DocumentEvidence(uri, version if isinstance(version, str) else None,
                                     checksum if isinstance(checksum, str) else "", scope_matches, ownership_valid,
-                                    frozenset(citation_keys))
+                                    frozenset(citation_keys), metadata_issue)
         # The same ID can appear twice during paged enumeration when a concurrent
         # update changes its source, version, or scope. Never choose either result.
         if self.documents.setdefault(document_id, evidence) != evidence:
@@ -125,6 +128,27 @@ class OriginalInventory:
         for path in self.sources.keys() | self.index.keys():
             self.spellings.setdefault(comparison_path(path), set()).add(path)
 
+    def confirms_registration(self, path, generation, row):
+        """Match the live directory verdict to the exact approved manifest row."""
+        if not self.complete or path not in self.sources:
+            return False
+        source = self.sources[path]
+        if not source or source["generation"] != generation or source["uri"] != row["content"]["uri"]:
+            raise VersionConflict("原本の版または保存先が確認時と異なります。登録内容を確認してください。")
+        verdict = self.classify(source)
+        if verdict["registrationStatus"] == "eligible":
+            return False  # A document GET may precede its appearance in the paged list.
+        if verdict["documentId"] == row["id"]:
+            if verdict["registrationStatus"] == "registered":
+                return True
+            if verdict.get("reasonCode") == "unknown_generation" and "source_generation" not in row["structData"]:
+                # Before source_generation was emitted, the confirmed upload receipt
+                # bound the source generation to its SHA and deterministic document ID.
+                evidence = self.index.documents[row["id"]]
+                if evidence.checksum == row["structData"]["content_sha256"]:
+                    return True
+        raise VersionConflict(verdict["reason"] or "確認した文書IDと一覧の登録先が一致しません。")
+
     def classify(self, source):
         path, uri = source["path"], source["uri"]
         ids = sorted(self.index.get(path) or ())
@@ -145,10 +169,14 @@ class OriginalInventory:
         if ids and not DOCUMENT_ID.fullmatch(ids[0]):
             return review("登録済みの文書IDを確認できません。管理者に確認してください。")
         evidence = self.index.documents.get(ids[0]) if ids else None
+        if evidence and evidence.metadata_issue:
+            return review(evidence.metadata_issue)
         if ids and (evidence is None or not evidence.scope_matches or evidence.uri != uri):
             return review("文書IDの登録先、BU、または原本のパスが一致しません。登録先を確認してください。")
         if evidence and not evidence.ownership_valid:
             return review("製品の帰属情報に矛盾があります。検索登録の内容を確認してください。")
+        if self.index.unreadable_metadata:
+            return review("読み取れない検索登録があり、引用先の重複を照合できません。登録内容を確認してください。")
         keys = {comparison_path(path)}
         if evidence:
             keys.update(evidence.citation_keys)

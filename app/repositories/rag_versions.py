@@ -14,7 +14,9 @@ from google.auth.transport.requests import AuthorizedSession
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
-from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document
+from app.domain.rag_versions import (
+    LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document, stored_document_metadata,
+)
 from app.domain.rag_diagnostics import rpc_diagnostic
 from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id, validated_tombstone_disposition
 
@@ -155,17 +157,15 @@ class VertexLibrary:
             record.setdefault("id", doc_id)
         if record.get("id") != doc_id:
             raise VersionConflict("索引の文書 ID が一致しません")
+        try:
+            metadata = stored_document_metadata(record)
+        except VersionConflict:
+            if for_listing:
+                return {"id": doc_id}
+            raise
         if "jsonData" in record:
-            # Vertex Document supports two wire representations of the same metadata.
-            # Never substitute generated derivedStructData for the stored manifest.
-            try:
-                metadata = json.loads(record["jsonData"])
-                if not isinstance(metadata, dict) or "structData" in record:
-                    raise ValueError("ambiguous or invalid structData")
-            except (ValueError, TypeError) as exc:
-                if for_listing:
-                    return {"id": doc_id}
-                raise VersionConflict("索引の jsonData を照合できません") from exc
+            record = dict(record)
+            del record["jsonData"]
             record["structData"] = metadata
         return record
 
