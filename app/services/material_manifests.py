@@ -15,7 +15,7 @@ from app.repositories.material_catalog import CATALOG, MaterialLibrary, business
 from app.services.rag_uploads import manifest_bytes
 
 def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_document: dict | None = None,
-                           *, replacing_original=False) -> dict:
+                           *, replacing_original=False, source_generation=None) -> dict:
     """Use the verified upload's logical destination, never its private staging URI."""
     if CATALOG.get(lib.id) != lib or lib.bu not in {"lcs", "misw"}:
         raise VersionConflict("対象の資料庫を確認してください。")
@@ -51,6 +51,10 @@ def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_docu
         "title": filename, "source_filename": filename, "url": url, "source_url": url,
         "content_sha256": checksum, "space_id": lib.bu,
     }
+    if source_generation is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", str(source_generation)):
+            raise VersionConflict("原本の版を確認してください。")
+        metadata["source_generation"] = str(source_generation)
     row = {"id": doc_id, "content": {"uri": uri, "mimeType": mime}, "structData": metadata}
     if lib.bu == "misw":
         # This scope and exact (not NFC-rewritten) GCS/SharePoint path are
@@ -78,3 +82,12 @@ def encode_registration_manifest(rows: list[dict]) -> bytes:
     if len({row["id"] for row in rows}) != len(rows) or len({row["content"]["uri"] for row in rows}) != len(rows):
         raise VersionConflict("同じ文書IDまたは原本が複数回指定されています。")
     return b"".join(manifest_bytes(row) for row in rows)
+
+
+def matches_confirmed_row(current, frozen):
+    """Honor an older consent which predates generation attestations in new uploads."""
+    if current == frozen:
+        return True
+    metadata = current["structData"]
+    return ("source_generation" in metadata and "source_generation" not in frozen["structData"]
+            and {**current, "structData": {k:v for k,v in metadata.items() if k != "source_generation"}} == frozen)

@@ -1,0 +1,157 @@
+"""Classify a bucket object against the selected datastore without guessing its version."""
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from uuid import UUID
+import re
+
+from app.domain.material_paths import IndexedPaths, comparison_path
+from app.domain.rag_versions import LIBRARIES, MIME_TYPES, digest
+
+
+GENERATION = re.compile(r"[1-9][0-9]{0,19}")
+DOCUMENT_ID = re.compile(r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,126}[a-zA-Z0-9])?")
+
+
+@dataclass(frozen=True)
+class DocumentEvidence:
+    uri: str
+    generation: str
+    checksum: str
+    scope_matches: bool
+    citation_keys: frozenset
+
+
+class OriginalIndex(IndexedPaths):
+    def __init__(self):
+        super().__init__()
+        self.documents = {}
+        self.conflicting_paths = set()
+
+    def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name):
+        claimed = metadata.get("source_relative_path")
+        if isinstance(claimed, str) and claimed.startswith(lib.folder + "/") and claimed != path:
+            self.conflicting_paths.add(comparison_path(claimed))
+        if uri.startswith("gs://") and path is None:
+            # A document in this store points to the corresponding path in a
+            # different bucket. Its apparent BU/library ownership is ambiguous.
+            foreign_path = uri[5:].partition("/")[2]
+            if foreign_path.startswith(lib.folder + "/"):
+                self.conflicting_paths.add(comparison_path(foreign_path))
+        if not document_id:
+            return
+        expected = {"space_id": lib.bu, "source_relative_path": path}
+        if lib.bu == "lcs":
+            expected.update(rag_alias=LIBRARIES[lib.id].alias, source_scope=LIBRARIES[lib.id].scope)
+        else:
+            expected["source_scope"] = "misw_" + lib.folder.lower()
+        scope_matches = valid_name and all(key not in metadata or metadata[key] == value
+                                           for key, value in expected.items())
+        if "source_ownership" in metadata:
+            envelope = metadata["source_ownership"]
+            provenance = envelope.get("provenance") if isinstance(envelope, dict) else None
+            identity = {"source_id": document_id, "doc_id": document_id,
+                        "uri": uri, "source_scope": expected["source_scope"]}
+            scope_matches = scope_matches and isinstance(provenance, dict) and all(
+                provenance.get(key) == value for key, value in identity.items())
+        version = metadata.get("source_generation", "")
+        checksum = metadata.get("content_sha256", "")
+        evidence = DocumentEvidence(uri, version if isinstance(version, str) else "",
+                                    checksum if isinstance(checksum, str) else "", scope_matches, frozenset(citation_keys))
+        # The same ID can appear twice during paged enumeration when a concurrent
+        # update changes its source, version, or scope. Never choose either result.
+        if self.documents.setdefault(document_id, evidence) != evidence:
+            self.documents[document_id] = None
+
+
+@dataclass(frozen=True)
+class LegacyReceiptPointer:
+    owner: str
+    batch: str
+    file: str
+
+    @classmethod
+    def from_tags(cls, lib, row, tags, checksum):
+        # A GCS custom checksum may survive an overwrite. It locates a proof,
+        # but cannot establish a registered generation by itself.
+        if not isinstance(tags, dict) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
+            return None
+        if tags.get("sha256") != checksum or row["documentId"] != "v-" + digest([lib.id, row["path"], checksum])[:40]:
+            return None
+        owner = tags.get("monitor-owner", "")
+        if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner):
+            return None
+        batch, file = tags.get("monitor-batch"), tags.get("monitor-file") or tags.get("monitor-source-file")
+        try:
+            if str(UUID(batch)) == batch and str(UUID(file)) == file:
+                return cls(owner, batch, file)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return None
+
+    def confirms(self, record, source, checksum):
+        if not isinstance(record, dict) or record.get("phase") != "completed":
+            return False
+        entries = record.get("entries")
+        entry = entries.get(self.file) if isinstance(entries, dict) else None
+        if not isinstance(entry, dict) or entry.get("status") != "verified" or entry.get("generation") != source["generation"]:
+            return False
+        row = entry.get("row")
+        return (isinstance(row, dict) and row.get("id") == source["documentId"]
+                and isinstance(row.get("content"), dict) and row["content"].get("uri") == source["uri"]
+                and isinstance(row.get("structData"), dict) and row["structData"].get("content_sha256") == checksum)
+
+
+class OriginalInventory:
+    def __init__(self, snapshot):
+        self.sources, sources_complete, self.index, index_complete, self.unlinked = snapshot
+        self.complete = sources_complete and index_complete
+        self.spellings = {}
+        for path in self.sources.keys() | self.index.keys():
+            self.spellings.setdefault(comparison_path(path), set()).add(path)
+
+    def classify(self, source):
+        path, uri = source["path"], source["uri"]
+        ids = sorted(self.index.get(path) or ())
+        result = {**source, "registrationStatus": "review", "reason": "", "docIds": ids,
+                  "documentId": ids[0] if len(ids) == 1 else None}
+
+        def review(reason):
+            return {**result, "reason": reason}
+
+        if not self.complete:
+            return review("原本または検索登録の一覧を最後まで照合できませんでした。再読み込みしてください。")
+        if not GENERATION.fullmatch(str(source.get("generation", ""))) or self.sources.get(path) != source:
+            return review("一覧の表示中に原本が変更されたか、版を確認できません。再読み込みしてください。")
+        if path in self.index and self.index[path] is None:
+            return review("文書IDと登録先の対応を確認できません。管理者に確認してください。")
+        if len(ids) > 1:
+            return review("この原本に複数の文書IDが登録されています。登録先を確認してください。")
+        if ids and not DOCUMENT_ID.fullmatch(ids[0]):
+            return review("登録済みの文書IDを確認できません。管理者に確認してください。")
+        evidence = self.index.documents.get(ids[0]) if ids else None
+        if ids and (evidence is None or not evidence.scope_matches or evidence.uri != uri):
+            return review("文書IDの登録先、BU、または原本のパスが一致しません。登録先を確認してください。")
+        keys = {comparison_path(path)}
+        if evidence:
+            keys.update(evidence.citation_keys)
+        for key in keys:
+            if key in self.index.conflicting_paths:
+                return review("同じ保存先を示す検索資料のバケットまたは原本のパスが一致しません。登録先を確認してください。")
+            if self.spellings.get(key, set()) - {path}:
+                return review("大文字・小文字や文字の表記だけが異なる原本または検索登録があります。保存先を確認してください。")
+            if self.index.citations.get(key, set()) - {(path, i) for i in ids}:
+                return review("同じ SharePoint リンクを使う別の検索登録があります。引用先を確認してください。")
+        if evidence:
+            if not evidence.generation:
+                return {**review("文書IDは見つかりましたが、登録時の原本の版を確認できません。"),
+                        "reasonCode": "unknown_generation"}
+            if evidence.generation != str(source["generation"]):
+                return review("登録時の原本と現在の原本の版が異なります。差し替えの対象を確認してください。")
+            return {**result, "registrationStatus": "registered"}
+        if self.unlinked:
+            return review("原本の保存先が記録されていない検索資料があり、この原本の登録有無を確認できません。")
+        if PurePosixPath(path).suffix.lower() not in MIME_TYPES:
+            return review("この形式は RAG検索に登録できません。PDF・TXT・DOCX・PPTX・XLSX が対象です。")
+        if source["size"] < 1:
+            return review("原本が空のため登録できません。ファイルの内容を確認してください。")
+        return {**result, "registrationStatus": "eligible"}

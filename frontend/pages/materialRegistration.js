@@ -4,6 +4,7 @@ import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 const active = new Set(["preparing", "importing", "verifying"]);
 const states = new Set(["not_started", ...active, "completed", "failed"]);
 const fileStates = new Set(["pending", "prepared", "verified", "blocked"]);
+const originalFileStates = new Set(["queued", "importing", "verifying", "verified", "failed"]);
 const statusError = "この受付の登録状況を確認できません。状況を再読み込みしてください。";
 const stages = {
   preparing: "原本を照合し、登録用のメタデータを準備しています",
@@ -29,7 +30,7 @@ export class MaterialRegistration {
     this.controller = new AbortController();
     this.signal = AbortSignal.any([parentSignal, this.controller.signal]);
     this.path = "/" + encodeURIComponent(batch.batchId) + "/registration";
-    this.files = batch.files.filter(file => file.status === "uploaded");
+    this.files = batch.mode === "existing" ? batch.files : batch.files.filter(file => file.status === "uploaded");
     this.items = new Map();
     this.receipt = null;
     this.error = "";
@@ -50,12 +51,27 @@ export class MaterialRegistration {
     const receipt = await this.request(this.path + path, options);
     this.signal.throwIfAborted();
     if (epoch !== this.epoch) return false;
-    if (receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
+    return this.accept(receipt);
+  }
+
+  accept(receipt) {
+    const existing = this.batch.mode === "existing";
+    const acceptedStates = existing ? originalFileStates : fileStates;
+    if (!receipt || existing && receipt.kind !== "existing_originals" || receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
         || !states.has(receipt.state) || !Array.isArray(receipt.files) || !validDispatch(receipt.dispatch)) throw new Error(statusError);
     const items = new Map(receipt.files.map(row => [row.fileId, row]));
     if (items.size !== this.files.length || receipt.files.length !== items.size
-        || this.files.some(file => !fileStates.has(items.get(file.fileId)?.status)
-          || items.get(file.fileId).path !== file.targetPath)) throw new Error(statusError);
+        || this.files.some(file => {
+          const result = items.get(file.fileId);
+          return !acceptedStates.has(result?.status) || result.path !== file.targetPath || existing && (
+            result.generation !== file.generation || result.status === "verified" && !result.documentId);
+        })) throw new Error(statusError);
+    if (existing) {
+      const ids = receipt.files.map(row => row.documentId).filter(Boolean);
+      if (ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length ||
+          receipt.files.some(row => this.items.get(row.fileId)?.documentId && this.items.get(row.fileId).documentId !== row.documentId))
+        throw new Error(statusError);
+    }
     const eligible = receipt.files.filter(row => row.status !== "blocked");
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
     const changed = JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
@@ -132,7 +148,7 @@ export class MaterialRegistration {
       try {
         await this.read();
         if (active.has(this.receipt.state) && !this.background) this.recheck = "受付を確認しました。この受付から登録を続けられます。";
-        else if (this.receipt.state === "not_started") this.error = e.message;
+        else if (["not_started", "failed"].includes(this.receipt.state)) this.error = e.message;
       } catch {
         if (!this.signal.aborted) { this.receipt = null; this.items.clear(); this.error = statusError; }
       }

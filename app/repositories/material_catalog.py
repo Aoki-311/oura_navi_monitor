@@ -1,4 +1,5 @@
 """Read-only, BU-scoped inventory of original objects and Vertex document references."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
 from threading import Lock
@@ -10,8 +11,9 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from requests import RequestException
 
-from app.domain.material_paths import IndexedPaths, citation_paths
-from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER
+from app.domain.material_originals import GENERATION, LegacyReceiptPointer, OriginalIndex, OriginalInventory
+from app.domain.material_paths import citation_paths, comparison_path
+from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,8 @@ class MaterialCatalog:
 
     @staticmethod
     def _objects(http, lib, prefix, token, *, directory=False):
-        params = {"prefix": prefix, "fields": "items(name,size,generation),prefixes,nextPageToken",
+        fields = "name,size,generation,metadata" if directory else "name,size,generation"
+        params = {"prefix": prefix, "fields": f"items({fields}),prefixes,nextPageToken",
                   "maxResults": 200 if directory else 1000}
         if directory:
             params["delimiter"] = "/"
@@ -98,6 +101,9 @@ class MaterialCatalog:
                 "uri": f"gs://{lib.bucket}/{path}", "generation": item["generation"], "size": int(item["size"])}
 
     def folders(self, lib, folder, token):
+        return self._folder_listing(lib, folder, token)[0]
+
+    def _folder_listing(self, lib, folder, token):
         if not safe_path(lib, folder):
             raise ValueError("対象ライブラリのフォルダを指定してください。")
         prefix = folder + "/"
@@ -108,11 +114,11 @@ class MaterialCatalog:
             path = sub.removesuffix("/")
             if sub.startswith(prefix) and safe_path(lib, path) and "/" not in path[len(prefix):]:
                 children.append({"name": path.rsplit("/", 1)[-1], "path": path})
-        return {"prefix": folder, "folders": children,
-                "files": [self._file(lib, item) for item in page.get("items", [])
-                          if item["name"].startswith(prefix) and "/" not in item["name"][len(prefix):]
-                          and business_file(lib, item["name"])],
-                "nextPageToken": page.get("nextPageToken", "")}
+        items = [item for item in page.get("items", []) if item["name"].startswith(prefix)
+                 and "/" not in item["name"][len(prefix):] and business_file(lib, item["name"])]
+        listing = {"prefix": folder, "folders": children, "files": [self._file(lib, item) for item in items],
+                   "nextPageToken": page.get("nextPageToken", "")}
+        return listing, {item["name"]: item["metadata"] for item in items if item.get("metadata")}
 
     @staticmethod
     def _documents(http, lib, token):
@@ -125,7 +131,7 @@ class MaterialCatalog:
         return response.json()
 
     def _scan(self, lib, *, index):
-        values = IndexedPaths() if index else {}
+        values = OriginalIndex() if index else {}
         deadline = self.clock() + _SCAN_SECONDS
         token = ""
         unlinked = False
@@ -144,10 +150,23 @@ class MaterialCatalog:
                     if index:
                         page = self._documents(http, lib, token)
                         for doc in page.get("documents", []):
-                            uri = (doc.get("content") or {}).get("uri", "")
-                            doc_id = doc.get("id") or doc.get("name", "").rsplit("/", 1)[-1]
+                            if not isinstance(doc, dict):
+                                unlinked = True
+                                continue
+                            content = doc.get("content")
+                            uri = content.get("uri") if isinstance(content, dict) else None
+                            uri = uri if isinstance(uri, str) else ""
+                            name = doc.get("name") if isinstance(doc.get("name"), str) else ""
+                            parent, _, tail = name.rpartition("/")
+                            doc_id = doc.get("id") if isinstance(doc.get("id"), str) else tail
                             source = uri[len(bucket_prefix):] if uri.startswith(bucket_prefix) else None
-                            for key in citation_paths(lib, doc.get("structData") or {}):
+                            meta = doc.get("structData") or {}
+                            metadata = meta if isinstance(meta, dict) else {}
+                            citations = citation_paths(lib, metadata)
+                            valid_name = bool(tail and parent + "/" in expected_parents and tail == doc.get("id", tail))
+                            values.observe(lib, source, uri, doc_id, metadata, citations,
+                                           valid_name=valid_name and isinstance(meta, dict))
+                            for key in citations:
                                 values.citations.setdefault(key, set()).add((source, doc_id))
                             if not uri:
                                 unlinked = True
@@ -157,8 +176,7 @@ class MaterialCatalog:
                             path = uri[len(bucket_prefix):]
                             if not business_file(lib, path):
                                 continue
-                            parent, _, tail = doc.get("name", "").rpartition("/")
-                            if parent + "/" not in expected_parents or not tail or doc.get("id", tail) != tail:
+                            if not valid_name:
                                 values[path] = None
                             elif (previous := document_paths.setdefault(tail, path)) != path:
                                 # A concurrent rewrite may surface the same ID on two pages.
@@ -194,6 +212,84 @@ class MaterialCatalog:
             ttl = 30 if source_complete and index_complete else 3
             self._cache[lib.id] = (self.clock() + ttl, result)
             return result
+
+    def originals(self, lib, folder, token):
+        page, tags = self._folder_listing(lib, folder, token)
+        if page["files"]:
+            inventory = OriginalInventory(self._snapshot(lib, fresh=True))
+            page["files"] = [inventory.classify(source) for source in page["files"]]
+            self._match_legacy_receipts(lib, inventory, page["files"], tags)
+        return page
+
+    def _legacy_receipt(self, lib, key):
+        from app.repositories.material_storage import MaterialStorage
+        owner, batch = key
+        path = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/{owner}/registrations/{batch}.json"
+        try:
+            with self.sessions() as http:
+                storage = MaterialStorage(http, lib)
+                # One atomic read. Only a completed receipt can attest a version.
+                response = http.get(storage.object_url(path), params={"alt": "media"}, timeout=(2, 3))
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                return response.json()
+        except (ValueError,) + CLOUD_ERRORS:
+            return None
+
+    def _match_legacy_receipts(self, lib, inventory, rows, tags):
+        # Never enumerate another administrator's history. Only check the exact
+        # receipts referenced by this directory page. Bound optional cloud reads
+        # to one parallel wave so an old catalogue cannot hold up folder browsing.
+        groups = {}
+        for row in rows:
+            if row.get("reasonCode") != "unknown_generation" or row["path"] not in tags:
+                continue
+            checksum = inventory.index.documents[row["documentId"]].checksum
+            ptr = LegacyReceiptPointer.from_tags(lib, row, tags[row["path"]], checksum)
+            if ptr:
+                key = (ptr.owner, ptr.batch)
+                if key in groups or len(groups) < 8:
+                    groups.setdefault(key, []).append((ptr, row, checksum))
+        if not groups:
+            return
+        with ThreadPoolExecutor(max_workers=len(groups)) as workers:
+            for key, record in zip(groups, workers.map(lambda key: self._legacy_receipt(lib, key), groups)):
+                for ptr, row, checksum in groups[key]:
+                    if ptr.confirms(record, row, checksum):
+                        row.update(registrationStatus="registered", reason="")
+                        row.pop("reasonCode", None)
+
+    def select_originals(self, lib, selections, *, fresh=True):
+        # Trust only paths and immutable generations. Derive URI, size and
+        # datastore ownership from our catalogue, never from browser fields.
+        requested = {}
+        spellings = set()
+        for selection in selections:
+            path, generation = selection["path"], selection["generation"]
+            if not business_file(lib, path) or not isinstance(generation, str) or not GENERATION.fullmatch(generation):
+                raise VersionConflict("対象ライブラリの原本と版を選び直してください。")
+            key = comparison_path(path)
+            if key in spellings:
+                raise VersionConflict("同じ原本が複数回選択されています。")
+            spellings.add(key)
+            requested[path] = generation
+        if not requested:
+            raise VersionConflict("登録する原本を選択してください。")
+        inventory = OriginalInventory(self._snapshot(lib, fresh=fresh))
+        if not inventory.complete:
+            raise InventoryUnavailable("原本と検索登録の一覧を照合できません。再読み込みしてください。")
+        selected = {}
+        for path, generation in requested.items():
+            source = inventory.sources.get(path)
+            if not source or str(source["generation"]) != generation:
+                raise VersionConflict(f"{path}：選択後に原本が変更されました。再読み込みして選び直してください。")
+            state = inventory.classify(source)
+            if state["registrationStatus"] != "eligible":
+                reason = state["reason"] or "この版は登録済みです。"
+                raise VersionConflict(f"{path}：{reason}")
+            selected[path] = state
+        return selected
 
     def lookup(self, lib, query, *, fresh=False):
         query = normalize("NFC", query.strip()).casefold()

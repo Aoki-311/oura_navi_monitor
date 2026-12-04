@@ -76,6 +76,12 @@ class Cloud:
         self.manifest = data
         return "99"
 
+    def reserve_uploaded_registration(self, item, batch_id, owner):
+        from app.services.material_upload_batches import MaterialUploadBatches
+        from app.domain.material_paths import path_reservation
+        MaterialUploadBatches.reserve_add(self.storage, None, LIB, path_reservation(LIB, item["targetPath"]),
+                                          {"owner":owner, "uploadRegistration":batch_id, "fileId":item["fileId"]})
+
     def current_document(self, row):
         doc = self.docs.get(row["id"])
         if doc and doc != row:

@@ -13,7 +13,7 @@ from app.domain.rag_versions import MIME_TYPES, VersionConflict, replacement_met
 from app.repositories.material_catalog import InventoryUnavailable, MaterialCatalog
 from app.repositories.material_storage import MaterialStorage
 from app.repositories.rag_versions import VertexLibrary
-from app.services.material_manifests import build_registration_row
+from app.services.material_manifests import build_registration_row, matches_confirmed_row
 from app.services.rag_versions import matches
 
 
@@ -51,6 +51,84 @@ class RegistrationCloud:
         self.storage = MaterialStorage(http, lib)
         self.index = RegistrationIndex(lib)
         self.index.http = http
+
+    def original_selection(self, selections):
+        catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
+        return catalog.select_originals(self.lib, selections)
+
+    def hash_original(self, source):
+        # Pin the read itself to the confirmed generation. Do not buffer or
+        # annotate pre-existing objects; their metadata may belong to other tools.
+        checksum = sha256()
+        size = 0
+        with self.storage.http.get(self.storage.object_url(source["path"]),
+                                   params={"alt": "media", "generation": source["generation"]},
+                                   timeout=(5, 40), stream=True) as response:
+            if response.status_code in (404, 412):
+                raise VersionConflict("原本が変更されました。フォルダで現在の版を選び直してください。")
+            response.raise_for_status()
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                size += len(chunk)
+                if size > source["size"]:
+                    raise VersionConflict("原本のサイズが確認時と異なります。現在の版を選び直してください。")
+                checksum.update(chunk)
+        if size != source["size"]:
+            raise InventoryUnavailable("the pinned original could not be read completely")
+        return checksum.hexdigest()
+
+    def check_source_upload_receipt(self, source, row):
+        """A pre-upgrade ordinary Job may be importing without the new path marker."""
+        from uuid import UUID
+        from app.services.material_registrations import RegistrationContext
+        from app.services.material_upload_batches import StoredOwner, UploadIssue, paths
+
+        info = self.storage.metadata(source["path"])
+        if not info or str(info["generation"]) != source["generation"]:
+            raise VersionConflict("原本が変更されました。現在の版を選び直してください。")
+        tags = info.get("metadata") or {}
+        if not all(key in tags for key in ("monitor-owner", "monitor-batch", "monitor-file")):
+            return
+        try:
+            owner = StoredOwner(tags["monitor-owner"])
+            batch = UUID(tags["monitor-batch"])
+            key = str(UUID(tags["monitor-file"]))
+            base = paths(self.lib, owner)
+            stored, _ = self.storage.receipt(f"{base}/registrations/{batch}.json")
+            if stored is None:
+                return
+            ctx = RegistrationContext(self.lib, owner, batch, self)
+            ctx.validate(stored)
+            item = ctx.items[key]
+            if (item["targetPath"] != source["path"] or item["generation"] != source["generation"]
+                    or item["sha256"] != row["structData"]["content_sha256"]):
+                raise ValueError("upload identity mismatch")
+        except (ValueError, TypeError, KeyError, UploadIssue) as exc:
+            raise VersionConflict("保管時の受付と現在の原本を照合できません。資料を確認してください。") from exc
+        entry = stored["entries"][key]
+        if entry["status"] == "blocked" or stored["phase"] == "completed":
+            return
+        if stored["phase"] != "failed" or stored.get("unknown") or stored["resume"] in {"importing","verifying"}:
+            raise UploadIssue(409, "同じ原本のアップロード受付で検索登録が進行中です。その受付の完了後に再確認してください。")
+
+    def check_original_registration(self, source, row):
+        from app.domain.material_originals import OriginalInventory
+
+        catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
+        self.check_source_upload_receipt(source, row)
+        inventory = OriginalInventory(catalog._snapshot(self.lib, fresh=True))
+        if not inventory.complete:
+            raise InventoryUnavailable("incomplete original registration inventory")
+        current = inventory.sources.get(source["path"])
+        if (not current or current["generation"] != source["generation"] or current["size"] != source["size"]):
+            raise VersionConflict("原本が確認時の版から変わりました。フォルダで現在の版を選び直してください。")
+        verdict = inventory.classify(current)
+        if verdict["registrationStatus"] == "eligible":
+            # Even if its URL or URI has changed, another document could have our ID.
+            self.current_document(row)
+            return
+        if verdict["registrationStatus"] == "registered" and verdict["documentId"] == row["id"] and self.current_document(row):
+            return
+        raise VersionConflict(verdict["reason"] or "別の登録資料があります。文書IDと保存先を確認してください。")
 
     def references(self):
         catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
@@ -105,14 +183,15 @@ class RegistrationCloud:
                 raise VersionConflict("旧資料の内容または検索登録が変わりました。旧資料を選び直してください。")
             if not replacement_metadata_supported(document):
                 raise VersionConflict("旧資料の閲覧制限または個別の登録設定を引き継げません。管理者に確認してください。")
-        row = build_registration_row(self.lib, item, item["targetPath"], document)
+        row = build_registration_row(self.lib, item, item["targetPath"], document,
+                                     source_generation=item["generation"] if not old else None)
         if old and row["id"] == old["docId"]:
             raise VersionConflict("新版と旧版の文書IDが重なっています。")
         return row
 
     def prepare(self, item, batch_id, owner, expected):
         data = self.check_file(item, batch_id, owner, read_bytes=True)
-        if self.row(item) != expected:
+        if not matches_confirmed_row(self.row(item), expected):
             raise VersionConflict("確認時のメタデータと一致しません。")
         generation = item["generation"]
         if item.get("old"):
@@ -143,6 +222,14 @@ class RegistrationCloud:
                     if current == claim:
                         self.storage.save_receipt(key, {"available": True}, version, {})
         return generation
+
+    def reserve_uploaded_registration(self, item, batch_id, owner):
+        # An uploaded object may also appear in the "existing originals" folder.
+        # Both entry points must fence the same source until the import is settled.
+        from app.services.material_upload_batches import MaterialUploadBatches
+        key = path_reservation(self.lib, item["targetPath"])
+        marker = {"owner":owner, "uploadRegistration":batch_id, "fileId":item["fileId"]}
+        MaterialUploadBatches.reserve_add(self.storage, self.storage.http, self.lib, key, marker)
 
     def current_document(self, row):
         doc = self.index.document(row["id"])

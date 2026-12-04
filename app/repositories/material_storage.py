@@ -62,7 +62,7 @@ class MaterialStorage:
         response.raise_for_status()
         return True
 
-    def recent_receipts(self, prefix, limit, cursor):
+    def recent_receipts(self, prefix, limit, cursor, *, kind=None):
         # GCS lists in name order; only list metadata is needed to sort by
         # time. Never fetch every receipt body just to render its history row.
         before = None
@@ -90,7 +90,14 @@ class MaterialStorage:
                 order = (item["updated"], name)
                 if (name.startswith(prefix) and "/" not in name[len(prefix):] and name.endswith(".json")
                         and (before is None or order < before)):
-                    recent.append((order, item.get("metadata", {}).get("monitor-summary", "")))
+                    raw = item.get("metadata", {}).get("monitor-summary", "")
+                    if kind is not None:
+                        try:
+                            if self._unpack(raw).get("kind") != kind:
+                                continue
+                        except (ValueError, TypeError, UnicodeError, AttributeError) as exc:
+                            raise InventoryUnavailable("invalid registration summary") from exc
+                    recent.append((order, raw))
             recent = sorted(recent, key=lambda r: r[0], reverse=True)[:limit + 1]
             page_token = page.get("nextPageToken")
             if not page_token:

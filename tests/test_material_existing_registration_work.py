@@ -1,0 +1,303 @@
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from copy import deepcopy
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+import pytest
+from requests import ConnectionError
+
+from app.domain.rag_versions import VersionConflict
+from app.repositories.material_catalog import CATALOG
+from app.services.material_registrations import INDEX_WAIT, MaterialRegistrations
+from app.services.material_upload_batches import UploadIssue
+from test_material_registrations import Store
+
+
+class OriginalsCloud:
+    def __init__(self, lib):
+        self.lib = lib
+        self.storage = Store()
+        self.storage.http = None
+        self.index = self
+        self.sources, self.manifests, self.ops = {}, {}, {}
+        self.docs, self.rejections, self.search_hits = {}, set(), set()
+        self.ambiguous = False
+        self.waiting = False
+        self.pending_checks = 0
+
+    def source(self, name):
+        path = self.lib.folder + "/" + name
+        row = {"path":path, "generation":"12", "size":12}
+        self.sources[path] = row
+        return {"path":path, "generation":"12"}
+
+    def original_selection(self, files):
+        selected = {}
+        for f in files:
+            src = self.sources[f["path"]]
+            if src["generation"] != f["generation"]:
+                raise VersionConflict("stale original")
+            selected[f["path"]] = deepcopy(src)
+        return selected
+
+    def hash_original(self, src):
+        self.check_generation({"targetPath":src["path"]}, src["generation"])
+        return sha256(src["path"].encode()).hexdigest()
+
+    def check_generation(self, item, generation):
+        if self.sources[item["targetPath"]]["generation"] != generation:
+            raise VersionConflict("原本が変更されました。")
+
+    def check_original_registration(self, src, row):
+        self.check_generation({"targetPath":src["path"]}, src["generation"])
+        self.current_document(row)
+
+    def current_document(self, row):
+        if row["id"] not in self.docs:
+            return False
+        if self.docs[row["id"]] != row:
+            raise VersionConflict("異なる登録内容があります。")
+        return True
+
+    def write_manifest(self, path, body, batch):
+        row, = [json.loads(line) for line in body.splitlines()]
+        self.manifests[path] = row
+        self.storage.generations[path] = "99"
+        return "99"
+
+    def submit_manifest(self, uri):
+        op = "op-" + str(len(self.ops))
+        self.ops[op] = self.manifests[uri.split("/",3)[-1]]
+        if self.ambiguous:
+            self.ambiguous = False
+            raise ConnectionError("accepted but response lost")
+        return op
+
+    def imports_pending(self):
+        self.pending_checks += 1
+        return self.waiting
+
+    def valid_operation(self, op):
+        return op in self.ops
+
+    def operation(self, op):
+        row = self.ops[op]
+        if row["structData"]["title"] in self.rejections:
+            return "failed", {"category":"format"}
+        self.docs[row["id"]] = row
+        return "done", {}
+
+    def searchable(self, row):
+        return row["structData"]["title"] in self.search_hits
+
+
+def run(svc, lib, actor, batch, done, limit=50):
+    for _ in range(limit):
+        receipt = svc.advance(lib, actor, batch)
+        if done(receipt):
+            return receipt
+    raise AssertionError(receipt)
+
+
+def terminal(receipt):
+    return receipt["state"] in ("completed", "failed")
+
+
+@pytest.mark.parametrize("lib", [CATALOG["lcs-product-base_1791122993584"], CATALOG["misw-product-base_1795660923957"]], ids=["lcs","misw"])
+def test_real_selection_survives_restart_and_retry_preserves_verified_rows(lib):
+    clock = [2_000_000_000.]
+    cloud = OriginalsCloud(lib)
+    def new_service():
+        return MaterialRegistrations(nullcontext, lambda *args:cloud, lambda:clock[0])
+    svc = new_service()
+    batch, actor = str(uuid4()), "admin@example.com"
+    files = [cloud.source(n) for n in ("ok.pdf", "retry.pdf", "stale.pdf")]
+    receipt, won = svc.confirm_existing(lib, actor, batch, files)
+    assert won and all(f["status"] == "queued" for f in receipt["files"])
+    assert not svc.confirm_existing(lib, actor, batch, list(reversed(files)))[1]
+    assert svc.get(lib, actor, batch) == receipt
+    with pytest.raises(UploadIssue) as wrong_flow:
+        svc.accept_once(lib, actor, batch, [f["fileId"] for f in receipt["files"]])
+    assert wrong_flow.value.status == 409
+    cloud.sources[files[2]["path"]]["generation"] = "13"
+    cloud.rejections.add("retry.pdf")
+    cloud.search_hits.add("ok.pdf")
+    done = run(svc,lib,actor,batch,terminal)
+    assert [f["status"] for f in done["files"]] == ["verified","failed","failed"]
+    assert [f["retryable"] for f in done["files"]] == [False,True,False]
+    assert svc.get(lib, actor, batch) == done
+    svc = new_service()
+    assert svc.retry_once(lib,actor,batch)[1]
+    cloud.rejections.clear()
+    still_waiting = run(svc, lib, actor, batch, lambda r:r["state"] == "verifying")
+    assert still_waiting["files"][1]["status"] == "verifying"
+    cloud.search_hits.add("retry.pdf")
+    final = run(svc, lib, actor, batch, terminal)
+    assert final["state"] == "failed" and not final["retryable"]
+    assert [f["status"] for f in final["files"]] == ["verified","verified","failed"]
+    assert Counter(row["structData"]["title"] for row in cloud.ops.values()) == {"ok.pdf":1,"retry.pdf":2}
+    assert set(cloud.docs) == {f["documentId"] for f in final["files"][:2]}
+    for doc in cloud.docs.values():
+        assert doc["structData"]["source_generation"] == "12" and doc["structData"]["space_id"] == lib.bu
+        assert doc["content"]["uri"].startswith(f"gs://{lib.bucket}/{lib.folder}/")
+    with pytest.raises(UploadIssue) as stale:
+        svc.confirm_existing(lib, actor, str(uuid4()), [files[2]])
+    assert stale.value.status == 409
+
+
+def test_separate_admins_share_path_guard_and_do_not_import_twice():
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    svc = MaterialRegistrations(nullcontext, lambda *args:cloud)
+    src = cloud.source("same.pdf")
+    cloud.search_hits.add("same.pdf")
+    owners = [(u+"@example.org",str(uuid4())) for u in ("a","b")]
+    with ThreadPoolExecutor(2) as pool:
+        accepted = list(pool.map(lambda who: svc.confirm_existing(lib,*who,[src]), owners))
+        first = list(pool.map(lambda who: svc.advance(lib,*who), owners))
+    assert all(won for _,won in accepted)
+    states = [s["state"] for s in first]
+    assert sorted(states) == ["failed","importing"]
+    winning = states.index("importing")
+    assert run(svc,lib,*owners[winning],terminal)["state"] == "completed"
+    assert svc.retry_once(lib,*owners[1-winning])[1]
+    assert run(svc,lib,*owners[1-winning],terminal)["state"] == "completed"
+    assert len(cloud.ops) == 1
+
+
+def test_lost_import_receipt_waits_for_index_and_only_its_own_file():
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    now = [2_000_000_000.]
+    svc = MaterialRegistrations(nullcontext, lambda *args:cloud, lambda:now[0])
+    unknown = ("admin@example.org",str(uuid4()))
+    other = ("admin@example.org",str(uuid4()))
+    svc.confirm_existing(lib,*unknown,[cloud.source("first.pdf")])
+    cloud.ambiguous = True
+    run(svc,lib,*unknown,lambda r:r["state"] == "verifying")
+    cloud.waiting = True
+    now[0] += INDEX_WAIT + 1
+    assert run(svc,lib,*unknown,terminal)["retryable"]
+    svc.retry_once(lib,*unknown)
+    assert run(svc,lib,*unknown,lambda r:r["state"] == "verifying")
+    assert len(cloud.ops) == 1 and cloud.pending_checks == 1
+    svc.confirm_existing(lib,*other,[cloud.source("other.pdf")])
+    cloud.search_hits.add("other.pdf")
+    assert run(svc,lib,*other,terminal)["state"] == "completed"
+    op = cloud.ops["op-0"]
+    cloud.docs[op["id"]] = op
+    cloud.search_hits.add("first.pdf")
+    assert run(svc,lib,*unknown,terminal)["state"] == "completed"
+    assert cloud.pending_checks == 1 and len(cloud.ops) == 2
+
+
+def test_accepted_legacy_upload_is_detected_before_any_backfill_import(monkeypatch):
+    from app.repositories.material_registration import RegistrationCloud
+    from app.services.material_upload_batches import paths
+    from test_material_registrations import ACTOR, LIB, scenario
+
+    svc, fake, batch, ids, _ = scenario(("pre-upgrade.pdf",))
+    accepted = svc.confirm(LIB, ACTOR, batch, ids)
+    source = {"path": accepted["files"][0]["path"], "generation":"101"}
+    receipts = paths(LIB, ACTOR)
+    upload_record = fake.storage.receipt(f"{receipts}/batches/{batch}.json")[0]
+    entry = upload_record["files"][0]
+    row = fake.row(entry)  # the previously confirmed row predates source_generation
+    assert "source_generation" not in row["structData"]
+    cloud = RegistrationCloud(None, LIB)
+    cloud.storage, cloud.index = fake.storage, fake.index
+    metadata = fake.storage.metadata
+    tags = {"monitor-owner":receipts.rsplit("/",1)[-1], "monitor-batch":batch, "monitor-file":ids[0]}
+    monkeypatch.setattr(cloud.storage, "metadata", lambda path:{"generation":"101","metadata":tags}
+                        if path == source["path"] else metadata(path))
+    for _ in range(3):
+        with pytest.raises(UploadIssue, match="進行中") as active:
+            cloud.check_source_upload_receipt(source, row)
+        assert active.value.status == 409
+        svc.advance(LIB, ACTOR, batch)
+    fake.op_state = "done"
+    fake.docs.update(fake.rows)
+    fake.search_hits.update(fake.rows)
+    assert run(svc, LIB, ACTOR, batch, terminal)["state"] == "completed"
+    cloud.check_source_upload_receipt(source, row)
+    assert len(fake.imports) == 1
+
+
+def test_upload_and_existing_flow_agree_on_new_metadata_but_accept_preupgrade_rows():
+    from app.repositories.material_registration import RegistrationCloud
+    from app.services.material_manifests import build_registration_row, matches_confirmed_row
+    from app.services.existing_material_registrations import row_for
+    lib = CATALOG["lcs-product-base_1791122993584"]
+    entry = {"path":lib.folder + "/文書.pdf", "sha256":sha256(b"PDF").hexdigest(), "generation":"456"}
+    upload = {"targetPath":entry["path"],"status":"uploaded","generation":"456","sha256":entry["sha256"]}
+    current = RegistrationCloud(None, lib).row(upload)
+    assert current == row_for(lib, entry)
+    previous = build_registration_row(lib, upload, entry["path"])
+    assert matches_confirmed_row(current, previous)
+    wrong = deepcopy(previous)
+    wrong["structData"]["title"] = "other"
+    assert not matches_confirmed_row(current, wrong)
+    stale = deepcopy(current)
+    stale["structData"]["source_generation"] = "455"
+    assert not matches_confirmed_row(current, stale)
+
+
+def test_changed_source_during_unknown_import_is_observed_without_resubmission_then_unlocks():
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud = OriginalsCloud(lib)
+    now = [2_000_000_000.]
+    svc = MaterialRegistrations(nullcontext, lambda *args:cloud, lambda:now[0])
+    old = ("owner@example.org",str(uuid4()))
+    claimant = ("new@example.org",str(uuid4()))
+    src = cloud.source("edition.pdf")
+    svc.confirm_existing(lib,*old,[src])
+    cloud.ambiguous = cloud.waiting = True
+    run(svc,lib,*old,lambda r:r["state"] == "verifying")
+    new_generation = {**src, "generation":"13"}
+    cloud.sources[src["path"]]["generation"] = "13"
+    observed = svc.advance(lib,*old)
+    assert observed["state"] == "verifying" and len(cloud.ops) == 1
+    svc.confirm_existing(lib,*claimant,[new_generation])
+    assert run(svc,lib,*claimant,terminal)["retryable"]
+    now[0] += INDEX_WAIT+1
+    blocked = run(svc,lib,*old,terminal)
+    assert blocked["retryable"] and len(cloud.ops) == 1
+    cloud.waiting = False
+    svc.retry_once(lib,*old)
+    retired = run(svc,lib,*old,terminal)
+    assert not retired["retryable"] and "変更" in retired["files"][0]["error"]
+    assert len(cloud.ops) == 1
+    svc.retry_once(lib,*claimant)
+    assert svc.advance(lib,*claimant)["state"] == "importing"
+
+
+def test_ordinary_upload_confirmation_and_other_admin_backfill_share_one_import(monkeypatch):
+    from app.repositories.material_registration import RegistrationCloud
+    from test_material_registrations import ACTOR, LIB, scenario
+
+    normal, upload_cloud, upload_batch, ids, clock = scenario(("mixed.pdf",))
+    original_cloud = OriginalsCloud(LIB)
+    original_cloud.storage = upload_cloud.storage
+    original_cloud.storage.http = None
+    original_cloud.docs = upload_cloud.docs
+    original = MaterialRegistrations(nullcontext, lambda *_:original_cloud, lambda:clock[0])
+    person, batch = "another-admin@example.org", str(uuid4())
+    selected = original_cloud.source("mixed.pdf")
+    selected["generation"] = "101"
+    original_cloud.sources[selected["path"]]["generation"] = "101"
+    monkeypatch.setattr(original_cloud,"hash_original",lambda src:sha256(b"mixed.pdf").hexdigest())
+    monkeypatch.setattr(upload_cloud,"row",RegistrationCloud(None, LIB).row)
+    assert original.confirm_existing(LIB,person,batch,[selected])[1]
+    assert original.advance(LIB,person,batch)["state"] == "importing"
+    normal.confirm(LIB,ACTOR,upload_batch,ids)
+    assert run(normal,LIB,ACTOR,upload_batch,terminal)["retryable"]
+    original_cloud.search_hits.add("mixed.pdf")
+    completed = run(original,LIB,person,batch,terminal)
+    assert completed["state"] == "completed"
+    upload_cloud.search_hits.add(completed["files"][0]["documentId"])
+    assert normal.retry_once(LIB,ACTOR,upload_batch)[1]
+    assert run(normal,LIB,ACTOR,upload_batch,terminal)["state"] == "completed"
+    assert len(original_cloud.ops) == 1 and not upload_cloud.imports

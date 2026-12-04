@@ -1,0 +1,118 @@
+const { test, expect } = require("@playwright/test");
+
+const library = {id:"misw-example", bu:"misw", bucket:"misw_rag_source", folder:"原本"};
+const folder = library.folder;
+const features = {uploadEnabled:true, registrationEnabled:true, existingRegistrationEnabled:true,
+  registrationBackground:true, maxFileBytes:2000000, maxFiles:8};
+
+async function setup(page) {
+  const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false};
+  const files = ["資料A.pdf","資料B.pdf","登録済み.pdf","要確認.pdf"].map((name,i) =>
+    ({name,path:folder+"/"+name,generation:String(100+i), size:80,registrationStatus:["eligible","eligible","registered","review"][i],
+      reason:i===3 ? "引用先のリンクが別の資料と重複しています。" : "", documentId:i===2 ? "previous-id" : ""}));
+  await page.route("**/api/admin/materials/**", async route => {
+    const req = route.request(), url=new URL(req.url()), path=url.pathname;
+    const send=(obj,status=200)=>route.fulfill({status,json:obj});
+    if (api.denied) return send({},403);
+    if (path.endsWith("/libraries")) return send({libraries:[library],...features});
+    if (path.endsWith("/originals")) return send({folders:[], files:files.map(f =>
+      ({...f,generation:api.changed && f===files[0] ? "200":f.generation})),nextPageToken:""});
+    if (path.endsWith("/uploads")) return send({batches:[],nextPageToken:""});
+    if (path.endsWith("/original-registrations")) {
+      if (req.method()==="GET") {
+        const receipts=api.receipt ? [{...api.receipt,fileCount:api.receipt.files.length}] : [];
+        if (api.historyWait) await api.historyWait;
+        return send({receipts,nextPageToken:""});
+      }
+      api.post.push(req.postDataJSON());
+      if (api.reject) { api.changed=true; return send({detail:"原本が更新されました。改めて選んでください。"},409); }
+      const {confirmed,batchId,files:selected}=api.post.at(-1);
+      expect(confirmed).toBe(true);
+      api.receipt={batchId,kind:"existing_originals",bu:library.bu,library:library.id,state:"preparing",
+        dispatch:{state:"running",reason:"",canResume:false,token:"dispatch01"},retryable:false,error:"",
+        files:selected.map((f,i)=>({...f,fileId:"file-"+i,documentId:"doc-"+i,status:"queued",retryable:false,error:""}))};
+      if (api.lost) return route.abort();
+      return send(api.receipt);
+    }
+    if (path.endsWith("/registration")) return send(api.receipt,api.receipt?200:404);
+    if (path.endsWith("/advance")) {
+      api.retries.push(req.postDataJSON());expect(req.postDataJSON()).toEqual({retry:true});
+      api.receipt.files[1].status="verifying";api.receipt.files[1].error="";api.receipt.state="verifying";api.receipt.retryable=false;
+      return send(api.receipt);
+    }
+    throw new Error("unexpected materials request "+req.method()+" "+path);
+  });
+  return api;
+}
+
+async function open(page) {
+  await page.goto("/dashboard?page=materials");
+  await page.locator("[data-material-bu=misw]").click();
+  await page.locator('[data-material-library="'+library.id+'"]').click();
+}
+const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
+const submit = (page) => page.locator("[data-material-original-confirm]");
+
+test("existing originals require explicit consent and recover the same partially completed receipt after reload",async({page})=>{
+  const api=await setup(page);
+  let releaseHistory;
+  api.historyWait=new Promise(resolve=>{ releaseHistory=resolve; });
+  await open(page);
+  await expect(original(page,"登録済み.pdf")).toBeDisabled();
+  const registered = page.locator('[data-material-original-status="registered"]');
+  await registered.getByText("照合情報").click();
+  await expect(registered).toContainText("原本の版　102");
+  await expect(registered).toContainText("previous-id");
+  await expect(original(page,"要確認.pdf")).toBeDisabled();
+  await expect(page.locator('[data-material-original-status=review]')).toContainText("引用先");
+  await original(page,"資料A.pdf").check();await original(page,"資料B.pdf").check();
+  await page.locator("[data-material-original-review]").click();
+  const preview=page.locator("[data-original-preview]");
+  for(const text of ["2件","MisW",library.id,folder+"/資料A.pdf",folder+"/資料B.pdf"]) await expect(preview).toContainText(text);
+  expect(api.post).toEqual([]);
+  api.lost=true;await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toContainText("取り込み待ち");
+  releaseHistory();
+  expect(api.post).toHaveLength(1);
+  expect(api.post[0].files).toEqual([{path:folder+"/資料A.pdf",generation:"100"},{path:folder+"/資料B.pdf",generation:"101"}]);
+  api.receipt.files[0].status="verified";api.receipt.files[1].status="failed";api.receipt.files[1].error="取り込みが中断されました。";api.receipt.files[1].retryable=true;
+  api.receipt.state="failed";api.receipt.retryable=true;
+  await open(page);
+  await expect(page.locator("[data-original-file][data-rag-status=verified]")).toContainText("資料A.pdf");
+  await expect(page.locator("[data-original-file][data-rag-status=failed]")).toContainText("取り込みが中断されました。");
+  await page.locator("[data-original-retry]").click();
+  await expect(page.locator("[data-original-file][data-rag-status=verifying]")).toContainText("検索への反映待ち");
+  await expect(page.locator("[data-original-receipt]")).not.toContainText("登録が完了しました");
+  api.receipt.files[1].status="verified";api.receipt.state="completed";
+  await expect(page.locator("[data-original-receipt]")).toContainText("2 / 2 件完了",{timeout:15000});
+  expect(api.post).toHaveLength(1);expect(api.retries).toHaveLength(1);
+});
+
+test("an outdated original asks for new folder confirmation and permission loss clears its receipt and filenames",async({page})=>{
+  const api=await setup(page);await open(page);
+  await original(page,"資料A.pdf").check();await page.locator("[data-material-original-review]").click();
+  api.reject=true;await submit(page).click();
+  await expect(page.getByRole("alert")).toContainText("原本が更新されました");
+  await expect(original(page,"資料A.pdf")).not.toBeChecked();
+  await expect(page.locator("[data-material-original-review]")).toBeDisabled();
+  api.reject=false;await original(page,"資料A.pdf").check();await page.locator("[data-material-original-review]").click();await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toHaveCount(1);
+  expect(api.post[0].batchId).not.toBe(api.post[1].batchId);
+  expect(api.post[1].files).toEqual([{path:folder+"/資料A.pdf",generation:"200"}]);
+  api.denied=true;await page.locator("[data-original-refresh]").click();
+  await expect(page.locator(".materialBrowser")).not.toContainText("資料A.pdf");
+  await expect(page.locator("[data-original-receipt]")).toHaveCount(0);
+});
+
+test("a receipt claiming completion for the wrong document cannot mark an original as registered",async({page})=>{
+  const api=await setup(page);await page.setViewportSize({width:390,height:844});await open(page);
+  const select=original(page,"資料A.pdf");
+  await select.focus();await select.press("Space");await expect(select).toBeChecked();await expect(select).toBeFocused();
+  await page.locator("[data-material-original-review]").click();await submit(page).click();
+  const progress=page.locator("[data-original-receipt]");
+  await expect(progress).toContainText("取り込み待ち");
+  api.receipt.files[0].status="verified";api.receipt.files[0].documentId="different-id";api.receipt.state="completed";
+  await expect(page.locator("[data-original-error]")).toContainText("受付の登録状況",{timeout:15000});
+  await expect(progress).not.toContainText("登録が完了しました");
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});

@@ -12,8 +12,9 @@ from app.domain.rag_diagnostics import import_guidance
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
+from app.services.existing_material_registrations import KIND, ExistingRegistration, fingerprint
 from app.services.material_dispatch import DispatchReceipts, dispatch_view, require_dispatch_worker, validate_dispatch
-from app.services.material_manifests import build_registration_row, encode_registration_manifest
+from app.services.material_manifests import build_registration_row, encode_registration_manifest, matches_confirmed_row
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, claim_workflow, paths
 
 
@@ -86,7 +87,9 @@ class RegistrationContext:
             # document, including its ACL, is checked in preview and submit.
             old_ref = ({"id": old["docId"], "content": {"uri": f"gs://{self.lib.bucket}/{old['path']}"}}
                        if old else None)
-            if entry["row"] != build_registration_row(self.lib, item, item["targetPath"], old_ref):
+            generation = item["generation"] if not old else None
+            expected = build_registration_row(self.lib, item, item["targetPath"], old_ref, source_generation=generation)
+            if not matches_confirmed_row(expected, entry["row"]):
                 raise ValueError("untrusted document metadata")
             if status != "pending" and not re.fullmatch(r"[1-9][0-9]{0,19}", entry.get("generation", "")):
                 raise ValueError("invalid generation")
@@ -148,12 +151,60 @@ class MaterialRegistrations(DispatchReceipts):
     @contextmanager
     def context(self, lib, actor, batch_id):
         with self.sessions() as http:
-            yield RegistrationContext(lib, actor, batch_id, self.cloud_factory(http, lib), self.clock)
+            cloud = self.cloud_factory(http, lib)
+            existing = ExistingRegistration(lib, actor, batch_id, cloud, self.clock)
+            record, _ = cloud.storage.receipt(existing.path)
+            if record and record.get("kind") == KIND:
+                yield existing
+            else:
+                yield RegistrationContext(lib, actor, batch_id, cloud, self.clock)
 
     @contextmanager
     def dispatch_context(self, lib, actor, batch_id):
         with self.context(lib, actor, batch_id) as ctx:
             yield ctx.read, ctx.write, ctx.public
+
+    def confirm_existing(self, lib, actor, batch_id, files, *, before_accept=None):
+        with self.sessions() as http:
+            cloud = self.cloud_factory(http, lib)
+            ctx = ExistingRegistration(lib, actor, batch_id, cloud, self.clock)
+            selection = fingerprint(ctx.base, ctx.batch_id, files)
+            for _ in range(4):
+                record, version = cloud.storage.receipt(ctx.path)
+                if record is not None:
+                    if record.get("kind") != KIND or record.get("binding") != selection:
+                        raise UploadIssue(409, "この受付は別の資料に使用されています。元の受付内容を確認してください。")
+                    ctx.validate(record)
+                    return ctx.public(record), False
+                if cloud.storage.metadata(f"{ctx.base}/batches/{ctx.batch_id}.json"):
+                    raise UploadIssue(409, "この受付番号は別のアップロードで使用されています。")
+                try:
+                    checked = cloud.original_selection(files)
+                except VersionConflict as exc:
+                    raise UploadIssue(409, str(exc)) from exc
+                record = ctx.new(checked.values())
+                if before_accept:
+                    before_accept()
+                if ctx.write(record, version):
+                    return ctx.public(record), True
+            raise UploadIssue(503, "登録受付の保存状況を確認できません。同じ画面から再試行してください。")
+
+    def list_existing(self, lib, actor, page_token=""):
+        prefix = paths(lib, actor) + "/registrations/"
+        with self.sessions() as http:
+            cloud = self.cloud_factory(http, lib)
+            try:
+                items, more = cloud.storage.recent_receipts(prefix, 20, page_token, kind=KIND)
+            except ValueError as exc:
+                raise UploadIssue(400, "登録履歴のページを選び直してください。") from exc
+        receipts = []
+        for name, summary in items:
+            ident = str(UUID(summary["batchId"]))
+            if name != prefix + ident + ".json" or summary["bu"] != lib.bu or summary["library"] != lib.id:
+                raise VersionConflict("登録受付の履歴と資料庫が一致しません。")
+            receipts.append({key: summary[key] for key in ("batchId","bu","library","kind","state","fileCount",
+                                                            "completedCount","failedCount","retryable","updatedAt","firstFilename")})
+        return {"receipts": receipts, "nextPageToken": more}
 
     def map_items(self, ctx, entries, operation):
         # Each worker owns its HTTP session; do not share OAuth/request state across threads.
@@ -201,6 +252,8 @@ class MaterialRegistrations(DispatchReceipts):
         """Only the request that persists the consent should dispatch the initial Job."""
         with self.context(lib, actor, batch_id) as ctx:
             for _ in range(4):
+                if isinstance(ctx, ExistingRegistration):
+                    raise UploadIssue(409, "保存済み原本の登録受付とアップロードの受付が異なります。")
                 saved, version = ctx.read()
                 if saved is None and ctx.mode == "replace" and not allow_new_replacement:
                     raise UploadIssue(409, "差し替えの対象を確認し、差し替え画面から開始してください。")
@@ -235,9 +288,13 @@ class MaterialRegistrations(DispatchReceipts):
                 record, version = ctx.read()
                 if not record:
                     raise UploadIssue(409, "RAG検索への登録を確認してください。")
-                if record["phase"] != "failed" or not record["retryable"]:
+                saved = ctx.public(record)
+                if saved["state"] != "failed" or not saved["retryable"]:
                     return ctx.public(record), False
-                self.reset_failure(record)
+                if isinstance(ctx, ExistingRegistration):
+                    ctx.reset(record)
+                else:
+                    self.reset_failure(record)
                 if ctx.write(record, version):
                     return ctx.public(record), True
         raise UploadIssue(503, "登録の受付状況を再確認してください。")
@@ -247,6 +304,8 @@ class MaterialRegistrations(DispatchReceipts):
 
     def advance(self, lib, actor, batch_id, retry=False, *, worker=None):
         with self.context(lib, actor, batch_id) as ctx:
+            if isinstance(ctx, ExistingRegistration):
+                return ctx.advance(worker, retry, LEASE_SECONDS, INDEX_WAIT)
             record, version = ctx.read()
             if not record:
                 raise UploadIssue(409, "登録するファイルを確認してから開始してください。")
@@ -270,6 +329,8 @@ class MaterialRegistrations(DispatchReceipts):
                 return ctx.public(ctx.read()[0])
             try:
                 self.step(ctx, record)
+            except UploadIssue as exc:
+                self.fail(record, str(exc), retryable=exc.status in (409, 429, 503))
             except ImportRejected as exc:
                 self.fail(record, str(exc), retryable=True, resume="submit")
             except VersionConflict as exc:
@@ -325,13 +386,16 @@ class MaterialRegistrations(DispatchReceipts):
             raise VersionConflict("確認した manifest が変更されています。登録を停止しました。")
 
         if phase == "submit":
+            if ctx.mode == "add":
+                for key in sorted(entries):
+                    ctx.cloud.reserve_uploaded_registration(ctx.items[key], ctx.batch_id, ctx.owner)
             refs = ctx.cloud.references()
             sources = ctx.cloud.source_paths()
 
             def check(cloud, item, entry):
                 cloud.check_file(item, ctx.batch_id, ctx.owner)
                 cloud.check_generation(item, entry["generation"])
-                if cloud.row(item) != entry["row"]:
+                if not matches_confirmed_row(cloud.row(item), entry["row"]):
                     raise VersionConflict("登録前のメタデータが確認時と異なります。")
                 check_references(ctx.lib, sources, refs, item, entry["row"])
                 return cloud.current_document(entry["row"])

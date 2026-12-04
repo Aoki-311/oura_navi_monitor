@@ -10,9 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.domain.material_paths import comparison_path
 from app.domain.rag_versions import VersionConflict
 
-from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog
+from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog, business_file
 from app.security.auth import require_admin
 from app.services.material_registrations import MaterialRegistrations
 from app.repositories.rag_worker import JobAccessDenied
@@ -41,9 +42,10 @@ def selected_library(library: str, bu: BU):
 
 @router.get("/libraries")
 def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends(registration_driver)):
+    can_register = settings.material_storage_upload_enabled and settings.material_registration_enabled
     return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
             "uploadEnabled": settings.material_storage_upload_enabled,
-            "registrationEnabled": settings.material_storage_upload_enabled and settings.material_registration_enabled,
+            "registrationEnabled": can_register, "existingRegistrationEnabled": can_register,
             "registrationBackground": driver.background,
             "mutationEnabled": settings.material_mutations_enabled and settings.material_storage_upload_enabled,
             "mutationBackground": driver.background,
@@ -194,6 +196,57 @@ class AdvanceRegistration(BaseModel):
 
 def material_registrations():
     return MaterialRegistrations()
+
+
+class OriginalVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=1024)
+    generation: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+
+
+class ConfirmOriginals(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed: StrictBool
+    batchId: UUID
+    files: list[OriginalVersion] = Field(min_length=1, max_length=MAX_FILES)
+
+
+@router.get("/{library}/originals", dependencies=[Depends(registration_enabled)])
+def original_folder(prefix: str = Query(default="", max_length=1024), page_token: str = Query(default="", max_length=4096),
+                    lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    try:
+        return storage_result(catalog.originals, lib, prefix or lib.folder, page_token)
+    except ValueError as exc:
+        raise HTTPException(400, "選択したライブラリ内のフォルダを指定してください。") from exc
+
+
+ORIGINAL_REGISTRATIONS = "/{library}/original-registrations"
+
+
+@router.get(ORIGINAL_REGISTRATIONS, dependencies=[Depends(registration_enabled)])
+def original_registrations(page_token: str = Query(default="", max_length=2048), lib=Depends(selected_library),
+                           admin=Depends(require_admin), service=Depends(material_registrations)):
+    try:
+        return storage_result(service.list_existing, lib, admin.email, page_token)
+    except ValueError as exc:
+        raise HTTPException(400, "受付履歴を開き直してください。") from exc
+
+
+@router.post(ORIGINAL_REGISTRATIONS, dependencies=[Depends(registration_enabled)])
+def register_originals(body: ConfirmOriginals, lib=Depends(selected_library), admin=Depends(require_admin),
+                       service=Depends(material_registrations), driver=Depends(registration_driver)):
+    if not body.confirmed:
+        raise HTTPException(400, "対象のライブラリと原本を確認してから登録してください。")
+    if any(not business_file(lib, item.path) or len(item.path.encode()) > 1024 for item in body.files):
+        raise HTTPException(400, "選択したライブラリ内の原本を指定してください。")
+    if len({comparison_path(item.path) for item in body.files}) != len(body.files):
+        raise HTTPException(409, "同じ保存先の原本が複数回選択されています。")
+    record, created = storage_result(service.confirm_existing, lib, admin.email, body.batchId,
+                                     [item.model_dump() for item in body.files],
+                                     before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True))
+    if not created:
+        return record
+    return storage_result(driver.dispatch, service, lib, admin.email, body.batchId, record, confirmed=True)
 
 
 REGISTER = "/{library}/uploads/{batch_id}/registration"
