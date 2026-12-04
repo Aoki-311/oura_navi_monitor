@@ -360,3 +360,133 @@ def test_old_index_citation_already_belongs_to_another_document_before_promotion
     with pytest.raises(MaterialPathConflict):
         c.promote(frozen)
     assert not c.storage.metadata(staged["targetPath"])
+
+
+@pytest.fixture
+def lcs_files(monkeypatch):
+    import sys
+    from app.services.material_manifests import build_registration_row
+
+    lib = next(lib for lib in CATALOG.values() if lib.bu == "lcs")
+    monkeypatch.setattr(sys.modules[__name__], "LIB", lib)
+
+    def make_lcs(*, replacing=True):
+        cloud, old, uploaded, base, op, fid = make(replacing=replacing)
+        previous = {"targetPath": old["path"], "sha256": sha256(b"original").hexdigest(), "status": "uploaded"}
+        row = build_registration_row(lib, previous, old["path"], source_generation=old["generation"],
+                                     legacy_ownership_fields=True)
+        provenance = row["structData"]["source_ownership"]["provenance"]
+        provenance.update(source_id=old["docId"], doc_id=old["docId"])
+        cloud.index.docs[old["docId"]].update(content=row["content"], structData=row["structData"])
+        return cloud, old, uploaded, base, op, fid
+
+    return make_lcs
+
+
+def test_current_lcs_replacement_compacts_only_the_new_manifest(lcs_files):
+    cloud, old, staged, base, op, fid = lcs_files()
+    frozen = cloud.freeze(old, staged, base, op, fid)
+    archive = frozen["archive"]
+    manifest, _ = cloud.storage.receipt(archive + "/manifest.jsonl")
+    assert manifest == frozen["newRow"]
+    assert "owner" not in manifest["structData"]["source_ownership"]
+    assert "related_entities" not in manifest["structData"]["source_ownership"]
+    saved, _ = cloud.storage.receipt(archive + "/original.json")
+    assert saved["document"]["structData"]["source_ownership"]["owner"] is None
+    assert saved["document"]["structData"]["source_ownership"]["related_entities"] == []
+
+    cloud.assert_bound(frozen, old, staged, base, op, fid)
+    cloud.promote(frozen)
+    remote = deepcopy(manifest)
+    remote["structData"]["source_ownership"]["related_entities"] = []
+    cloud.index.docs[manifest["id"]] = {**remote, "name": "new"}
+    cloud.index.hits.add(manifest["id"])
+    assert cloud.new_visible(frozen)
+    cloud.remove_old_doc(frozen)
+    cloud.index.hits.remove(old["docId"])
+    assert cloud.old_absent(frozen)
+
+
+def test_historical_lcs_consent_replays_original_bytes_and_resumes_partial_freeze(lcs_files, monkeypatch):
+    from app.repositories import material_mutations
+    from app.services.material_replacement_metadata import replacement_metadata
+
+    cloud, old, staged, base, op, fid = lcs_files()
+    with monkeypatch.context() as legacy:
+        legacy.setattr(material_mutations, "replacement_metadata", lambda lib, item, doc, **kw:
+                      replacement_metadata(lib, item, doc, legacy_ownership_fields=True))
+        frozen = cloud.freeze(old, staged, base, op, fid)
+    assert frozen["newRow"]["structData"]["source_ownership"]["owner"] is None
+    review = deepcopy(frozen["metadataReview"])
+    archives = deepcopy(cloud.storage.blobs)
+    envelope = cloud.index.docs[old["docId"]]["structData"]["source_ownership"]
+    del envelope["owner"], envelope["related_entities"]
+    assert cloud.freeze(old, staged, base, op, fid) == frozen
+    assert cloud.storage.blobs == archives
+
+    for has_binding in (True, False):
+        check = deepcopy(frozen)
+        if not has_binding:
+            del check["metadataBinding"]
+        cloud.assert_bound(check, old, staged, base, op, fid)
+        cloud.check_before_promotion(check)
+        assert check["metadataReview"] == review
+        check["metadataReview"]["digest"] = "0" * 64
+        with pytest.raises(VersionConflict):
+            cloud.assert_bound(check, old, staged, base, op, fid)
+    cloud.promote(frozen)
+    restored, kept = cloud.restore_source(frozen)
+    assert not kept
+    envelope.update(owner=None, related_entities=[])
+    assert cloud.restoration_visible(frozen, restored, kept)
+
+
+def test_legacy_restore_proof_survives_changed_wire_shape_only(lcs_files):
+    from app.domain.rag_versions import digest
+    from app.repositories.material_mutations import checksum_fields, json_bytes
+
+    cloud, old, staged, base, op, fid = lcs_files()
+    frozen = cloud.freeze(old, staged, base, op, fid)
+    cloud.promote(frozen)
+    restored, _ = cloud.restore_source(frozen)
+    doc = cloud.index.docs[old["docId"]]
+    del doc["structData"]["source_ownership"]["related_entities"]
+    current = cloud.storage.metadata(restored["path"])
+    # Historical worker saw one optional field omitted, so it marked the live
+    # document as retained and pinned its exact GET shape before interruption.
+    proof = {"source": restored, "metageneration": current["metageneration"],
+             "checksum": checksum_fields(current), "documentDigest": digest(document_fields(doc))}
+    path = frozen["archive"] + "/restored-" + digest(proof) + ".json"
+    cloud.storage.seed(path, json_bytes(proof))
+    del doc["structData"]["source_ownership"]["owner"]
+    assert cloud.restoration_visible(frozen, restored, True)
+    doc["structData"]["source_scope"] = "another-scope"
+    with pytest.raises(VersionConflict):
+        cloud.restoration_visible(frozen, restored, True)
+
+
+def test_lcs_deletion_accepts_absent_optional_fields_and_fences_actual_changes(lcs_files):
+    cloud, old, staged, base, op, fid = lcs_files(replacing=False)
+    frozen = cloud.freeze(old, staged, base, op, fid)
+    doc = cloud.index.docs[old["docId"]]
+    meta = doc["structData"]
+    envelope = meta["source_ownership"]
+    del envelope["owner"], envelope["related_entities"]
+    for field, name, value in [(meta, "source_generation", "901"), (meta, "space_id", "misw"),
+                               (envelope, "owner", {"role":"owner"}), (envelope, "related_entities", ["product"]),
+                               (doc, "aclInfo", {"readers":[]}), (doc, "schemaId", "different")]:
+        previous = deepcopy(field)
+        field[name] = value
+        with pytest.raises(VersionConflict):
+            cloud.remove_old_doc(frozen)
+        assert old["docId"] in cloud.index.docs
+        # Preserve nested dict references used by the next case.
+        if name in previous:
+            field[name] = previous[name]
+        else:
+            del field[name]
+    cloud.remove_old_doc(frozen)
+    cloud.remove_old_source(frozen)
+    assert cloud.storage.metadata(old["path"]) is None
+    cloud.index.hits.remove(old["docId"])
+    assert cloud.old_absent(frozen)

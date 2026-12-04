@@ -8,7 +8,7 @@ from uuid import UUID
 
 from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, destination
 from app.domain.rag_diagnostics import import_guidance
-from app.domain.rag_versions import VersionConflict, digest
+from app.domain.rag_versions import VersionConflict, canonical_lcs_document, digest
 from app.repositories.material_catalog import CATALOG, InventoryUnavailable, business_file
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
@@ -42,6 +42,26 @@ def document_fields(document):
     # persisted document fields, including access, schema and parent identity.
     return {key: document[key] for key in ("id", "schemaId", "structData", "content", "parentDocumentId", "aclInfo")
             if key in document}
+
+
+def legacy_ownership_fields(row):
+    # The immutable row itself records the writer's format. A historical
+    # consent and its digest must be reproduced byte-for-byte.
+    return isinstance(row, dict) and row != canonical_lcs_document(row)
+
+
+def legacy_restoration_digests(document):
+    # Old recovery receipts stored the raw GET digest, not the remote row.
+    # Recover only representations that normalize to the exact same LCS row.
+    canonical = canonical_lcs_document(document)
+    if canonical is document:
+        return
+    meta = canonical["structData"]
+    envelope = meta["source_ownership"]
+    for defaults in ({}, {"owner": None}, {"related_entities": []}, {"owner": None, "related_entities": []}):
+        variant = {**canonical, "structData": {**meta, "source_ownership": {**defaults, **envelope}}}
+        if canonical_lcs_document(variant) == canonical:
+            yield digest(variant)
 
 
 class MutationCloud(RegistrationCloud):
@@ -153,14 +173,28 @@ class MutationCloud(RegistrationCloud):
         src = self.storage.metadata(old["path"])
         if not old_doc or not src or str(src["generation"]) != old["generation"]:
             raise OriginalChanged("旧版が確認時から変わっています。現在の原本を確認し直してください。")
+        saved = document_fields(old_doc)
+        previous_manifest = None
+        if self.lib.bu == "lcs":
+            # A worker can stop after writing the archive and manifest but before
+            # saving the frozen plan. Preserve the original bytes on resumption.
+            bundle, _ = self.storage.receipt(archive + "/original.json")
+            if bundle is not None:
+                archived = bundle.get("document") if isinstance(bundle, dict) else None
+                if (not isinstance(archived, dict) or bundle.get("originalObject") != src
+                        or digest(canonical_lcs_document(archived)) != digest(canonical_lcs_document(saved))):
+                    raise OriginalChanged("旧版の登録内容が確認時から変更されています。")
+                saved = archived
+                if staged:
+                    previous_manifest, _ = self.storage.receipt(archive + "/manifest.jsonl")
         row = review = None
         if staged:
             self.check_file(staged, staged["uploadBatchId"], owner)
-            row, review = replacement_metadata(self.lib, staged, old_doc)
+            row, review = replacement_metadata(self.lib, staged, saved,
+                                               legacy_ownership_fields=legacy_ownership_fields(previous_manifest))
             if self.current_document(row):
                 raise VersionConflict("同じ文書IDの新版が既に登録されています。新たな差し替えは開始できません。")
         self._references(old, staged, row, starting=True, verify_paths=True)
-        saved = document_fields(old_doc)
         title = search_title(saved, old["path"])
         f = dict(old=old, staged=staged, owner=owner, archive=archive, oldDigest=digest(saved),
                  oldTitle=title, newRow=row, oldMetageneration=src.get("metageneration"))
@@ -197,13 +231,15 @@ class MutationCloud(RegistrationCloud):
                 saved = (bundle or {}).get("document")
                 if gen != f.get("metadataGeneration") or not saved or digest(saved) != f["oldDigest"]:
                     raise VersionConflict("旧版のメタデータと復旧情報が一致しません。")
-                expected, review = replacement_metadata(self.lib, staged, saved)
+                expected, review = replacement_metadata(self.lib, staged, saved,
+                                                        legacy_ownership_fields=legacy_ownership_fields(f["newRow"]))
                 if review != f["metadataReview"]:
                     raise VersionConflict("保存したメタデータの比較内容が変わっています。")
             else:
                 # Legacy manifests can be read for recovery, not used for a new cutover.
                 ref = {"id": old["docId"], "content": {"uri": f"gs://{self.lib.bucket}/{old['path']}"}}
-                expected = build_registration_row(self.lib, staged, staged["targetPath"], ref, replacing_original=True)
+                expected = build_registration_row(self.lib, staged, staged["targetPath"], ref,
+                                                  replacing_original=True, legacy_ownership_fields=True)
         if f["newRow"] != expected:
             raise VersionConflict("資料操作の記録と確認内容が一致しません。")
         gens = ["backupGeneration", "metadataGeneration"] + (["manifestGeneration"] if staged else [])
@@ -226,14 +262,29 @@ class MutationCloud(RegistrationCloud):
                 or any(str(original.get(key, "")) != value for key, value in checksum_fields(source).items())):
             raise VersionConflict("旧版の文書と復旧情報が一致しません。")
         if f.get("metadataReview"):
-            row, review = replacement_metadata(self.lib, f["staged"], saved)
+            row, review = replacement_metadata(self.lib, f["staged"], saved,
+                                               legacy_ownership_fields=legacy_ownership_fields(f["newRow"]))
             if row != f["newRow"] or review != f["metadataReview"]:
                 raise VersionConflict("新版のメタデータが旧版の復旧情報と一致しません。")
         return source
 
+    def _observed_digest(self, f, doc):
+        current = document_fields(doc)
+        observed = digest(current)
+        if observed == f["oldDigest"] or self.lib.bu != "lcs":
+            return observed
+        bundle, version = self.storage.receipt(f["archive"] + "/original.json")
+        archived = bundle.get("document") if isinstance(bundle, dict) else None
+        if (version != f["metadataGeneration"] or not isinstance(archived, dict)
+                or digest(archived) != f["oldDigest"]):
+            raise VersionConflict("旧版のメタデータと復旧情報が一致しません。")
+        if digest(canonical_lcs_document(archived)) == digest(canonical_lcs_document(current)):
+            return f["oldDigest"]
+        return observed
+
     def _checked_old(self, f):
         doc = self._old_document(f["old"])
-        if doc is not None and digest(document_fields(doc)) != f["oldDigest"]:
+        if doc is not None and self._observed_digest(f, doc) != f["oldDigest"]:
             raise OriginalChanged("旧版の登録内容が確認時から変更されています。")
         return doc
 
@@ -483,7 +534,7 @@ class MutationCloud(RegistrationCloud):
             raise VersionConflict("旧版の文書IDを確認できません。")
         restored = {**old, "generation": str(current["generation"])}
         proof = {"source": restored, "metageneration": current.get("metageneration"),
-                 "checksum": checksum_fields(current), "documentDigest": digest(document_fields(doc))}
+                 "checksum": checksum_fields(current), "documentDigest": self._observed_digest(f, doc)}
         self._immutable(f["archive"] + "/restored-" + digest(proof) + ".json", json_bytes(proof), "application/json")
         retained = not self._original_matches(current, source) or proof["documentDigest"] != f["oldDigest"]
         return restored, retained
@@ -492,13 +543,25 @@ class MutationCloud(RegistrationCloud):
         source = self._restore_check(f)
         current = self.storage.metadata(f["old"]["path"])
         doc = self._old_document(f["old"])
-        observed = {"source": restored, "metageneration": (current or {}).get("metageneration"),
-                    "checksum": checksum_fields(current) if current else {}, "documentDigest": digest(document_fields(doc)) if doc else None}
-        proof, _ = self.storage.receipt(f["archive"] + "/restored-" + digest(observed) + ".json")
-        if (not current or not doc or proof != observed or preserved != (
-                not self._original_matches(current, source) or digest(document_fields(doc)) != f["oldDigest"])
-                or restored != {**f["old"], "generation": str(current["generation"])}):
-            raise OriginalChanged("復元後に原本が変更されています。現在の資料を保持して確認し直してください。")
+        if current and doc and restored == {**f["old"], "generation": str(current["generation"])}:
+            fields = {"source": restored, "metageneration": current.get("metageneration"),
+                      "checksum": checksum_fields(current)}
+            source_changed = not self._original_matches(current, source)
+            def verified(document_digest):
+                if preserved != (source_changed or document_digest != f["oldDigest"]):
+                    return False
+                observed = {**fields, "documentDigest": document_digest}
+                proof, _ = self.storage.receipt(f["archive"] + "/restored-" + digest(observed) + ".json")
+                return proof == observed
+
+            latest = self._observed_digest(f, doc)
+            if verified(latest):
+                return
+            if self.lib.bu == "lcs":
+                for historical in set(legacy_restoration_digests(document_fields(doc))) - {latest}:
+                    if verified(historical):
+                        return
+        raise OriginalChanged("復元後に原本が変更されています。現在の資料を保持して確認し直してください。")
 
     def remove_candidate(self, f, restored, preserved):
         self._restored_source(f, restored, preserved)

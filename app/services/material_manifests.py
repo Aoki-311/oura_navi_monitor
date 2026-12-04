@@ -9,13 +9,13 @@ from app.domain.production_rag.registry import production_registry
 from app.domain.production_rag.wire import SourceOwnership, SourceProvenance
 from app.domain.rag_versions import (
     LIBRARIES, MIME_TYPES, SHAREPOINT_HOST, SHAREPOINT_PATH, VersionConflict,
-    digest, replacement_metadata_supported,
+    canonical_lcs_document, compact_lcs_ownership, digest, replacement_metadata_supported,
 )
 from app.repositories.material_catalog import CATALOG, MaterialLibrary, business_file
 from app.services.rag_uploads import manifest_bytes
 
 def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_document: dict | None = None,
-                           *, replacing_original=False, source_generation=None) -> dict:
+                           *, replacing_original=False, source_generation=None, legacy_ownership_fields=False) -> dict:
     """Use the verified upload's logical destination, never its private staging URI."""
     if CATALOG.get(lib.id) != lib or lib.bu not in {"lcs", "misw"}:
         raise VersionConflict("対象の資料庫を確認してください。")
@@ -67,8 +67,9 @@ def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_docu
                                   title=filename, uri=uri, lineage=("monitor_material_registration",))
     ownership = SourceOwnership(provenance=provenance, registry_ref=production_registry().snapshot,
                                 resolution_reason="blank_product_scope")
+    envelope = ownership.to_transport_dict()
     metadata.update(rag_alias=reader.alias, source_scope=reader.scope, source_relative_path=path,
-                    source_ownership=ownership.to_transport_dict())
+                    source_ownership=envelope if legacy_ownership_fields else compact_lcs_ownership(envelope))
     # Neither an upload nor selection of a previous edition certifies a
     # product, indication, classification, publication date or edition label.
     return reader.validate_document(row, doc_id)
@@ -85,7 +86,9 @@ def encode_registration_manifest(rows: list[dict]) -> bytes:
 
 
 def matches_confirmed_row(current, frozen):
-    """Honor an older consent which predates generation attestations in new uploads."""
+    """Check older upload receipts without regenerating their frozen manifest bytes."""
+    current = canonical_lcs_document(current)
+    frozen = canonical_lcs_document(frozen)
     if current == frozen:
         return True
     metadata = current["structData"]

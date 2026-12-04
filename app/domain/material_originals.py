@@ -4,20 +4,25 @@ from pathlib import PurePosixPath
 from uuid import UUID
 import re
 
+from pydantic import ValidationError
+
 from app.domain.material_paths import IndexedPaths, comparison_path
+from app.domain.production_rag.wire import SourceOwnership
 from app.domain.rag_versions import LIBRARIES, MIME_TYPES, digest
 
 
 GENERATION = re.compile(r"[1-9][0-9]{0,19}")
 DOCUMENT_ID = re.compile(r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,126}[a-zA-Z0-9])?")
+VERSION_MISMATCH = "登録時の原本と現在の原本の版が異なります。差し替えの対象を確認してください。"
 
 
 @dataclass(frozen=True)
 class DocumentEvidence:
     uri: str
-    generation: str
+    generation: str | None
     checksum: str
     scope_matches: bool
+    ownership_valid: bool
     citation_keys: frozenset
 
 
@@ -46,6 +51,7 @@ class OriginalIndex(IndexedPaths):
             expected["source_scope"] = "misw_" + lib.folder.lower()
         scope_matches = valid_name and all(key not in metadata or metadata[key] == value
                                            for key, value in expected.items())
+        ownership_valid = True
         if "source_ownership" in metadata:
             envelope = metadata["source_ownership"]
             provenance = envelope.get("provenance") if isinstance(envelope, dict) else None
@@ -53,10 +59,16 @@ class OriginalIndex(IndexedPaths):
                         "uri": uri, "source_scope": expected["source_scope"]}
             scope_matches = scope_matches and isinstance(provenance, dict) and all(
                 provenance.get(key) == value for key, value in identity.items())
+            if lib.bu == "lcs" and isinstance(envelope, dict):
+                try:
+                    SourceOwnership.model_validate(envelope)
+                except ValidationError:
+                    ownership_valid = False
         version = metadata.get("source_generation", "")
         checksum = metadata.get("content_sha256", "")
-        evidence = DocumentEvidence(uri, version if isinstance(version, str) else "",
-                                    checksum if isinstance(checksum, str) else "", scope_matches, frozenset(citation_keys))
+        evidence = DocumentEvidence(uri, version if isinstance(version, str) else None,
+                                    checksum if isinstance(checksum, str) else "", scope_matches, ownership_valid,
+                                    frozenset(citation_keys))
         # The same ID can appear twice during paged enumeration when a concurrent
         # update changes its source, version, or scope. Never choose either result.
         if self.documents.setdefault(document_id, evidence) != evidence:
@@ -88,17 +100,21 @@ class LegacyReceiptPointer:
             pass
         return None
 
-    def confirms(self, record, source, checksum):
+    def verified_generation(self, record, source, checksum):
         if not isinstance(record, dict) or record.get("phase") != "completed":
-            return False
+            return None
         entries = record.get("entries")
         entry = entries.get(self.file) if isinstance(entries, dict) else None
-        if not isinstance(entry, dict) or entry.get("status") != "verified" or entry.get("generation") != source["generation"]:
-            return False
+        if not isinstance(entry, dict) or entry.get("status") != "verified":
+            return None
+        generation = entry.get("generation")
         row = entry.get("row")
-        return (isinstance(row, dict) and row.get("id") == source["documentId"]
+        if (isinstance(generation, str) and GENERATION.fullmatch(generation)
+                and isinstance(row, dict) and row.get("id") == source["documentId"]
                 and isinstance(row.get("content"), dict) and row["content"].get("uri") == source["uri"]
-                and isinstance(row.get("structData"), dict) and row["structData"].get("content_sha256") == checksum)
+                and isinstance(row.get("structData"), dict) and row["structData"].get("content_sha256") == checksum):
+            return generation
+        return None
 
 
 class OriginalInventory:
@@ -131,6 +147,8 @@ class OriginalInventory:
         evidence = self.index.documents.get(ids[0]) if ids else None
         if ids and (evidence is None or not evidence.scope_matches or evidence.uri != uri):
             return review("文書IDの登録先、BU、または原本のパスが一致しません。登録先を確認してください。")
+        if evidence and not evidence.ownership_valid:
+            return review("製品の帰属情報に矛盾があります。検索登録の内容を確認してください。")
         keys = {comparison_path(path)}
         if evidence:
             keys.update(evidence.citation_keys)
@@ -142,11 +160,13 @@ class OriginalInventory:
             if self.index.citations.get(key, set()) - {(path, i) for i in ids}:
                 return review("同じ SharePoint リンクを使う別の検索登録があります。引用先を確認してください。")
         if evidence:
-            if not evidence.generation:
+            if evidence.generation == "":
                 return {**review("文書IDは見つかりましたが、登録時の原本の版を確認できません。"),
                         "reasonCode": "unknown_generation"}
+            if evidence.generation is None or not GENERATION.fullmatch(evidence.generation):
+                return review("検索登録に記録された原本の版を読み取れません。登録内容を確認してください。")
             if evidence.generation != str(source["generation"]):
-                return review("登録時の原本と現在の原本の版が異なります。差し替えの対象を確認してください。")
+                return review(VERSION_MISMATCH)
             return {**result, "registrationStatus": "registered"}
         if self.unlinked:
             return review("原本の保存先が記録されていない検索資料があり、この原本の登録有無を確認できません。")

@@ -8,7 +8,9 @@ from pydantic import ValidationError
 
 from app.domain.production_rag.registry import production_registry
 from app.domain.production_rag.wire import SourceOwnershipError, validate_source_ownership_preflight
-from app.domain.rag_versions import LIBRARIES, SHAREPOINT_PATH, VersionConflict, checked_citation_link, digest, ownership_status
+from app.domain.rag_versions import (
+    LIBRARIES, SHAREPOINT_PATH, VersionConflict, checked_citation_link, compact_lcs_ownership, digest, ownership_status,
+)
 from app.services.material_manifests import MISW_SHAREPOINT_PATH, build_registration_row
 from app.services.rag_uploads import rebind_lcs_ownership
 
@@ -99,7 +101,7 @@ def _owner_fields(meta):
     return fields
 
 
-def replacement_metadata(lib, staged, old_document):
+def replacement_metadata(lib, staged, old_document, *, legacy_ownership_fields=False):
     """The worker derives both the preview and actual manifest from this same row."""
     path = staged["targetPath"]
     row = build_registration_row(lib, staged, path, old_document, replacing_original=True)
@@ -126,6 +128,8 @@ def replacement_metadata(lib, staged, old_document):
             rebind_lcs_ownership(meta, reader, row["id"], meta["title"], row["content"]["uri"])
         except (ValidationError, SourceOwnershipError) as exc:
             raise VersionConflict("新版に引き継ぐ製品の帰属情報を確認できません。") from exc
+        if not legacy_ownership_fields:
+            meta["source_ownership"] = compact_lcs_ownership(meta["source_ownership"])
         reader.validate_document(row, row["id"], replacement_citation=citation)
     elif "source_ownership" in source:
         raise VersionConflict("この資料庫では旧版の製品帰属の登録形式を確認できません。")

@@ -44,7 +44,10 @@ def state_of(entries):
 def row_for(lib, entry):
     path = entry["path"]
     item = {"targetPath": path, "sha256": entry["sha256"], "status": "uploaded"}
-    return build_registration_row(lib, item, path, source_generation=entry["generation"])
+    # Old receipts pin the SHA-derived manifest path and GCS generation but do
+    # not store its bytes. Rebuild exactly the format in which it was prepared.
+    return build_registration_row(lib, item, path, source_generation=entry["generation"],
+                                  legacy_ownership_fields="manifestFormat" not in entry)
 
 
 class ExistingRegistration:
@@ -62,7 +65,7 @@ class ExistingRegistration:
         for source in files:
             path, version, size = source["path"], source["generation"], source["size"]
             key = str(uuid5(UUID(self.batch_id), path))
-            entries[key] = {"path":path, "generation":version, "size":size, "status":"queued"}
+            entries[key] = {"path":path, "generation":version, "size":size, "status":"queued", "manifestFormat":2}
         record = {"kind":KIND, "binding":fingerprint(self.base, self.batch_id, entries.values()), "entries":entries}
         self.validate(record)
         return record
@@ -82,6 +85,8 @@ class ExistingRegistration:
                     type(f["size"]) is not int or f["size"] < 1):
                 raise ValueError("invalid original identity")
             distinct.add(canonical)
+            if "manifestFormat" in f and (type(f["manifestFormat"]) is not int or f["manifestFormat"] != 2):
+                raise ValueError("unknown manifest format")
             phase = f["status"]
             if phase == "failed":
                 if type(f["retryable"]) is not bool or not isinstance(f["error"], str):
@@ -254,6 +259,8 @@ class ExistingRegistration:
             self.reserve(key, f)
             cloud.check_generation({"targetPath":f["path"]}, f["generation"])
             checksum = cloud.hash_original(f)
+            # A queued file has not yet pinned a manifest, even on an older receipt.
+            f["manifestFormat"] = 2
             row, manifest_path, data = self.manifest({**f, "sha256":checksum})
             cloud.check_original_registration(f, row)
             generation = cloud.write_manifest(manifest_path, data, self.batch_id)

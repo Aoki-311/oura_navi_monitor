@@ -6,7 +6,7 @@ const features = {uploadEnabled:true, registrationEnabled:true, existingRegistra
   registrationBackground:true, maxFileBytes:2000000, maxFiles:8};
 
 async function setup(page) {
-  const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false};
+  const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false, extraFiles:[]};
   const files = ["資料A.pdf","資料B.pdf","登録済み.pdf","要確認.pdf"].map((name,i) =>
     ({name,path:folder+"/"+name,generation:String(100+i), size:80,registrationStatus:["eligible","eligible","registered","review"][i],
       reason:i===3 ? "引用先のリンクが別の資料と重複しています。" : "", documentId:i===2 ? "previous-id" : ""}));
@@ -15,7 +15,7 @@ async function setup(page) {
     const send=(obj,status=200)=>route.fulfill({status,json:obj});
     if (api.denied) return send({},403);
     if (path.endsWith("/libraries")) return send({libraries:[library],...features});
-    if (path.endsWith("/originals")) return send({folders:[], files:files.map(f =>
+    if (path.endsWith("/originals")) return send({folders:[], files:[...files, ...api.extraFiles].map(f =>
       ({...f,generation:api.changed && f===files[0] ? "200":f.generation})),nextPageToken:""});
     if (path.endsWith("/uploads")) return send({batches:[],nextPageToken:""});
     if (path.endsWith("/original-registrations")) {
@@ -52,6 +52,35 @@ async function open(page) {
 }
 const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
 const submit = (page) => page.locator("[data-material-original-confirm]");
+
+test("only a uniquely matched document without version proof receives the registered but unverified label",async({page})=>{
+  const api=await setup(page);
+  const file=(name, fields)=>({name,path:folder+"/"+name,generation:"110",size:81,registrationStatus:"review",...fields});
+  api.extraFiles=[
+    file("旧資料.pdf",{documentId:"legacy-doc",docIds:["legacy-doc"],reasonCode:"unknown_generation",reason:"文書IDは見つかりましたが、登録時の原本の版を確認できません。"}),
+    file("版の相違.pdf",{documentId:"changed-doc",docIds:["changed-doc"],reason:"登録時の原本と現在の原本の版が異なります。"}),
+    file("重複.pdf",{documentId:"",docIds:["duplicate-1","duplicate-2"],reason:"同じ原本に複数の文書IDがあります。"})
+  ];
+  await page.setViewportSize({width:390,height:844});
+  await open(page);
+  const row=name=>page.getByRole("row").filter({hasText:name});
+  await expect(row("旧資料.pdf").getByText("登録あり・版は未確認",{exact:true})).toBeVisible();
+  await expect(page.locator('[data-status="version-unconfirmed"]')).toHaveCount(1);
+  await row("旧資料.pdf").getByText("照合情報").click();
+  await expect(row("旧資料.pdf").getByText("現在の原本の版　110")).toBeVisible();
+  await expect(row("旧資料.pdf").getByText("文書IDは見つかりましたが、登録時の原本の版を確認できません。")).toBeVisible();
+  await expect(row("旧資料.pdf").getByText("legacy-doc")).toBeVisible();
+  for (const name of ["版の相違.pdf","重複.pdf"]) {
+    await expect(row(name).getByText("要確認",{exact:true})).toBeVisible();
+    await expect(original(page,name)).toBeDisabled();
+  }
+  await expect(row("版の相違.pdf")).toContainText("版が異なります");
+  await expect(row("重複.pdf")).toContainText("複数の文書ID");
+  await expect(original(page,"旧資料.pdf")).toBeDisabled();
+  await expect(original(page,"登録済み.pdf")).toBeDisabled();
+  await expect(original(page,"資料A.pdf")).toBeEnabled();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
 
 test("existing originals require explicit consent and recover the same partially completed receipt after reload",async({page})=>{
   const api=await setup(page);

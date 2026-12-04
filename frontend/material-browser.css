@@ -143,6 +143,7 @@
 .materialDirectoryOriginals td small, .materialDirectoryOriginals td details { display: block; margin-top: 5px; font-size: .85rem; }
 .materialDirectoryOriginals td { vertical-align: top; }
 .materialDirectoryOriginals .materialBrowserTag { display: inline-block; white-space: nowrap; }
+.materialDirectoryOriginals .materialBrowserTag[data-status=version-unconfirmed] { max-width: 100%; white-space: normal; }
 .materialBrowserTag[data-status=registered], .materialOriginalHistory li[data-rag-status=verified] span { color: #a6e8ce; }
 .materialBrowserTag[data-status=review] { color: #f5d79b; }
 .materialOriginalHistory, .materialOriginalHistory article { display: grid; gap: 10px; min-width: 0; }

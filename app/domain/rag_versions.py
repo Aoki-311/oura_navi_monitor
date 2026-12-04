@@ -173,6 +173,39 @@ LIBRARIES = {entry.id: entry for entry in (
 )}
 
 
+def compact_lcs_ownership(envelope):
+    """Object-only owner fields and empty relations may be omitted by the LCS index."""
+    if envelope.get("schema_version") != "source_ownership_v1":
+        return envelope
+    status = envelope.get("resolution_status")
+    owner = envelope.get("owner")
+    if not (status == "resolved" and isinstance(owner, dict)
+            or status in ("unresolved", "ambiguous") and owner is None):
+        return envelope
+    compact = dict(envelope)
+    if owner is None:
+        compact.pop("owner", None)
+    if compact.get("related_entities") == []:
+        del compact["related_entities"]
+    return compact
+
+
+def canonical_lcs_document(row):
+    """Normalize those two optional slots only on a row bound to a known LCS source."""
+    metadata = row.get("structData")
+    content = row.get("content")
+    if not isinstance(metadata, dict) or not isinstance(content, dict):
+        return row
+    envelope = metadata.get("source_ownership")
+    uri = content.get("uri")
+    if (not isinstance(envelope, dict) or not isinstance(uri, str)
+            or "space_id" in metadata and metadata["space_id"] != "lcs"
+            or not any(metadata.get("source_scope") == lib.scope and metadata.get("rag_alias") == lib.alias
+                       and uri.startswith(f"gs://{lib.bucket}/{lib.folder}/") for lib in LIBRARIES.values())):
+        return row
+    return {**row, "structData": {**metadata, "source_ownership": compact_lcs_ownership(envelope)}}
+
+
 class Replacement(BaseModel):
     model_config = ConfigDict(extra="forbid")
     library: str

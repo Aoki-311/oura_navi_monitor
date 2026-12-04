@@ -34,6 +34,9 @@ def test_folder_rows_and_confirmation_use_immutable_source_generation_not_a_file
         "古い.pdf":"review", "更新.pdf":"review", "登録.pdf":"registered", "新規.pdf":"eligible",
         "過去.pdf":"review", "対象外.gif":"review"}
     assert state["登録.pdf"]["documentId"] == "current"
+    assert {name for name, row in state.items() if row.get("reasonCode") == "unknown_generation"} == {"古い.pdf", "過去.pdf"}
+    with pytest.raises(VersionConflict, match="登録時の原本の版を確認できません"):
+        select(catalog, "古い.pdf")
     assert all(row["reason"] for row in state.values() if row["registrationStatus"] == "review")
     assert tuple(select(catalog,"新規.pdf")) == (ROOT+"/新規.pdf",)
     with pytest.raises(VersionConflict, match="登録済み"):
@@ -53,7 +56,16 @@ def test_generation_same_but_wrong_scope_or_ambiguous_document_id_is_not_registe
     ])
     state = rows(catalog)
     assert all(row["registrationStatus"] == "review" for row in state.values())
+    assert all("reasonCode" not in row for row in state.values())
     assert state["many.pdf"]["documentId"] is None and state["many.pdf"]["docIds"] == ["multi1","multi2"]
+
+
+@pytest.mark.parametrize("version", [980123, "corrupt"])
+def test_unreadable_version_field_requires_review(version):
+    svc = page(["broken.pdf"], [tagged("broken.pdf", "known-id", source_generation=version)])
+    row = rows(svc)["broken.pdf"]
+    assert row["registrationStatus"] == "review" and "reasonCode" not in row
+    assert "読み取れません" in row["reason"]
 
 
 def test_a_repeated_id_with_a_different_store_reference_cannot_be_used():
@@ -122,6 +134,11 @@ def test_lcs_source_ownership_checked_against_selected_id_uri_and_scope():
          "structData":{"source_generation":"17","source_ownership":{"provenance":provenance}}}
     svc = Pages({"":{"items":[{"name":path,"generation":"17","size":"43"}]}},{"":{"documents":[d]}})
     assert svc.originals(lib,lib.folder,"")["files"][0]["registrationStatus"]=="registered"
+    ownership = d["structData"]["source_ownership"]
+    ownership["resolution_status"] = "resolved"
+    conflict = svc.originals(lib,lib.folder,"")["files"][0]
+    assert conflict["registrationStatus"] == "review" and "製品の帰属情報" in conflict["reason"]
+    del ownership["resolution_status"]
     provenance["doc_id"]="other"
     assert svc.originals(lib,lib.folder,"")["files"][0]["registrationStatus"]=="review"
 
@@ -165,6 +182,8 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
     found = rows(svc)
     assert [(r["name"],r["registrationStatus"]) for r in found.values()] == [
         ("early.pdf","registered"),("copied.pdf","review"),("other.pdf","review"),("invalid.pdf","review")]
+    assert "reasonCode" not in found["copied.pdf"] and "版が異なります" in found["copied.pdf"]["reason"]
+    assert found["other.pdf"]["reasonCode"] == "unknown_generation"
     assert reads == {(owner,receipt_id):1}
     assert owner not in str(found) and receipt_id not in str(found) and "monitor-owner" not in str(found)
     svc._legacy_receipt = lambda *_: None

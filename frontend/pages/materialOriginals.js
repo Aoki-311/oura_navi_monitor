@@ -190,10 +190,13 @@ export class MaterialOriginals {
     const checked = this.selected.has(file.path);
     const disabled = !selectable || !this.eligible(file) || this.busy || this.proposal || (!checked && this.selected.size >= this.limits.maxFiles);
     const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
+    const versionUnconfirmed = status === "review" && file.reasonCode === "unknown_generation" &&
+      Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
     const reason = file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
     return `<tr data-material-original-status="${status}"><td>${selectable ? `<label class="originalFile"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${h(file.name)}</span></label>` : h(file.name)}</td>
-      <td><span class="materialBrowserTag" data-status="${status}">${statuses[status]}</span>${reason ? `<small>${h(reason)}</small>` : ""}
-      <details><summary>照合情報</summary><small>原本の版　${h(file.generation || "未確認")}</small>
+      <td><span class="materialBrowserTag" data-status="${versionUnconfirmed ? "version-unconfirmed" : status}">${versionUnconfirmed ? "登録あり・版は未確認" : statuses[status]}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
+      <details><summary>照合情報</summary><small>現在の原本の版　${h(file.generation || "未確認")}</small>
+        ${versionUnconfirmed && file.reason ? `<small>${h(file.reason)}</small>` : ""}
         ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</details></td><td>${sizeLabel}</td></tr>`;
   }
 

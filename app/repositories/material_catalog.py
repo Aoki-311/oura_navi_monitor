@@ -11,7 +11,7 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from requests import RequestException
 
-from app.domain.material_originals import GENERATION, LegacyReceiptPointer, OriginalIndex, OriginalInventory
+from app.domain.material_originals import GENERATION, VERSION_MISMATCH, LegacyReceiptPointer, OriginalIndex, OriginalInventory
 from app.domain.material_paths import citation_paths, comparison_path
 from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict
 
@@ -256,9 +256,14 @@ class MaterialCatalog:
         with ThreadPoolExecutor(max_workers=len(groups)) as workers:
             for key, record in zip(groups, workers.map(lambda key: self._legacy_receipt(lib, key), groups)):
                 for ptr, row, checksum in groups[key]:
-                    if ptr.confirms(record, row, checksum):
+                    version = ptr.verified_generation(record, row, checksum)
+                    if version is None:
+                        continue
+                    row.pop("reasonCode", None)
+                    if version == row["generation"]:
                         row.update(registrationStatus="registered", reason="")
-                        row.pop("reasonCode", None)
+                    else:
+                        row["reason"] = VERSION_MISMATCH
 
     def select_originals(self, lib, selections, *, fresh=True):
         # Trust only paths and immutable generations. Derive URI, size and

@@ -96,7 +96,7 @@ def test_old_record_without_ownership_keeps_declared_products_without_certifying
     old["structData"]["product_codes"] = ["MS-FR201B"]
     row, review = replacement_metadata(LCS, staged, old)
     assert row["structData"]["product_codes"] == ["MS-FR201B"]
-    assert row["structData"]["source_ownership"]["owner"] is None
+    assert "owner" not in row["structData"]["source_ownership"]
     assert fields(review, "products")["resolution"]["after"] == "未確定"
 
 

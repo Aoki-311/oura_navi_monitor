@@ -5,14 +5,16 @@ from urllib.parse import urlsplit
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import (
     LIBRARIES, SHAREPOINT_HOST, Replacement, VersionConflict, VersionPending,
-    digest, ownership_status, replacement_metadata_supported,
+    canonical_lcs_document, digest, ownership_status, replacement_metadata_supported,
 )
 from app.repositories.rag_versions import COMPLETE, FREE_SLOT, VertexLibrary
 
 
 def matches(document, row):
-    return bool(document and replacement_metadata_supported(document)
-                and all(document.get(key) == row[key] for key in ("id", "content", "structData")))
+    if not document or not replacement_metadata_supported(document):
+        return False
+    actual = {key: document.get(key) for key in ("id", "content", "structData")}
+    return canonical_lcs_document(actual) == canonical_lcs_document(row)
 
 
 def public(job):

@@ -228,14 +228,18 @@ def test_accepted_legacy_upload_is_detected_before_any_backfill_import(monkeypat
 
 def test_upload_and_existing_flow_agree_on_new_metadata_but_accept_preupgrade_rows():
     from app.repositories.material_registration import RegistrationCloud
-    from app.services.material_manifests import build_registration_row, matches_confirmed_row
+    from app.services.material_manifests import build_registration_row, encode_registration_manifest, matches_confirmed_row
     from app.services.existing_material_registrations import row_for
     lib = CATALOG["lcs-product-base_1791122993584"]
     entry = {"path":lib.folder + "/文書.pdf", "sha256":sha256(b"PDF").hexdigest(), "generation":"456"}
     upload = {"targetPath":entry["path"],"status":"uploaded","generation":"456","sha256":entry["sha256"]}
     current = RegistrationCloud(None, lib).row(upload)
-    assert current == row_for(lib, entry)
-    previous = build_registration_row(lib, upload, entry["path"])
+    assert current == row_for(lib, {**entry, "manifestFormat":2})
+    frozen = row_for(lib, entry)
+    # Exact manifest from 7aa7a1b. Existing-original receipts use this SHA as their GCS path.
+    assert sha256(encode_registration_manifest([frozen])).hexdigest() == "c4be883ca3353fb70aa1fb02cb5cefb6af7db679bc975d1f621649edf1e6cd80"
+    assert matches_confirmed_row(current, frozen)
+    previous = build_registration_row(lib, upload, entry["path"], legacy_ownership_fields=True)
     assert matches_confirmed_row(current, previous)
     wrong = deepcopy(previous)
     wrong["structData"]["title"] = "other"
@@ -243,6 +247,28 @@ def test_upload_and_existing_flow_agree_on_new_metadata_but_accept_preupgrade_ro
     stale = deepcopy(current)
     stale["structData"]["source_generation"] = "455"
     assert not matches_confirmed_row(current, stale)
+
+
+def test_ordinary_upload_submits_the_exact_row_frozen_before_ownership_format_change(monkeypatch):
+    import test_material_registrations as fixture
+    from app.services.material_registrations import RegistrationContext
+    from app.services.material_manifests import encode_registration_manifest
+
+    lib = CATALOG["lcs-product-base_1791122993584"]
+    monkeypatch.setattr(fixture, "LIB", lib)
+    service, cloud, batch, ids, _ = fixture.scenario(("former.pdf",))
+    service.confirm(lib, fixture.ACTOR, batch, ids)
+    context = RegistrationContext(lib, fixture.ACTOR, batch, cloud)
+    record, generation = context.read()
+    old_row = record["entries"][ids[0]]["row"]
+    old_row["structData"]["source_ownership"].update(owner=None, related_entities=[])
+    frozen = encode_registration_manifest([old_row])
+    assert cloud.storage.save_receipt(context.path, record, generation, {})
+
+    service.advance(lib, fixture.ACTOR, batch)
+    service.advance(lib, fixture.ACTOR, batch)
+    assert cloud.manifest == frozen
+    assert cloud.imports[0].endswith("/" + sha256(frozen).hexdigest() + "/manifest.jsonl")
 
 
 def test_changed_source_during_unknown_import_is_observed_without_resubmission_then_unlocks():
