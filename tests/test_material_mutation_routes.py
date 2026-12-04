@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -82,3 +83,52 @@ def test_legacy_writer_becomes_read_only_when_new_mutations_open():
     reply = client.post("/api/admin/rag-versions/commands/" + "a" * 32 + "/resume")
     assert reply.status_code == 409
     assert "新しい資料管理画面" in reply.json()["detail"]
+
+
+def test_recovery_route_binds_one_file_and_schedules_only_an_accepted_action():
+    calls = []
+    op, row, batch, uploaded = [uuid4() for _ in range(4)]
+    receipt = {"state": "running", "operationId": str(op)}
+    token = "d" * 64
+
+    class Service:
+        def recover(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return receipt, len(calls) == 1
+
+    class Driver:
+        dispatches = []
+
+        def ready(self):
+            pass
+
+        def dispatch(self, service, lib, actor, key, result, *, confirmed):
+            self.dispatches.append((lib.id, actor, key, confirmed))
+            return result
+
+    app = FastAPI()
+    app.include_router(router)
+    config = Settings(_env_file=None, monitor_admin_allowlist=ACTOR, material_storage_upload_enabled=True)
+    driver = Driver()
+    app.dependency_overrides.update({material_mutations: Service, get_settings: lambda: config,
+                                     mutation_driver: lambda: driver})
+    path = f"/api/admin/materials/{LIB.id}/mutations/{op}/files/{row}/recover"
+    client = TestClient(app)
+    data = {"action": "correct", "token": token, "batchId": str(batch), "uploadFileId": str(uploaded)}
+    def send(body, bu=LIB.bu):
+        return client.post(path, params={"bu": bu}, json=body)
+
+    assert send(data).status_code in (401, 403)
+    app.dependency_overrides[require_admin] = lambda: AdminIdentity(ACTOR, "iap", True)
+    assert send(data).status_code == 403
+    config.material_mutations_enabled = True
+    assert send(data, "lcs").status_code == 404
+    for bad in ({"action": "correct", "token": token}, {**data, "action": "restore"}, {**data, "action": "retain"},
+                {**data, "token": ""}, {**data, "sourceUri": "unverified"}):
+        assert send(bad).status_code == 422
+    assert not calls
+    assert send(data).json() == receipt
+    assert send(data).json() == receipt
+    assert calls[0] == ((LIB, ACTOR, op, row), {"action": "correct", "token": token,
+                                                "batch_id": batch, "upload_file_id": uploaded})
+    assert driver.dispatches == [(LIB.id, ACTOR, op, True)]

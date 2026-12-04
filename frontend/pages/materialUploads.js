@@ -10,6 +10,11 @@ async function fingerprint(file) {
   }
 }
 
+// Both keys stay the same if a file is selected again after a lost upload receipt.
+function correctionUuid(hex) {
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${((parseInt(hex[16], 16) & 3) | 8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 const stageLabel = { uploading: "アップロード待ち", partial: "一部未完了", awaiting_confirmation: "RAG検索への登録確認待ち", closed: "受付終了" };
 const terminal = row => row.status === "uploaded" || row.status === "excluded";
 const networkMessage = "通信が途切れました。アップロード状況を確認してから再開してください。";
@@ -246,6 +251,34 @@ export class MaterialUploads {
     } finally {
       v.signal.removeEventListener("abort", abort);
     }
+  }
+
+  async stageCorrection(operationId, row, file) {
+    const v = this.view;
+    if (!v || v.signal.aborted || !row.currentOld) throw new Error("受付を開き直して修正版を選んでください。");
+    const old = row.currentOld, sha256 = await fingerprint(file);
+    const key = await fingerprint(new Blob([JSON.stringify([operationId, row.fileId, row.recoveryToken, file.name, sha256])]));
+    const batchId = correctionUuid(key.slice(0, 32)), uploadFileId = correctionUuid(key.slice(32));
+    const prefix = old.path.slice(0, old.path.lastIndexOf("/"));
+    const item = {fileId: uploadFileId, relativePath: file.name, size: file.size, sha256, old};
+    const validate = batch => {
+      const registered = batch.files?.[0];
+      if (batch.batchId !== batchId || batch.library !== v.library.id || batch.bu !== v.library.bu
+          || batch.mode !== "replace" || batch.prefix !== prefix || batch.files?.length !== 1
+          || registered.fileId !== uploadFileId || registered.relativePath !== file.name
+          || registered.sha256 !== sha256 || registered.size !== file.size || registered.old?.path !== old.path
+          || registered.old.docId !== old.docId || registered.old.generation !== old.generation)
+        throw new Error("この受付と修正版の登録内容が一致しません。状況を再読み込みしてください。");
+      return registered;
+    };
+    const batch = await this.request(v, "", {method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({batchId, mode: "replace", prefix, files: [item]})});
+    let stored = validate(batch);
+    if (stored.status !== "uploaded") {
+      stored = validate(await this.transfer(v, `/${batchId}/files/${uploadFileId}`, item, file));
+      if (stored.status !== "uploaded") throw new Error("修正版を保存できませんでした。同じファイルでもう一度お試しください。");
+    }
+    return {batchId, uploadFileId};
   }
 
   async resume(fileId, replacement) {

@@ -102,3 +102,31 @@
 .materialMutations article > button { justify-self: start; }
 .materialMutationConfirm { border: 1px solid var(--line-strong); border-left: 3px solid var(--cyan); padding: 14px; border-radius: var(--radius-sm); }
 .materialMutationRows [data-material-mutation-stage=completed] > span { color: #a6e8ce; }
+.materialMetadataReview, .materialRestorePrompt, .materialRepairActions { display: grid; gap: 9px; min-width: 0; }
+.materialMetadataReview { margin: 8px 0; gap: 16px; }
+.materialMetadataReview h6 { margin: 0; font-size: 1rem; }
+.materialReviewHeading { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.materialReviewBadge { color: var(--muted); font-size: .85rem; }
+.materialReviewBadge[data-changed=true] { color: #f5d79b; }
+.materialMetadataReview section { min-width: 0; }
+.materialMetadataReview table { width: 100%; white-space: normal; table-layout: fixed; border-collapse: collapse; margin-top: 4px; }
+.materialMetadataReview .materialFieldLabel { width: 24%; }
+.materialMetadataReview td, .materialMetadataReview th {
+  padding: 7px 8px; text-align: left; vertical-align: top; white-space: normal; overflow-wrap: anywhere; border-bottom: 1px solid var(--line);
+}
+.materialMetadataReview th { font-weight: 550; }
+.materialMetadataReview thead th, .materialUnset { color: var(--muted); }
+.materialMetadataReview tr[data-changed=true] > td:last-child { background: rgba(60,165,150,.13); }
+.materialMetadataReview a { display: block; max-width: 100%; color: var(--cyan); white-space: normal; overflow-wrap: anywhere; }
+.materialRepairActions { margin-block: 4px; }
+.materialRepairActions label { display: grid; gap: 5px; }
+.materialRepairActions input { max-width: 100%; }
+.materialRestorePrompt { padding: 10px; border-left: 3px solid var(--cyan); }
+.materialMutationRows li > button { justify-self: start; }
+@media (max-width: 620px) {
+  .materialMetadataReview :is(table, tbody, tr, td, th) { display: block; width: 100%; }
+  .materialMetadataReview colgroup, .materialMetadataReview thead { display: none; }
+  .materialMetadataReview tbody th { border-bottom: none; padding-block: 8px 2px; }
+  .materialMetadataReview tbody td { padding-block: 4px 8px; }
+  .materialMetadataReview tbody td::before { content: attr(data-edition); display: block; color: var(--muted); font-weight: 600; }
+}

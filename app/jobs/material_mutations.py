@@ -22,7 +22,9 @@ def main():
         parser.error("このジョブでは差し替え・削除を実行できません。")
     receipt = run_registration(MaterialMutations(), CATALOG[args.library], args.owner.digest, args.batch,
                                retry=args.retry, active_states=MaterialMutationDriver.active_states)
-    if receipt["state"] != "completed":
+    # A metadata review persists the receipt and intentionally ends this execution.
+    # The administrator's confirmation starts a new execution of the same receipt.
+    if receipt["state"] not in {"completed", "reviewing_metadata", "restored"}:
         raise SystemExit("完了しなかった資料があります。資料管理の履歴でご確認ください。")
 
 

@@ -7,7 +7,7 @@ from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from app.domain.rag_versions import VersionConflict
@@ -224,6 +224,36 @@ def mutations_enabled(settings: Settings = Depends(get_settings)):
 MUTATIONS = "/{library}/mutations"
 
 
+class RecoverMutationFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["reselect", "restore", "correct", "retain"]
+    token: str = Field(pattern=r"^[0-9a-f]{64}$", max_length=64)
+    batchId: UUID | None = None
+    uploadFileId: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_upload(self):
+        if self.action == "correct":
+            if self.batchId is None or self.uploadFileId is None:
+                raise ValueError("修正ファイルのアップロードを完了してください。")
+        elif self.batchId is not None or self.uploadFileId is not None:
+            raise ValueError("この操作では修正ファイルを指定できません。")
+        return self
+
+
+@router.post(MUTATIONS + "/{operation_id}/files/{file_id}/recover", dependencies=[Depends(mutations_enabled)])
+def recover_mutation_file(operation_id: UUID, file_id: UUID, body: RecoverMutationFile,
+                          lib=Depends(selected_library), admin=Depends(require_admin),
+                          service=Depends(material_mutations), driver=Depends(mutation_driver)):
+    storage_result(driver.ready)
+    receipt, changed = storage_result(service.recover, lib, admin.email, operation_id, file_id,
+                                      action=body.action, token=body.token, batch_id=body.batchId,
+                                      upload_file_id=body.uploadFileId)
+    if not changed:
+        return receipt
+    return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt, confirmed=True)
+
+
 @router.get(MUTATIONS, dependencies=[Depends(mutations_enabled)])
 def mutation_history(page_token: str = Query(default="", max_length=2048), lib=Depends(selected_library),
                      admin=Depends(require_admin), service=Depends(material_mutations)):
@@ -245,6 +275,25 @@ def confirm_mutation(body: MutationPlan, lib=Depends(selected_library), admin=De
     if not created:
         return receipt
     return storage_result(driver.dispatch, service, lib, admin.email, body.operationId, receipt, confirmed=True)
+
+
+class ConfirmEditionMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed: StrictBool
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post(MUTATIONS + "/{operation_id}/files/{file_id}/confirm-metadata", dependencies=[Depends(mutations_enabled)])
+def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEditionMetadata,
+                             lib=Depends(selected_library), admin=Depends(require_admin),
+                             service=Depends(material_mutations), driver=Depends(mutation_driver)):
+    if not body.confirmed:
+        raise HTTPException(400, "旧版と新版の登録内容をご確認ください。")
+    storage_result(driver.ready)
+    receipt, changed = storage_result(service.confirm_metadata, lib, admin.email, operation_id, file_id, body.digest)
+    if not changed:
+        return receipt
+    return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)
 
 
 @router.post(MUTATIONS + "/{operation_id}/advance", dependencies=[Depends(mutations_enabled)])

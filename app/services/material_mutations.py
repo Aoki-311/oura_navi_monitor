@@ -11,7 +11,7 @@ from pydantic import Field, StrictBool, ValidationError, model_validator
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session, business_file
 from app.repositories.material_registration import ImportRejected
-from app.repositories.material_mutations import MutationCloud
+from app.repositories.material_mutations import MutationCloud, OriginalChanged
 from app.services.material_upload_batches import (
     MAX_FILES, MaterialUploadBatches, OldObject, StoredOwner, StrictRequest, UploadIssue, claim_workflow, paths, timestamp,
 )
@@ -20,7 +20,12 @@ LEASE_SECONDS = 600
 OBSERVATION_SECONDS = 900
 STAGES = {"queued", "freezing", "promoting", "submitting", "awaiting_import", "verifying_new",
           "removing_old_document", "removing_old_source", "verifying_absence", "completed"}
+REPAIR_STAGES = {"restoring_source", "removing_candidate", "verifying_restoration"}
 DELETE_STAGES = STAGES - {"promoting", "submitting", "awaiting_import", "verifying_new"}
+
+STAGES |= REPAIR_STAGES | {"reviewing_metadata", "restored"}
+DELETE_STAGES |= {"restoring_source", "verifying_restoration", "restored", "verifying_retained_original"}
+STAGES.add("verifying_retained_original")
 
 
 class MutationItem(StrictRequest):
@@ -51,26 +56,81 @@ class MutationPlan(StrictRequest):
 def row_status(entry):
     if entry.get("error"):
         return "failed"
-    if entry["stage"] == "completed":
-        return "completed"
+    if entry["stage"] in {"completed", "restored", "reviewing_metadata"}:
+        return entry["stage"]
     return "pending" if entry["stage"] == "queued" else "running"
 
 
+def can_retry(row):
+    return bool(row.get("error")) and row.get("errorKind") not in {"original_changed", "legacy_approval", "retained_source"}
+
+
 def summary(record):
-    files = record["files"]
-    done = sum(row_status(row) == "completed" for row in files)
-    failed = sum(row_status(row) == "failed" for row in files)
-    state = "completed" if done == len(files) else "failed" if done + failed == len(files) else "running"
+    statuses = [row_status(row) for row in record["files"]]
+    if any(v in {"running", "pending"} for v in statuses):
+        state = "running"
+    elif "reviewing_metadata" in statuses:
+        state = "reviewing_metadata"
+    elif "failed" in statuses:
+        state = "failed"
+    elif "restored" in statuses:
+        state = "restored"
+    else:
+        state = "completed"
     return {**{k: record[k] for k in ("operationId", "library", "bu", "action", "updatedAt")},
-            "state": state, "retryable": state == "failed", "fileCount": len(files), "completedCount": done, "failedCount": failed}
+            "state": state, "retryable": state == "failed" and any(can_retry(row) for row in record["files"]), "fileCount": len(statuses),
+            "completedCount": statuses.count("completed"), "failedCount": statuses.count("failed"),
+            "restoredCount": statuses.count("restored")}
+
+
+def review_token(record, row):
+    frozen = row["frozen"]
+    return digest([record["binding"], row["fileId"], row.get("attemptId"), frozen["oldDigest"],
+                   frozen["old"]["generation"], frozen.get("oldMetageneration"), frozen["staged"]["generation"],
+                   frozen["metadataReview"]["digest"], frozen["newRow"]])
+
+
+def recovery_actions(row):
+    if row.get("uncertain"):
+        return []
+    if row.get("errorKind") == "retained_source":
+        return ["retain"]
+    if not row.get("uploaded"):
+        if row.get("errorKind") == "original_changed" and row["stage"] in {"freezing", "removing_old_document"}:
+            return ["restore"]
+        return []
+    if row["stage"] == "restored":
+        return ["correct", "reselect"]
+    if row["stage"] == "reviewing_metadata" and not row.get("errorKind"):
+        return ["restore"]
+    if row.get("errorKind") in {"original_changed", "legacy_approval"}:
+        return ["reselect", "restore"] if row["stage"] in {"freezing", "reviewing_metadata", "promoting"} else ["restore"]
+    return ["restore"] if row.get("errorKind") == "import_rejected" else []
+
+
+def recovery_token(record, row):
+    return digest([record["binding"], row["fileId"], row.get("attemptId"), row["old"], row["stage"],
+                   row.get("errorKind"), row.get("restoredOld"), row.get("frozen", {}).get("oldDigest")])
 
 
 def public(record):
     def present(row):
-        data = {"fileId": row["fileId"], "path": row["old"]["path"], "stage": row["stage"],
-                "status": row_status(row), "error": row.get("error", "")}
+        data = {"fileId": row["fileId"], "path": row["old"]["path"], "oldDocumentId": row["old"]["docId"],
+                "stage": row["stage"], "status": row_status(row), "error": row.get("error", "")}
+        frozen = row.get("frozen") or {}
         if row.get("uploaded"):
-            data["newPath"] = row["uploaded"]["targetPath"]
+            data["newPath"] = (frozen.get("staged") or row["uploaded"])["targetPath"]
+            if frozen.get("newRow"):
+                data["newDocumentId"] = frozen["newRow"]["id"]
+        if frozen.get("metadataReview"):
+            data["metadataReview"] = {**frozen["metadataReview"], "digest": review_token(record, row)}
+        actions = recovery_actions(row)
+        if actions:
+            data.update(recoveryActions=actions, recoveryToken=recovery_token(record, row))
+        if row.get("restoredOld") and row["stage"] == "restored":
+            data.update(currentOld=row["restoredOld"], keptCurrentOriginal=bool(row.get("keptCurrentOriginal")))
+        if row.get("keptConcurrentSource"):
+            data["keptConcurrentSource"] = True
         return data
     return {**summary(record), "files": [present(row) for row in record["files"]]}
 
@@ -142,12 +202,15 @@ class MaterialMutations:
             rows = self.inputs(cloud, lib, actor, plan)
             stages = STAGES if plan.action == "replace" else DELETE_STAGES
             for expected, entry in zip(rows, record["files"], strict=True):
+                if "attemptId" in entry:
+                    UUID(entry["attemptId"])
+                    self.validate_attempt(cloud, lib, actor, plan, expected, entry)
                 if (any(expected[k] != entry[k] for k in ("fileId", "old", "uploaded"))
                         or entry["stage"] not in stages or not isinstance(entry.get("error", ""), str)):
                     raise ValueError("file binding")
                 if "frozen" in entry:
-                    cloud.assert_bound(entry["frozen"], entry["old"], entry["uploaded"], base, key, entry["fileId"])
-                elif entry["stage"] not in {"queued", "freezing"}:
+                    cloud.assert_bound(entry["frozen"], entry["old"], entry["uploaded"], base, key, entry.get("attemptId", entry["fileId"]))
+                elif entry["stage"] not in {"queued", "freezing", "restoring_source", "verifying_restoration", "restored"}:
                     raise ValueError("missing frozen plan")
                 if "operation" in entry and not isinstance(entry["operation"], str):
                     raise ValueError("operation name")
@@ -160,6 +223,38 @@ class MaterialMutations:
         except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as exc:
             raise UploadIssue(409, "保存した受付の内容を確認できません。管理者にお問い合わせください。") from exc
         return record, generation
+
+    @staticmethod
+    def corrected_upload(cloud, lib, actor, batch_id, file_id):
+        batch_id, file_id = str(UUID(str(batch_id))), str(UUID(str(file_id)))
+        base = paths(lib, actor)
+        batch, _ = MaterialUploadBatches._read(cloud.storage, f"{base}/batches/{batch_id}.json", lib, actor)
+        eligible = [r for r in batch["files"] if r["status"] == "uploaded"]
+        if (batch["mode"] != "replace" or batch["state"] != "awaiting_confirmation"
+                or len(eligible) != 1 or eligible[0]["fileId"] != file_id):
+            raise UploadIssue(409, "この受付の修正版を1件アップロードしてください。")
+        return {**eligible[0], "uploadBatchId": batch_id}
+
+    def validate_attempt(self, cloud, lib, actor, plan, expected, entry):
+        old = OldObject.model_validate(entry["old"]).model_dump()
+        if any(old[k] != expected["old"][k] for k in ("path", "docId")) or not expected.get("uploaded"):
+            raise ValueError("reselection changed original identity")
+        initial = expected["uploaded"]
+        source = initial
+        upload_id = str(plan.operationId)
+        if entry.get("correctedBatch"):
+            upload_id = entry["correctedBatch"]
+            source = self.corrected_upload(cloud, lib, actor, upload_id, entry["correctedFile"])
+            for key in ("path", "docId"):
+                if source["old"][key] != old[key]:
+                    raise ValueError("correction changed original identity")
+            if normalize("NFC", source["targetPath"]).casefold() != normalize("NFC", initial["targetPath"]).casefold():
+                raise ValueError("correction changed destination")
+            marker, _ = cloud.storage.receipt(f"{paths(lib, actor)}/replacement-workflows/{upload_id}.json")
+            workflow = f"correction:{plan.operationId}:{entry['fileId']}"
+            if marker != {"workflow": workflow, "scope": digest([paths(lib, actor), upload_id, workflow])}:
+                raise ValueError("correction batch belongs to another operation")
+        expected.update(old=old, uploaded={**source, "old": old, "uploadBatchId": upload_id})
 
     @staticmethod
     def write(cloud, base, record, version):
@@ -212,7 +307,7 @@ class MaterialMutations:
         for name, row in raw:
             try:
                 if (name != prefix + str(UUID(row["operationId"])) + ".json" or row["library"] != lib.id or row["bu"] != lib.bu
-                        or row["action"] not in {"replace", "delete"} or row["state"] not in {"completed", "running", "failed"}
+                        or row["action"] not in {"replace", "delete"} or row["state"] not in {"completed", "running", "failed", "reviewing_metadata", "restored"}
                         or not (0 <= row["completedCount"] + row["failedCount"] <= row["fileCount"] <= MAX_FILES)):
                     raise ValueError("history scope")
                 records.append({k: row[k] for k in ("operationId", "bu", "library", "action", "state", "updatedAt",
@@ -221,15 +316,123 @@ class MaterialMutations:
                 raise UploadIssue(409, "受付履歴の表示内容を確認できません。") from exc
         return {"operations": records, "nextPageToken": next_token}
 
+    @staticmethod
+    def selected(record, file_id):
+        match = next((row for row in record["files"] if row["fileId"] == str(file_id)), None)
+        if not match:
+            raise UploadIssue(404, "この受付に対象の資料がありません。")
+        return match
+
+    def confirm_metadata(self, lib, actor, operation_id, file_id, expected):
+        base = paths(lib, actor)
+        with self.connection(lib) as cloud:
+            for _ in range(6):
+                record, version = self.required(cloud, lib, actor, operation_id)
+                row = self.selected(record, file_id)
+                if row.get("approved") and row["approved"] == expected:
+                    return public(record), False
+                if (row["stage"] != "reviewing_metadata" or row.get("error") or row.get("lease")
+                        or review_token(record, row) != expected):
+                    raise UploadIssue(409, "比較内容が更新されました。現在の受付を開いてご確認ください。")
+                try:
+                    cloud.check_before_promotion(row["frozen"])
+                    row.update(approved=expected, stage="promoting")
+                except OriginalChanged as exc:
+                    row.update(errorKind="original_changed", error=str(exc))
+                if self.write(cloud, base, record, version):
+                    return public(record), not bool(row.get("error"))
+        raise UploadIssue(409, "受付の進捗が変わりました。最新の内容をご確認ください。")
+
+    def recover(self, lib, actor, operation_id, file_id, *, action, token, batch_id=None, upload_file_id=None):
+        base = paths(lib, actor)
+        request_key = digest([token, action, str(batch_id), str(upload_file_id)])
+        with self.connection(lib) as cloud:
+            for _ in range(6):
+                record, version = self.required(cloud, lib, actor, operation_id)
+                row = self.selected(record, file_id)
+                if row.get("lastRecoveryRequest") == request_key:
+                    return public(record), False
+                if row.get("lease") or action not in recovery_actions(row) or token != recovery_token(record, row):
+                    raise UploadIssue(409, "受付の状況が変わりました。最新の内容を確認してください。")
+                if action == "reselect" and row["stage"] == "restored":
+                    fresh = cloud.reselect(row["restoredOld"])
+                    if not cloud.retained_visible(fresh):
+                        raise UploadIssue(409, "現在の原本と文書IDを検索結果で確認できません。時間をおいて再確認してください。")
+                    if fresh == row["restoredOld"]:
+                        return public(record), False
+                    row.update(restoredOld=fresh, keptCurrentOriginal=True, lastRecoveryRequest=request_key)
+                    if self.write(cloud, base, record, version):
+                        return public(record), False  # The next action is an operator upload.
+                    continue
+                if action == "retain":
+                    row["stage"] = "verifying_retained_original"
+                elif action == "restore":
+                    frozen = row.get("frozen")
+                    if frozen and cloud._old_document(row["old"]) is None:
+                        raise UploadIssue(409, "旧版の文書IDを確認できません。元の処理の進捗をご確認ください。")
+                    row["stage"] = "restoring_source"
+                else:
+                    if action == "correct":
+                        fresh = cloud.reselect(row["restoredOld"])
+                        if fresh != row["restoredOld"]:
+                            raise UploadIssue(409, "復元後に原本が変更されました。資料の現在の状態を確認してください。")
+                        uploaded = self.corrected_upload(cloud, lib, actor, batch_id, upload_file_id)
+                        if (uploaded["old"] != fresh or normalize("NFC", uploaded["targetPath"]).casefold() !=
+                                normalize("NFC", row["uploaded"]["targetPath"]).casefold()):
+                            raise UploadIssue(409, "修正版は同じ原本とファイル名を指定してください。")
+                        claim_workflow(cloud.storage, lib, actor, batch_id, f"correction:{operation_id}:{file_id}")
+                        row.update(correctedBatch=str(batch_id), correctedFile=str(upload_file_id))
+                    else:
+                        fresh = cloud.reselect(row["old"], row.get("frozen"))
+                        uploaded = row["uploaded"]
+                    row["old"] = fresh
+                    row["uploaded"] = {**uploaded, "old": fresh,
+                                       "uploadBatchId": uploaded.get("uploadBatchId") or str(operation_id)}
+                    row.update(stage="queued", attemptId=str(uuid4()))
+                    for key in ("frozen", "approved", "restoredOld", "keptCurrentOriginal"):
+                        row.pop(key, None)
+                for key in ("error", "errorKind", "since", "operation", "uncertain", "resubmitOnRetry"):
+                    row.pop(key, None)
+                row["lastRecoveryRequest"] = request_key
+                if self.write(cloud, base, record, version):
+                    return public(record), True
+        raise UploadIssue(409, "別の操作で受付が更新されました。最新の状態をご確認ください。")
+
+    def restore_step(self, cloud, entry):
+        # A cancelled delete leaves the currently existing original entirely alone.
+        frozen = entry.get("frozen") if entry.get("uploaded") else None
+        if entry["stage"] == "restoring_source":
+            if frozen:
+                restored, preserved = cloud.restore_source(frozen)
+            else:
+                restored = cloud.reselect(entry["old"])
+                preserved = restored != entry["old"]
+            entry.update(restoredOld=restored, keptCurrentOriginal=preserved)
+            self.move(entry, "removing_candidate" if frozen else "verifying_restoration")
+        elif entry["stage"] == "removing_candidate":
+            if cloud.remove_candidate(frozen, entry["restoredOld"], entry["keptCurrentOriginal"]):
+                self.move(entry, "verifying_restoration")
+            else:
+                self.waiting(entry, "新版の検索登録の取り消しを確認中です。")
+        else:
+            restored = entry["restoredOld"]
+            visible = (cloud.restoration_visible(frozen, restored, entry["keptCurrentOriginal"]) if frozen else
+                       cloud.retained_visible(restored))
+            if visible:
+                self.move(entry, "restored")
+            else:
+                self.waiting(entry, "旧版の文書IDが検索でき、新版が検索から消えるのを確認中です。")
+
     def retry_once(self, lib, actor, operation_id):
         base = paths(lib, actor)
         with self.connection(lib) as cloud:
             for _ in range(6):
                 record, version = self.required(cloud, lib, actor, operation_id)
-                if summary(record)["state"] != "failed":
+                if not summary(record)["retryable"]:
                     return public(record), False
-                for row in (r for r in record["files"] if r.get("error")):
+                for row in filter(can_retry, record["files"]):
                     row.pop("error")
+                    row.pop("errorKind", None)
                     row.pop("since", None)
                     if row.pop("resubmitOnRetry", False):
                         row.pop("uncertain", None)
@@ -241,6 +444,8 @@ class MaterialMutations:
     def reserve(self, cloud, lib, actor, record, entry):
         owner = paths(lib, actor).rsplit("/", 1)[1]
         marker = {"owner": owner, "operationId": record["operationId"], "fileId": entry["fileId"]}
+        if entry.get("attemptId"):
+            marker["attemptId"] = entry["attemptId"]
         for key in locked_resources(lib, entry):
             for _ in range(4):
                 previous, version = cloud.storage.receipt(key)
@@ -257,7 +462,8 @@ class MaterialMutations:
                             raise ValueError("wrong reserved resource")
                     except (ValueError, TypeError, KeyError, StopIteration) as exc:
                         raise VersionConflict("前の受付との照合ができません。管理者に確認してください。") from exc
-                    if row_status(selected) != "completed":
+                    same_row = all(marker[k] == previous.get(k) for k in ("owner", "operationId", "fileId"))
+                    if not same_row and row_status(selected) not in {"completed", "restored"}:
                         raise VersionConflict("この資料は別の受付で処理中です。その受付の完了後に再試行してください。")
                 if cloud.storage.save_receipt(key, marker, version, {}):
                     break
@@ -266,6 +472,8 @@ class MaterialMutations:
 
     def release(self, cloud, lib, actor, record, entry):
         marker = {"owner": paths(lib, actor).rsplit("/", 1)[1], "operationId": record["operationId"], "fileId": entry["fileId"]}
+        if entry.get("attemptId"):
+            marker["attemptId"] = entry["attemptId"]
         for key in locked_resources(lib, entry):
             current, version = cloud.storage.receipt(key)
             if current == marker:
@@ -314,10 +522,17 @@ class MaterialMutations:
             try:
                 self.reserve(cloud, lib, actor, record, entry)
                 self.step(cloud, base, record, entry, lambda: update(release=False)[1])
-            except ImportRejected:
+            except ImportRejected as exc:
                 entry.pop("uncertain", None)
                 entry.pop("operation", None)
-                entry.update(stage="submitting", error="RAG検索への取り込みに失敗しました。同じ受付から再試行できます。")
+                entry.update(stage="submitting", errorKind="import_rejected", error=str(exc) or "新版の登録に失敗しました。")
+            except OriginalChanged as exc:
+                entry["error"] = str(exc)
+                entry["errorKind"] = "original_changed"
+                if entry["stage"] in {"removing_old_source", "verifying_absence"}:
+                    entry["errorKind"] = "retained_source"
+                elif entry["stage"] == "removing_old_document" and cloud._old_document(entry["old"]) is None:
+                    entry["errorKind"] = "retained_source"
             except (VersionConflict, UploadIssue) as exc:
                 entry["error"] = str(exc)
             except CLOUD_ERRORS:
@@ -331,7 +546,7 @@ class MaterialMutations:
                 # subset of reservations acquired, while this file is still leased.
                 self.release(cloud, lib, actor, record, entry)
             saved, won = update(release=True)
-            if won and entry["stage"] == "completed":
+            if won and entry["stage"] in {"completed", "restored"}:
                 # The committed terminal receipt also allows lazy reclamation if
                 # this process stops before releasing the marker.
                 self.release(cloud, lib, actor, record, entry)
@@ -353,12 +568,34 @@ class MaterialMutations:
         stage = entry["stage"]
         replace = record["action"] == "replace"
         if stage in {"queued", "freezing"}:
-            frozen = cloud.freeze(entry["old"], entry["uploaded"], base, record["operationId"], entry["fileId"])
-            cloud.assert_bound(frozen, entry["old"], entry["uploaded"], base, record["operationId"], entry["fileId"])
+            frozen = cloud.freeze(entry["old"], entry["uploaded"], base, record["operationId"], entry.get("attemptId", entry["fileId"]))
+            cloud.assert_bound(frozen, entry["old"], entry["uploaded"], base, record["operationId"], entry.get("attemptId", entry["fileId"]))
             entry["frozen"] = frozen
-            self.move(entry, "promoting" if replace else "removing_old_document")
+            self.move(entry, "reviewing_metadata" if replace else "removing_old_document")
+            return
+        if stage in REPAIR_STAGES:
+            self.restore_step(cloud, entry)
             return
         frozen = entry["frozen"]
+        if replace and (not frozen.get("metadataReview") or entry.get("approved") != review_token(record, entry)):
+            # An old in-flight receipt has no proof of what the operator reviewed.
+            # Do not withdraw its candidate until an acknowledged import is terminal.
+            if stage == "awaiting_import" and cloud.operation(entry["operation"]) != "done":
+                self.waiting(entry, "以前の登録処理を確認しています。")
+                return
+            if entry.get("uncertain"):
+                # Unknown requests may still apply after a search hit has appeared.
+                self.waiting(entry, "以前の登録処理の終了を確認できません。管理者に処理履歴をご確認ください。")
+                return
+            entry.update(errorKind="legacy_approval", error="メタデータを未確認の旧受付です。旧版を保持して確認し直してください。")
+            return
+        if stage == "verifying_retained_original":
+            if cloud.retained_after_delete(frozen):
+                entry["keptConcurrentSource"] = True
+                self.move(entry, "completed")
+            else:
+                self.waiting(entry, "更新後の原本を保持したまま、文書IDと検索結果を確認しています。")
+            return
         if stage == "promoting":
             cloud.promote(frozen)
             self.move(entry, "submitting")

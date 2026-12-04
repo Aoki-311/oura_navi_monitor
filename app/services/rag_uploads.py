@@ -123,6 +123,22 @@ def manifest_bytes(row):
     return data
 
 
+def rebind_lcs_ownership(meta, library, new_id, filename, uri):
+    # A replacement inherits the selected document's product scope. Rebind its
+    # document-level identity to the current registry; the strict reader check
+    # below rejects any identity which no longer has the same canonical record.
+    envelope = meta.get("source_ownership", {"resolution_reason": "transport_untrusted",
+                                             "lineage": ["legacy_document_without_ownership"]})
+    envelope.update(registry_ref=production_registry().snapshot.model_dump(mode="json"),
+                    provenance=SourceProvenance(
+                        source_id=new_id, doc_id=new_id, source_scope=library.scope,
+                        product_scope_label=meta.get("product_scope_label", ""),
+                        document_linkage_scope=meta.get("document_linkage_scope", ""),
+                        title=filename, uri=uri, lineage=("monitor_document_replacement",),
+                    ).model_dump(mode="json"))
+    meta["source_ownership"] = SourceOwnership.model_validate(envelope).to_transport_dict()
+
+
 def replacement_row(library, old, filename, checksum):
     old_name = library.object_name(old["content"]["uri"])
     name = str(PurePosixPath(old_name).with_name(filename))
@@ -150,19 +166,7 @@ def replacement_row(library, old, filename, checksum):
     meta.update(title=filename, url=url, source_url=url, source_filename=filename,
                 source_relative_path=name, content_sha256=checksum)
 
-    # A replacement inherits the selected document's product scope. Rebind its
-    # document-level identity to the current registry; the strict reader check
-    # below rejects any identity which no longer has the same canonical record.
-    envelope = meta.get("source_ownership", {"resolution_reason": "transport_untrusted",
-                                             "lineage": ["legacy_document_without_ownership"]})
-    envelope.update(registry_ref=production_registry().snapshot.model_dump(mode="json"),
-                    provenance=SourceProvenance(
-                        source_id=new_id, doc_id=new_id, source_scope=library.scope,
-                        product_scope_label=meta.get("product_scope_label", ""),
-                        document_linkage_scope=meta.get("document_linkage_scope", ""),
-                        title=filename, uri=uri, lineage=("monitor_document_replacement",),
-                    ).model_dump(mode="json"))
-    meta["source_ownership"] = SourceOwnership.model_validate(envelope).to_transport_dict()
+    rebind_lcs_ownership(meta, library, new_id, filename, uri)
     content = {"mimeType": MIME_TYPES[PurePosixPath(filename).suffix.lower()], "uri": uri}
     return library.validate_document({"id": new_id, "content": content, "structData": meta}, new_id)
 

@@ -39,6 +39,27 @@ def replacement_metadata_supported(document):
             and document.get("schemaId") in (None, "", "default_schema"))
 
 
+def checked_citation_link(url, folder_prefix, filename):
+    """Require a direct document link within the same BU and library."""
+    if not isinstance(url, str) or not url or url.strip() != url:
+        raise VersionConflict("旧版の SharePoint リンクを確認してください。")
+    try:
+        link = urlsplit(url)
+        path = unquote(link.path, errors="strict")
+    except (TypeError, ValueError) as exc:
+        raise VersionConflict("旧版の SharePoint リンクを確認してください。") from exc
+    # A second layer of escapes makes the browser and destination disagree on the file path.
+    if (link.scheme != "https" or link.netloc.lower() != SHAREPOINT_HOST or link.fragment
+            or link.query not in ("", "web=1") or not path.startswith(folder_prefix)
+            or re.search(r"%[0-9a-fA-F]{2}", path)
+            or any(part in ("", ".", "..") for part in path[1:].split("/"))
+            or "\\" in path or any(ord(ch) < 32 or ord(ch) == 127 for ch in url + path)
+            or unicodedata.normalize("NFC", path.rsplit("/", 1)[-1]).casefold()
+                != unicodedata.normalize("NFC", filename).casefold()):
+        raise VersionConflict("旧版の SharePoint リンクが対象のライブラリまたはファイル名と一致しません。")
+    return link
+
+
 def ownership_status(row):
     """Public status of a validated manifest row; historic bindings are not current."""
     envelope = row["structData"].get("source_ownership")
@@ -83,7 +104,7 @@ class Library:
             raise VersionConflict("単一のオブジェクトを指定してください")
         return name
 
-    def validate_document(self, row, expected_id, *, allow_legacy=False):
+    def validate_document(self, row, expected_id, *, allow_legacy=False, replacement_citation=None):
         if not isinstance(row, dict) or row.get("id") != expected_id:
             raise VersionConflict("manifest の文書 ID が一致しません")
         if set(row) != {"id", "content", "structData"}:
@@ -110,7 +131,13 @@ class Library:
         def nfc(text):
             return unicodedata.normalize("NFC", text)
 
-        if nfc(unquote(link.path)) != SHAREPOINT_PATH + nfc(name):
+        if replacement_citation is not None:
+            # Only the reviewed edition workflow may supply the exact URL it
+            # derived from the indexed predecessor in this library.
+            if url != replacement_citation:
+                raise VersionConflict("承認対象の引用先と一致しません")
+            checked_citation_link(url, SHAREPOINT_PATH + self.folder + "/", PurePosixPath(name).name)
+        elif nfc(unquote(link.path)) != SHAREPOINT_PATH + nfc(name):
             raise VersionConflict("引用先と対象原文が一致しません")
         for key, expected in (("source_relative_path", name), ("source_filename", PurePosixPath(name).name), ("source_url", url)):
             if key in meta and (not isinstance(meta[key], str) or nfc(meta[key]) != nfc(expected)):

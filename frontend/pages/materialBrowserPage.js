@@ -1,6 +1,6 @@
 import { escapeHtml as h } from "../components/dom.js";
 import { MaterialsPage as ExistingReplacements } from "../rag-versions.js";
-import { MaterialMutations } from "./materialMutations.js";
+import { MaterialMutations, materialPathKey as targetKey } from "./materialMutations.js";
 import { MaterialUploads } from "./materialUploads.js";
 
 const API = "/api/admin/materials";
@@ -10,7 +10,6 @@ const draftsByDashboard = new WeakMap();
 const modes = { add: "新規追加", replace: "差し替え", delete: "削除" };
 const extension = /\.(pdf|docx|pptx|xlsx|txt)$/i;
 const utf8 = new TextEncoder();
-const targetKey = path => path.normalize("NFC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
 const parentPath = path => path.slice(0, path.lastIndexOf("/"));
 const draftRow = () => ({ query: "", term: "", result: null, target: null, file: null, loading: false, error: "", requestId: 0 });
 const newLibrary = () => ({ mode: "add", prefix: "", drafts: new Map(), replace: [draftRow()], delete: [draftRow()],
@@ -164,7 +163,7 @@ export class MaterialsPage {
           for (const rows of [this.state().replace, this.state().delete])
             for (const row of rows) if (row.result?.matches.some(entry => paths.has(entry.path))) Object.assign(row, draftRow(), {requestId: row.requestId + 1});
           void this.openFolder(this.state().prefix);
-        });
+        }, (operationId, row, file) => this.uploads.stageCorrection(operationId, row, file));
       void this.mutations.history();
     }
     return listing;
@@ -273,6 +272,19 @@ export class MaterialsPage {
       input.onchange = () => {
         if (input.files[0] && stillAuthorized() && this.uploads.view === view && view.batch?.batchId === receipt)
           void this.uploads.resume(input.dataset.materialReselect, input.files[0]);
+      };
+    }
+    const mutations = this.mutations;
+    for (const input of this.host.querySelectorAll("[data-material-correction-file]")) {
+      const id = input.dataset.materialCorrectionFile, token = input.dataset.recoveryToken;
+      const row = mutations?.file(id);
+      input.onchange = () => {
+        const file = input.files[0];
+        if (!file || !row || !stillAuthorized() || this.mutations !== mutations) return;
+        const destination = row.newPath || row.path;
+        const issue = fileProblem(file, parentPath(destination), this.uploadLimits?.maxFileBytes)
+          || (targetKey(file.name) !== targetKey(baseName(destination)) ? `修正版は「${baseName(destination)}」と同じファイル名で選んでください。` : "");
+        mutations.chooseCorrection(id, token, file, issue);
       };
     }
   }
@@ -447,6 +459,13 @@ export class MaterialsPage {
     if ("materialMutationResume" in d) return this.mutations?.resume(false);
     if ("materialMutationRefresh" in d) return this.mutations?.history();
     if ("materialMutationOlder" in d) return this.mutations?.history(true);
+    if ("materialMetadataConfirm" in d) return this.mutations?.approveMetadata(d.materialMetadataConfirm, d.reviewDigest);
+    if ("materialRecoveryAction" in d) {
+      if (d.materialRecoveryAction === "restore") return this.mutations?.askRestore(d.rowId);
+      return this.mutations?.recover(d.rowId, d.materialRecoveryAction, d.recoveryToken);
+    }
+    if ("materialRecoveryConfirm" in d) return this.mutations?.recover(d.materialRecoveryConfirm, "restore", d.recoveryToken);
+    if ("materialRecoveryCancel" in d) return this.mutations?.cancelRestore();
     const uploadView = this.uploads.view;
     const registration = uploadView?.historyReady && !uploadView.busy ? uploadView.registration : null;
     if ("materialRegister" in d) return registration?.run("confirm");

@@ -114,3 +114,28 @@ def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registrati
     assert args == ["-m", "app.jobs.material_mutations", "--library", LIB.id, "--owner", OWNER, "--batch", str(batch)]
     driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "completed"})
     assert len(api.executions) == 1
+
+
+@pytest.mark.parametrize("state", ["reviewing_metadata", "restored", "completed", "failed"])
+def test_mutation_job_exits_cleanly_at_operator_handoff(monkeypatch, state):
+    import sys
+    from types import SimpleNamespace
+    from app.jobs import material_mutations as job
+
+    operation = uuid4()
+    monkeypatch.setenv("CLOUD_RUN_JOB", MaterialMutationDriver.job_name)
+    monkeypatch.setattr(sys, "argv", [job.__name__, "--library", LIB.id, "--owner", OWNER, "--batch", str(operation)])
+    monkeypatch.setattr(job, "get_settings", lambda: SimpleNamespace(material_mutations_enabled=True))
+    monkeypatch.setattr(job, "MaterialMutations", object)
+
+    def execute(_service, library, owner, batch, *, retry, active_states):
+        assert (library, owner, batch, retry) == (LIB, OWNER, operation, False)
+        assert state not in active_states
+        return {"state": state}
+
+    monkeypatch.setattr(job, "run_registration", execute)
+    if state == "failed":
+        with pytest.raises(SystemExit):
+            job.main()
+    else:
+        job.main()

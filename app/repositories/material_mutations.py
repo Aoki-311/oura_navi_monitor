@@ -11,7 +11,12 @@ from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CATALOG, InventoryUnavailable, business_file
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
+from app.services.material_replacement_metadata import replacement_metadata
 from app.services.material_upload_batches import OldObject
+
+
+class OriginalChanged(VersionConflict):
+    """The live original differs from the version approved for this operation."""
 
 
 def json_bytes(value):
@@ -141,18 +146,21 @@ class MutationCloud(RegistrationCloud):
         old_doc = self._old_document(old)
         src = self.storage.metadata(old["path"])
         if not old_doc or not src or str(src["generation"]) != old["generation"]:
-            raise VersionConflict("確認時と旧版の内容が変わりました。資料を選び直してください。")
-        row = None
+            raise OriginalChanged("旧版が確認時から変わっています。現在の原本を確認し直してください。")
+        row = review = None
         if staged:
             self.check_file(staged, staged["uploadBatchId"], owner)
-            row = build_registration_row(self.lib, staged, staged["targetPath"], old_doc, replacing_original=True)
-            self.current_document(row)
+            row, review = replacement_metadata(self.lib, staged, old_doc)
+            if self.current_document(row):
+                raise VersionConflict("同じ文書IDの新版が既に登録されています。新たな差し替えは開始できません。")
         self._references(old, staged, row, starting=True)
         saved = document_fields(old_doc)
         title = search_title(saved, old["path"])
         f = dict(old=old, staged=staged, owner=owner, archive=archive, oldDigest=digest(saved),
                  oldTitle=title, newRow=row, oldMetageneration=src.get("metageneration"))
         if staged:
+            f["metadataReview"] = review
+            f["metadataBinding"] = digest([archive, f["oldDigest"], staged, row, review])
             # Never adopt a different uploader’s object at the destination.
             if staged["targetPath"] != old["path"] and self.storage.metadata(staged["targetPath"]):
                 self._own_source(f, required=True)
@@ -166,13 +174,31 @@ class MutationCloud(RegistrationCloud):
 
     def assert_bound(self, f, old, uploaded, base, batch_id, file_id):
         archive, staged = self._scope(old, uploaded, base, batch_id, file_id)
-        expected = None
-        if staged:
-            ref = {"id": old["docId"], "content": {"uri": f"gs://{self.lib.bucket}/{old['path']}"}}
-            expected = build_registration_row(self.lib, staged, staged["targetPath"], ref, replacing_original=True)
-        if (f["archive"] != archive or f["old"] != old or f["staged"] != staged or f["newRow"] != expected
+        if (f["archive"] != archive or f["old"] != old or f["staged"] != staged
                 or f["owner"] != base.rsplit("/", 1)[1] or not re.fullmatch(r"[0-9a-f]{64}", f["oldDigest"])
                 or not isinstance(f["oldTitle"], str) or not f["oldTitle"].strip()):
+            raise VersionConflict("資料操作の記録と確認内容が一致しません。")
+        expected = None
+        if staged:
+            if "metadataBinding" in f:
+                # Polls validate the receipt locally. Actual writes verify the archived inputs.
+                expected = f["newRow"]
+                if (not isinstance(expected, dict) or not f.get("metadataReview") or
+                        f["metadataBinding"] != digest([archive, f["oldDigest"], staged, expected, f["metadataReview"]])):
+                    raise VersionConflict("保存したメタデータの比較内容が変わっています。")
+            elif "metadataReview" in f:
+                bundle, gen = self.storage.receipt(archive + "/original.json")
+                saved = (bundle or {}).get("document")
+                if gen != f.get("metadataGeneration") or not saved or digest(saved) != f["oldDigest"]:
+                    raise VersionConflict("旧版のメタデータと復旧情報が一致しません。")
+                expected, review = replacement_metadata(self.lib, staged, saved)
+                if review != f["metadataReview"]:
+                    raise VersionConflict("保存したメタデータの比較内容が変わっています。")
+            else:
+                # Legacy manifests can be read for recovery, not used for a new cutover.
+                ref = {"id": old["docId"], "content": {"uri": f"gs://{self.lib.bucket}/{old['path']}"}}
+                expected = build_registration_row(self.lib, staged, staged["targetPath"], ref, replacing_original=True)
+        if f["newRow"] != expected:
             raise VersionConflict("資料操作の記録と確認内容が一致しません。")
         gens = ["backupGeneration", "metadataGeneration"] + (["manifestGeneration"] if staged else [])
         if any(not re.fullmatch(r"[1-9][0-9]{0,19}", str(f.get(key, ""))) for key in gens):
@@ -193,11 +219,16 @@ class MutationCloud(RegistrationCloud):
                 or digest(saved) != f["oldDigest"] or search_title(saved, old["path"]) != f["oldTitle"]
                 or any(str(original.get(key, "")) != value for key, value in checksum_fields(source).items())):
             raise VersionConflict("旧版の文書と復旧情報が一致しません。")
+        if f.get("metadataReview"):
+            row, review = replacement_metadata(self.lib, f["staged"], saved)
+            if row != f["newRow"] or review != f["metadataReview"]:
+                raise VersionConflict("新版のメタデータが旧版の復旧情報と一致しません。")
+        return source
 
     def _checked_old(self, f):
         doc = self._old_document(f["old"])
         if doc is not None and digest(document_fields(doc)) != f["oldDigest"]:
-            raise VersionConflict("旧版の登録内容が確認時から変更されています。")
+            raise OriginalChanged("旧版の登録内容が確認時から変更されています。")
         return doc
 
     @staticmethod
@@ -218,8 +249,16 @@ class MutationCloud(RegistrationCloud):
             raise VersionConflict("新版の原本が今回アップロードした内容と一致しません。")
         return None
 
+    def _installed_generation(self, f):
+        observed = self._own_source(f)
+        current = self.storage.metadata(f["staged"]["targetPath"])
+        if (not observed or not current or str(current["generation"]) != observed
+                or str(current.get("metageneration")) != "1"):
+            raise OriginalChanged("新版の原本が書き込み後に更新されています。現在の原本は保持されています。")
+        return observed
+
     def _installed(self, f):
-        observed = self._own_source(f, required=True)
+        observed = self._installed_generation(f)
         proof, _ = self.storage.receipt(f["archive"] + "/installed.json")
         if proof != {"generation": observed, "id": f["newRow"]["id"]}:
             raise VersionConflict("新版の原本が登録時の版と一致しません。")
@@ -236,7 +275,7 @@ class MutationCloud(RegistrationCloud):
             original = self.storage.metadata(old["path"])
             if (not original or str(original["generation"]) != old["generation"]
                     or original.get("metageneration") != f["oldMetageneration"]):
-                raise VersionConflict("旧版の原本が変更されています。")
+                raise OriginalChanged("旧版の原本が変更されています。")
             data = self.check_file(item, item["uploadBatchId"], f["owner"], read_bytes=True)
             guard = old["generation"] if item["targetPath"] == old["path"] else "0"
             meta_guard = f["oldMetageneration"] if guard != "0" else None
@@ -244,7 +283,7 @@ class MutationCloud(RegistrationCloud):
                                           self._tags(f), guard, metageneration=meta_guard)
             if result.status_code != 412:
                 result.raise_for_status()
-            generation = self._own_source(f, required=True)
+        generation = self._installed_generation(f)
         self._immutable(f["archive"] + "/installed.json",
                         json_bytes({"generation": generation, "id": f["newRow"]["id"]}), "application/json")
         return generation
@@ -262,9 +301,13 @@ class MutationCloud(RegistrationCloud):
         return self.index.submit_manifest(f"gs://{self.lib.bucket}/{name}")
 
     def operation(self, name):
-        state, _ = self.index.operation(name)
+        state, detail = self.index.operation(name)
         if state == "failed":
-            raise ImportRejected("新版のメタデータ登録に失敗しました。同じ受付から再試行できます。")
+            guidance = {"permission": "管理者に資料庫と原本のアクセス権をご確認ください。",
+                        "material": "ファイルの形式と登録内容をご確認ください。",
+                        "temporary": "時間をおいて同じ受付から再試行してください。"}
+            advise = guidance.get((detail or {}).get("category"), "ファイルと資料庫の設定をご確認ください。")
+            raise ImportRejected("新版をRAG検索に登録できませんでした。" + advise)
         return "pending" if state == "waiting" else state
 
     def new_visible(self, f):
@@ -282,7 +325,7 @@ class MutationCloud(RegistrationCloud):
                 and info.get("metageneration") == f["oldMetageneration"]):
             return info
         if info or not can_be_missing:
-            raise VersionConflict("旧版の原本が確認時から変更されています。")
+            raise OriginalChanged("旧版の原本が確認時から変更されています。")
         return None
 
     def remove_old_doc(self, f):
@@ -307,9 +350,26 @@ class MutationCloud(RegistrationCloud):
                 guard["ifMetagenerationMatch"] = f["oldMetageneration"]
             reply = self.storage.http.delete(self.storage.object_url(old["path"]), params=guard, timeout=(5, 30))
             if reply.status_code == 412:
-                raise VersionConflict("原本が別の版に変わったため削除を停止しました。")
+                raise OriginalChanged("原本が別の版に変わったため削除を停止しました。")
             if reply.status_code != 404:
                 reply.raise_for_status()
+
+    def retained_after_delete(self, f):
+        self._backups(f)
+        old, item = f["old"], f["staged"]
+        if item and item["targetPath"] == old["path"]:
+            raise VersionConflict("同じパスの新版を確認できません。現在の原本は保持されています。")
+        if self._old_document(old) is not None:
+            raise VersionConflict("旧版の文書IDが存在しています。原本は保持されています。")
+        meta = self.storage.metadata(old["path"])
+        if meta and (str(meta["generation"]), meta.get("metageneration")) == (old["generation"], f["oldMetageneration"]):
+            raise VersionConflict("外部で更新された原本を確認できません。")
+        if not meta:
+            raise VersionConflict("保持する原本が見つかりません。資料の現在の状態をご確認ください。")
+        self._references(old, item, f["newRow"])
+        if item and not self.new_visible(f):
+            return False
+        return not self.index.searchable({"id": old["docId"], "structData": {"title": f["oldTitle"]}})
 
     def old_absent(self, f):
         self._backups(f)
@@ -317,3 +377,155 @@ class MutationCloud(RegistrationCloud):
             return False
         query = {"id": f["old"]["docId"], "structData": {"title": f["oldTitle"]}}
         return not self.index.searchable(query)
+
+    def reselect(self, old, frozen=None):
+        self._require_uniform_access()
+        if frozen:
+            if self.storage.receipt(frozen["archive"] + "/installed.json")[0] is not None:
+                raise VersionConflict("新版の書き込みが始まっています。先に旧版を復元してください。")
+            if frozen["staged"] and self._own_source(frozen):
+                raise VersionConflict("新版が書き込まれています。先に旧版を復元してください。")
+        if self._old_document(old) is None:
+            raise VersionConflict("同じ文書IDの旧資料を確認できません。")
+        meta = self.storage.metadata(old["path"])
+        if not meta:
+            raise VersionConflict("選択された旧資料の原本が見つかりません。")
+        self._references(old, None, None, starting=True)
+        return {**old, "generation": str(meta["generation"])}
+
+    def check_before_promotion(self, f):
+        self._backups(f)
+        if self._checked_old(f) is None:
+            raise OriginalChanged("旧版の文書IDが見つかりません。資料を確認し直してください。")
+        current = self.storage.metadata(f["old"]["path"])
+        if (not current or str(current["generation"]) != f["old"]["generation"]
+                or current.get("metageneration") != f["oldMetageneration"]):
+            raise OriginalChanged("確認中に旧版の原本が変更されました。現在の原本を確認し直してください。")
+
+    def retained_visible(self, old):
+        if self.reselect(old) != old:
+            raise VersionConflict("確認中に原本の版が変わりました。最新の原本をご確認ください。")
+        document = self._old_document(old)
+        if document is None:
+            return False
+        return self.index.searchable({"id": old["docId"], "structData": {"title": search_title(document, old["path"])}})
+
+    def _restore_check(self, f):
+        self._require_uniform_access()
+        source = self._backups(f)
+        if self._old_document(f["old"]) is None:
+            raise VersionConflict("旧版の文書IDを確認できません。原本は変更していません。")
+        self._references(f["old"], f["staged"], f["newRow"], starting=True)
+        return source
+
+    _RESTORE_PROPERTIES = ("contentType", "contentEncoding", "contentDisposition", "contentLanguage", "cacheControl",
+                           "customTime", "storageClass", "metadata")
+
+    def _original_matches(self, current, source):
+        return bool(current and all(str(current.get(k, "")) == v for k, v in checksum_fields(source).items())
+                    and all((current.get(k) or None) == (source.get(k) or None) for k in self._RESTORE_PROPERTIES))
+
+    def restore_source(self, f):
+        old, item = f["old"], f["staged"]
+        source = self._restore_check(f)
+        current = self.storage.metadata(old["path"])
+        if not current:
+            raise VersionConflict("旧版の原本が見つかりません。復元先をご確認ください。")
+        if item["targetPath"] != old["path"]:
+            # Another writer may have changed the original after promotion.
+            # Roll back only this receipt's candidate and retain that new generation.
+            if self.storage.metadata(item["targetPath"]):
+                self._installed(f)
+        elif not self._original_matches(current, source) and self._own_source(f):
+            # An interrupted promote can have stored the bytes before the receipt.
+            generation = self._installed_generation(f)
+            self._immutable(f["archive"] + "/installed.json",
+                            json_bytes({"generation": generation, "id": f["newRow"]["id"]}), "application/json")
+            # Copy the pinned backup, restoring headers and custom metadata from
+            # the original JSON, rather than copying internal backup labels.
+            saved = self.storage.metadata(f["archive"] + "/original")
+            url = self.storage.object_url(f["archive"] + "/original") + "/rewriteTo/b/" + self.lib.bucket + "/o/" + quote(old["path"], safe="")
+            params = {"sourceGeneration": f["backupGeneration"], "ifGenerationMatch": str(current["generation"]),
+                      "ifMetagenerationMatch": str(current["metageneration"])}
+            if saved.get("metageneration"):
+                params["ifSourceMetagenerationMatch"] = str(saved["metageneration"])
+            if source.get("kmsKeyName"):
+                params["destinationKmsKeyName"] = source["kmsKeyName"]
+            props = {k: source[k] for k in self._RESTORE_PROPERTIES if source.get(k) is not None}
+            props.setdefault("metadata", {})
+            seen = set()
+            while True:
+                resp = self.storage.http.post(url, params=params, json=props, timeout=(5, 90))
+                if resp.status_code == 412:
+                    raise VersionConflict("復元中に原本が更新されました。現在の原本は保持されています。")
+                resp.raise_for_status()
+                result = resp.json()
+                if result.get("done") is True:
+                    break
+                token = result.get("rewriteToken")
+                if not isinstance(token, str) or not token or token in seen:
+                    raise InventoryUnavailable("原本の復元処理を確認できません。")
+                seen.add(token)
+                params["rewriteToken"] = token
+            current = self.storage.metadata(old["path"])
+            if not self._original_matches(current, source):
+                raise VersionConflict("復元した原本の内容が旧版と一致しません。")
+        elif not self._original_matches(current, source):
+            installed, _ = self.storage.receipt(f["archive"] + "/installed.json")
+            if ((installed or {}).get("generation") == str(current["generation"])
+                    or (current.get("metadata") or {}) == self._tags(f)):
+                raise VersionConflict("この受付が保存した新版の状態を確認できません。原本は保持されています。")
+        doc = self._old_document(old)
+        if doc is None:
+            raise VersionConflict("旧版の文書IDを確認できません。")
+        restored = {**old, "generation": str(current["generation"])}
+        proof = {"source": restored, "metageneration": current.get("metageneration"),
+                 "checksum": checksum_fields(current), "documentDigest": digest(document_fields(doc))}
+        self._immutable(f["archive"] + "/restored-" + digest(proof) + ".json", json_bytes(proof), "application/json")
+        retained = not self._original_matches(current, source) or proof["documentDigest"] != f["oldDigest"]
+        return restored, retained
+
+    def _restored_source(self, f, restored, preserved):
+        source = self._restore_check(f)
+        current = self.storage.metadata(f["old"]["path"])
+        doc = self._old_document(f["old"])
+        observed = {"source": restored, "metageneration": (current or {}).get("metageneration"),
+                    "checksum": checksum_fields(current) if current else {}, "documentDigest": digest(document_fields(doc)) if doc else None}
+        proof, _ = self.storage.receipt(f["archive"] + "/restored-" + digest(observed) + ".json")
+        if (not current or not doc or proof != observed or preserved != (
+                not self._original_matches(current, source) or digest(document_fields(doc)) != f["oldDigest"])
+                or restored != {**f["old"], "generation": str(current["generation"])}):
+            raise OriginalChanged("復元後に原本が変更されています。現在の資料を保持して確認し直してください。")
+
+    def remove_candidate(self, f, restored, preserved):
+        self._restored_source(f, restored, preserved)
+        row, item = f["newRow"], f["staged"]
+        if self.current_document(row):
+            installed, _ = self.storage.receipt(f["archive"] + "/installed.json")
+            if not installed or installed.get("id") != row["id"]:
+                raise VersionConflict("この受付で登録した新版であることを確認できません。")
+            self.index.delete(row["id"])
+            return False
+        if item["targetPath"] != restored["path"]:
+            obj = self.storage.metadata(item["targetPath"])
+            if obj:
+                self._installed(f)
+                reply = self.storage.http.delete(self.storage.object_url(item["targetPath"]), params={
+                    "ifGenerationMatch": str(obj["generation"]), "ifMetagenerationMatch": str(obj["metageneration"])},
+                    timeout=(5, 30))
+                if reply.status_code == 412:
+                    raise VersionConflict("新版の原本が更新されたため削除を中止しました。")
+                if reply.status_code != 404:
+                    reply.raise_for_status()
+        return True
+
+    def restoration_visible(self, f, restored, preserved):
+        self._restored_source(f, restored, preserved)
+        if f["staged"]["targetPath"] != restored["path"] and self.storage.metadata(f["staged"]["targetPath"]):
+            return False
+        doc = self._old_document(restored)
+        if not doc:
+            return False
+        old_query = {"id": restored["docId"], "structData": {"title": search_title(doc, restored["path"])}}
+        return (not self.current_document(f["newRow"]) and not self.index.searchable(f["newRow"])
+                and self.index.searchable(old_query))

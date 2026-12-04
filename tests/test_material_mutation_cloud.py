@@ -80,8 +80,10 @@ class Storage:
         source, target = url.split(f"/rewriteTo/b/{LIB.bucket}/o/")
         target = unquote(target)
         assert params["sourceGeneration"] == self.metadata(source)["generation"]
-        assert params["ifGenerationMatch"] == "0"
-        assert not self.metadata(target)
+        existing = self.metadata(target) or {"generation":"0"}
+        if (params["ifGenerationMatch"] != existing["generation"]
+                or ("ifMetagenerationMatch" in params and params["ifMetagenerationMatch"] != existing["metageneration"])):
+            return SimpleNamespace(status_code=412)
         self.seed(target, self.blobs[source][0], json["metadata"])
         return SimpleNamespace(status_code=200, raise_for_status=lambda:None, json=lambda:{"done": True})
 
@@ -217,3 +219,113 @@ def test_old_title_and_metageneration_are_verified_against_recovery_snapshot():
     with pytest.raises(VersionConflict):
         c.remove_old_doc(frozen)
     assert old["docId"] in c.index.docs
+
+def test_recovery_restores_pinned_old_bytes_and_checks_actual_index_and_search_identity():
+    cloud, old, uploaded, base, op, fid = make()
+    cloud.storage.blobs[old["path"]][1]["metadata"] = {"owner":"team"}
+    f = cloud.freeze(old, uploaded, base, op, fid)
+    cloud.promote(f)
+    row = f["newRow"]
+    cloud.index.docs[row["id"]] = {**row, "name":"scoped-name"}
+    cloud.index.hits.add(row["id"])
+    restored, kept = cloud.restore_source(f)
+    assert not kept and restored["generation"] != old["generation"]
+    assert cloud.storage.blobs[old["path"]][0] == b"original"
+    assert cloud.storage.metadata(old["path"])["metadata"] == {"owner":"team"}
+    assert cloud.restore_source(f) == (restored, False)
+    assert not cloud.remove_candidate(f, restored, kept)
+    assert cloud.remove_candidate(f, restored, kept)
+    assert not cloud.restoration_visible(f, restored, kept)
+    cloud.index.hits.remove(row["id"])
+    assert cloud.restoration_visible(f, restored, kept)
+    assert set(cloud.index.docs) == {old["docId"]}
+
+
+@pytest.mark.parametrize("new_name", [None, "新版.pdf"])
+def test_recovery_keeps_foreign_original_and_never_deletes_foreign_candidate(new_name):
+    cloud, old, uploaded, base, op, fid = make(new_name=new_name)
+    f = cloud.freeze(old, uploaded, base, op, fid)
+    cloud.promote(f)
+    generation = cloud.storage.seed(old["path"], b"external write", {"team":"external"})
+    restored, kept = cloud.restore_source(f)
+    assert kept and restored["generation"] == generation
+    assert cloud.storage.blobs[old["path"]][0] == b"external write"
+    if new_name:
+        cloud.storage.seed(f["staged"]["targetPath"], b"other target")
+        with pytest.raises(VersionConflict):
+            cloud.remove_candidate(f, restored, kept)
+        assert cloud.storage.blobs[f["staged"]["targetPath"]][0] == b"other target"
+    else:
+        assert cloud.remove_candidate(f, restored, kept)
+        assert cloud.restoration_visible(f, restored, kept)
+
+
+def test_renamed_replacement_with_searchable_new_version_can_keep_concurrently_changed_original():
+    cloud, old, uploaded, base, op, fid = make(new_name="別名.pdf")
+    f = cloud.freeze(old, uploaded, base, op, fid)
+    cloud.promote(f)
+    candidate = f["newRow"]
+    cloud.index.docs[candidate["id"]] = {**candidate, "name": "scoped-name"}
+    cloud.index.hits.add(candidate["id"])
+    assert cloud.new_visible(f)
+    new_generation = cloud.storage.seed(old["path"], b"external write", {"team": "other"})
+    with pytest.raises(VersionConflict, match="変更されています"):
+        cloud.remove_old_doc(f)
+    assert set(cloud.index.docs) == {old["docId"], candidate["id"]}
+    restored, preserved = cloud.restore_source(f)
+    assert preserved and restored["generation"] == new_generation
+    assert cloud.remove_candidate(f, restored, preserved) is False
+    assert cloud.remove_candidate(f, restored, preserved) is True
+    assert not cloud.restoration_visible(f, restored, preserved)
+    cloud.index.hits.remove(candidate["id"])
+    assert cloud.restoration_visible(f, restored, preserved)
+    assert set(cloud.index.docs) == {old["docId"]}
+    assert cloud.storage.metadata(uploaded["targetPath"]) is None
+    assert cloud.storage.metadata(old["path"])["generation"] == new_generation
+    assert cloud.storage.blobs[old["path"]][0] == b"external write"
+    cloud.storage.seed(old["path"], b"changed after restoration")
+    with pytest.raises(VersionConflict):
+        cloud.restoration_visible(f, restored, preserved)
+
+
+def test_status_checks_validate_local_binding_and_cutover_rechecks_archived_inputs():
+    cloud, old, uploaded, base, op, fid = make()
+    frozen = cloud.freeze(old, uploaded, base, op, fid)
+    del cloud.storage.blobs[frozen["archive"] + "/original.json"]
+    cloud.assert_bound(frozen, old, uploaded, base, op, fid)
+    with pytest.raises(VersionConflict, match="復旧情報"):
+        cloud.check_before_promotion(frozen)
+
+
+def test_renamed_cutover_keeps_new_external_generation_after_index_retired_old_id():
+    cloud, old, uploaded, base, op, fid = make(new_name="別名.pdf")
+    frozen = cloud.freeze(old, uploaded, base, op, fid)
+    cloud.promote(frozen)
+    new = frozen["newRow"]
+    cloud.index.docs[new["id"]] = {**new, "name": "scoped-name"}
+    cloud.index.hits.add(new["id"])
+    cloud.remove_old_doc(frozen)
+    generation = cloud.storage.seed(old["path"], b"updated by librarian")
+    with pytest.raises(VersionConflict):
+        cloud.remove_old_source(frozen)
+    assert not cloud.retained_after_delete(frozen)  # old search hit is still present
+    cloud.index.hits.remove(old["docId"])
+    cloud.index.hits.remove(new["id"])
+    assert not cloud.retained_after_delete(frozen)
+    cloud.index.hits.add(new["id"])
+    assert cloud.retained_after_delete(frozen)
+    assert set(cloud.index.docs) == {new["id"]}
+    assert cloud.storage.metadata(old["path"])["generation"] == generation
+    assert cloud.storage.blobs[old["path"]][0] == b"updated by librarian"
+
+
+def test_restore_does_not_overwrite_out_of_band_header_change_on_installed_bytes():
+    cloud, old, uploaded, base, op, fid = make()
+    frozen = cloud.freeze(old, uploaded, base, op, fid)
+    cloud.promote(frozen)
+    metadata = cloud.storage.blobs[old["path"]][1]
+    metadata.update(metageneration="2", contentDisposition="inline; filename=updated.pdf")
+    with pytest.raises(VersionConflict):
+        cloud.restore_source(frozen)
+    assert cloud.storage.blobs[old["path"]][0] == b"new bytes"
+    assert cloud.storage.metadata(old["path"])["contentDisposition"] == "inline; filename=updated.pdf"

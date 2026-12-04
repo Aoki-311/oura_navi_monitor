@@ -4,6 +4,15 @@ const batchId = "12345678-aaaa-4bbb-8ccc-123456789abc", fileId = "22345678-aaaa-
 const old = name => ({path: lib.folder + "/" + name, docId: name === "資料A.pdf" ? "indexed-a" : "indexed-b", generation:"123"});
 const uploaded = {batchId, library:lib.id, bu:lib.bu, mode:"replace", prefix:lib.folder, state:"awaiting_confirmation",
   files:[{fileId, relativePath:"資料A.pdf", targetPath:old("資料A.pdf").path, old:old("資料A.pdf"), status:"uploaded"}]};
+const digest = "3".repeat(64), repairToken = "4".repeat(64);
+const sharepointFolder = "https://365terumo.sharepoint.com/sites/materials/Shared%20Documents/製品情報/";
+const sharepoint = sharepointFolder + "sales-and-training-information-".repeat(4) + "新版.pdf";
+const oldSharepoint = sharepointFolder + "product-release-information-".repeat(4) + "旧版.pdf";
+const review = {digest,groups:[
+  {key:"classification",fields:[{key:"category",label:"カテゴリー",before:"取扱説明書",after:"取扱説明書",changed:false}]},
+  {key:"products",fields:[{key:"owner",label:"帰属先の製品",before:"製品A",after:"製品A",changed:false}]},
+  {key:"links",fields:[{key:"source_url",label:"原文リンク",before:oldSharepoint,after:sharepoint,changed:true}]},
+]};
 
 async function fixture(page, withUpload=false) {
   const api = {receipt:null, posts:[], transform:x=>x, loseAck:false, legacy:"not_started", reject:false};
@@ -35,7 +44,18 @@ async function fixture(page, withUpload=false) {
     }
     const body=req.postDataJSON();
     api.posts.push({path:parts.slice(2).join("/"),body});
-    if (parts[3]==="advance") {
+    if (parts[3]==="files" && parts[5]==="confirm-metadata") {
+      expect(parts[4]).toBe(fileId);
+      expect(body).toEqual({confirmed:true,digest});
+      expect(api.receipt.state).toBe("reviewing_metadata");
+      api.receipt.state="running";
+      api.receipt.files[0]={...api.receipt.files[0],status:"running",stage:"verifying_absence",recoveryActions:[]};
+    } else if (parts[3]==="files" && parts[5]==="recover") {
+      expect(parts[4]).toBe(fileId);
+      expect(body).toEqual({action:"retain",token:repairToken});
+      api.receipt.state="running";
+      Object.assign(api.receipt.files[0], {stage:"verifying_retained_original", status:"running", recoveryActions:[], error:""});
+    } else if (parts[3]==="advance") {
       expect(body).toEqual({retry:true});
       api.receipt.state="running";api.receipt.retryable=false;
       for (const f of api.receipt.files) if (f.status==="failed") {f.status="running";f.error="";}
@@ -44,6 +64,11 @@ async function fixture(page, withUpload=false) {
       expect(body.items.every(f => f.old.generation==="123")).toBeTruthy();
       api.receipt={operationId:body.operationId,action:body.action,library:lib.id,bu:lib.bu,state:"running",retryable:false,
         files:body.items.map(f => ({fileId:f.fileId,path:f.old.path,...(body.action==="replace"?{newPath:f.old.path}:{}),status:"running",stage:"verifying_absence",error:""}))};
+      if (body.action==="replace") {
+        api.receipt.state="reviewing_metadata";
+        api.receipt.files[0]={...api.receipt.files[0],status:"reviewing_metadata",stage:"reviewing_metadata",
+          metadataReview:review,recoveryActions:["restore"],recoveryToken:repairToken};
+      }
       if (api.loseAck) {api.loseAck=false;return route.abort();}
     }
     return send(api.receipt);
@@ -114,6 +139,33 @@ test("same-name cutover uses the staged replacement, shows consent before dispat
   await expect(confirm).toContainText("新版　product_base/資料A.pdf");
   expect(api.posts).toEqual([]);
   await confirm.locator("[data-material-mutation-confirm]").click();
+  const metadata=page.locator("[data-material-metadata-review]");
+  await expect(metadata.locator('[data-material-review-group="classification"]')).toContainText("取扱説明書");
+  await expect(metadata.locator('[data-material-review-group="products"]')).toContainText("製品A");
+  await expect(metadata.locator('[data-material-review-group="links"]')).toContainText("1 項目変更");
+  const links=metadata.getByRole("link");
+  await expect(links.nth(0)).toHaveAttribute("href",new URL(oldSharepoint).href);
+  await expect(links.nth(1)).toHaveAttribute("href",new URL(sharepoint).href);
+  const initialViewport=page.viewportSize();
+  for (const width of [1440,390]) {
+    await page.setViewportSize({width,height:900});
+    const boxes=await links.evaluateAll(anchors=>anchors.map(a=>{
+      const cell=a.closest("td").getBoundingClientRect(), text=document.createRange();
+      text.selectNodeContents(a);
+      const lines=[...text.getClientRects()];
+      return {top:cell.top,bottom:cell.bottom,lines:lines.length,
+        contained:cell.left>=-.5 && cell.right<=innerWidth+.5 && lines.every(r=>r.left>=cell.left-.5 && r.right<=cell.right+.5)};
+    }));
+    expect(boxes.every(b=>b.contained && b.lines>1)).toBeTruthy();
+    if (width===390) expect(boxes[1].top).toBeGreaterThanOrEqual(boxes[0].bottom-.5);
+  }
+  await page.setViewportSize(initialViewport);
+  expect(api.posts).toHaveLength(1);
+  await page.locator("[data-material-recovery-action=restore]").click();
+  await expect(page.locator("[data-material-recovery-confirm]")).toBeVisible();
+  await page.locator("[data-material-recovery-cancel]").click();
+  expect(api.posts).toHaveLength(1);
+  await page.locator("[data-material-metadata-confirm]").click();
   await expect(page.locator("[data-material-operation-state]")).toContainText("旧版が検索結果から消えたことを確認中");
   expect(api.posts[0].body).toEqual({operationId:batchId,action:"replace",confirmed:true,batchId,items:[{fileId,old:old("資料A.pdf")}]});
   await finished(page,api);
@@ -121,7 +173,7 @@ test("same-name cutover uses the staged replacement, shows consent before dispat
   await expect(page.locator("[data-material-operation-state]")).toContainText("1件の差し替えが完了しました");
   await page.locator("[data-material-replacement-review]").click();
   await expect(page.locator("[data-material-mutation-confirm]")).toHaveCount(0);
-  expect(api.posts).toHaveLength(1);
+  expect(api.posts.map(row=>row.path)).toEqual(["",`${batchId}/files/${fileId}/confirm-metadata`]);
 });
 
 test("previous registration stays visible and refuses an overlapping cutover",async({page})=>{
@@ -130,6 +182,36 @@ test("previous registration stays visible and refuses an overlapping cutover",as
   await expect(page.locator("[data-material-registration-state]")).toContainText("1件の登録が完了しました");
   await expect(page.locator("[data-material-replacement-review]")).toHaveCount(0);
   expect(api.posts).toEqual([]);
+});
+
+test("a receipt with incomplete metadata cannot authorize a cutover", async ({page}) => {
+  const api = await fixture(page);
+  const waiting = {fileId, path:old("資料A.pdf").path, newPath:old("資料A.pdf").path,
+    stage:"reviewing_metadata", status:"reviewing_metadata", metadataReview:{digest, groups:review.groups.slice(0, 2)}};
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"reviewing_metadata", retryable:false, files:[waiting]};
+  await open(page, "replace");
+  await expect(page.locator(".materialMutations")).toContainText("受付の内容を確認できません");
+  await expect(page.locator("[data-material-metadata-confirm]")).toHaveCount(0);
+  expect(api.posts).toEqual([]);
+});
+
+test("preserving an externally updated original waits for both ID checks and identifies the retained source", async ({page}) => {
+  const api = await fixture(page);
+  const row = {fileId, path:old("資料A.pdf").path, newPath:lib.folder+"/資料B.pdf",
+    stage:"removing_old_source", status:"failed", error:"原本が更新されました。",
+    recoveryToken:repairToken, recoveryActions:["retain"]};
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"failed", retryable:false, files:[row]};
+  await open(page, "replace");
+  await expect(page.locator("[data-material-operation-state]")).toContainText("新版が検索でき、旧版の文書IDが検索結果から消えたこと");
+  expect(api.posts).toEqual([]);
+  await page.getByRole("button", {name:"更新された原本を残して終了"}).click();
+  await expect(page.locator("[data-material-mutation-stage=verifying_retained_original]")).toBeVisible();
+  expect(api.posts).toEqual([{path:`${batchId}/files/${fileId}/recover`, body:{action:"retain",token:repairToken}}]);
+  row.keptConcurrentSource=true;
+  await finished(page, api);
+  await expect(page.locator("[data-material-operation-state]")).toContainText("更新された原本は元の場所に残しました。");
 });
 
 test("an unreadable operation does not offer writes and access loss clears all material names",async({page})=>{

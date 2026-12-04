@@ -1,14 +1,18 @@
 import { escapeHtml as h } from "../components/dom.js";
+import { metadataReviewMarkup, validMetadataReview } from "./materialMetadataReview.js";
 
 const stageLabels = {
   queued: "受付済み", freezing: "旧版と復旧用の原本を確認中", promoting: "新版の原本を保存中",
   submitting: "新版の登録情報を送信中", awaiting_import: "新版を検索に登録中", verifying_new: "新版の検索結果を確認中",
   removing_old_document: "旧版の検索登録を削除中", removing_old_source: "旧版の原本を整理中",
-  verifying_absence: "旧版が検索結果から消えたことを確認中", completed: "確認完了"
+  verifying_absence: "旧版が検索結果から消えたことを確認中", completed: "確認完了",
+  reviewing_metadata: "登録内容の確認待ち", restoring_source: "旧版の原本を復旧中",
+  removing_candidate: "新版の検索登録を取り消し中", verifying_restoration: "旧版の原本と検索結果を照合中",
+  restored: "旧版の原本と検索登録を確認しました", verifying_retained_original: "更新された原本と検索結果を確認中"
 };
 const operationNames = {replace: "差し替え", delete: "削除"};
-const states = new Set(["running", "failed", "completed"]);
-const itemStates = new Set(["pending", "running", "failed", "completed"]);
+const states = new Set(["running", "failed", "completed", "reviewing_metadata", "restored"]);
+const itemStates = new Set(["pending", ...states]);
 const validId = id => typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
 const statusError = "受付の内容を確認できません。状況を再読み込みしてください。";
 const control = (attr, text, primary = false, disabled = false) =>
@@ -18,7 +22,15 @@ function displayTime(value) {
   const time = Date.parse(value);
   return Number.isFinite(time) ? " · " + jst.format(time) : "";
 }
-const stateLabel = { running: "処理中", completed: "完了", failed: "要確認" };
+const stateLabel = { running: "処理中", completed: "完了", failed: "要確認", reviewing_metadata: "登録内容の確認待ち", restored: "処理済み（旧版を保持）" };
+const finished = state => state === "completed" || state === "restored";
+const allowedRepairs = new Set(["reselect", "restore", "correct", "retain"]);
+const recoveryNames = {reselect: "現在の原本を再確認", restore: "旧版に戻す", correct: "修正版をアップロード",
+  retain: "更新された原本を残して終了"};
+export const materialPathKey = path => path.normalize("NFC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
+function replacementPath(oldPath, proposedPath) {
+  return materialPathKey(oldPath) === materialPathKey(proposedPath) ? oldPath : proposedPath;
+}
 
 function validate(lib, receipt, expectedId, plan) {
   const {files, state, operationId, action} = receipt;
@@ -29,25 +41,35 @@ function validate(lib, receipt, expectedId, plan) {
     && path.slice(lib.folder.length + 1).split("/").every(p => p && p !== "." && p !== "..");
   if (files.some(f => !validId(f.fileId) || !inside(f.path) || f.newPath && !inside(f.newPath)
       || !Object.hasOwn(stageLabels, f.stage) || !itemStates.has(f.status)
-      || (f.status === "completed") !== (f.stage === "completed"))) throw new Error(statusError);
+      || (finished(f.status) && f.status !== f.stage)
+      || (finished(f.stage) && f.status !== f.stage)
+      || (f.status === "reviewing_metadata" && (f.stage !== f.status || !validMetadataReview(f.metadataReview)))
+      || (f.recoveryActions?.length && (!Array.isArray(f.recoveryActions) || !f.recoveryToken
+        || f.recoveryActions.some(action => !allowedRepairs.has(action))))
+      || (f.recoveryActions?.includes("correct") &&
+        (f.currentOld?.path !== f.path || !f.currentOld.docId || !/^[1-9]\d*$/.test(f.currentOld.generation))))) throw new Error(statusError);
   if (state === "completed" && files.some(f => f.status !== "completed")) throw new Error(statusError);
+  if (state === "reviewing_metadata" && !files.some(f => f.status === "reviewing_metadata")) throw new Error(statusError);
+  if (state === "restored" && (!files.every(f => finished(f.status)) || !files.some(f => f.status === "restored"))) throw new Error(statusError);
   if (plan) {
     const actual = new Map(files.map(f => [f.fileId, f]));
     if (plan.action !== action || files.length !== plan.items.length || plan.items.some((item, i) => {
       const row = actual.get(item.fileId);
-      return row?.path !== item.old.path || (action === "replace" && row?.newPath !== plan.newPaths[i]);
+      return row?.path !== item.old.path || (action === "replace" && row.newPath !== plan.newPaths[i]
+        && row.newPath !== replacementPath(item.old.path, plan.newPaths[i]));
     }))
       throw new Error(statusError);
   }
 }
 
 export class MaterialMutations {
-  constructor(library, background, signal, render, onDenied, onComplete) {
+  constructor(library, background, signal, render, onDenied, onComplete, stageCorrection) {
     this.library = library;
     this.background = background;
     this.render = render;
     this.onDenied = onDenied;
     this.onComplete = onComplete;
+    this.stageCorrection = stageCorrection;
     this.controller = new AbortController();
     this.signal = AbortSignal.any([signal, this.controller.signal]);
     this.signal.addEventListener("abort", () => clearTimeout(this.timer), {once: true});
@@ -55,6 +77,9 @@ export class MaterialMutations {
     this.rows = [];
     this.receipt = null;
     this.proposal = null;
+    this.restorePrompt = null;
+    this.correction = null;
+    this.progress = "";
     this.next = "";
     this.error = "";
     this.ready = false;
@@ -84,24 +109,32 @@ export class MaterialMutations {
   }
 
   useReceipt(receipt, id, plan) {
-    validate(this.library, receipt, id, plan);
+    try { validate(this.library, receipt, id, plan); }
+    catch (e) {
+      this.receipt = this.correction = this.restorePrompt = null;
+      throw e;
+    }
     const previous = this.receipt;
     this.receipt = receipt;
+    const belongs = draft => draft?.operationId === id && receipt.files.some(f =>
+      f.fileId === draft.fileId && f.recoveryToken === draft.token && f.recoveryActions?.includes(draft.action));
+    if (!belongs(this.restorePrompt)) this.restorePrompt = null;
+    if (!belongs(this.correction)) this.correction = null;
     const summary = { ...receipt, fileCount: receipt.files.length };
     this.rows = [summary, ...this.rows.filter(r => r.operationId !== id)];
-    if (receipt.state === "completed" && previous?.operationId === id && previous.state !== "completed")
+    if (finished(receipt.state) && previous?.operationId === id && previous.state !== receipt.state)
       this.onComplete(receipt);
   }
 
-  async work(task) {
+  async work(task, progress = "") {
     if (this.busy || this.signal.aborted) return;
     this.epoch++;
     clearTimeout(this.timer);
-    this.busy = true; this.error = ""; this.render();
+    this.busy = true; this.error = ""; this.progress = progress; this.render();
     try { await task(); }
     catch (err) { if (!this.signal.aborted) this.error = err.message; }
     finally {
-      this.busy = false;
+      this.busy = false; this.progress = "";
       if (!this.signal.aborted) { this.render(); this.watch(); }
     }
   }
@@ -194,6 +227,71 @@ export class MaterialMutations {
     });
   }
 
+  file(id) { return this.receipt?.files.find(row => row.fileId === id); }
+
+  chooseCorrection(id, token, file, issue) {
+    const row = this.file(id);
+    if (this.busy || this.signal.aborted || token !== row?.recoveryToken || !row.recoveryActions?.includes("correct")) return;
+    this.error = issue;
+    this.correction = issue ? null : {operationId: this.receipt.operationId, fileId: id, token, file, action: "correct"};
+    this.render();
+  }
+
+  askRestore(id) {
+    const row = this.file(id);
+    if (this.busy || this.proposal || !row?.recoveryActions?.includes("restore")) return;
+    this.restorePrompt = {operationId: this.receipt.operationId, fileId: id, token: row.recoveryToken, action: "restore"};
+    this.error = "";
+    this.render();
+  }
+
+  cancelRestore() { this.restorePrompt = null; this.render(); }
+
+  async applyToFile(row, endpoint, body) {
+    const id = this.receipt.operationId;
+    try {
+      this.useReceipt(await this.request(`/${id}/files/${row.fileId}/${endpoint}`, body), id);
+    } catch (error) {
+      // The server may have consumed the approval or recovery token before the reply was lost.
+      this.signal.throwIfAborted();
+      this.useReceipt(await this.request("/" + id), id);
+      const current = this.file(row.fileId);
+      const stillPending = endpoint === "confirm-metadata" ? current?.status === "reviewing_metadata"
+        : current?.recoveryToken === body.token && current.recoveryActions?.includes(body.action);
+      if (!current || stillPending) throw error;
+    }
+    this.progress = "";
+    this.render();
+    await this.advanceLoop();
+  }
+
+  approveMetadata(id, displayedDigest) {
+    const row = this.file(id);
+    if (this.proposal || row?.status !== "reviewing_metadata" || row.metadataReview.digest !== displayedDigest) return;
+    return this.work(() => this.applyToFile(row, "confirm-metadata", {digest: displayedDigest, confirmed: true}),
+      "確認した内容で差し替えを開始しています…");
+  }
+
+  recover(id, action, token) {
+    const row = this.file(id);
+    if (this.proposal || !row?.recoveryActions?.includes(action) || row.recoveryToken !== token) return;
+    if (action === "restore" && (this.restorePrompt?.fileId !== id || this.restorePrompt.token !== token)) return;
+    const correction = this.correction;
+    if (action === "correct" && (correction?.fileId !== id || correction.token !== token)) return;
+    const progress = {reselect:"現在の原本と文書IDを照合しています…", correct:"修正版をアップロードしています…",
+      retain:"更新された原本と検索結果を照合しています…", restore:"元の資料を保持する手続きを進めています…"};
+    return this.work(async () => {
+      const body = {action, token};
+      if (action === "correct") {
+        Object.assign(body, await this.stageCorrection(this.receipt.operationId, row, correction.file));
+        this.signal.throwIfAborted();
+        this.progress = "この受付に修正版を反映しています…";
+        this.render();
+      }
+      await this.applyToFile(row, "recover", body);
+    }, progress[action]);
+  }
+
   watch(delay = this.interval) {
     clearTimeout(this.timer);
     if (!this.background || this.busy || this.proposal || this.signal.aborted || document.hidden
@@ -218,10 +316,10 @@ export class MaterialMutations {
     const p = this.proposal, replace = p.action === "replace";
     return `<section class="materialMutationConfirm" data-material-mutation-review aria-label="${operationNames[p.action]}の確認">
       <h4>${p.items.length}件の${operationNames[p.action]}を確認</h4>
-      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : ""}</li>`).join("")}</ul>
-      <p>${replace ? "新版をRAG検索に登録し、検索できることを確認してから旧版の検索登録を削除します。" : "選択した資料の原本とRAG検索の登録を削除します。"} この操作は画面から取り消せません。</p>
+      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(replacementPath(item.old.path, p.newPaths[i]))}</span>` : ""}</li>`).join("")}</ul>
+      <p>${replace ? "旧版と新版の登録内容を照合します。分類・製品・リンクを確認してから差し替えに進みます。" : "選択した資料の原本とRAG検索の登録を削除します。この操作は取り消せません。"}</p>
       <div class="materialActions">${control("data-material-mutation-cancel", "戻る", false, this.busy)}
-      ${control("data-material-mutation-confirm", replace ? "確認して差し替える" : "確認して削除する", true, this.busy)}</div></section>`;
+      ${control("data-material-mutation-confirm", replace ? "登録内容を照合する" : "確認して削除する", true, this.busy)}</div></section>`;
   }
 
   markup() {
@@ -233,19 +331,53 @@ export class MaterialMutations {
       <div class="materialUploadHeader"><h4>差し替え・削除の履歴</h4>${control("data-material-mutation-refresh", "状況を再読み込み", false, locked)}</div>
       ${this.rows.length > 1 ? `<label>受付を選択 <select data-material-mutation-select ${locked ? "disabled" : ""}>${history}</select></label>` : ""}
       ${this.next ? control("data-material-mutation-older","以前の受付を表示", false, locked) : ""}
-      ${r ? this.statusMarkup(r, locked) : `<p class="materialHelp">${this.ready ? "このライブラリには、あなたの差し替え・削除の履歴がありません。" : "受付状況を確認しています…"}</p>`}</section>`;
+      ${r ? this.statusMarkup(r, locked || !this.ready) : `<p class="materialHelp">${this.ready ? "このライブラリには、あなたの差し替え・削除の履歴がありません。" : "受付状況を確認しています…"}</p>`}</section>`;
   }
 
   statusMarkup(r, locked) {
     const done = r.files.filter(f => f.status === "completed").length;
+    const restored = r.files.filter(f => f.status === "restored").length;
     const failed = r.files.filter(f => f.status === "failed").length;
     const name = operationNames[r.action];
-    const title = r.state === "completed" ? r.files.length + "件の" + name + "が完了しました" : name + "の状況";
+    const title = r.state === "completed" ? r.files.length + "件の" + name + "が完了しました"
+      : r.state === "restored" && !done ? "元の資料を保持しました" : name + "の状況";
     return `<article data-material-operation-state="${h(r.state)}"><h5 role="status">${h(title)}</h5>
-      <p>${done} / ${r.files.length} 件完了${failed ? " · 要確認 " + failed + " 件" : ""}</p>
+      <p>${restored ? `${name}済み ${done} 件 · 元の資料を保持 ${restored} 件` : `${done} / ${r.files.length} 件完了`}${failed ? " · 要確認 " + failed + " 件" : ""}</p>
+      ${this.progress ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(this.progress)}</p>` : ""}
       <ul class="materialMutationRows">${r.files.map(f => `<li data-material-mutation-file="${h(f.fileId)}" data-material-mutation-stage="${h(f.stage)}"><strong>${h(f.path)}</strong>
-        <span>${f.status === "failed" ? "要確認 · " : ""}${h(stageLabels[f.stage])}</span>${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}</li>`).join("")}</ul>
+        <span>${f.status === "failed" ? "要確認 · " : ""}${h(f.stage === "restored" && f.keptCurrentOriginal ? "更新後の原本を保持しました" : stageLabels[f.stage])}</span>${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}
+        ${f.status === "completed" && f.keptConcurrentSource ? "<span>更新された原本は元の場所に残しました。</span>" : ""}
+        ${f.status === "reviewing_metadata" ? `${metadataReviewMarkup(f.metadataReview)}
+          <p>${materialPathKey(f.newPath || f.path) === materialPathKey(f.path) ? "同名の原本は復旧用に保存してから、新版に入れ替えます。" : ""}新版がRAG検索に表示されたことを確認してから、旧版の検索登録を削除します。</p>
+          ${control(`data-material-metadata-confirm="${h(f.fileId)}" data-review-digest="${h(f.metadataReview.digest)}"`, "この内容で差し替える", true, locked)}` : ""}
+        ${this.recoveryMarkup(f, r.action, locked)}</li>`).join("")}</ul>
       ${r.retryable ? control("data-material-mutation-retry", "未完了の処理を再試行", false, locked) : ""}
       ${r.state === "running" ? `<details><summary>処理が進まないとき</summary>${control("data-material-mutation-resume","同じ受付から再開",false,locked)}</details>` : ""}</article>`;
+  }
+
+  recoveryMarkup(row, operation, locked) {
+    const actions = row.recoveryActions || [];
+    if (!actions.length) return "";
+    const id = h(row.fileId), token = h(row.recoveryToken);
+    const deleting = operation === "delete";
+    if (this.restorePrompt?.fileId === row.fileId) {
+      const untouched = row.stage === "reviewing_metadata";
+      return `<div class="materialRestorePrompt" role="group" aria-label="元の資料を保持する確認">
+        <p>${deleting ? "削除を取りやめ、現在の原本と検索登録を保持しますか？" : untouched ? "差し替えを中止し、旧版の原本と検索登録を保持しますか？" : "新版の登録を取り消し、元の資料を使える状態に戻しますか？"}</p>
+        <div class="materialActions">${control("data-material-recovery-cancel", "戻る", false, locked)}
+        ${control(`data-material-recovery-confirm="${id}" data-recovery-token="${token}"`, deleting ? "資料を保持する" : untouched ? "旧版のまま終了する" : "旧版に戻す", true, locked)}</div></div>`;
+    }
+    const selected = this.correction?.fileId === row.fileId && this.correction.token === row.recoveryToken;
+    const btn = (action, label, primary, disabled = false) => control(
+      `data-material-recovery-action="${action}" data-row-id="${id}" data-recovery-token="${token}"`,
+      label, primary, locked || disabled);
+    return `<div class="materialRepairActions">
+      ${actions.includes("correct") ? `<label class="materialPickerButton">${selected ? "修正版を選び直す" : "修正版のファイルを選ぶ"}<input class="srOnly" type="file" aria-label="修正版のファイルを選ぶ" data-material-correction-file="${id}" data-recovery-token="${token}" accept=".pdf,.docx,.pptx,.xlsx,.txt" ${locked ? "disabled" : ""}></label>
+        ${selected ? `<span>${h(this.correction.file.name)}</span>` : ""}` : ""}
+      ${!deleting && actions.includes("restore") && row.status === "failed" ? "<p>修正版を使う場合も、先に旧版へ戻してください。この受付でファイルを選び直せます。</p>" : ""}
+      ${actions.includes("retain") ? `<p>元の場所にある原本が更新されました。このファイルはそのまま残し、${deleting ? "旧版の文書IDが検索結果から消えたこと" : "新版が検索でき、旧版の文書IDが検索結果から消えたこと"}を確認して終了します。</p>` : ""}
+      <div class="materialActions">${actions.map(a => btn(a,
+        a === "restore" && deleting ? "削除を取りやめる" : a === "restore" && row.stage === "reviewing_metadata" ? "差し替えずに旧版を保持" : recoveryNames[a],
+        a !== "restore", a === "correct" && !selected)).join("")}</div></div>`;
   }
 }
