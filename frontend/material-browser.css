@@ -123,6 +123,11 @@
 .materialRepairActions input { max-width: 100%; }
 .materialRestorePrompt { padding: 10px; border-left: 3px solid var(--cyan); }
 .materialMutationRows li > button { justify-self: start; }
+.materialDispatchNotice { display: grid; gap: 6px; justify-items: start; margin-block: 6px; }
+.materialDispatchNotice p { margin: 0; }
+[data-material-dispatch-state=failed] .materialDispatchNotice strong,
+[data-material-dispatch-state=uncertain] .materialDispatchNotice strong,
+.materialRegistration:is([data-material-dispatch-state=failed],[data-material-dispatch-state=uncertain]) > strong { color: #ffd7c5; }
 @media (max-width: 620px) {
   .materialMetadataReview :is(table, tbody, tr, td, th) { display: block; width: 100%; }
   .materialMetadataReview colgroup, .materialMetadataReview thead { display: none; }

@@ -48,6 +48,9 @@ class Cloud:
         self.lose_ack = False
         self.blocked = set()
 
+    def source_paths(self):
+        return self.storage.generations
+
     def references(self):
         return {}
 
@@ -330,7 +333,9 @@ def test_http_feature_gate_and_only_one_dispatch_on_duplicate_consent_and_retry(
     assert post({"confirm":1,"fileIds":ids}).status_code == 422
     assert post({"retry":False},url+"/advance").status_code == 409
     driver.is_ready = False
-    assert post(payload).status_code == 400 and len(cloud.storage.receipts) == 1
+    unavailable = post(payload)
+    assert unavailable.status_code == 503 and "まだ受け付けていません" in unavailable.json()["detail"]
+    assert len(cloud.storage.receipts) == 1
     driver.is_ready = True
     with ThreadPoolExecutor(2) as pool:
         assert all(r.status_code == 200 for r in pool.map(lambda _:post(payload),range(2)))
@@ -343,7 +348,8 @@ def test_http_feature_gate_and_only_one_dispatch_on_duplicate_consent_and_retry(
     cloud.op_state = "failed"
     assert service.advance(LIB,ACTOR,batch)["state"] == "failed"
     driver.is_ready = False
-    assert post({"retry":True},url+"/advance").status_code == 400
+    unavailable = post({"retry":True},url+"/advance")
+    assert unavailable.status_code == 503 and "受付はそのまま" in unavailable.json()["detail"]
     assert service.get(LIB,ACTOR,batch)["state"]=="failed"
     driver.is_ready = True
     with ThreadPoolExecutor(2) as pool:

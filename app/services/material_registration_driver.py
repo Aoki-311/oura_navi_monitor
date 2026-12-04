@@ -3,16 +3,22 @@ import os
 import re
 from uuid import UUID
 
+from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import VersionConflict
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
-from app.repositories.rag_worker import LOCATION, RUN, SERVICE, verified_job
-from app.services.material_upload_batches import UploadIssue, paths
+from app.repositories.rag_worker import LOCATION, PROJECT_NUMBER, RUN, SERVICE, JobAccessDenied, verified_job
+from app.services.material_dispatch import READY_TOKEN, REASONS
+from app.services.material_upload_batches import paths
 
 
 JOB_NAME = "oura-navi-monitor-rag-register"
 JOB_RESOURCE = f"{LOCATION}/jobs/{JOB_NAME}"
 MODULE = "app.jobs.material_registration"
 ACTIVE = {"preparing", "importing", "verifying"}
+
+
+class JobServiceUnavailable(VersionConflict):
+    """The bound Job could not be checked because the control plane is unavailable."""
 
 
 class RegistrationDriver:
@@ -32,9 +38,14 @@ class RegistrationDriver:
             return
         if os.environ.get("K_SERVICE") != SERVICE or not re.fullmatch(SERVICE + r"-[a-z0-9-]+", self.revision):
             raise VersionConflict("この環境では RAG登録 Job を起動できません。")
-        with self.sessions() as http:
-            job = verified_job(http, self.revision, resource=self.resource, module=self.module,
-                               permissions=["run.jobs.run", "run.jobs.runWithOverrides"])
+        try:
+            with self.sessions() as http:
+                job = verified_job(http, self.revision, resource=self.resource, module=self.module,
+                                   permissions=["run.jobs.run", "run.jobs.runWithOverrides"])
+        except CLOUD_ERRORS as exc:
+            if exception_diagnostic(exc)["category"] == "permission":
+                raise JobAccessDenied(REASONS["permission"]) from exc
+            raise JobServiceUnavailable("処理サービスと通信できません。少し時間をおいて再試行してください。") from exc
         task = job["template"]["template"]
         flags = [e.get("value") for e in task["containers"][0].get("env", [])
                  if e.get("name") == self.flag]
@@ -43,30 +54,71 @@ class RegistrationDriver:
             raise VersionConflict("RAG登録 Job の設定を確認してください。")
         self.etag = job["etag"]
 
-    def dispatch(self, service, lib, actor, batch_id, record, *, retry=False, confirmed=False):
+    def dispatch(self, service, lib, actor, batch_id, record, *, retry=False, confirmed=False, dispatch_token=READY_TOKEN):
         active = record["state"] in self.active_states
         requested_retry = retry and record["state"] == "failed" and record["retryable"]
         if not (active or requested_retry):
             return record
         if not self.background:
             return record if confirmed else service.advance(lib, actor, batch_id, retry=retry)
-        if not self.etag:
-            self.ready()
-        owner = paths(lib, actor).rsplit("/", 1)[1]
-        args = ["-m", self.module, "--library", lib.id, "--owner", owner, "--batch", str(UUID(str(batch_id)))]
         if requested_retry:
-            args.append("--retry")
+            record, changed = service.retry_once(lib, actor, batch_id)
+            if not changed:
+                return record
+        claimed, won = service.reserve_dispatch(lib, actor, batch_id, dispatch_token)
+        if not won:
+            return claimed
+        token = claimed["dispatch"]["token"]
+
+        def result(state, reason=""):
+            return service.dispatch_result(lib, actor, batch_id, token, state, reason)
+
+        if not self.etag:
+            try:
+                self.ready()
+            except JobServiceUnavailable:
+                return result("failed", "temporarily_unavailable")
+            except JobAccessDenied:
+                return result("failed", "permission")
+            except VersionConflict:
+                return result("failed", "configuration")
+            except CLOUD_ERRORS as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                return result("failed", "permission" if status in {401, 403} else "temporarily_unavailable")
+        owner = paths(lib, actor).rsplit("/", 1)[1]
+        args = ["-m", self.module, "--library", lib.id, "--owner", owner, "--batch", str(UUID(str(batch_id))),
+                "--dispatch-token", token]
         try:
             with self.sessions() as http:
                 response = http.post(RUN + self.resource + ":run",
                                      json={"etag": self.etag, "overrides": {"containerOverrides": [{"args": args}]}},
                                      timeout=(3, 15))
-                response.raise_for_status()
-                if not response.json().get("name"):
-                    raise ValueError("missing operation")
-        except (*CLOUD_ERRORS, ValueError) as exc:
-            raise UploadIssue(503, "登録の受付は保存されています。進み具合を確認し、必要に応じて再開してください。") from exc
-        return record
+                state, reason = self.launch_reply(response)
+        except (*CLOUD_ERRORS, ValueError):
+            state, reason = "uncertain", "unknown_ack"
+        return result(state, reason)
+
+    @staticmethod
+    def launch_reply(response):
+        status = response.status_code
+        if status in {401, 403}:
+            return "failed", "permission"
+        if 400 <= status < 500 and status != 408:
+            return "failed", "temporarily_unavailable" if status == 429 else "configuration"
+        if not 200 <= status < 300:
+            return "uncertain", "unknown_ack"
+        operation = response.json()
+        if not isinstance(operation, dict):
+            return "uncertain", "unknown_ack"
+        name = operation.get("name")
+        location_by_number = LOCATION.replace(LOCATION.split("/")[1], PROJECT_NUMBER, 1)
+        if not isinstance(name, str) or not any(re.fullmatch(re.escape(loc) + r"/operations/[a-zA-Z0-9_-]+", name)
+                                                for loc in (LOCATION, location_by_number)):
+            return "uncertain", "unknown_ack"
+        if operation.get("done") and operation.get("error"):
+            category = rpc_diagnostic([operation["error"]])["category"]
+            return "failed", "permission" if category == "permission" else "temporarily_unavailable"
+        return "accepted", ""
 
 
 def registration_driver():

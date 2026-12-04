@@ -18,6 +18,8 @@ async function registrationApi(page, options = {}) {
     retryable: false, error: "", writes: [], reads: 0, denied: false, ...options };
   const status = () => ({ batchId: upload.batchId, bu: lib.bu, library: lib.id, state: api.state,
     error: api.error, retryable: api.retryable,
+    ...(["preparing", "importing", "verifying"].includes(api.state) && api.background
+      ? {dispatch: api.dispatch || {state:"running", reason:"", canResume:false, token:"started-1"}} : {}),
     files: upload.files.map(f => {
       const blocked = api.blocked.includes(f.fileId);
       const prepared = ["importing", "verifying", "failed"].includes(api.state);
@@ -52,7 +54,11 @@ async function registrationApi(page, options = {}) {
         if (api.loseAck) { api.loseAck = false; return route.abort(); }
       } else {
         expect(parts[4]).toBe("advance");
-        if (api.state === "failed") {
+        if (api.dispatch?.canResume) {
+          expect(body).toEqual({retry:false, dispatchToken:api.dispatch.token});
+          api.dispatch = {state:"accepted", reason:"", canResume:false, token:"approved-2"};
+          if (api.loseResumeAck) { api.loseResumeAck = false; return route.abort(); }
+        } else if (api.state === "failed") {
           expect(body.retry).toBe(true);
           api.state = "verifying"; api.error = ""; api.retryable = false;
         } else {
@@ -99,6 +105,31 @@ test("background registration confirms only eligible files and completes only af
   await expect(region).toContainText("1件の登録が完了しました", { timeout: 15000 });
   await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG検索で確認済み");
   expect(api.writes).toEqual([{ action: "confirm", body: { confirm: true, fileIds: ["file-0"] } }]);
+});
+
+test("a registration launch failure stays visible on reopening, and resuming the receipt only starts it once", async ({page}) => {
+  const reason = "処理を開始する権限がありません。管理者に連絡してください。";
+  const api = await registrationApi(page, {background:true, dispatch:{state:"failed", canResume:true, token:"first", reason}});
+  await open(page);
+  await page.locator("[data-material-register]").click();
+  await open(page);
+  const region=page.locator(header);
+  await expect(region).toHaveAttribute("data-material-dispatch-state","failed");
+  await expect(region).toContainText(reason);
+  const resume=region.getByRole("button",{name:"この受付から再開",exact:true});
+  await expect(resume).toBeVisible();
+  api.loseResumeAck=true;
+  await resume.evaluate(b=>{b.click();b.click();});
+  await expect(region).toHaveAttribute("data-material-dispatch-state","accepted");
+  await expect(region).toContainText("処理の開始を待っています");
+  await expect(region.locator("[data-material-register-resume]")).toHaveCount(0);
+  api.dispatch={state:"running", canResume:false, token:"approved-2", reason:""};
+  await expect(region).toHaveAttribute("data-material-dispatch-state","running",{timeout:15000});
+  await expect(region).toContainText("原本を照合し");
+  api.dispatch={state:"failed",reasonCode:"worker_stopped",canResume:true,token:"approved-2",reason:"保存した進捗から再開できます。"};
+  await expect(region).toContainText("処理が途中で止まりました",{timeout:15000});
+  await expect(region).not.toContainText("処理を開始できませんでした");
+  expect(api.writes.map(x=>x.action)).toEqual(["confirm","advance"]);
 });
 
 test("all blocked files and a disabled registration feature keep registration closed", async ({ page }) => {

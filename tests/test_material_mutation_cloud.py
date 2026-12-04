@@ -116,6 +116,7 @@ def make(*, replacing=True, new_name=None):
     cloud = MutationCloud(None, LIB)
     cloud.storage = store
     cloud.index = Index({doc["id"]: doc})
+    cloud.source_paths = lambda: store.blobs
     cloud.references = lambda: {path: {d["id"] for d in cloud.index.docs.values() if d["content"]["uri"].endswith("/" + path)}
                                 for path in (old_path, LIB.folder + "/" + (new_name or old_name))}
     staged = None
@@ -329,3 +330,33 @@ def test_restore_does_not_overwrite_out_of_band_header_change_on_installed_bytes
         cloud.restore_source(frozen)
     assert cloud.storage.blobs[old["path"]][0] == b"new bytes"
     assert cloud.storage.metadata(old["path"])["contentDisposition"] == "inline; filename=updated.pdf"
+
+
+def test_same_logical_edition_preserves_raw_old_path_through_index_and_manifest():
+    from app.services.material_manifests import encode_registration_manifest
+    c, old, uploaded, base, batch, fid = make(replacing=True)
+    raw_uploaded = uploaded["relativePath"].replace(".pdf",".PDF")
+    old_uri = uploaded["uri"]
+    staged_path = old_uri.split("/",3)[-1].rsplit("/",1)[0] + "/" + raw_uploaded
+    uploaded.update(relativePath=raw_uploaded, uri=f"gs://{LIB.bucket}/{staged_path}", targetPath=old["path"],
+                    generation=c.storage.seed(staged_path,b"new bytes"))
+    frozen = c.freeze(old, uploaded, base, batch, fid)
+    c.assert_bound(frozen, old, uploaded, base, batch, fid)
+    row = json.loads(encode_registration_manifest([frozen["newRow"]]))
+    assert row["content"]["uri"] == f"gs://{LIB.bucket}/{old['path']}"
+    assert row["structData"]["source_filename"] == old["path"].split("/")[-1]
+    c.promote(frozen)
+    assert LIB.folder+"/"+raw_uploaded not in c.storage.blobs
+
+
+def test_old_index_citation_already_belongs_to_another_document_before_promotion():
+    from app.domain.material_paths import IndexedPaths, comparison_path, MaterialPathConflict
+    c, old, staged, base, batch, fid = make(new_name="Future.pdf")
+    frozen = c.freeze(old, staged, base, batch, fid)
+    refs = IndexedPaths()
+    refs[old["path"]] = {old["docId"]}
+    refs.citations[comparison_path(staged["targetPath"])] = {(LIB.folder+"/unrelated.pdf", "other-id")}
+    c.references = lambda: refs
+    with pytest.raises(MaterialPathConflict):
+        c.promote(frozen)
+    assert not c.storage.metadata(staged["targetPath"])

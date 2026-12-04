@@ -6,6 +6,14 @@ from google.auth.exceptions import GoogleAuthError, TransportError
 from app.domain.rag_versions import VersionConflict, VersionPending
 
 
+def import_guidance(category):
+    return {
+        "permission": "管理者に資料庫と原本のアクセス権を確認してもらってください。",
+        "material": "ファイルの形式と登録内容をご確認ください。",
+        "temporary": "時間をおいて同じ受付から再試行してください。",
+    }.get(category, "ファイルと資料庫の設定をご確認ください。")
+
+
 def rpc_diagnostic(errors, failed_count=None):
     # Only enum values and counters may enter the receipt. Samples can contain
     # provider URLs, document contents, identities and other free text.

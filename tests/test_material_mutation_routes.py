@@ -132,3 +132,44 @@ def test_recovery_route_binds_one_file_and_schedules_only_an_accepted_action():
     assert calls[0] == ((LIB, ACTOR, op, row), {"action": "correct", "token": token,
                                                 "batch_id": batch, "upload_file_id": uploaded})
     assert driver.dispatches == [(LIB.id, ACTOR, op, True)]
+
+
+def test_job_permission_failure_distinguishes_a_new_request_from_a_saved_receipt():
+    from app.repositories.rag_worker import JobAccessDenied
+
+    class DeniedWorker:
+        def ready(self):
+            raise JobAccessDenied("internal permission detail")
+
+    app = FastAPI()
+    app.include_router(router)
+    cloud = Cloud()
+    service = MaterialMutations(lambda: nullcontext(None), lambda *_: cloud)
+    config = Settings(_env_file=None, material_storage_upload_enabled=True, material_mutations_enabled=True)
+    app.dependency_overrides.update({material_mutations: lambda: service, mutation_driver: DeniedWorker,
+                                     get_settings: lambda: config,
+                                     require_admin: lambda: AdminIdentity(ACTOR, "iap", True)})
+    client = TestClient(app)
+    plan = inputs(cloud, "replace")
+    collection = f"/api/admin/materials/{LIB.id}/mutations"
+    detail = f"{collection}/{plan.operationId}"
+    query = {"bu": LIB.bu}
+
+    initial = client.post(collection, params=query, json=plan.model_dump(mode="json"))
+    assert initial.status_code == 503
+    message = initial.json()["detail"]
+    assert "まだ受け付けていません" in message and "権限" in message and "internal" not in message
+    assert client.get(detail, params=query).status_code == 404
+
+    app.dependency_overrides[mutation_driver] = lambda: MaterialMutationDriver(hosted=False)
+    assert client.post(collection, params=query, json=plan.model_dump(mode="json")).is_success
+    advanced = client.post(detail + "/advance", params=query, json={"retry": False})
+    assert advanced.is_success
+    saved = client.get(detail, params=query).json()
+    assert saved["state"] == "reviewing_metadata"
+    app.dependency_overrides[mutation_driver] = DeniedWorker
+    path = f"{detail}/files/{saved['files'][0]['fileId']}/confirm-metadata"
+    response = client.post(path, params=query, json={"confirmed": True, "digest": saved["files"][0]["metadataReview"]["digest"]})
+    assert response.status_code == 503
+    assert "受付はそのまま" in response.json()["detail"] and "internal" not in response.json()["detail"]
+    assert client.get(detail, params=query).json() == saved

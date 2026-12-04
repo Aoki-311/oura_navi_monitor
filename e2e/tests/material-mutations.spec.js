@@ -15,10 +15,12 @@ const review = {digest,groups:[
 ]};
 
 async function fixture(page, withUpload=false) {
-  const api = {receipt:null, posts:[], transform:x=>x, loseAck:false, legacy:"not_started", reject:false};
+  const api = {receipt:null, upload:uploaded, posts:[], transform:x=>x, loseAck:false, legacy:"not_started", reject:false};
   await page.route("**/api/admin/materials/**", async route => {
     const req=route.request(), url=new URL(req.url()), parts=url.pathname.split("/").slice(4);
     const send=(json,status=200)=>route.fulfill({json,status});
+    const current=()=>api.receipt.state==="running" && !api.receipt.dispatch
+      ? {...api.receipt, dispatch:{state:"running", token:"attempt-1", reason:"", canResume:false}} : api.receipt;
     expect(url.searchParams.get("bu")).toBe("lcs");
     if (parts[0]==="libraries") return send({libraries:[lib],uploadEnabled:true,registrationEnabled:true,registrationBackground:true,
       mutationEnabled:true,mutationBackground:true,maxFileBytes:31457280,maxFiles:100});
@@ -31,16 +33,16 @@ async function fixture(page, withUpload=false) {
     }
     if (parts[1]==="uploads") {
       expect(req.method()).toBe("GET");
-      if (!parts[2]) return send({batches:withUpload?[{...uploaded,fileCount:1}]:[],nextPageToken:""});
-      if (!parts[3]) return send(uploaded);
+      if (!parts[2]) return send({batches:withUpload?[{...api.upload,fileCount:1}]:[],nextPageToken:""});
+      if (!parts[3]) return send(api.upload);
       expect(parts[3]).toBe("registration"); expect(url.searchParams.get("existing_only")).toBe("true");
-      return send({batchId,library:lib.id,bu:lib.bu,state:api.legacy, files:[{fileId,status:api.legacy==="completed"?"verified":"pending"}]});
+      return send({batchId,library:lib.id,bu:lib.bu,state:api.legacy, files:[{fileId,path:api.upload.files[0].targetPath,status:api.legacy==="completed"?"verified":"pending"}]});
     }
     expect(parts[1]).toBe("mutations");
     if (req.method()==="GET") {
       if (api.reject) return send({detail:"forbidden"},403);
       if (!parts[2]) return send({operations:api.receipt?[{...api.receipt,fileCount:api.receipt.files.length}]:[],nextPageToken:""});
-      return api.receipt?send(api.transform(api.receipt)):send({},404);
+      return api.receipt?send(api.transform(current())):send({},404);
     }
     const body=req.postDataJSON();
     api.posts.push({path:parts.slice(2).join("/"),body});
@@ -55,6 +57,9 @@ async function fixture(page, withUpload=false) {
       expect(body).toEqual({action:"retain",token:repairToken});
       api.receipt.state="running";
       Object.assign(api.receipt.files[0], {stage:"verifying_retained_original", status:"running", recoveryActions:[], error:""});
+    } else if (parts[3]==="advance" && api.receipt.dispatch?.canResume) {
+      expect(body).toEqual({retry:false,dispatchToken:api.receipt.dispatch.token});
+      api.receipt.dispatch={state:"accepted",reason:"",token:"accepted",canResume:false};
     } else if (parts[3]==="advance") {
       expect(body).toEqual({retry:true});
       api.receipt.state="running";api.receipt.retryable=false;
@@ -69,9 +74,14 @@ async function fixture(page, withUpload=false) {
         api.receipt.files[0]={...api.receipt.files[0],status:"reviewing_metadata",stage:"reviewing_metadata",
           metadataReview:review,recoveryActions:["restore"],recoveryToken:repairToken};
       }
+      if (api.interrupted) {
+        api.receipt.state="running";
+        api.receipt.dispatch=api.interrupted;
+        Object.assign(api.receipt.files[0],{status:"pending",stage:"queued"});
+      }
       if (api.loseAck) {api.loseAck=false;return route.abort();}
     }
-    return send(api.receipt);
+    return send(current());
   });
   return api;
 }
@@ -182,6 +192,48 @@ test("previous registration stays visible and refuses an overlapping cutover",as
   await expect(page.locator("[data-material-registration-state]")).toContainText("1件の登録が完了しました");
   await expect(page.locator("[data-material-replacement-review]")).toHaveCount(0);
   expect(api.posts).toEqual([]);
+});
+
+for (const operation of ["delete", "replace"]) {
+  test(`${operation} shows the dispatch issue on the open receipt and reconciles one explicit restart`, async ({page})=>{
+    const api=await fixture(page,operation==="replace");
+    const reason="開始依頼の応答が途切れました。";
+    api.interrupted={state:"uncertain", reason, token:"attempt-1", canResume:false};
+    await open(page,operation);
+    if (operation==="delete") {
+      await find(page,0,"資料A.pdf");
+      await page.locator("[data-material-delete-review]").click();
+    } else await page.locator("[data-material-replacement-review]").click();
+    await page.locator("[data-material-mutation-confirm]").click();
+    await open(page,operation);
+    const region=page.locator("[data-material-operation-state]");
+    await expect(region).toHaveAttribute("data-material-dispatch-state","uncertain");
+    await expect(region).toContainText(reason);
+    const button=region.getByRole("button",{name:"この受付から再開",exact:true});
+    await expect(button).toHaveCount(0);
+    api.receipt.dispatch.canResume=true;
+    await region.getByRole("button",{name:"最新の状況を確認"}).click();
+    await expect(button).toBeVisible();
+    const id=api.receipt.operationId;
+    await button.evaluate(b=>{b.click();b.click();});
+    await expect(region).toHaveAttribute("data-material-dispatch-state","accepted");
+    await expect(region.locator("[data-material-mutation-resume]")).toHaveCount(0);
+    api.receipt.dispatch={state:"running",reason:"",token:"accepted",canResume:false};
+    await expect(region).toHaveAttribute("data-material-dispatch-state","running",{timeout:15000});
+    expect(api.posts.map(p=>p.path)).toEqual(["",id+"/advance"]);
+  });
+}
+
+test("the upload and replacement confirmation show the server's exact destination spelling", async ({page})=>{
+  const api=await fixture(page,true);
+  const filename="ガイド.pdf".normalize("NFD"), source=old(filename);
+  api.upload={...uploaded, files:[{...uploaded.files[0], relativePath:"ガイド.PDF", targetPath:source.path, old:source}]};
+  await open(page,"replace");
+  await expect(page.locator("[data-material-target-path]")).toHaveText("保存先　"+source.path);
+  await page.locator("[data-material-replacement-review]").click();
+  const proposed=page.locator("[data-material-mutation-review]");
+  await expect(proposed).toContainText("新版　"+source.path);
+  expect(await proposed.innerText()).not.toContain("ガイド.PDF");
 });
 
 test("a receipt with incomplete metadata cannot authorize a cutover", async ({page}) => {

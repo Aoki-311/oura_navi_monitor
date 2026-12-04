@@ -84,7 +84,9 @@ export class MaterialUploads {
 
   acceptBatch(v, batch, expectedId, refreshRegistration = false) {
     v.signal.throwIfAborted();
-    if (batch.bu !== v.library.bu || batch.library !== v.library.id || batch.batchId !== expectedId || !Array.isArray(batch.files))
+    if (batch.bu !== v.library.bu || batch.library !== v.library.id || batch.batchId !== expectedId || !Array.isArray(batch.files)
+        || batch.files.some(f => typeof f.targetPath !== "string" || !f.targetPath.startsWith(v.library.folder + "/")
+          || f.targetPath.split("/").some(part => !part || part === "." || part === "..")))
       throw new Error("選択中のライブラリと受付内容が一致しません。状況を再読み込みしてください。");
     if (v.batch?.batchId !== expectedId || !batch.files.some(f => f.fileId === v.confirming && f.status === "failed" && f.canExclude))
       v.confirming = "";
@@ -260,12 +262,13 @@ export class MaterialUploads {
     const key = await fingerprint(new Blob([JSON.stringify([operationId, row.fileId, row.recoveryToken, file.name, sha256])]));
     const batchId = correctionUuid(key.slice(0, 32)), uploadFileId = correctionUuid(key.slice(32));
     const prefix = old.path.slice(0, old.path.lastIndexOf("/"));
-    const item = {fileId: uploadFileId, relativePath: file.name, size: file.size, sha256, old};
+    const targetPath = row.newPath;
+    const item = {fileId: uploadFileId, relativePath: targetPath.slice(targetPath.lastIndexOf("/") + 1), size: file.size, sha256, old};
     const validate = batch => {
       const registered = batch.files?.[0];
       if (batch.batchId !== batchId || batch.library !== v.library.id || batch.bu !== v.library.bu
           || batch.mode !== "replace" || batch.prefix !== prefix || batch.files?.length !== 1
-          || registered.fileId !== uploadFileId || registered.relativePath !== file.name
+          || registered.fileId !== uploadFileId || registered.relativePath !== item.relativePath || registered.targetPath !== targetPath
           || registered.sha256 !== sha256 || registered.size !== file.size || registered.old?.path !== old.path
           || registered.old.docId !== old.docId || registered.old.generation !== old.generation)
         throw new Error("この受付と修正版の登録内容が一致しません。状況を再読み込みしてください。");
@@ -377,7 +380,7 @@ export class MaterialUploads {
       }
     }
     return `<li data-material-batch-item="${h(f.fileId)}" data-upload-status="${h(sent ? "uploaded" : sending ? "sending" : f.status)}">
-      <div><strong>${h(f.relativePath)}</strong>${f.old ? `<small>旧資料　${h(f.old.path)}</small>` : ""}
+      <div><strong>${h(f.relativePath)}</strong><small data-material-target-path>保存先　${h(f.targetPath)}</small>${f.old && f.old.path !== f.targetPath ? `<small>旧資料　${h(f.old.path)}</small>` : ""}
       <span ${sending ? "data-material-transfer-text" : ""}>${text}</span>${v.registration?.fileMarkup(f) || ""}${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>${action}</li>`;
   }
 }

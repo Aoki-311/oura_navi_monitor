@@ -7,9 +7,12 @@ import re
 from time import time
 from uuid import UUID, uuid4
 
+from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, destination
+from app.domain.rag_diagnostics import import_guidance
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
+from app.services.material_dispatch import DispatchReceipts, dispatch_view, require_dispatch_worker, validate_dispatch
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, claim_workflow, paths
 
@@ -18,17 +21,24 @@ INDEX_WAIT = 900
 LEASE_SECONDS = 600
 
 
-def check_references(refs, item, row):
+def check_references(lib, sources, refs, item, row):
     ids = refs.get(item["targetPath"], set())
     if ids is None or ids - {row["id"]}:
         raise VersionConflict("この原本は別の文書IDで登録されています。登録内容を確認してください。")
     old = item.get("old")
     if old and refs.get(old["path"]) != {old["docId"]}:
         raise VersionConflict("旧資料の文書IDを一つに特定できません。旧資料を選び直してください。")
+    allowed = {(item["targetPath"], row["id"])}
+    if old:
+        allowed.add((old["path"], old["docId"]))
+    keys = {comparison_path(item["targetPath"]), *citation_paths(lib, row["structData"])}
+    check_path_owners(keys, sources, refs, {path for path, _ in allowed}, allowed)
+
 
 
 class RegistrationContext:
-    def __init__(self, lib, actor, batch_id, cloud):
+    def __init__(self, lib, actor, batch_id, cloud, clock=time):
+        self.clock = clock
         self.lib = lib
         self.base = paths(lib, actor)
         self.owner = self.base.rsplit("/", 1)[1]
@@ -54,6 +64,7 @@ class RegistrationContext:
         return record, version
 
     def validate(self, record):
+        validate_dispatch(record)
         entries = record["entries"]
         phases = {"preparing", "submit", "submitting", "importing", "verifying", "failed", "completed"}
         if (record["binding"] != self.binding or not isinstance(entries, dict) or entries.keys() != self.items.keys()
@@ -104,15 +115,19 @@ class RegistrationContext:
             raise ValueError("invalid observation time")
 
     def write(self, record, version):
+        if record["phase"] in {"completed", "failed"}:
+            record.pop("dispatch", None)
         return self.storage.save_receipt(self.path, record, version, {
             "batchId": self.batch_id, "state": record["phase"], "library": self.lib.id,
         })
 
     def public(self, record):
         phase = record["phase"]
-        return {"batchId": self.batch_id, "library": self.lib.id, "bu": self.lib.bu,
+        launch = ({"dispatch": dispatch_view(record, self.clock())}
+                  if phase not in {"completed", "failed", "not_started"} else {})
+        return {**launch, "batchId": self.batch_id, "library": self.lib.id, "bu": self.lib.bu,
                 "state": "importing" if phase in {"submit","submitting"} else phase,
-                "files": [{"fileId": key, "path": self.items[key]["targetPath"], "status": value["status"],
+                "files": [{"fileId": key, "path": destination(self.items[key]["targetPath"], self.items[key].get("old")), "status": value["status"],
                            "error": value.get("error", "")} for key, value in record["entries"].items()],
                 "error": record.get("error", ""), "retryable": phase == "failed" and record.get("retryable", False)}
 
@@ -124,7 +139,7 @@ class RegistrationContext:
         return path, data
 
 
-class MaterialRegistrations:
+class MaterialRegistrations(DispatchReceipts):
     def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time):
         self.sessions = sessions
         self.cloud_factory = cloud_factory
@@ -133,7 +148,12 @@ class MaterialRegistrations:
     @contextmanager
     def context(self, lib, actor, batch_id):
         with self.sessions() as http:
-            yield RegistrationContext(lib, actor, batch_id, self.cloud_factory(http, lib))
+            yield RegistrationContext(lib, actor, batch_id, self.cloud_factory(http, lib), self.clock)
+
+    @contextmanager
+    def dispatch_context(self, lib, actor, batch_id):
+        with self.context(lib, actor, batch_id) as ctx:
+            yield ctx.read, ctx.write, ctx.public
 
     def map_items(self, ctx, entries, operation):
         # Each worker owns its HTTP session; do not share OAuth/request state across threads.
@@ -148,12 +168,13 @@ class MaterialRegistrations:
 
     def preview(self, ctx):
         refs = ctx.cloud.references()
+        sources = ctx.cloud.source_paths()
 
         def inspect(cloud, item, _):
             try:
                 cloud.check_file(item, ctx.batch_id, ctx.owner)
                 row = cloud.row(item)
-                check_references(refs, item, row)
+                check_references(ctx.lib, sources, refs, item, row)
                 cloud.current_document(row)  # Detect pre-existing IDs with conflicting metadata.
                 return {"status": "pending", "row": row}
             except VersionConflict as exc:
@@ -221,16 +242,19 @@ class MaterialRegistrations:
                     return ctx.public(record), True
         raise UploadIssue(503, "登録の受付状況を再確認してください。")
 
-    def advance_owner(self, lib, owner_digest, batch_id, retry=False):
-        return self.advance(lib, StoredOwner(owner_digest), batch_id, retry)
+    def advance_owner(self, lib, owner_digest, batch_id, retry=False, *, worker=None):
+        return self.advance(lib, StoredOwner(owner_digest), batch_id, retry, worker=worker)
 
-    def advance(self, lib, actor, batch_id, retry=False):
+    def advance(self, lib, actor, batch_id, retry=False, *, worker=None):
         with self.context(lib, actor, batch_id) as ctx:
             record, version = ctx.read()
             if not record:
                 raise UploadIssue(409, "登録するファイルを確認してから開始してください。")
+            if record["phase"] == "completed":
+                return ctx.public(record)
+            require_dispatch_worker(record, worker)
             now = self.clock()
-            if record.get("leaseUntil", 0) > now or record["phase"] == "completed":
+            if record.get("leaseUntil", 0) > now:
                 return ctx.public(record)
             if record["phase"] == "failed":
                 if not retry or not record["retryable"]:
@@ -262,6 +286,9 @@ class MaterialRegistrations:
             current, version = ctx.read()
             if current.get("lease") != lease:
                 return ctx.public(current)
+            require_dispatch_worker(current, worker)
+            if current.get("dispatch"):
+                record["dispatch"] = current["dispatch"]
             record.pop("lease", None)
             record.pop("leaseUntil", None)
             if not ctx.write(record, version):
@@ -299,13 +326,14 @@ class MaterialRegistrations:
 
         if phase == "submit":
             refs = ctx.cloud.references()
+            sources = ctx.cloud.source_paths()
 
             def check(cloud, item, entry):
                 cloud.check_file(item, ctx.batch_id, ctx.owner)
                 cloud.check_generation(item, entry["generation"])
                 if cloud.row(item) != entry["row"]:
                     raise VersionConflict("登録前のメタデータが確認時と異なります。")
-                check_references(refs, item, entry["row"])
+                check_references(ctx.lib, sources, refs, item, entry["row"])
                 return cloud.current_document(entry["row"])
             present = self.map_items(ctx, entries, check)
             missing = [key for key, exists in present.items() if not exists]
@@ -321,6 +349,10 @@ class MaterialRegistrations:
             saved, version = ctx.read()
             if saved.get("lease") != record["lease"]:
                 return
+            launch = record.get("dispatch")
+            require_dispatch_worker(saved, (launch["token"], launch["execution"]) if launch else None)
+            if launch:
+                record["dispatch"] = saved["dispatch"]
             record["phase"] = "submitting"
             if not ctx.write(record, version):
                 return
@@ -337,7 +369,7 @@ class MaterialRegistrations:
                 return
             if state == "failed":
                 count = (diagnostic or {}).get("failureCount")
-                message = "Vertex AI Search への取り込みに失敗しました。"
+                message = "RAG検索に登録できませんでした。" + import_guidance((diagnostic or {}).get("category"))
                 if count:
                     message += f" 未登録は {count} 件です。"
                 self.fail(record, message, retryable=True, resume="submit")

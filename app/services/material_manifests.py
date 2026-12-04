@@ -4,6 +4,7 @@ import re
 from unicodedata import normalize
 from urllib.parse import quote
 
+from app.domain.material_paths import MISW_SHAREPOINT_PATH
 from app.domain.production_rag.registry import production_registry
 from app.domain.production_rag.wire import SourceOwnership, SourceProvenance
 from app.domain.rag_versions import (
@@ -12,9 +13,6 @@ from app.domain.rag_versions import (
 )
 from app.repositories.material_catalog import CATALOG, MaterialLibrary, business_file
 from app.services.rag_uploads import manifest_bytes
-
-MISW_SHAREPOINT_PATH = "/sites/Teams-02164/Shared Documents/General/Oura navi作業用フォルダ/MISW_RAG_検証/"
-
 
 def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_document: dict | None = None,
                            *, replacing_original=False) -> dict:

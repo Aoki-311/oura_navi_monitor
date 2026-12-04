@@ -5,12 +5,12 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 from time import time
 from typing import Literal
-from unicodedata import normalize
 from uuid import UUID, uuid4
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.domain.material_paths import check_path_owners, comparison_path, destination, path_reservation
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, MaterialCatalog, authenticated_session, business_file, safe_path
 from app.repositories.material_storage import MaterialStorage
@@ -129,10 +129,10 @@ def prepare(lib, plan):
             if old:
                 raise UploadIssue(400, "追加の場合は旧資料を指定できません。")
             directory = plan.prefix
-        target = directory + "/" + item.relativePath
+        target = destination(directory + "/" + item.relativePath, old.model_dump() if old else None)
         if not business_file(lib, target) or len(target.encode()) > 1024:
             raise UploadIssue(400, "保存先のパスまたはファイル名を確認してください。")
-        comparison = normalize("NFC", target).casefold()
+        comparison = comparison_path(target)
         if comparison in targets or item.fileId in file_ids:
             raise UploadIssue(409, "同じ保存先のファイルが複数あります。選択内容を確認してください。")
         targets.add(comparison)
@@ -164,7 +164,8 @@ def can_exclude(row):
 
 def public_receipt(batch):
     def public_file(row):
-        return {**{k: v for k, v in row.items() if not k.startswith("_")}, "canExclude": can_exclude(row)}
+        return {**{k: v for k, v in row.items() if not k.startswith("_")},
+                "targetPath": destination(row["targetPath"], row.get("old")), "canExclude": can_exclude(row)}
     return {**{k: v for k, v in batch.items() if not k.startswith("_")},
             "files": [public_file(row) for row in batch["files"]]}
 
@@ -185,7 +186,11 @@ def validate_receipt(lib, actor, path, batch):
                 or batch["state"] != batch_state(batch["files"])):
             raise failure
         for row, planned in zip(batch["files"], expected["files"], strict=True):
-            if row["targetPath"] != planned["targetPath"] or row["status"] not in {"uploaded", "pending", "failed", "excluded"}:
+            valid_paths = {planned["targetPath"]}
+            if old := row.get("old"):
+                # Pre-existing receipts record the upload spelling for equivalent names.
+                valid_paths.add(old["path"].rsplit("/", 1)[0] + "/" + row["relativePath"])
+            if row["targetPath"] not in valid_paths or row["status"] not in {"uploaded", "pending", "failed", "excluded"}:
                 raise failure
             if (not isinstance(row.get("_active", {}), dict) or
                     any(not isinstance(t, (float, int)) for t in row.get("_active", {}).values())):
@@ -322,6 +327,46 @@ class MaterialUploadBatches:
             path = self._receipt_path(lib, actor, batch_id)
             return self._update(MaterialStorage(http, lib), path, lib, actor, file_id, remove_from_batch)
 
+    @staticmethod
+    def can_release_upload(storage, lib, key, marker):
+        owner = StoredOwner(marker["owner"])
+        batch_id = UUID(marker["uploadBatch"])
+        store_path = MaterialUploadBatches._receipt_path(lib, owner, batch_id)
+        prior, _ = MaterialUploadBatches._read(storage, store_path, lib, owner)
+        row = MaterialUploadBatches._file(prior, UUID(marker["fileId"]))
+        if prior["mode"] != "add" or path_reservation(lib, row["targetPath"]) != key:
+            raise VersionConflict("保存先と元の受付を照合できません。")
+        return row["status"] in {"uploaded", "excluded"} or (
+            row["status"] == "failed" and not row.get("_active") and not row.get("_uncertain"))
+
+    @staticmethod
+    def reserve_add(storage, http, lib, key, marker):
+        # Reuse the mutation guard and its terminal-receipt verification for all writers.
+        from app.repositories.material_mutations import MutationCloud
+        from app.services.material_mutations import MaterialMutations
+        cloud = MutationCloud(http, lib)
+        cloud.storage = storage
+        try:
+            MaterialMutations().take_reservation(cloud, lib, key, marker)
+        except VersionConflict as exc:
+            raise UploadIssue(409, str(exc)) from exc
+
+    @staticmethod
+    def release_add(storage, lib, key, marker):
+        previous, version = storage.receipt(key)
+        if previous == marker and MaterialUploadBatches.can_release_upload(storage, lib, key, marker):
+            storage.save_receipt(key, {"available": True}, version, {})
+
+    def check_add_destination(self, lib, row):
+        catalog = MaterialCatalog(self.sessions)
+        sources, sources_complete, _ = catalog._scan(lib, index=False)
+        refs, docs_complete, _ = catalog._scan(lib, index=True)
+        if not sources_complete or not docs_complete:
+            raise UploadIssue(503, "保存先と登録済みの引用リンクを照合できません。時間をおいて再試行してください。")
+        target = row["targetPath"]
+        # An add writes its index only after the user confirms a completed upload.
+        check_path_owners({comparison_path(target)}, sources, refs, {target}, set())
+
     def put(self, lib, actor, batch_id, file_id, data):
         path = self._receipt_path(lib, actor, batch_id)
         token = str(uuid4())
@@ -358,6 +403,9 @@ class MaterialUploadBatches:
             if self._file(claimed, file_id)["status"] == "uploaded":
                 return claimed
             write_attempted = False
+            marker = {"owner": paths(lib, actor).rsplit("/", 1)[1], "uploadBatch": str(batch_id), "fileId": str(file_id)}
+            key = path_reservation(lib, row["targetPath"])
+            guarded = False
             try:
                 validate_upload(row["relativePath"], data)
                 object_name = object_path(lib, actor, batch_id, row)
@@ -377,9 +425,16 @@ class MaterialUploadBatches:
                     else:
                         if not storage.check_old(old):
                             raise UploadIssue(409, "旧資料の内容が変更されています。旧資料を再検索してください。", permanent=True)
-                        if row["targetPath"] != old["path"] and storage.metadata(row["targetPath"]):
+                        if destination(row["targetPath"], old) != old["path"] and storage.metadata(row["targetPath"]):
                             raise UploadIssue(409, "保存先には同名の資料があります。別のファイル名を指定してください。",
                                               permanent=True)
+                else:
+                    self.reserve_add(storage, http, lib, key, marker)
+                    guarded = True
+                    try:
+                        self.check_add_destination(lib, row)
+                    except VersionConflict as exc:
+                        raise UploadIssue(409, str(exc), permanent=True) from exc
                 if generation is None:
                     write_attempted = True
                     mime = MIME_TYPES[PurePosixPath(object_name).suffix.lower()]
@@ -406,6 +461,8 @@ class MaterialUploadBatches:
                         current["_uncertain"] = True
                     return True
                 update(failed)
+                if guarded:
+                    self.release_add(storage, lib, key, marker)
                 if reason is exc:
                     raise
                 raise reason from exc
@@ -419,4 +476,7 @@ class MaterialUploadBatches:
                     current.pop(key, None)
                 current.update(status="uploaded", generation=generation, uri=f"gs://{lib.bucket}/{object_name}")
                 return True
-            return update(succeeded)
+            response = update(succeeded)
+            if guarded:
+                self.release_add(storage, lib, key, marker)
+            return response

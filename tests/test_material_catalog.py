@@ -187,3 +187,15 @@ def test_mutation_lookup_returns_new_identity_or_absence_immediately_after_compl
     catalog.documents[""]["documents"] = []
     assert client.get(url, params={"bu": "misw", "q": "same.pdf"}).json()["matches"] == []
     assert catalog.reads["index", ""] == 3
+
+
+def test_lists_both_actual_sharepoint_links_while_preserving_exact_content_uri():
+    from app.domain.material_paths import MISW_SHAREPOINT_PATH, comparison_path
+    from urllib.parse import quote
+    d = doc("原本/カ\u3099イト.txt", "archived")
+    key = ROOT+"/引用/ガイト.TXT"
+    sp = "https://365terumo.sharepoint.com"+quote(MISW_SHAREPOINT_PATH+key)
+    d["structData"] = {"url":sp+"?web=1","source_url":sp}
+    refs, complete, _ = Pages(documents={"":{"documents":[d]}})._scan(LIB,index=True)
+    assert complete and refs == {ROOT+"/原本/カ\u3099イト.txt":{"archived"}}
+    assert refs.citations == {comparison_path(key):{(ROOT+"/原本/カ\u3099イト.txt","archived")}}

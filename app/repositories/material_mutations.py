@@ -3,10 +3,11 @@ from hashlib import sha256
 import json
 from pathlib import PurePosixPath
 import re
-from unicodedata import normalize
 from urllib.parse import quote
 from uuid import UUID
 
+from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, destination
+from app.domain.rag_diagnostics import import_guidance
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CATALOG, InventoryUnavailable, business_file
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
@@ -72,13 +73,12 @@ class MutationCloud(RegistrationCloud):
             target = old["path"].rsplit("/", 1)[0] + "/" + name
             source = f"gs://{self.lib.bucket}/{base}/staged/{upload_id}/{file_key}/{name}"
             if (uploaded["old"] != old or "/" in name or not business_file(self.lib, target)
-                    or target != uploaded["targetPath"] or uploaded.get("uri") != source
+                    or uploaded["targetPath"] not in (target, destination(target, old)) or uploaded.get("uri") != source
                     or uploaded.get("status") != "uploaded"):
                 raise VersionConflict("アップロードした新版と差し替え先が一致しません。")
             # Keep the original GCS spelling for case/NFC variants of the same name.
             # SharePoint treats these as the same logical file.
-            if normalize("NFC", target).casefold() == normalize("NFC", old["path"]).casefold():
-                target = old["path"]
+            target = destination(target, old)
             staged = {key: uploaded[key] for key in ("fileId", "relativePath", "size", "sha256", "generation", "uri", "status", "old")}
             staged.update(uploadBatchId=upload_id, targetPath=target)
         return archive, staged
@@ -90,7 +90,7 @@ class MutationCloud(RegistrationCloud):
             raise VersionConflict("旧版の文書IDと原本の場所が一致しません。")
         return doc
 
-    def _references(self, old, staged, row, *, starting=False):
+    def _references(self, old, staged, row, *, starting=False, verify_paths=False):
         refs = self.references()
         expected = {old["docId"]}
         if row and staged["targetPath"] == old["path"]:
@@ -102,6 +102,12 @@ class MutationCloud(RegistrationCloud):
             found = refs.get(staged["targetPath"], set())
             if found is None or found - {row["id"]}:
                 raise VersionConflict("新版の保存先は別の文書IDで使用されています。")
+
+        if row and verify_paths:
+            allowed = {(old["path"], old["docId"]), (staged["targetPath"], row["id"])}
+            identities = {comparison_path(old["path"]), comparison_path(staged["targetPath"])}
+            identities.update(citation_paths(self.lib, row["structData"]))
+            check_path_owners(identities, self.source_paths(), refs, {old["path"], staged["targetPath"]}, allowed)
 
     def _archive_original(self, old, src, dest):
         signature = checksum_fields(src)
@@ -153,7 +159,7 @@ class MutationCloud(RegistrationCloud):
             row, review = replacement_metadata(self.lib, staged, old_doc)
             if self.current_document(row):
                 raise VersionConflict("同じ文書IDの新版が既に登録されています。新たな差し替えは開始できません。")
-        self._references(old, staged, row, starting=True)
+        self._references(old, staged, row, starting=True, verify_paths=True)
         saved = document_fields(old_doc)
         title = search_title(saved, old["path"])
         f = dict(old=old, staged=staged, owner=owner, archive=archive, oldDigest=digest(saved),
@@ -269,7 +275,7 @@ class MutationCloud(RegistrationCloud):
         old, item = f["old"], f["staged"]
         if self._checked_old(f) is None:
             raise VersionConflict("新版の登録前に旧文書IDが見つからなくなりました。")
-        self._references(old, item, f["newRow"], starting=True)
+        self._references(old, item, f["newRow"], starting=True, verify_paths=True)
         generation = self._own_source(f)
         if not generation:
             original = self.storage.metadata(old["path"])
@@ -292,7 +298,7 @@ class MutationCloud(RegistrationCloud):
         self._require_uniform_access()
         self._installed(f)
         self._backups(f)
-        self._references(f["old"], f["staged"], f["newRow"])
+        self._references(f["old"], f["staged"], f["newRow"], verify_paths=True)
         self.current_document(f["newRow"])
         name = f["archive"] + "/manifest.jsonl"
         obj = self.storage.metadata(name)
@@ -303,10 +309,7 @@ class MutationCloud(RegistrationCloud):
     def operation(self, name):
         state, detail = self.index.operation(name)
         if state == "failed":
-            guidance = {"permission": "管理者に資料庫と原本のアクセス権をご確認ください。",
-                        "material": "ファイルの形式と登録内容をご確認ください。",
-                        "temporary": "時間をおいて同じ受付から再試行してください。"}
-            advise = guidance.get((detail or {}).get("category"), "ファイルと資料庫の設定をご確認ください。")
+            advise = import_guidance((detail or {}).get("category"))
             raise ImportRejected("新版をRAG検索に登録できませんでした。" + advise)
         return "pending" if state == "waiting" else state
 
@@ -333,7 +336,7 @@ class MutationCloud(RegistrationCloud):
         self._backups(f)
         old = f["old"]
         self._old_source(f, can_be_missing=False)
-        self._references(old, f["staged"], f["newRow"])
+        self._references(old, f["staged"], f["newRow"], verify_paths=True)
         if self._checked_old(f) is not None:
             self.index.delete(old["docId"])
 

@@ -456,7 +456,7 @@ export class MaterialsPage {
     if ("materialMutationConfirm" in d) return this.mutations?.confirm();
     if ("materialMutationCancel" in d) return this.mutations?.cancel();
     if ("materialMutationRetry" in d) return this.mutations?.resume(true);
-    if ("materialMutationResume" in d) return this.mutations?.resume(false);
+    if ("materialMutationResume" in d) return this.mutations?.resume(false, d.dispatchToken);
     if ("materialMutationRefresh" in d) return this.mutations?.history();
     if ("materialMutationOlder" in d) return this.mutations?.history(true);
     if ("materialMetadataConfirm" in d) return this.mutations?.approveMetadata(d.materialMetadataConfirm, d.reviewDigest);
@@ -469,7 +469,7 @@ export class MaterialsPage {
     const uploadView = this.uploads.view;
     const registration = uploadView?.historyReady && !uploadView.busy ? uploadView.registration : null;
     if ("materialRegister" in d) return registration?.run("confirm");
-    if ("materialRegisterResume" in d) return registration?.run("resume");
+    if ("materialRegisterResume" in d) return registration?.run("resume", d.dispatchToken);
     if ("materialRegisterRetry" in d) return registration?.run("retry");
     if ("materialRegisterRefresh" in d) return registration?.refresh();
     if ("materialUploadStart" in d) return this.startUpload();

@@ -20,6 +20,10 @@ RUN = "https://run.googleapis.com/v2/"
 WAIT_FOR_JOB = "資料管理 Job の準備を確認できません。準備完了後に再試行してください。"
 
 
+class JobAccessDenied(VersionConflict):
+    """The configured runtime lacks permissions on the bound Job."""
+
+
 def same_resource(actual, expected):
     return actual in (expected, expected.replace(f"projects/{PROJECT}/", f"projects/{PROJECT_NUMBER}/", 1))
 
@@ -53,7 +57,7 @@ def verified_job(http, revision, *, resource, module, permissions):
     permission = http.post(RUN + resource + ":testIamPermissions", json={"permissions": permissions}, timeout=6)
     permission.raise_for_status()
     if not set(permissions).issubset(permission.json().get("permissions", [])):
-        raise VersionConflict(WAIT_FOR_JOB)
+        raise JobAccessDenied("処理を開始する権限がありません。管理者に起動権限をご確認ください。")
 
     return job
 

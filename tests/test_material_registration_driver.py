@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from hashlib import sha256
 from uuid import uuid4
@@ -9,7 +10,9 @@ from app.jobs.material_registration import run_registration
 from app.repositories.material_catalog import CATALOG
 from app.repositories.rag_worker import LOCATION, RUN, SERVICE, WORKER_ACCOUNT
 from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver, MaterialMutationDriver
-from app.services.material_upload_batches import UploadIssue
+from app.services.material_upload_batches import StoredOwner, UploadIssue, paths
+from test_material_registrations import scenario, LIB as REG_LIB, ACTOR as REG_ACTOR
+from test_material_mutation_service import setup as mutation_scenario, LIB as MUT_LIB, ACTOR as MUT_ACTOR
 from e2e.materials_worker_fixture import LocalWorkerControl, response
 
 
@@ -67,12 +70,15 @@ def test_only_scoped_job_is_started_without_passing_email_or_selectable_runtime_
     monkeypatch.setenv("K_SERVICE", SERVICE)
     api = JobAPI()
     driver = RegistrationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
-    batch = uuid4()
-    active = {"state": "preparing"}
+    service, _, batch, ids, _ = scenario()
+    active = service.confirm(REG_LIB, REG_ACTOR, batch, ids)
+    owner = paths(REG_LIB, REG_ACTOR).rsplit("/", 1)[1]
     driver.ready()
-    assert driver.dispatch(None, LIB, "operator@example.invalid", batch, active, confirmed=True) == active
+    accepted = driver.dispatch(service, REG_LIB, REG_ACTOR, batch, active, confirmed=True)
+    assert accepted["dispatch"]["state"] == "accepted"
     assert api.executions == [{"etag": "v2", "overrides": {"containerOverrides": [
-        {"args": ["-m", MODULE, "--library", LIB.id, "--owner", OWNER, "--batch", str(batch)]}
+        {"args": ["-m", MODULE, "--library", REG_LIB.id, "--owner", owner, "--batch", str(batch),
+                  "--dispatch-token", accepted["dispatch"]["token"]]}
     ]}}]
     driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "completed"}, retry=True)
     assert len(api.executions) == 1
@@ -107,11 +113,14 @@ def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registrati
     assert not api.executions
     api.fault = None
     driver.ready()
-    batch = uuid4()
-    driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "running"}, confirmed=True)
+    service, _, plan, _ = mutation_scenario("delete")
+    batch = plan.operationId
+    owner = paths(MUT_LIB, MUT_ACTOR).rsplit("/", 1)[1]
+    sent = driver.dispatch(service, MUT_LIB, MUT_ACTOR, batch, service.get(MUT_LIB, MUT_ACTOR, batch), confirmed=True)
     args = api.executions[0]["overrides"]["containerOverrides"][0]["args"]
     assert driver.resource.endswith("/jobs/oura-navi-monitor-rag-mutate")
-    assert args == ["-m", "app.jobs.material_mutations", "--library", LIB.id, "--owner", OWNER, "--batch", str(batch)]
+    assert args == ["-m", "app.jobs.material_mutations", "--library", MUT_LIB.id, "--owner", owner, "--batch", str(batch),
+                    "--dispatch-token", sent["dispatch"]["token"]]
     driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "completed"})
     assert len(api.executions) == 1
 
@@ -139,3 +148,169 @@ def test_mutation_job_exits_cleanly_at_operator_handoff(monkeypatch, state):
             job.main()
     else:
         job.main()
+
+
+@pytest.mark.parametrize("action", ["register", "replace", "delete"])
+def test_saved_receipt_records_failure_and_fences_delayed_or_duplicate_workers(monkeypatch, action):
+    from requests import ReadTimeout
+    from app.services.material_dispatch import DispatchSuperseded
+
+    if action == "register":
+        lib, actor, driver_type = REG_LIB, REG_ACTOR, RegistrationDriver
+        service, cloud, batch, ids, clock = scenario()
+        saved = service.confirm(lib, actor, batch, ids)
+    else:
+        lib, actor, driver_type = MUT_LIB, MUT_ACTOR, MaterialMutationDriver
+        service, cloud, plan, clock = mutation_scenario(action)
+        batch = plan.operationId
+        saved = service.get(lib, actor, batch)
+    base = lib, actor, batch
+    owner = StoredOwner(paths(lib, actor).rsplit("/", 1)[1])
+    api = JobAPI(driver_type=driver_type)
+    driver = driver_type(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
+    driver.etag = "verified"
+    statuses = [403, 503, "lost", 200]
+
+    def post(url, *, json, timeout):
+        assert url == RUN + driver.resource + ":run"
+        api.executions.append(json)
+        code = statuses.pop(0)
+        if code == "lost":
+            raise ReadTimeout("raw account and diagnostic must never appear in the receipt")
+        return response(code, {"name": LOCATION + "/operations/request-1"})
+
+    monkeypatch.setattr(api, "post", post)
+    failed = driver.dispatch(service, *base, saved)
+    details = failed["dispatch"]
+    assert details["state"] == "failed" and details["canResume"] and "権限" in details["reason"]
+    assert details == service.get(*base)["dispatch"]
+    first_token = details["token"]
+    # Callers read the same saved failure before either of them tries to repair it.
+    with ThreadPoolExecutor(2) as pool:
+        attempts = list(pool.map(lambda _: driver.dispatch(service, *base, failed, dispatch_token=first_token), range(2)))
+    assert len(api.executions) == 2
+    uncertain = service.get(*base)["dispatch"]
+    assert uncertain["state"] == "uncertain" and not uncertain["canResume"]
+    assert all(r["dispatch"]["token"] == uncertain["token"] for r in attempts)
+    driver.dispatch(service, *base, failed, dispatch_token=uncertain["token"])
+    assert len(api.executions) == 2
+    clock[0] += 61
+    receipt = service.get(*base)
+    assert receipt["dispatch"]["canResume"]
+    lost = driver.dispatch(service, *base, receipt, dispatch_token=uncertain["token"])
+    assert lost["dispatch"]["state"] == "uncertain" and "raw" not in str(lost)
+    with pytest.raises(DispatchSuperseded):
+        service.worker_dispatch(lib, owner, batch, uncertain["token"], "delayed-worker")
+    # The worker proves :run succeeded despite the lost acknowledgement. Neither a
+    # browser read, a competing execution with its token, nor late failure can undo it.
+    token = lost["dispatch"]["token"]
+    checked = service.worker_dispatch(lib, owner, batch, token, "first-worker")
+    assert checked["dispatch"]["state"] == "running" and not checked["dispatch"]["canResume"]
+    with pytest.raises(DispatchSuperseded):
+        service.worker_dispatch(lib, owner, batch, token, "duplicate-worker")
+    assert service.dispatch_result(*base, token, "failed", "permission")["dispatch"]["state"] == "running"
+    clock[0] += 661
+    assert service.get(*base)["dispatch"]["canResume"]
+    restarted = driver.dispatch(service, *base, checked, dispatch_token=token)
+    new_token = restarted["dispatch"]["token"]
+    assert restarted["dispatch"]["state"] == "accepted" and new_token != token
+    assert len(api.executions) == 4
+    with pytest.raises(DispatchSuperseded):
+        service.advance_owner(lib, owner.digest, batch, worker=(token, "first-worker"))
+    assert service.worker_interrupted(lib, owner, batch, token, "first-worker")["dispatch"]["state"] == "accepted"
+    clock[0] += 301
+    assert service.get(*base)["dispatch"]["canResume"]
+    assert service.worker_dispatch(lib, owner, batch, new_token, "replacement-worker")["dispatch"]["state"] == "running"
+    assert not service.get(*base)["dispatch"]["canResume"]
+    assert not (cloud.imports if action == "register" else cloud.calls)
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (200, {}, ("uncertain", "unknown_ack")),
+    (200, {"name":"projects/elsewhere/locations/us-central1/operations/request"}, ("uncertain", "unknown_ack")),
+    (200, {"name": LOCATION+"/operations/op", "done":True, "error":{"code":7,"message":"sensitive"}},
+     ("failed", "permission")),
+    (403, {"error":{"message":"sensitive"}}, ("failed", "permission")),
+    (500, {}, ("uncertain", "unknown_ack")),
+])
+def test_cloud_run_reply_is_scoped_and_returns_only_operator_safe_reason(status, body, expected):
+    assert RegistrationDriver.launch_reply(response(status, body)) == expected
+
+
+def test_worker_stops_at_handoff_and_next_confirmation_can_launch_again():
+    service, cloud, plan, clock = mutation_scenario("replace")
+    base = MUT_LIB, MUT_ACTOR, plan.operationId
+    owner = paths(MUT_LIB, MUT_ACTOR).rsplit("/", 1)[1]
+    claimed, _ = service.reserve_dispatch(*base, "received")
+    ready = run_registration(service, MUT_LIB, owner, plan.operationId, clock=lambda:clock[0],
+                             dispatch_token=claimed["dispatch"]["token"], execution="first",
+                             active_states=MaterialMutationDriver.active_states)
+    assert ready["state"] == "reviewing_metadata" and "dispatch" not in ready
+    row = ready["files"][0]
+    pending, changed = service.confirm_metadata(*base, row["fileId"], row["metadataReview"]["digest"])
+    assert changed and pending["dispatch"]["state"] == "received"
+    old_execution = run_registration(service, MUT_LIB, owner, plan.operationId, clock=lambda:clock[0],
+                                     dispatch_token=claimed["dispatch"]["token"], execution="first",
+                                     active_states=MaterialMutationDriver.active_states)
+    assert old_execution["state"] == "superseded" and not any(c[0]=="actually_deleted" for c in cloud.calls)
+    assert service.reserve_dispatch(*base, "received")[1]
+
+
+@pytest.mark.parametrize(("failure", "code"), [("permission", "permission"), ("network", "temporarily_unavailable"),
+                                              ("wrong-job", "configuration")])
+def test_recovery_readiness_failure_stays_with_saved_receipt(monkeypatch, failure, code):
+    from requests import ConnectionError
+
+    monkeypatch.setenv("K_SERVICE", SERVICE)
+    service, _, batch, ids, _ = scenario()
+    base = REG_LIB, REG_ACTOR, batch
+    saved = service.confirm(*base, ids)
+    api = JobAPI({"permission":"no-overrides", "wrong-job":"image"}.get(failure))
+    if failure == "network":
+        def unreachable(*args, **kwargs):
+            raise ConnectionError("sensitive provider response")
+        monkeypatch.setattr(api, "get", unreachable)
+    driver = RegistrationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
+    response = driver.dispatch(service, *base, saved, dispatch_token=saved["dispatch"]["token"])
+    launch = response["dispatch"]
+    assert (launch["state"], launch["reasonCode"], launch["canResume"]) == ("failed", code, True)
+    assert "sensitive" not in launch["reason"] and not api.executions
+    assert launch == service.get(*base)["dispatch"]
+
+
+def test_interrupted_worker_can_resume_immediately_and_keeps_private_failure_out_of_receipt(monkeypatch):
+    service, _, batch, ids, _ = scenario()
+    base = REG_LIB, REG_ACTOR, batch
+    service.confirm(*base, ids)
+    claim, _ = service.reserve_dispatch(*base, "received")
+    token = claim["dispatch"]["token"]
+    owner = paths(REG_LIB, REG_ACTOR).rsplit("/", 1)[1]
+
+    def stopped(*args, **kwargs):
+        raise RuntimeError("private attachment details")
+
+    monkeypatch.setattr(service, "advance_owner", stopped)
+    with pytest.raises(RuntimeError):
+        run_registration(service, REG_LIB, owner, batch, dispatch_token=token, execution="stopped-worker")
+    launch = service.get(*base)["dispatch"]
+    assert launch["state"] == "failed" and launch["reasonCode"] == "worker_stopped" and launch["canResume"]
+    assert "private attachment" not in str(launch)
+    assert service.reserve_dispatch(*base, token)[1]
+
+
+def test_legacy_execution_checks_in_once_and_cannot_steal_a_current_launch():
+    from app.services.material_dispatch import DispatchSuperseded
+
+    service, _, batch, ids, clock = scenario()
+    service.confirm(REG_LIB, REG_ACTOR, batch, ids)
+    owner = StoredOwner(paths(REG_LIB, REG_ACTOR).rsplit("/", 1)[1])
+    base = REG_LIB, owner, batch
+    token = service.adopt_legacy_worker(*base, "old-overrides")
+    assert service.get(*base)["dispatch"]["state"] == "running"
+    assert service.adopt_legacy_worker(*base, "old-overrides") == token
+    with pytest.raises(DispatchSuperseded):
+        service.adopt_legacy_worker(*base, "different-execution")
+    clock[0] += 661
+    assert service.reserve_dispatch(*base, token)[1]
+    with pytest.raises(DispatchSuperseded):
+        service.adopt_legacy_worker(*base, "old-overrides")

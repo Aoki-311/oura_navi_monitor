@@ -1,4 +1,5 @@
 import { escapeHtml as h } from "../components/dom.js";
+import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 
 const active = new Set(["preparing", "importing", "verifying"]);
 const states = new Set(["not_started", ...active, "completed", "failed"]);
@@ -50,13 +51,15 @@ export class MaterialRegistration {
     this.signal.throwIfAborted();
     if (epoch !== this.epoch) return false;
     if (receipt.batchId !== this.batch.batchId || receipt.library !== this.batch.library || receipt.bu !== this.batch.bu
-        || !states.has(receipt.state) || !Array.isArray(receipt.files)) throw new Error(statusError);
+        || !states.has(receipt.state) || !Array.isArray(receipt.files) || !validDispatch(receipt.dispatch)) throw new Error(statusError);
     const items = new Map(receipt.files.map(row => [row.fileId, row]));
     if (items.size !== this.files.length || receipt.files.length !== items.size
-        || this.files.some(file => !fileStates.has(items.get(file.fileId)?.status))) throw new Error(statusError);
+        || this.files.some(file => !fileStates.has(items.get(file.fileId)?.status)
+          || items.get(file.fileId).path !== file.targetPath)) throw new Error(statusError);
     const eligible = receipt.files.filter(row => row.status !== "blocked");
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
-    const changed = this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
+    const changed = JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
+      || this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
       || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
         const previous = this.items.get(row.fileId);
         return previous?.status !== row.status || previous?.error !== row.error;
@@ -95,13 +98,14 @@ export class MaterialRegistration {
 
   eligible() { return this.files.filter(file => this.items.has(file.fileId) && this.items.get(file.fileId).status !== "blocked"); }
 
-  async run(action) {
+  async run(action, dispatchToken) {
     const state = this.receipt?.state;
     if (this.busy || this.signal.aborted || !this.receipt || this.error) return;
     const fileIds = this.eligible().map(file => file.fileId);
     if (!fileIds.length) return;
     if (action === "confirm" && state !== "not_started") return;
     if (action === "resume" && !active.has(state)) return;
+    if (action === "resume" && this.background && (!this.receipt.dispatch?.canResume || this.receipt.dispatch.token !== dispatchToken)) return;
     if (action === "retry" && !(state === "failed" && this.receipt.retryable)) return;
     clearTimeout(this.timer); this.epoch++;
     this.busy = true; this.sending = action; this.recheck = "";
@@ -110,7 +114,7 @@ export class MaterialRegistration {
       if (action === "confirm") await this.read("", { confirm: true, fileIds });
       if (action === "retry") await this.read("/advance", { retry: true });
       if (this.background) {
-        if (action === "resume") await this.read("/advance", { retry: false });
+        if (action === "resume") await this.read("/advance", { retry: false, dispatchToken });
         return;
       }
       let delay = 1000;
@@ -127,7 +131,7 @@ export class MaterialRegistration {
       // Recover by reading the receipt. Never repeat the write automatically.
       try {
         await this.read();
-        if (active.has(this.receipt.state)) this.recheck = "受付を確認しました。処理が進まない場合は同じ受付から再開できます。";
+        if (active.has(this.receipt.state) && !this.background) this.recheck = "受付を確認しました。この受付から登録を続けられます。";
         else if (this.receipt.state === "not_started") this.error = e.message;
       } catch {
         if (!this.signal.aborted) { this.receipt = null; this.items.clear(); this.error = statusError; }
@@ -149,6 +153,7 @@ export class MaterialRegistration {
     const r = this.receipt;
     const state = r?.state || "loading";
     const eligible = this.eligible().length, total = this.files.length, excluded = total - eligible;
+    const launch = this.background && active.has(state) ? dispatchDisplay(r.dispatch) : null;
     const disabled = this.busy || uploadBusy ? "disabled" : "";
     const button = (attr, text, primary = false) =>
       `<button type="button" class="${primary ? "primaryButton" : "ghostButton"}" ${attr} ${disabled}>${text}</button>`;
@@ -176,6 +181,9 @@ export class MaterialRegistration {
       heading = "登録を完了できませんでした";
       detail = h(r.error || "登録状況を再読み込みしてください。");
       if (r.retryable) control = button("data-material-register-retry", "登録を再試行", true);
+    } else if (launch && (launch.state !== "running" || launch.resume)) {
+      heading = launch.title;
+      detail = h(launch.reason || "");
     } else {
       heading = stages[state];
       if (state === "preparing") {
@@ -185,20 +193,20 @@ export class MaterialRegistration {
         const verified = r.files.filter(row => row.status === "verified").length;
         progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
       }
-      if (this.background) {
-        detail = this.recheck || "画面を閉じても処理は続きます。同じ受付で結果を確認できます。";
-        control = this.recheck ? button("data-material-register-resume", "登録を再開", true)
-          : `<details><summary>処理が進まないとき</summary>${button("data-material-register-resume", "登録を再開")}</details>`;
-      } else {
+      if (!this.background) {
         detail = this.recheck || (this.busy ? "画面を閉じた場合は、同じ受付から続きを確認できます。" : "この受付の続きから登録状況を確認できます。");
         if (!this.busy) control = button("data-material-register-resume", "登録を続ける", true);
       }
     }
+    if (launch && !this.error) {
+      if (launch.resume) control = button(`data-material-register-resume data-dispatch-token="${h(r.dispatch.token)}"`, launch.resume, true);
+      else if (launch.refresh) control = button("data-material-register-refresh", "最新の状況を確認");
+    }
     if (this.batch.mode === "replace" && eligible && !["loading","failed"].includes(state) && !this.error)
       detail += " 旧版はそのまま保持されます。";
-    const spinner = !this.error && (!r || active.has(state) && (this.busy || this.background))
+    const spinner = !this.error && (!r || active.has(state) && (this.busy || !launch?.resume && (launch?.waiting || launch?.state === "running")))
       ? '<i class="loadingSpinner" aria-hidden="true"></i>' : '';
-    return `<section class="materialRegistration" data-material-registration-state="${h(state)}" ${state === "not_started" && eligible ? "data-material-await-rag" : ""} aria-label="RAG検索への登録">
+    return `<section class="materialRegistration" data-material-registration-state="${h(state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""} ${state === "not_started" && eligible ? "data-material-await-rag" : ""} aria-label="RAG検索への登録">
       <strong role="status">${spinner}${heading}</strong>${detail ? `<p>${detail}</p>` : ""}${progress}${control}</section>`;
   }
 }

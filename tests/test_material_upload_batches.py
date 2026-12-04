@@ -73,7 +73,7 @@ JAPANESE = "文書".encode()
 def setup(monkeypatch):
     store = MemoryStorage()
     monkeypatch.setattr(batches, "MaterialStorage", lambda http, lib: store)
-    monkeypatch.setattr(batches.MaterialCatalog, "_scan", lambda *_args, **_kw: (store.index, True, False))
+    monkeypatch.setattr(batches.MaterialCatalog, "_scan", lambda *_args, index: (store.index if index else store.data, True, False))
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[material_uploads] = lambda: batches.MaterialUploadBatches(sessions=nullcontext)
@@ -392,3 +392,134 @@ def test_lost_staging_ack_can_recover_verified_object_after_old_reference_change
     assert result["state"] == "awaiting_confirmation"
     assert result["files"][0]["old"] == old
     assert store.data == before and store.index[path] == {"changed-outside-monitor"}
+
+
+@pytest.mark.parametrize("first,second", [("Guide.txt","guide.TXT"), ("手引/ガイド.txt","手引/カ\u3099イド.txt")])
+def test_two_distinct_receipts_collide_on_citation_spelling_without_overwriting(setup, first, second):
+    client, store, _ = setup
+    one, two = plan(first), plan(second)
+    assert create(client, one).is_success and create(client, two).is_success
+    assert put(client, one).is_success
+    response = put(client, two)
+    assert response.status_code == 409
+    assert first in response.json()["detail"]
+    assert set(store.data) == {LIB.folder + "/" + first}
+    assert put(client, one).is_success
+
+
+def test_concurrent_uploads_to_equivalent_paths_leave_one_business_original(setup):
+    client, store, _ = setup
+    one, other = plan("Folder/Guide.txt"), plan("folder/guide.TXT")
+    for request in (one, other):
+        assert create(client, request).is_success
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda r: put(client, r), (one, other)))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    assert len(store.data) == 1
+    loser = (one, other)[next(i for i, r in enumerate(results) if r.status_code == 409)]
+    assert put(client, loser).status_code == 409
+    independent = plan("other/guide.txt")
+    assert create(client, independent).is_success and put(client, independent).is_success
+    assert len(store.data) == 2
+
+
+def test_custom_index_link_conflicts_even_when_the_original_has_a_different_path(setup):
+    from app.domain.material_paths import IndexedPaths, comparison_path
+    client, store, _ = setup
+    source = LIB.folder + "/archived/Guide.txt"
+    cited = LIB.folder + "/引用/Guide.txt"
+    store.index = IndexedPaths()
+    store.index[source] = {"archived-id"}
+    store.index.citations[comparison_path(cited)] = {(source, "archived-id")}
+    request = plan("引用/guide.TXT")
+    assert create(client, request).is_success
+    response = put(client, request)
+    assert response.status_code == 409 and "SharePoint" in response.json()["detail"]
+    assert not store.data
+
+
+def test_equivalent_replacement_keeps_original_spelling_in_new_and_legacy_receipts(setup):
+    client, store, _ = setup
+    original = LIB.folder + "/カ\u3099イト.TXT"
+    incoming = "ガイト.txt"
+    store.data[original] = (b"old", {})
+    store.index[original] = {"legacy"}
+    request = plan(incoming, mode="replace", old={"path": original, "docId":"legacy", "generation":"2"})
+    created = create(client, request)
+    assert created.json()["files"][0]["targetPath"] == original
+    uploaded = put(client, request)
+    row = uploaded.json()["files"][0]
+    assert row["targetPath"] == original and row["relativePath"] == incoming and row["uri"].endswith("/"+incoming)
+    stored_path = next(k for k in store.receipts if "/batches/" in k)
+    saved, version = store.receipt(stored_path)
+    saved["files"][0]["targetPath"] = LIB.folder + "/" + incoming
+    assert store.save_receipt(stored_path, saved, version, batches.summary(saved))
+    replay = create(client, request)
+    assert replay.is_success and replay.json()["files"][0]["targetPath"] == original
+    assert store.receipt(stored_path)[0]["files"][0]["targetPath"] != original
+
+
+def test_new_upload_and_renamed_cutover_share_the_custom_citation_lock(setup, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from urllib.parse import quote
+    from app.domain.material_paths import MISW_SHAREPOINT_PATH, MaterialPathConflict
+    from app.services.material_mutations import MaterialMutations
+
+    client, store, _ = setup
+    add = plan("published/Guide.txt")
+    assert create(client, add).is_success
+    entered, finish = Event(), Event()
+    insert = store.insert_original
+    def pause(*args):
+        entered.set()
+        assert finish.wait(10)
+        return insert(*args)
+    monkeypatch.setattr(store, "insert_original", pause)
+    row = {"fileId": str(uuid4()), "stage": "promoting",
+           "old": {"path":LIB.folder+"/original/previous.txt", "docId":"old-id"},
+           "uploaded": {"targetPath":LIB.folder+"/original/guide.txt"},
+           "frozen":{"newRow":{"structData":{"url":"https://365terumo.sharepoint.com"+
+                                          quote(MISW_SHAREPOINT_PATH+LIB.folder+"/published/guide.TXT")}}}}
+    service, cloud, receipt = MaterialMutations(), SimpleNamespace(storage=store), {"operationId":str(uuid4())}
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(put, client, add)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(MaterialPathConflict):
+                service.reserve(cloud, LIB, "another@example.invalid", receipt, row)
+        finally:
+            service.release(cloud, LIB, "another@example.invalid", receipt, row)
+            finish.set()
+        assert pending.result().is_success
+
+
+@pytest.mark.parametrize("write_reached_storage", [False, True])
+def test_owner_resumes_an_interrupted_destination_claim_without_another_receipt_stealing_it(setup, monkeypatch, write_reached_storage):
+    client, store, _ = setup
+    first, other = plan("ガイド.txt"), plan("カ\u3099イト\u3099.TXT")
+    for request in (first, other):
+        assert create(client, request).is_success
+    insert = store.insert_original
+    class ProcessStopped(RuntimeError):
+        pass
+    def stop(*args):
+        if write_reached_storage:
+            insert(*args)
+        raise ProcessStopped("local worker exited")
+    monkeypatch.setattr(store, "insert_original", stop)
+    with pytest.raises(ProcessStopped):
+        put(client, first)
+    assert bool(store.data) == write_reached_storage
+    now = batches.time()
+    monkeypatch.setattr(batches, "time", lambda: now+1000)
+    before = deepcopy(store.data)
+    rejected = put(client, other)
+    assert rejected.status_code == 409 and "@" not in rejected.json()["detail"]
+    assert first["batchId"] not in rejected.json()["detail"] and store.data == before
+    monkeypatch.setattr(store, "insert_original", insert)
+    assert create(client, first).json()["batchId"] == first["batchId"]
+    saved = put(client, first)
+    assert saved.is_success and saved.json()["files"][0]["generation"] == "2"
+    assert len(store.data) == 1 and put(client, first).is_success
+    assert put(client, other).status_code == 409

@@ -7,6 +7,8 @@ from unicodedata import normalize
 
 from requests import HTTPError
 
+from app.domain.rag_diagnostics import exception_diagnostic, import_guidance
+from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, path_reservation
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, replacement_metadata_supported
 from app.repositories.material_catalog import InventoryUnavailable, MaterialCatalog
 from app.repositories.material_storage import MaterialStorage
@@ -34,8 +36,8 @@ class RegistrationIndex(VertexLibrary):
         except HTTPError as exc:
             code = exc.response.status_code if exc.response is not None else 0
             if 400 <= code < 500 and code != 408:
-                raise ImportRejected(f"Vertex AI Search が登録を受け付けませんでした（HTTP {code}）。"
-                                     "資料庫の設定と登録権限を確認して再開してください。") from exc
+                raise ImportRejected("RAG検索に登録できませんでした。"
+                                     + import_guidance(exception_diagnostic(exc)["category"])) from exc
             raise
         name = (result or {}).get("name")
         if not self.valid_operation(name):
@@ -56,6 +58,13 @@ class RegistrationCloud:
         if not complete:
             raise InventoryUnavailable("incomplete source-to-document inventory")
         return refs
+
+    def source_paths(self):
+        catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
+        sources, complete, _ = catalog._scan(self.lib, index=False)
+        if not complete:
+            raise InventoryUnavailable("incomplete original path inventory")
+        return sources
 
     def check_file(self, item, batch_id, owner, *, read_bytes=False):
         prefix = "gs://" + self.lib.bucket + "/"
@@ -110,9 +119,29 @@ class RegistrationCloud:
             suffix = PurePosixPath(item["targetPath"]).suffix.lower()
             tags = {"monitor-source-file": item["fileId"], "monitor-batch": batch_id,
                     "monitor-owner": owner, "sha256": item["sha256"]}
-            generation = self.storage.insert_original(item["targetPath"], MIME_TYPES[suffix], data, tags)
-            if generation is None:
-                raise VersionConflict("新版の保存先に別の資料があります。既存のファイルは保管されています。")
+            # Older accepted registrations can still promote a renamed original.
+            # They share the same destination gate as a new upload or cutover.
+            from app.services.material_upload_batches import MaterialUploadBatches
+            target = item["targetPath"]
+            key = path_reservation(self.lib, target)
+            claim = {"owner": owner, "registrationBatch": batch_id, "fileId": item["fileId"]}
+            MaterialUploadBatches.reserve_add(self.storage, self.storage.http, self.lib, key, claim)
+            wrote = False
+            known = False
+            try:
+                claimed = {comparison_path(target), *citation_paths(self.lib, expected["structData"])}
+                allowed = {(target, expected["id"]), (item["old"]["path"], item["old"]["docId"])}
+                check_path_owners(claimed, self.source_paths(), self.references(), {target, item["old"]["path"]}, allowed)
+                wrote = True
+                generation = self.storage.insert_original(target, MIME_TYPES[suffix], data, tags)
+                known = True
+                if generation is None:
+                    raise VersionConflict("新版の保存先に別の資料があります。既存のファイルは保管されています。")
+            finally:
+                if not wrote or known:
+                    current, version = self.storage.receipt(key)
+                    if current == claim:
+                        self.storage.save_receipt(key, {"available": True}, version, {})
         return generation
 
     def current_document(self, row):

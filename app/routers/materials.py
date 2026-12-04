@@ -15,7 +15,8 @@ from app.domain.rag_versions import VersionConflict
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog
 from app.security.auth import require_admin
 from app.services.material_registrations import MaterialRegistrations
-from app.services.material_registration_driver import mutation_driver, registration_driver
+from app.repositories.rag_worker import JobAccessDenied
+from app.services.material_registration_driver import JobServiceUnavailable, mutation_driver, registration_driver
 from app.services.material_mutations import MaterialMutations, MutationPlan
 from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, UploadIssue, UploadPlan
 from app.services.rag_uploads import MAX_UPLOAD_BYTES
@@ -109,6 +110,23 @@ def storage_result(operation, *args, **kwargs):
         raise HTTPException(503, "Cloud Storage と通信できません。時間をおいて再試行してください。") from exc
 
 
+
+def check_job_before_acceptance(driver, *, new_receipt=False):
+    try:
+        driver.ready()
+    except JobAccessDenied:
+        reason = "処理サービスを起動する権限がありません。管理者に設定の確認を依頼してください。"
+    except (JobServiceUnavailable, *CLOUD_ERRORS):
+        reason = "処理サービスに接続できません。少し時間をおいて再度お試しください。"
+    except VersionConflict as exc:
+        reason = str(exc)
+    else:
+        return
+    status = "この操作はまだ受け付けていません。" if new_receipt else "現在の受付はそのまま残っています。"
+    # The caller is already authenticated. A runtime IAM failure must not sign the administrator out.
+    raise HTTPException(503, status + reason)
+
+
 @router.get("/{library}/uploads", dependencies=[Depends(storage_enabled)])
 def upload_history(page_token: str = Query(default="", max_length=2048), lib=Depends(selected_library),
                    admin=Depends(require_admin), service=Depends(material_uploads)):
@@ -165,6 +183,13 @@ class ConfirmRegistration(BaseModel):
 class AdvanceRegistration(BaseModel):
     model_config = ConfigDict(extra="forbid")
     retry: StrictBool = False
+    dispatchToken: Literal["received"] | UUID | None = None
+
+    @model_validator(mode="after")
+    def separate_business_and_dispatch_retry(self):
+        if self.retry and self.dispatchToken is not None:
+            raise ValueError("ファイルの再試行と起動の再開は別々に選択してください。")
+        return self
 
 
 def material_registrations():
@@ -187,7 +212,8 @@ def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(
     if not body.confirm:
         raise HTTPException(400, "登録するファイルを確認してください。")
     record, created = storage_result(service.accept_once, lib, admin.email, batch_id, body.fileIds,
-                                     before_accept=driver.ready, allow_new_replacement=not settings.material_mutations_enabled)
+                                     before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True),
+                                     allow_new_replacement=not settings.material_mutations_enabled)
     if not created:
         return record
     return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record,
@@ -204,12 +230,13 @@ def advance_registration(body: AdvanceRegistration, batch_id: UUID, lib=Depends(
     if body.retry and driver.background:
         if record["state"] != "failed" or not record["retryable"]:
             return record
-        storage_result(driver.ready)
+        check_job_before_acceptance(driver)
         record, changed = storage_result(service.retry_once, lib, admin.email, batch_id)
         if not changed:
             return record
         return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record)
-    return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record, retry=body.retry)
+    launch = {"dispatch_token": str(body.dispatchToken)} if body.dispatchToken is not None else {}
+    return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record, retry=body.retry, **launch)
 
 
 def material_mutations():
@@ -245,7 +272,7 @@ class RecoverMutationFile(BaseModel):
 def recover_mutation_file(operation_id: UUID, file_id: UUID, body: RecoverMutationFile,
                           lib=Depends(selected_library), admin=Depends(require_admin),
                           service=Depends(material_mutations), driver=Depends(mutation_driver)):
-    storage_result(driver.ready)
+    check_job_before_acceptance(driver)
     receipt, changed = storage_result(service.recover, lib, admin.email, operation_id, file_id,
                                       action=body.action, token=body.token, batch_id=body.batchId,
                                       upload_file_id=body.uploadFileId)
@@ -271,7 +298,7 @@ def confirm_mutation(body: MutationPlan, lib=Depends(selected_library), admin=De
                      service=Depends(material_mutations), driver=Depends(mutation_driver)):
     if body.confirmed is not True:
         raise HTTPException(400, "対象の資料と操作内容を確認してください。")
-    receipt, created = storage_result(service.create, lib, admin.email, body, before_accept=driver.ready)
+    receipt, created = storage_result(service.create, lib, admin.email, body, before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True))
     if not created:
         return receipt
     return storage_result(driver.dispatch, service, lib, admin.email, body.operationId, receipt, confirmed=True)
@@ -289,7 +316,7 @@ def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEdi
                              service=Depends(material_mutations), driver=Depends(mutation_driver)):
     if not body.confirmed:
         raise HTTPException(400, "旧版と新版の登録内容をご確認ください。")
-    storage_result(driver.ready)
+    check_job_before_acceptance(driver)
     receipt, changed = storage_result(service.confirm_metadata, lib, admin.email, operation_id, file_id, body.digest)
     if not changed:
         return receipt
@@ -303,8 +330,9 @@ def advance_mutation(operation_id: UUID, body: AdvanceRegistration, lib=Depends(
     if body.retry:
         if receipt["state"] != "failed" or not receipt["retryable"]:
             return receipt
-        storage_result(driver.ready)
+        check_job_before_acceptance(driver)
         receipt, changed = storage_result(service.retry_once, lib, admin.email, operation_id)
         if not changed:
             return receipt
-    return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)
+    launch = {"dispatch_token": str(body.dispatchToken)} if body.dispatchToken is not None else {}
+    return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt, **launch)

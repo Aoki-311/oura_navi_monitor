@@ -1,8 +1,9 @@
 import { escapeHtml as h } from "../components/dom.js";
 import { metadataReviewMarkup, validMetadataReview } from "./materialMetadataReview.js";
+import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 
 const stageLabels = {
-  queued: "受付済み", freezing: "旧版と復旧用の原本を確認中", promoting: "新版の原本を保存中",
+  queued: "開始待ち", freezing: "旧版と復旧用の原本を確認中", promoting: "新版の原本を保存中",
   submitting: "新版の登録情報を送信中", awaiting_import: "新版を検索に登録中", verifying_new: "新版の検索結果を確認中",
   removing_old_document: "旧版の検索登録を削除中", removing_old_source: "旧版の原本を整理中",
   verifying_absence: "旧版が検索結果から消えたことを確認中", completed: "確認完了",
@@ -22,20 +23,17 @@ function displayTime(value) {
   const time = Date.parse(value);
   return Number.isFinite(time) ? " · " + jst.format(time) : "";
 }
-const stateLabel = { running: "処理中", completed: "完了", failed: "要確認", reviewing_metadata: "登録内容の確認待ち", restored: "処理済み（旧版を保持）" };
+const stateLabel = { running: "未完了", completed: "完了", failed: "要確認", reviewing_metadata: "登録内容の確認待ち", restored: "処理済み（旧版を保持）" };
 const finished = state => state === "completed" || state === "restored";
 const allowedRepairs = new Set(["reselect", "restore", "correct", "retain"]);
 const recoveryNames = {reselect: "現在の原本を再確認", restore: "旧版に戻す", correct: "修正版をアップロード",
   retain: "更新された原本を残して終了"};
 export const materialPathKey = path => path.normalize("NFC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
-function replacementPath(oldPath, proposedPath) {
-  return materialPathKey(oldPath) === materialPathKey(proposedPath) ? oldPath : proposedPath;
-}
 
 function validate(lib, receipt, expectedId, plan) {
   const {files, state, operationId, action} = receipt;
   if (!validId(operationId) || operationId !== expectedId || receipt.library !== lib.id || receipt.bu !== lib.bu
-      || !Object.hasOwn(operationNames, action) || !states.has(state) || !Array.isArray(files) || !files.length
+      || !Object.hasOwn(operationNames, action) || !states.has(state) || !validDispatch(receipt.dispatch) || !Array.isArray(files) || !files.length
       || new Set(files.map(f => f.fileId)).size !== files.length) throw new Error(statusError);
   const inside = path => typeof path === "string" && path.startsWith(lib.folder + "/")
     && path.slice(lib.folder.length + 1).split("/").every(p => p && p !== "." && p !== "..");
@@ -47,7 +45,7 @@ function validate(lib, receipt, expectedId, plan) {
       || (f.recoveryActions?.length && (!Array.isArray(f.recoveryActions) || !f.recoveryToken
         || f.recoveryActions.some(action => !allowedRepairs.has(action))))
       || (f.recoveryActions?.includes("correct") &&
-        (f.currentOld?.path !== f.path || !f.currentOld.docId || !/^[1-9]\d*$/.test(f.currentOld.generation))))) throw new Error(statusError);
+        (!f.newPath || f.currentOld?.path !== f.path || !f.currentOld.docId || !/^[1-9]\d*$/.test(f.currentOld.generation))))) throw new Error(statusError);
   if (state === "completed" && files.some(f => f.status !== "completed")) throw new Error(statusError);
   if (state === "reviewing_metadata" && !files.some(f => f.status === "reviewing_metadata")) throw new Error(statusError);
   if (state === "restored" && (!files.every(f => finished(f.status)) || !files.some(f => f.status === "restored"))) throw new Error(statusError);
@@ -55,8 +53,7 @@ function validate(lib, receipt, expectedId, plan) {
     const actual = new Map(files.map(f => [f.fileId, f]));
     if (plan.action !== action || files.length !== plan.items.length || plan.items.some((item, i) => {
       const row = actual.get(item.fileId);
-      return row?.path !== item.old.path || (action === "replace" && row.newPath !== plan.newPaths[i]
-        && row.newPath !== replacementPath(item.old.path, plan.newPaths[i]));
+      return row?.path !== item.old.path || (action === "replace" && row.newPath !== plan.newPaths[i]);
     }))
       throw new Error(statusError);
   }
@@ -215,12 +212,20 @@ export class MaterialMutations {
     });
   }
 
-  resume(retry) {
+  resume(retry, dispatchToken) {
     const r = this.receipt;
     if (!r || this.proposal || (retry ? !r.retryable : r.state !== "running")) return;
+    if (!retry && this.background && (!r.dispatch?.canResume || r.dispatch.token !== dispatchToken)) return;
     return this.work(async () => {
       if (retry || this.background) {
-        this.useReceipt(await this.request("/" + r.operationId + "/advance", {retry}), r.operationId);
+        const body = !retry && this.background ? {retry, dispatchToken} : {retry};
+        try {
+          this.useReceipt(await this.request("/" + r.operationId + "/advance", body), r.operationId);
+        } catch (error) {
+          this.signal.throwIfAborted();
+          this.useReceipt(await this.request("/" + r.operationId), r.operationId);
+          if (JSON.stringify(r.dispatch) === JSON.stringify(this.receipt.dispatch) && r.state === this.receipt.state) throw error;
+        }
         this.render();
       }
       await this.advanceLoop();
@@ -302,7 +307,8 @@ export class MaterialMutations {
         const value = await this.request("/" + current.operationId);
         if (epoch !== this.epoch || this.proposal || this.signal.aborted) return;
         this.useReceipt(value, current.operationId);
-        const changed = value.state !== current.state || JSON.stringify(value.files) !== JSON.stringify(current.files);
+        const changed = value.state !== current.state || JSON.stringify(value.dispatch) !== JSON.stringify(current.dispatch)
+          || JSON.stringify(value.files) !== JSON.stringify(current.files);
         this.interval = changed ? 1000 : Math.min(this.interval * 2, 10000);
         if (changed) this.render();
         this.watch();
@@ -316,10 +322,10 @@ export class MaterialMutations {
     const p = this.proposal, replace = p.action === "replace";
     return `<section class="materialMutationConfirm" data-material-mutation-review aria-label="${operationNames[p.action]}の確認">
       <h4>${p.items.length}件の${operationNames[p.action]}を確認</h4>
-      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(replacementPath(item.old.path, p.newPaths[i]))}</span>` : ""}</li>`).join("")}</ul>
+      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : ""}</li>`).join("")}</ul>
       <p>${replace ? "旧版と新版の登録内容を照合します。分類・製品・リンクを確認してから差し替えに進みます。" : "選択した資料の原本とRAG検索の登録を削除します。この操作は取り消せません。"}</p>
       <div class="materialActions">${control("data-material-mutation-cancel", "戻る", false, this.busy)}
-      ${control("data-material-mutation-confirm", replace ? "登録内容を照合する" : "確認して削除する", true, this.busy)}</div></section>`;
+      ${control("data-material-mutation-confirm", this.busy ? "受け付けています…" : replace ? "登録内容を照合する" : "確認して削除する", true, this.busy)}</div></section>`;
   }
 
   markup() {
@@ -339,20 +345,26 @@ export class MaterialMutations {
     const restored = r.files.filter(f => f.status === "restored").length;
     const failed = r.files.filter(f => f.status === "failed").length;
     const name = operationNames[r.action];
+    const launch = this.background && r.state === "running" ? dispatchDisplay(r.dispatch) : null;
     const title = r.state === "completed" ? r.files.length + "件の" + name + "が完了しました"
       : r.state === "restored" && !done ? "元の資料を保持しました" : name + "の状況";
-    return `<article data-material-operation-state="${h(r.state)}"><h5 role="status">${h(title)}</h5>
+    return `<article data-material-operation-state="${h(r.state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""}><h5>${h(title)}</h5>
       <p>${restored ? `${name}済み ${done} 件 · 元の資料を保持 ${restored} 件` : `${done} / ${r.files.length} 件完了`}${failed ? " · 要確認 " + failed + " 件" : ""}</p>
+      ${launch ? `<div class="materialDispatchNotice"><strong role="status">${h(launch.title)}</strong>
+        ${launch.reason ? `<p>${h(launch.reason)}</p>` : ""}
+        ${launch.resume ? control(`data-material-mutation-resume data-dispatch-token="${h(r.dispatch.token)}"`, launch.resume, true, locked) : ""}
+        ${launch.refresh ? control("data-material-mutation-refresh", "最新の状況を確認", false, locked) : ""}</div>` : ""}
       ${this.progress ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(this.progress)}</p>` : ""}
       <ul class="materialMutationRows">${r.files.map(f => `<li data-material-mutation-file="${h(f.fileId)}" data-material-mutation-stage="${h(f.stage)}"><strong>${h(f.path)}</strong>
-        <span>${f.status === "failed" ? "要確認 · " : ""}${h(f.stage === "restored" && f.keptCurrentOriginal ? "更新後の原本を保持しました" : stageLabels[f.stage])}</span>${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}
+        ${f.newPath && f.newPath !== f.path ? `<span data-material-target-path>新版の保存先　${h(f.newPath)}</span>` : ""}
+        ${!launch || launch.state === "running" && !launch.resume || !["pending","running"].includes(f.status) ? `<span>${f.status === "failed" ? "要確認 · " : ""}${h(f.stage === "restored" && f.keptCurrentOriginal ? "更新後の原本を保持しました" : stageLabels[f.stage])}</span>` : ""}${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}
         ${f.status === "completed" && f.keptConcurrentSource ? "<span>更新された原本は元の場所に残しました。</span>" : ""}
         ${f.status === "reviewing_metadata" ? `${metadataReviewMarkup(f.metadataReview)}
           <p>${materialPathKey(f.newPath || f.path) === materialPathKey(f.path) ? "同名の原本は復旧用に保存してから、新版に入れ替えます。" : ""}新版がRAG検索に表示されたことを確認してから、旧版の検索登録を削除します。</p>
           ${control(`data-material-metadata-confirm="${h(f.fileId)}" data-review-digest="${h(f.metadataReview.digest)}"`, "この内容で差し替える", true, locked)}` : ""}
         ${this.recoveryMarkup(f, r.action, locked)}</li>`).join("")}</ul>
       ${r.retryable ? control("data-material-mutation-retry", "未完了の処理を再試行", false, locked) : ""}
-      ${r.state === "running" ? `<details><summary>処理が進まないとき</summary>${control("data-material-mutation-resume","同じ受付から再開",false,locked)}</details>` : ""}</article>`;
+      ${r.state === "running" && !this.background ? control("data-material-mutation-resume","この受付から続ける",false,locked) : ""}</article>`;
   }
 
   recoveryMarkup(row, operation, locked) {

@@ -10,6 +10,7 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from requests import RequestException
 
+from app.domain.material_paths import IndexedPaths, citation_paths
 from app.domain.rag_versions import LIBRARIES, SEARCH_PROJECT_NUMBER
 
 
@@ -115,7 +116,7 @@ class MaterialCatalog:
 
     @staticmethod
     def _documents(http, lib, token):
-        params = {"pageSize": 1000, "fields": "documents(name,id,content/uri),nextPageToken"}
+        params = {"pageSize": 1000, "fields": "documents(name,id,content/uri,structData),nextPageToken"}
         if token:
             params["pageToken"] = token
         response = http.get(f"https://discoveryengine.googleapis.com/v1/{lib.resource}/branches/default_branch/documents",
@@ -124,7 +125,7 @@ class MaterialCatalog:
         return response.json()
 
     def _scan(self, lib, *, index):
-        values = {}
+        values = IndexedPaths() if index else {}
         deadline = self.clock() + _SCAN_SECONDS
         token = ""
         unlinked = False
@@ -144,6 +145,10 @@ class MaterialCatalog:
                         page = self._documents(http, lib, token)
                         for doc in page.get("documents", []):
                             uri = (doc.get("content") or {}).get("uri", "")
+                            doc_id = doc.get("id") or doc.get("name", "").rsplit("/", 1)[-1]
+                            source = uri[len(bucket_prefix):] if uri.startswith(bucket_prefix) else None
+                            for key in citation_paths(lib, doc.get("structData") or {}):
+                                values.citations.setdefault(key, set()).add((source, doc_id))
                             if not uri:
                                 unlinked = True
                                 continue
