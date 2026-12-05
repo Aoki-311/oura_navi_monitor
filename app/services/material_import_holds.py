@@ -1,4 +1,6 @@
-"""Keep both the manifest and its live GCS content URIs stable during an import."""
+"""Protect registration progress and its source objects during an import."""
+import logging
+from time import sleep
 from uuid import UUID, uuid4
 
 from app.domain.rag_versions import VersionConflict
@@ -8,6 +10,54 @@ from app.services.material_dispatch import DispatchSuperseded, require_dispatch_
 
 
 LEASE_SECONDS = 600
+log = logging.getLogger(__name__)
+
+
+def recovery_details(entry):
+    if not (entry.get("uncertain") or entry.get("unknown")):
+        return {}
+    details = {"recoveryNote": "前回の登録結果を確認しています。同じファイルは再送しません。"}
+    if entry.get("attemptToken"):
+        details["recoveryReference"] = entry["attemptToken"]
+    return details
+
+
+def next_lease(record, job_lease, now):
+    if record.get("leaseUntil", 0) > now:
+        if not job_lease or record["lease"] != job_lease:
+            return None
+        # Only the same sequential Job process knows this nonce. Its previous
+        # call returned or raised; another process still has to wait for expiry.
+        log.info("Resuming a registration step from its own saved lease")
+    return job_lease or str(uuid4())
+
+
+def save_progress(ctx, record, worker, *, finish=False):
+    """Retry the receipt write, never the Vertex RPC that preceded it."""
+    for attempt in range(4):
+        try:
+            saved, version = ctx.read()
+            if saved.get("lease") != record["lease"]:
+                if finish:
+                    # Includes a committed final write whose response was lost.
+                    return saved
+                raise DispatchSuperseded
+            require_dispatch_worker(saved, worker)
+            update = record.copy()
+            if saved.get("dispatch"):
+                update["dispatch"] = saved["dispatch"]
+            if finish:
+                del update["lease"], update["leaseUntil"]
+            if saved == update or ctx.write(update, version):
+                return update
+            problem = "generation_conflict"
+        except CLOUD_ERRORS as exc:
+            problem = getattr(getattr(exc, "response", None), "status_code", None) or type(exc).__name__
+        log.warning("Registration progress save failed batch=%s operation=%s cause=%s attempt=%d",
+                    ctx.batch_id, "finish" if finish else "checkpoint", problem, attempt+1)
+        if attempt < 3:
+            sleep(0.25 * 2**attempt)
+    raise InventoryUnavailable("Registration progress could not be saved")
 
 
 def validate_protection(entry):
@@ -39,45 +89,33 @@ def release_sources(storage, targets, entry):
 def submit_protected(ctx, record, entry, stage_key, targets, manifest_path, worker):
     start_stage = entry[stage_key]
 
-    def persist():
-        for _ in range(4):
-            saved, version = ctx.read()
-            if saved.get("lease") != record["lease"]:
-                raise DispatchSuperseded
-            require_dispatch_worker(saved, worker)
-            if saved.get("dispatch"):
-                record["dispatch"] = saved["dispatch"]
-            if ctx.write(record, version):
-                return
-        raise InventoryUnavailable("import lease changed during submission")
-
     # Persist ownership before the first PATCH. A worker crash during acquisition
     # can be cleaned up from the original receipt, including a lost PATCH reply.
     uri = f"gs://{ctx.lib.bucket}/{manifest_path}"
     token = str(uuid4())
     entry.pop("operation", None)
     entry.update(holdingSources=True, attemptToken=token)
-    persist()
+    save_progress(ctx, record, worker)
     try:
         for path, generation in targets:
             # A large batch may span a lease. Renew before a bounded Storage
             # request so a superseded worker cannot install an orphaned hold.
             if record["leaseUntil"] - ctx.clock() < 120:
                 record["leaseUntil"] = ctx.clock() + LEASE_SECONDS
-                persist()
+                save_progress(ctx, record, worker)
             ctx.storage.set_import_hold(path, generation, token, enabled=True)
         ctx.cloud.index.prepare_submission(uri, token)
     except (*CLOUD_ERRORS, VersionConflict, ImportRejected):
         release_sources(ctx.storage, targets, entry)
         raise
     entry[stage_key] = "submitting"
-    persist()
+    save_progress(ctx, record, worker)
     try:
         return ctx.cloud.index.submit_manifest(uri, attempt_token=token)
     except ImportRejected:
         # This precise 4xx response means the RPC was not accepted. Persist that
         # fact before GCS cleanup, so interrupted cleanup can be resumed safely.
         entry[stage_key] = start_stage
-        persist()
+        save_progress(ctx, record, worker)
         release_sources(ctx.storage, targets, entry)
         raise

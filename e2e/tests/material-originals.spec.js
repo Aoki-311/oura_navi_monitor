@@ -6,7 +6,7 @@ const features = {uploadEnabled:true, registrationEnabled:true, existingRegistra
   registrationBackground:true, maxFileBytes:2000000, maxFiles:8};
 
 async function setup(page, capabilities = features) {
-  const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false, extraFiles:[]};
+  const api = {post:[], retries:[], receipt:null, changed:false, denied:false, reject:false, lost:false, extraFiles:[], statusReads:[], listingReads:0};
   const files = ["資料A.pdf","資料B.pdf","登録済み.pdf","要確認.pdf"].map((name,i) =>
     ({name,path:folder+"/"+name,generation:String(100+i), size:80,registrationStatus:["eligible","eligible","registered","review"][i],
       reason:i===3 ? "引用先のリンクが別の資料と重複しています。" : "", documentId:i===2 ? "previous-id" : ""}));
@@ -15,8 +15,19 @@ async function setup(page, capabilities = features) {
     const send=(obj,status=200)=>route.fulfill({status,json:obj});
     if (api.denied) return send({},403);
     if (path.endsWith("/libraries")) return send({libraries:[library],...capabilities});
-    if (path.endsWith("/originals")) return send({folders:[], files:[...files, ...api.extraFiles].map(f =>
-      ({...f,generation:api.changed && f===files[0] ? "200":f.generation})),nextPageToken:""});
+    const originals = [...files, ...api.extraFiles].map(f => ({...f,generation:api.changed && f===files[0] ? "200":f.generation}));
+    if (path.endsWith("/originals")) {
+      api.listingReads++;
+      return send({folders:[], files:originals,nextPageToken:""});
+    }
+    if (path.endsWith("/originals/status")) {
+      expect(req.method()).toBe("POST");
+      const query = req.postDataJSON();
+      api.statusReads.push(query);
+      const paths = new Set(query.files.map(file => file.path));
+      const found = originals.filter(file => paths.has(file.path));
+      return send({files:found, missingPaths:[...paths].filter(p => !found.some(file => file.path === p))});
+    }
     if (path.endsWith("/uploads")) return send({batches:[],nextPageToken:""});
     if (path.endsWith("/original-registrations")) {
       if (req.method()==="GET") {
@@ -83,6 +94,59 @@ test("a parsing failure updates the folder while a sibling is still being indexe
   await expect(receipt.getByRole("status")).toContainText("登録失敗");
   await expect(receipt.locator("[data-original-retry], [data-original-resume]")).toHaveCount(0);
   expect(api.retries).toHaveLength(0);
+});
+
+test("a listed document awaiting its exact search hit stays unselectable after reopening", async ({page}) => {
+  const api = await setup(page);
+  const pending = {name:"原文.pdf", path:folder+"/原文.pdf", generation:"200", size:450,
+    documentId:"document-in-index", registrationStatus:"waiting", reason:""};
+  api.extraFiles.push(pending);
+  await open(page);
+  const row = page.locator("tr[data-material-original-status]").filter({hasText:pending.name});
+  await expect(row).toContainText("検索への反映待ち");
+  await expect(row.getByRole("checkbox")).toBeDisabled();
+  await open(page);
+  await expect(row).toContainText("検索への反映待ち");
+  await expect(row.getByRole("checkbox")).toBeDisabled();
+
+  pending.registrationStatus = "registered";
+  await open(page);
+  await expect(row).toContainText("登録済み");
+  await expect(row.getByRole("checkbox")).toBeDisabled();
+  expect(api.post).toHaveLength(0);
+});
+
+test("an open shared folder updates a waiting file without dropping its rows or selection", async ({page}) => {
+  const api = await setup(page);
+  const pending = {name:"他の担当者の原本.pdf", path:folder+"/他の担当者の原本.pdf",
+    generation:"201", size:13, documentId:"other-admin-document", registrationStatus:"waiting"};
+  api.extraFiles.push(pending);
+  await page.clock.install();
+  await open(page);
+  const row = page.locator("tr[data-material-original-status]").filter({hasText:pending.name});
+  await expect(row).toContainText("検索への反映待ち");
+  const selected = original(page,"資料A.pdf");
+  await selected.check();
+  await expect(page.locator("[data-original-receipt]")).toHaveCount(0);
+  let release;
+  const responseGate = new Promise(resolve => { release = resolve; });
+  let observed;
+  const nextRead = new Promise(resolve => { observed = resolve; });
+  await page.route("**/originals/status?*", async route => {
+    observed();
+    await responseGate;
+    await route.fallback();
+  }, {times:1});
+  try {
+    await page.clock.fastForward(16000);
+    await nextRead;
+    await expect(row).toContainText("検索への反映待ち");
+    await expect(selected).toBeChecked();
+    pending.registrationStatus = "registered";
+  } finally { release(); }
+  await expect(row).toContainText("登録済み");
+  await expect(selected).toBeChecked();
+  expect(api.post).toHaveLength(0);
 });
 
 test("existing originals can be registered and reopened with storage uploads disabled", async ({page}) => {
@@ -226,6 +290,7 @@ test("registration updates loaded folder pages without clearing unrelated checke
   const first = {name:"選択済み.pdf", path:folder+"/選択済み.pdf", generation:"11", size:10,registrationStatus:"eligible"};
   const second = {...first,name:"二頁目.pdf",path:folder+"/二頁目.pdf",generation:"22"};
   let pageReads = 0;
+  api.extraFiles.push(first,second);
   await page.route("**/originals?**", route => {
     pageReads++;
     const more = new URL(route.request().url()).searchParams.has("page_token");
@@ -241,10 +306,123 @@ test("registration updates loaded folder pages without clearing unrelated checke
   await original(page,first.name).check();
   const before = pageReads;
   api.receipt.state="completed";api.receipt.files[0].status="verified";
+  Object.assign(second,{registrationStatus:"registered",documentId:"doc-0"});
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.locator("[data-original-receipt]")).toContainText("1 / 1 件完了");
   await expect(original(page,second.name)).toBeDisabled();
   await expect(original(page,first.name)).toBeChecked();
-  expect(pageReads).toBe(before+2);
+  await expect(original(page,second.name).locator("xpath=ancestor::tr")).toContainText("登録済み");
+  expect(pageReads).toBe(before);
+  expect(api.statusReads.at(-1).files).toEqual([{path:second.path,generation:second.generation}]);
   expect(api.post).toHaveLength(1);
+});
+
+test("a temporary search or HTTP failure retries just affected files and keeps open details", async ({page}) => {
+  const api = await setup(page);
+  const other = {name:"確認中.pdf", path:folder+"/確認中.pdf", generation:"112", size:40, registrationStatus:"waiting"};
+  api.extraFiles.push(other);
+  await page.clock.install();
+  await open(page);
+  await original(page,"資料A.pdf").check();
+  const row = page.getByRole("row").filter({hasText:other.name});
+  const details = row.locator("details");
+  await details.locator("summary").click();
+  let checks = 0;
+  await page.route("**/originals/status?*", async route => {
+    checks++;
+    expect(route.request().postDataJSON().files).toEqual([{path:other.path,generation:"112"}]);
+    if (checks === 1) return route.fulfill({status:503,json:{detail:"temporarily unavailable"}});
+    return route.fallback();
+  });
+  await page.clock.fastForward(16000);
+  await expect(row).toContainText("状態を再確認中");
+  await expect(details).toHaveAttribute("open","");
+  await expect(details.locator("summary")).toBeFocused();
+  await expect(original(page,"資料A.pdf")).toBeChecked();
+  Object.assign(other,{registrationStatus:"review",retryable:true,reason:"検索結果を確認できません。"});
+  await page.clock.fastForward(60000);
+  await expect(row).toContainText(other.reason);
+  Object.assign(other,{registrationStatus:"registered",retryable:false,reason:"",documentId:"exact"});
+  await page.clock.fastForward(61000);
+  await expect(row).toContainText("登録済み");
+  await expect(details).toHaveAttribute("open","");
+  await expect(original(page,"資料A.pdf")).toBeChecked();
+  expect(api.listingReads).toBe(1);
+  expect(checks).toBe(3);
+});
+
+test("reopening a completed receipt observes new conflicts and search recovery without a write", async ({page}) => {
+  const api = await setup(page);
+  await open(page);await original(page,"資料A.pdf").check();
+  await page.locator("[data-material-original-review]").click();await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toBeVisible();
+  const file = api.receipt.files[0];
+  Object.assign(api.receipt,{state:"verifying",observationOnly:true,dispatch:null});
+  Object.assign(file,{status:"verifying"});
+  await open(page);
+  const receipt = page.locator("[data-original-receipt]");
+  await expect(receipt).toContainText("現在の検索結果を確認しています");
+  await expect(receipt.locator("[data-original-retry],[data-original-resume]")).toHaveCount(0);
+  Object.assign(file,{status:"failed", reasonCode:"identity_conflict",error:"原本の版が変わりました。"});
+  api.receipt.state="failed";
+  await expect(receipt.getByRole("status")).toContainText("要確認");
+  await expect(receipt.locator("[data-original-file]")).toContainText("要確認");
+  await expect(receipt.locator("[data-original-retry],[data-original-resume]")).toHaveCount(0);
+  Object.assign(api.receipt,{state:"completed",observationOnly:false});
+  Object.assign(file,{status:"verified",reasonCode:"",error:""});
+  await page.locator("[data-original-refresh]").click();
+  await expect(receipt).toContainText("1 / 1 件完了");
+  expect(api.post).toHaveLength(1);
+  expect(api.retries).toHaveLength(0);
+});
+
+test("one unavailable object does not hide a sibling, and only the unresolved path is checked again", async ({page}) => {
+  const api = await setup(page);
+  const make = name => ({name,path:folder+"/"+name,generation:"120",size:42,registrationStatus:"waiting"});
+  const a = make("進行中A.pdf"), b = make("進行中B.pdf"), c = make("消えた原本.pdf");
+  api.extraFiles.push(a,b,c);
+  await page.clock.install();
+  await open(page);
+  await expect(original(page,a.name)).toBeVisible();
+  const reads=[];
+  await page.route("**/originals/status?*", route => {
+    const query = route.request().postDataJSON();
+    reads.push(query.files.map(file=>file.path));
+    return route.fulfill({json:reads.length === 1
+      ? {files:[{...a,registrationStatus:"registered",documentId:"a-verified"}],missingPaths:[c.path],unavailablePaths:[b.path]}
+      : {files:[{...b,generation:"121",registrationStatus:"eligible"}],missingPaths:[]}});
+  });
+  await page.clock.fastForward(16000);
+  const row = name => page.getByRole("row").filter({hasText:name});
+  await expect(row(a.name)).toContainText("登録済み");
+  await expect(row(b.name)).toContainText("状態を再確認中");
+  await expect(original(page,b.name)).toBeDisabled();
+  await expect(row(c.name)).toHaveCount(0);
+  await page.clock.fastForward(61000);
+  await expect(original(page,b.name)).toBeEnabled();
+  await original(page,b.name).check();await page.locator("[data-material-original-review]").click();await submit(page).click();
+  await expect(page.locator("[data-original-receipt]")).toBeVisible();
+  expect(api.post[0].files).toEqual([{path:b.path,generation:"121"}]);
+  expect(reads.slice(0,2)).toEqual([[a.path,b.path,c.path],[b.path]]);
+});
+
+test("an uncertain import explains how to verify its existing attempt and shows its reference", async ({page}) => {
+  const api = await setup(page);
+  await open(page);await original(page,"資料A.pdf").check();
+  await page.locator("[data-material-original-review]").click();await submit(page).click();
+  const receipt = page.locator("[data-original-receipt]");
+  await expect(receipt).toBeVisible();
+  const reference = "5f1011c5-fb4f-4e58-b706-fe37be24ec3b";
+  Object.assign(api.receipt,{state:"failed",retryable:true,recoveryAction:"verify"});
+  Object.assign(api.receipt.files[0],{status:"failed",retryable:true,
+    recoveryNote:"前回の登録結果を確認しています。同じファイルは再送しません。",recoveryReference:reference});
+  await page.locator("[data-original-refresh]").click();
+  await expect(receipt.getByRole("status")).toHaveText("登録状況の確認待ち");
+  await expect(receipt.getByRole("button",{name:"登録状況を再確認",exact:true})).toBeEnabled();
+  const file = receipt.locator("[data-original-file]");
+  await expect(file).toHaveAttribute("data-checking","");
+  await expect(file).toContainText("同じファイルは再送しません");
+  await expect(file).toContainText("照会番号　"+reference);
+  await expect(file.locator(".materialBrowserError")).toHaveCount(0);
+  expect(api.retries).toHaveLength(0);
 });

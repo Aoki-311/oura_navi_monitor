@@ -196,7 +196,7 @@ class AdvanceRegistration(BaseModel):
 
 def material_registrations(settings: Settings = Depends(get_settings)):
     return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
-                                 allow_replacement_uploads=settings.material_mutations_enabled)
+                                 allow_replacement_uploads=settings.material_mutations_enabled, catalog=material_catalog())
 
 
 class OriginalVersion(BaseModel):
@@ -210,6 +210,20 @@ class ConfirmOriginals(BaseModel):
     confirmed: StrictBool
     batchId: UUID
     files: list[OriginalVersion] = Field(min_length=1, max_length=MAX_FILES)
+
+
+class DirectoryStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prefix: str = Field(min_length=1, max_length=1024)
+    files: list[OriginalVersion] = Field(min_length=1, max_length=100)
+
+
+@router.post("/{library}/originals/status", dependencies=[Depends(registration_enabled)])
+def original_statuses(body: DirectoryStatusRequest, lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    try:
+        return storage_result(catalog.original_statuses, lib, body.prefix, [f.model_dump() for f in body.files])
+    except ValueError as exc:
+        raise HTTPException(400, "同じフォルダ内の原本を指定してください。") from exc
 
 
 @router.get("/{library}/originals", dependencies=[Depends(registration_enabled)])
@@ -233,6 +247,14 @@ def original_registrations(page_token: str = Query(default="", max_length=2048),
         raise HTTPException(400, "受付履歴を開き直してください。") from exc
 
 
+def dispatch_confirmed(service, driver, lib, actor, batch, record, created):
+    # A crash may fall between committing consent and :run. An explicit repeat
+    # confirmation can deliver that same receipt; reserve_dispatch fences launches.
+    if not created and record.get("dispatch", {}).get("state") != "received":
+        return record
+    return storage_result(driver.dispatch, service, lib, actor, batch, record, confirmed=True)
+
+
 @router.post(ORIGINAL_REGISTRATIONS, dependencies=[Depends(registration_enabled)])
 def register_originals(body: ConfirmOriginals, lib=Depends(selected_library), admin=Depends(require_admin),
                        service=Depends(material_registrations), driver=Depends(registration_driver)):
@@ -245,9 +267,7 @@ def register_originals(body: ConfirmOriginals, lib=Depends(selected_library), ad
     record, created = storage_result(service.confirm_existing, lib, admin.email, body.batchId,
                                      [item.model_dump() for item in body.files],
                                      before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True))
-    if not created:
-        return record
-    return storage_result(driver.dispatch, service, lib, admin.email, body.batchId, record, confirmed=True)
+    return dispatch_confirmed(service, driver, lib, admin.email, body.batchId, record, created)
 
 
 REGISTER = "/{library}/uploads/{batch_id}/registration"
@@ -268,10 +288,7 @@ def confirm_registration(body: ConfirmRegistration, batch_id: UUID, lib=Depends(
     record, created = storage_result(service.accept_once, lib, admin.email, batch_id, body.fileIds,
                                      before_accept=lambda: check_job_before_acceptance(driver, new_receipt=True),
                                      allow_new_replacement=False)
-    if not created:
-        return record
-    return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record,
-                          retry=False, confirmed=True)
+    return dispatch_confirmed(service, driver, lib, admin.email, batch_id, record, created)
 
 
 @router.post(REGISTER + "/advance", dependencies=[Depends(registration_enabled)])

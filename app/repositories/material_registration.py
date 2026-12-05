@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import logging
 import re
 from unicodedata import normalize
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from requests import HTTPError
 
@@ -58,15 +58,28 @@ class RegistrationIndex(VertexLibrary):
 
     def _claim_dispatch(self, storage, prefix, uri, token, state):
         path = self._operation_receipt(prefix) + ".dispatch"
-        gate, generation = storage.receipt(path)
-        if gate is None:
-            return False
-        if (not isinstance(gate, dict) or gate.get("attempt") != token or gate.get("manifest") != uri
-                or gate.get("state") not in {"ready", "sending", "cancelled"}):
-            raise VersionConflict("送信状況と確認済みの manifest が一致しません。")
-        if state == "cancelled" and gate["state"] == "cancelled":
-            return True
-        return gate["state"] == "ready" and storage.save_receipt(path, {**gate, "state": state}, generation, {})
+        # Private to this invocation, not to the attempt or the Job. Only this
+        # stack frame can prove it has yet to issue the Vertex request.
+        sender = str(uuid4()) if state == "sending" else None
+        for retry in range(4):
+            try:
+                gate, generation = storage.receipt(path)
+                if gate is None:
+                    return False
+                if (not isinstance(gate, dict) or gate.get("attempt") != token or gate.get("manifest") != uri
+                        or gate.get("state") not in {"ready", "sending", "cancelled"}):
+                    raise VersionConflict("送信状況と確認済みの manifest が一致しません。")
+                if gate["state"] != "ready":
+                    return gate["state"] == state and (sender is None or gate.get("sender") == sender)
+                updated = {**gate, "state": state}
+                if sender is not None:
+                    updated["sender"] = sender
+                if storage.save_receipt(path, updated, generation, {}):
+                    return True
+            except CLOUD_ERRORS:
+                if retry == 3:
+                    raise
+        return False
 
     def submission_state(self, uri, attempt_token):
         return self.submission_result(uri, attempt_token)[0]
@@ -78,6 +91,33 @@ class RegistrationIndex(VertexLibrary):
             return "unknown", None
         prefix = self._attempt_prefix(uri, attempt_token)
         storage = MaterialStorage(self.http, self.library)
+        terminal_path = self._operation_receipt(prefix) + ".terminal"
+        terminal, _ = storage.receipt(terminal_path)
+        if terminal is not None:
+            if (not isinstance(terminal, dict) or terminal.get("manifest") != uri
+                    or terminal.get("attempt") != attempt_token or not self.valid_operation(terminal.get("operation"))
+                    or terminal.get("outcome") not in {"failed", "succeeded"}
+                    or not isinstance(terminal.get("diagnostic"), (dict, type(None)))):
+                raise VersionConflict("インポートの完了記録と受付を照合できません。")
+            return terminal["outcome"], terminal.get("diagnostic")
+
+        def observed(operation, outcome, diagnostic):
+            if not read_only and outcome in {"failed", "succeeded"}:
+                # Keep confirmed terminal evidence even if the worker's next save
+                # fails and Vertex subsequently expires the operation.
+                proof = {"manifest": uri, "attempt": attempt_token, "operation": operation,
+                         "outcome": outcome, "diagnostic": diagnostic}
+                if not storage.save_receipt(terminal_path, proof, "0", {}):
+                    prior, _ = storage.receipt(terminal_path)
+                    if (not isinstance(prior, dict) or prior.get("manifest") != uri
+                            or prior.get("attempt") != attempt_token or prior.get("outcome") != outcome
+                            or not self.valid_operation(prior.get("operation"))
+                            or self._scoped_tail(prior["operation"]) != self._scoped_tail(operation)
+                            or not isinstance(prior.get("diagnostic"), (dict, type(None)))):
+                        raise VersionConflict("インポートの完了記録と受付を照合できません。")
+                    return outcome, prior.get("diagnostic")
+            return outcome, diagnostic
+
         receipt, _ = storage.receipt(self._operation_receipt(prefix))
         if receipt is not None:
             if not isinstance(receipt, dict) or receipt.get("manifest") != uri or receipt.get("attempt") != attempt_token:
@@ -88,7 +128,7 @@ class RegistrationIndex(VertexLibrary):
                 raise VersionConflict("インポートの受付と処理番号を照合できません。")
             state, diagnostic = self.operation(receipt["operation"])
             if state != "missing":
-                return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state], diagnostic
+                return observed(receipt["operation"], {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state], diagnostic)
         if not read_only and self._claim_dispatch(storage, prefix, uri, attempt_token, "cancelled"):
             # This CAS won against the only permitted POST. Even a delayed old worker
             # must now fail its own CAS, so a fresh attempt can safely retry.
@@ -118,7 +158,7 @@ class RegistrationIndex(VertexLibrary):
                         and reply.get("@type") == "type.googleapis.com/google.cloud.discoveryengine.v1.ImportDocumentsResponse"
                         and (reply.get("errorConfig") or {}).get("gcsPrefix") == prefix):
                     state, diagnostic = self.operation_result(op)
-                    return ("failed" if state == "failed" else "succeeded"), diagnostic
+                    return observed(op["name"], "failed" if state == "failed" else "succeeded", diagnostic)
             token = page.get("nextPageToken")
             if not token or token in seen:
                 token = ""
@@ -171,8 +211,8 @@ class RegistrationCloud:
         self.index = RegistrationIndex(lib)
         self.index.http = http
 
-    def original_selection(self, selections):
-        catalog = MaterialCatalog(sessions=lambda: nullcontext(self.storage.http))
+    def original_selection(self, selections, *, sessions):
+        catalog = MaterialCatalog(sessions=sessions)
         return catalog.select_originals(self.lib, selections)
 
     def hash_original(self, source):

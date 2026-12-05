@@ -10,10 +10,11 @@ from uuid import uuid4
 import pytest
 
 from app.contracts.admin import HistoryReplayRequest
+from app.services.analytics_service import _attempt_counts, _attempt_rows, _turns
 
 
 @pytest.mark.parametrize("initially_partial", [False, True])
-def test_full_publication_measures_the_same_outcomes_in_both_arrival_orders(initially_partial):
+def test_full_publication_measures_the_same_outcomes_in_both_arrival_orders(initially_partial, record_property):
     archived = os.getenv("MONITOR_ARCHIVE_FIXTURE")
     if not archived or not os.getenv("FIRESTORE_EMULATOR_HOST"):
         pytest.skip("Requires synthetic production envelopes and a loopback Firestore emulator")
@@ -27,13 +28,16 @@ def test_full_publication_measures_the_same_outcomes_in_both_arrival_orders(init
 
     project = "demo-replay-order-" + uuid4().hex[:10]
     db = firestore.Client(project=project, credentials=AnonymousCredentials())
-    publisher = LocalPublisher(json.loads(Path(archived).read_text()))
+    records = json.loads(Path(archived).read_text())
+    publisher = LocalPublisher(list(reversed(records)) if initially_partial else records)
     settings = Settings(
         _env_file=None, monitor_analytics_start_at=publisher.start.isoformat(),
         monitor_news_usage_source_service="lcs-rag-app", monitor_news_usage_start_at=publisher.start.isoformat(),
     )
-    publisher.seed(settings, UserDirectoryRepository(settings, client=db), db, datetime.now(timezone.utc))
+    cutoff = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    publisher.seed(settings, UserDirectoryRepository(settings, client=db), db, cutoff)
     publisher.facts = SimpleNamespace(rows=[])
+    publications = []
     for available in ([False, True, True] if initially_partial else [True, True]):
         publisher.available = available
         request = HistoryReplayRequest(requestId=uuid4(), source="chat", startDate="2026-11-15", endDate="2026-11-18")
@@ -52,9 +56,18 @@ def test_full_publication_measures_the_same_outcomes_in_both_arrival_orders(init
                 break
         result = publisher.directory.enqueue_history_replay(RID, request, "local-admin")
         assert result["state"] == ("completed" if available else "partial")
+        attempts = _attempt_rows(publisher.facts.rows)
+        counts = {"questionTurns": len(_turns(attempts)), **_attempt_counts(attempts)}
+        publications.append({"state": result["state"], **counts})
         if available:
+            assert {(r["user_id"], r["roster_id"]) for r in attempts} == {(SUBJECT, RID)}
+            assert counts == {"questionTurns": 2, "answerAttempts": 4, "unlinkedAttempts": 1}
+            assert [(r["request_id"], r["turn_linked"], r["is_turn_start"]) for r in attempts] == [
+                ("r0", False, False), ("r1", True, True), ("r2", True, False), ("r3", True, True)]
             assert (result["progress"]["canonicalCount"], result["progress"]["fallbackCount"]) == (8, 0)
             assert [(r["request_id"], r["measurement_available"], r["complete_delivery"], r["total_latency_ms"])
                     for r in publisher.facts.rows] == [
                 ("r0", False, None, None), ("r1", True, False, 1000),
                 ("r2", True, True, 2000), ("r3", True, True, 3000)]
+    assert publications[-1] == publications[-2]
+    record_property("replay_counts", json.dumps(publications))

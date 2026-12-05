@@ -1,5 +1,6 @@
 import { escapeHtml as h } from "../components/dom.js";
 import { MaterialMutations, materialPathKey as targetKey } from "./materialMutations.js";
+import { MaterialDirectoryStatus } from "./materialDirectoryStatus.js";
 import { MaterialOriginals } from "./materialOriginals.js";
 import { MaterialUploads } from "./materialUploads.js";
 
@@ -91,6 +92,8 @@ export class MaterialsPage {
     this.host.addEventListener("click", e => this.click(e), {signal:this.signal});
     this.host.addEventListener("input", e => this.input(e), {signal:this.signal});
     this.host.addEventListener("change", e => this.change(e), {signal:this.signal});
+    this.signal.addEventListener("abort", () => clearTimeout(this.listingTimer), {once:true});
+    document.addEventListener("visibilitychange", () => this.scheduleListingRetry(), {signal:this.signal});
     this.host.addEventListener("keydown", e => {
       if (e.key === "Enter" && !e.isComposing && e.target.matches("[data-material-query]")) {
         e.preventDefault(); void this.lookup(this.rowIndex(e.target));
@@ -100,6 +103,10 @@ export class MaterialsPage {
   }
 
   clearAccess() {
+    this.folderChecks?.close();
+    clearTimeout(this.listingTimer);
+    this.listingRetry = null;
+    this.navigationController?.abort();
     this.navigation++;
     this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.originalLimits=null; this.states.clear();
     this.libraries=[]; this.library=null; this.listing=null; this.navigationBusy=false;
@@ -107,20 +114,30 @@ export class MaterialsPage {
     this.render();
   }
 
-  async get(endpoint, params) {
+  async get(endpoint, params, {body, signal = this.signal} = {}) {
     const response = await fetch(API + endpoint + "?" + new URLSearchParams(params), {
-      credentials: "same-origin", cache: "no-store", signal: AbortSignal.any([this.signal, AbortSignal.timeout(90000)]),
-      headers: {Accept:"application/json"}
+      credentials: "same-origin", cache: "no-store", signal: AbortSignal.any([this.signal, signal, AbortSignal.timeout(90000)]),
+      headers: {Accept:"application/json", ...(body ? {"Content-Type":"application/json"} : {})},
+      ...(body ? {method:"POST", body:JSON.stringify(body)} : {})
     });
+    signal.throwIfAborted();
     if (!response.ok) {
       if ([401,403].includes(response.status)) {
         this.clearAccess();
         throw new Error(this.navigationError);
       }
-      throw new Error("クラウドの一覧を取得できませんでした。もう一度お試しください。");
+      const error = new Error("フォルダの内容を取得できませんでした。");
+      error.status = response.status;
+      throw error;
     }
     try { return await response.json(); }
     catch { throw new Error("ログイン状態を確認して、再読み込みしてください。"); }
+  }
+
+  navigationRequest() {
+    this.navigationController?.abort();
+    this.navigationController = new AbortController();
+    return this.navigationController.signal;
   }
 
   state() { return this.states.get(this.library?.id); }
@@ -130,12 +147,16 @@ export class MaterialsPage {
     return state.drafts.get(state.prefix);
   }
   async selectBu(bu) {
+    this.folderChecks?.close();
+    clearTimeout(this.listingTimer);
+    this.listingRetry = null;
+    const signal = this.navigationRequest();
     const seq = ++this.navigation;
     this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.originalLimits=null;
     Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:""});
     this.render();
     try {
-      const result = await this.get("/libraries",{bu});
+      const result = await this.get("/libraries",{bu},{signal});
       if (seq === this.navigation) {
         this.libraries = result.libraries.filter(row => row.bu === bu);
         const validFileLimit = Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0;
@@ -179,29 +200,82 @@ export class MaterialsPage {
   }
   refreshRegisteredFiles(library, files) {
     const prefix = this.state()?.prefix;
-    if (this.signal.aborted || this.library !== library || !prefix || !files.some(file => parentPath(file.path) === prefix)) return;
-    void this.openFolder(prefix, false, this.folderPages || 1);
+    if (this.signal.aborted || this.library !== library || !prefix) return;
+    this.folderChecks?.invalidate(files.filter(file => parentPath(file.path) === prefix));
   }
 
-  async openFolder(path, more = false, pages = 1) {
+  mergeFolderStatus(changes) {
+    if (!this.listing || !this.originals) return;
+    const previous = this.listing.files;
+    const checked = this.originals.selected.size;
+    const hasEligible = rows => !this.uploadLimits && rows.some(row => this.originals.eligible(row));
+    this.listing.files = previous.map(row => changes.has(row.path) ? changes.get(row.path) : row).filter(Boolean);
+    this.originals.reconcile(this.listing.files);
+    if (checked !== this.originals.selected.size || previous.length !== this.listing.files.length
+        || hasEligible(previous) !== hasEligible(this.listing.files)) {
+      this.render();
+      return;
+    }
+    const select = this.state()?.mode === "add";
+    for (const file of previous) {
+      const next = changes.get(file.path);
+      if (!next) continue;
+      const markup = row => this.originals.row(row, byteLabel(row.size), select);
+      const replacement = markup(next);
+      if (replacement === markup(file)) continue;
+      const row = this.host.querySelector(`tr[data-material-path="${CSS.escape(file.path)}"]`);
+      if (!row) continue;
+      const expanded = row.querySelector("details")?.open;
+      const focused = row.contains(document.activeElement) ? document.activeElement.tagName : "";
+      row.insertAdjacentHTML("beforebegin",replacement);
+      const updated = row.previousElementSibling;
+      row.remove();
+      if (expanded) updated.querySelector("details").open = true;
+      if (focused === "INPUT" || focused === "SUMMARY") updated.querySelector(focused)?.focus({preventScroll:true});
+    }
+  }
+
+  scheduleListingRetry() {
+    clearTimeout(this.listingTimer);
+    if (!this.listingRetry || document.hidden || this.signal.aborted || this.navigationBusy) return;
+    const {path,more,pages} = this.listingRetry;
+    this.listingTimer = setTimeout(() => void this.openFolder(path,more,pages,true), this.listingDelay);
+  }
+
+  async openFolder(path, more = false, pages = 1, retry = false) {
     const l = this.library;
     if (!l || !(path === l.folder || path.startsWith(l.folder + "/"))) return;
     const token = more ? this.listing?.nextPageToken : "";
     if (more && !token) return;
+    clearTimeout(this.listingTimer);
+    this.listingRetry = null;
+    this.listingDelay = retry ? Math.min(this.listingDelay * 2, 60000) : 15000;
+    if (!more) {
+      this.folderChecks?.close();
+      this.folderChecks = this.originals ? new MaterialDirectoryStatus(this.signal, {
+        rows: () => this.listing?.files || [],
+        ready: () => Boolean(this.listing) && !this.navigationBusy,
+        read: (files, signal) => this.get("/"+encodeURIComponent(l.id)+"/originals/status", {bu:l.bu}, {body:{prefix:path, files},signal}),
+        merge: changes => this.mergeFolderStatus(changes),
+      }) : null;
+    }
+    const signal = this.navigationRequest();
     const seq = ++this.navigation;
     this.folderPages = more ? (this.listing?.pageCount || 0) + 1 : pages;
     this.state().prefix = path;
     this.originals?.folder(path);
+    const previous = more ? this.listing : null;
     if (!more) this.listing = null;
-    this.navigationBusy = true; this.navigationError = ""; this.render();
+    this.navigationBusy = true; this.navigationError = "";
+    this.render();
     try {
-      let nextPageToken = token || "", pageCount = this.listing?.pageCount || 0;
-      const folders = new Map((this.listing?.folders || []).map(row => [row.path,row]));
-      const files = new Map((this.listing?.files || []).map(row => [row.path,row]));
+      let nextPageToken = token || "", pageCount = previous?.pageCount || 0;
+      const folders = new Map((previous?.folders || []).map(row => [row.path,row]));
+      const files = new Map();
       for (let i = 0; i < pages; i++) {
         const args = {bu:l.bu,prefix:path};
         if (nextPageToken) args.page_token = nextPageToken;
-        const page = await this.get("/"+encodeURIComponent(l.id)+(this.originals ? "/originals" : "/folders"), args);
+        const page = await this.get("/"+encodeURIComponent(l.id)+(this.originals ? "/originals" : "/folders"), args, {signal});
         if (seq !== this.navigation || this.signal.aborted) return;
         for (const row of page.folders) folders.set(row.path,row);
         for (const row of page.files) files.set(row.path,row);
@@ -210,12 +284,23 @@ export class MaterialsPage {
         if (!nextPageToken) break;
       }
       this.folderPages = pageCount;
-      this.listing = {folders:[...folders.values()], files:[...files.values()], nextPageToken, pageCount};
+      const combined = new Map((previous?.files || []).map(row => [row.path,row]));
+      for (const [key,row] of files) combined.set(key,row);
+      this.listing = {folders:[...folders.values()], files:[...combined.values()], nextPageToken, pageCount};
       this.originals?.reconcile(this.listing.files);
     } catch(e) {
-      if (seq === this.navigation) this.navigationError=e.message;
+      if (seq === this.navigation) {
+        if (!e.status || e.status === 429 || e.status >= 500) {
+          this.navigationError = "フォルダの内容を取得できませんでした。自動で再確認します。";
+          this.listingRetry = {path,more,pages};
+        } else {
+          this.navigationError = e.message;
+        }
+      }
     } finally {
-      if (seq === this.navigation) {this.navigationBusy=false;this.render();}
+      if (seq === this.navigation && !this.signal.aborted) {
+        this.navigationBusy=false;this.render();this.folderChecks?.schedule();this.scheduleListingRetry();
+      }
     }
   }
 
@@ -253,11 +338,18 @@ export class MaterialsPage {
     const active = this.host.contains(document.activeElement) && document.activeElement;
     const attr = active && active.getAttributeNames().find(name => name.startsWith("data-material-original") || name.startsWith("data-original-"));
     const originalFocus = attr ? `[${attr}="${CSS.escape(active.getAttribute(attr))}"]` : null;
+    const openDetails = [...this.host.querySelectorAll("details[data-material-detail][open]")].map(el => el.dataset.materialDetail);
+    const focusedDetail = active?.tagName === "SUMMARY" ? active.parentElement.dataset.materialDetail : null;
     const cursor=focused && {id:focused.id,start:focused.selectionStart,end:focused.selectionEnd};
     this.host.innerHTML=`<div class="pageHeading"><h2>資料管理</h2></div>
       <div class="materialBrowserBu"><strong>BUを選択</strong>${["lcs","misw"].map(id=>button('data-material-bu="'+id+'" aria-pressed="'+(id===this.bu)+'"',id==="lcs"?"LCS":"MisW")).join("")}</div>
       ${this.bu ? this.libraryLayout(l) : '<section class="panel materialBrowserBlank">資料を確認するBUを選んでください。</section>'}`;
     this.bindFilePickers();
+    for (const path of openDetails) {
+      const detail = this.host.querySelector(`details[data-material-detail="${CSS.escape(path)}"]`);
+      if (detail) detail.open = true;
+    }
+    if (focusedDetail) this.host.querySelector(`details[data-material-detail="${CSS.escape(focusedDetail)}"] summary`)?.focus({preventScroll:true});
     if (originalFocus) this.host.querySelector(originalFocus)?.focus({preventScroll:true});
     if (cursor) {
       const field=this.host.querySelector("#"+cursor.id);
@@ -480,7 +572,7 @@ export class MaterialsPage {
     if (!b || !this.host.contains(b)) return;
     const d=b.dataset;
     if (d.materialBu) return this.selectBu(d.materialBu);
-    if ("materialRetry" in d) return this.library ? this.openFolder(this.state().prefix,!!this.listing?.nextPageToken) : this.selectBu(this.bu);
+    if ("materialRetry" in d) return this.library ? this.openFolder(this.state().prefix, this.listingRetry?.more || false, this.listingRetry?.pages || 1) : this.selectBu(this.bu);
     if (d.materialLibrary||d.materialOpen) return this.selectLibrary(d.materialLibrary||d.materialOpen);
     if (!this.library) return;
     const state=this.state();

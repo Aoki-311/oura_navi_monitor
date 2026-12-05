@@ -39,7 +39,7 @@ class OriginalsCloud:
         generations = {path: source["generation"] for path, source in self.sources.items()}
         return directory_inventory(self.lib, generations, self.docs.values())
 
-    def original_selection(self, files):
+    def original_selection(self, files, *, sessions):
         selected = {}
         for f in files:
             src = self.sources[f["path"]]
@@ -102,7 +102,7 @@ class OriginalsCloud:
         self.docs[row["id"]] = row
         return "done", {}
 
-    def searchable(self, row):
+    def searchable(self, row, *, cursor=None):
         return row["structData"]["title"] in self.search_hits
 
 
@@ -161,16 +161,20 @@ def test_real_selection_survives_restart_and_retry_preserves_verified_rows(lib):
 
 
 def test_separate_admins_share_path_guard_and_do_not_import_twice():
+    from app.services.existing_material_registrations import ExistingRegistration
     lib = CATALOG["misw-product-base_1795660923957"]
     cloud = OriginalsCloud(lib)
     svc = MaterialRegistrations(nullcontext, lambda *args:cloud)
     src = cloud.source("same.pdf")
     cloud.search_hits.add("same.pdf")
     owners = [(u+"@example.org",str(uuid4())) for u in ("a","b")]
+    # These two approved journals predate exclusive admission. They must still
+    # recover through the worker-side path guard when the new code starts.
+    for actor, batch in owners:
+        ctx = ExistingRegistration(lib, actor, batch, cloud)
+        assert ctx.write(ctx.new([cloud.sources[src["path"]]]), "0")
     with ThreadPoolExecutor(2) as pool:
-        accepted = list(pool.map(lambda who: svc.confirm_existing(lib,*who,[src]), owners))
         first = list(pool.map(lambda who: svc.advance(lib,*who), owners))
-    assert all(won for _,won in accepted)
     states = [s["state"] for s in first]
     assert sorted(states) == ["failed","importing"]
     winning = states.index("importing")
@@ -315,7 +319,7 @@ def test_changed_source_during_unknown_import_is_observed_without_resubmission_t
 
 def test_ordinary_upload_confirmation_and_other_admin_backfill_share_one_import(monkeypatch):
     from app.repositories.material_registration import RegistrationCloud
-    from test_material_registrations import ACTOR, LIB, scenario
+    from test_material_registrations import ACTOR, LIB, legacy_consent, scenario
 
     normal, upload_cloud, upload_batch, ids, clock = scenario(("mixed.pdf",))
     original_cloud = OriginalsCloud(LIB)
@@ -332,7 +336,11 @@ def test_ordinary_upload_confirmation_and_other_admin_backfill_share_one_import(
     monkeypatch.setattr(upload_cloud,"row",RegistrationCloud(None, LIB).row)
     assert original.confirm_existing(LIB,person,batch,[selected])[1]
     assert original.advance(LIB,person,batch)["state"] == "importing"
-    normal.confirm(LIB,ACTOR,upload_batch,ids)
+    with pytest.raises(UploadIssue) as conflict:
+        normal.confirm(LIB,ACTOR,upload_batch,ids)
+    assert conflict.value.status == 409
+    # Previously admitted ordinary registrations remain safe across an upgrade.
+    legacy_consent(normal, upload_batch, ids)
     assert run(normal,LIB,ACTOR,upload_batch,terminal)["retryable"]
     original_cloud.search_hits.add("mixed.pdf")
     completed = run(original,LIB,person,batch,terminal)

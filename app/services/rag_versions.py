@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from urllib.parse import urlsplit
 
+from app.domain.material_originals import manifest_fingerprint
+
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import (
     LIBRARIES, SHAREPOINT_HOST, Replacement, VersionConflict, VersionPending,
@@ -13,8 +15,7 @@ from app.repositories.rag_versions import COMPLETE, FREE_SLOT, VertexLibrary
 def matches(document, row, *, allowed_self_parent=None):
     if not document or not replacement_metadata_supported(document, allowed_self_parent=allowed_self_parent):
         return False
-    actual = {key: document.get(key) for key in ("id", "content", "structData")}
-    return canonical_lcs_document(actual) == canonical_lcs_document(row)
+    return manifest_fingerprint(document) == manifest_fingerprint(row)
 
 
 def public(job):

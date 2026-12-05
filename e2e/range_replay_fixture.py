@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import sqlglot
+from sqlglot import exp
 import uvicorn
 
 from app.jobs.person_replay import PersonReplay, render_fallback_sql
@@ -26,6 +27,23 @@ def instant(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
 
 
+def bind_replay_input(node):
+    """Bind the two array parameters to their typed local rows, preserving input positions."""
+    if not isinstance(node, exp.Unnest) or len(node.expressions) != 1:
+        return node
+    param = node.expressions[0]
+    if not isinstance(param, exp.Parameter) or param.name not in {"replay_questions", "replay_answers"}:
+        return node
+    table = "input_" + param.name.removeprefix("replay_")
+    element = next(iter(node.alias_column_names), None)
+    offset = node.args.get("offset")
+    if not offset:
+        return exp.select("payload.*").from_(table).subquery(alias=element)
+    # BigQuery's a.* contains only the payload. The offset is a separate binding.
+    fields = exp.alias_("payload", element) if element else "payload.*"
+    return exp.select(fields, exp.alias_("input_position", offset.name)).from_(table).subquery()
+
+
 class LocalPublisher:
     start = datetime(2026, 11, 14, tzinfo=timezone.utc)
 
@@ -40,8 +58,20 @@ class LocalPublisher:
 
     def sql(self, text):
         text = text.replace(self.dataset + ".", "")
-        for query in sqlglot.transpile(text, read="bigquery", write="duckdb"):
-            self.db.execute(query)
+        for statement in sqlglot.parse(text, read="bigquery"):
+            if statement is not None:
+                self.db.execute(statement.transform(bind_replay_input, copy=False).sql(dialect="duckdb"))
+
+    def stage_replay_inputs(self, facts):
+        for family, schema in (("questions", QUESTION_SCHEMA), ("answers", ANSWER_SCHEMA)):
+            # A worker slice starts a new BigQuery script. DuckDB reuses one connection.
+            self.db.execute(f"DROP TABLE IF EXISTS _replay_{family}")
+            self.db.execute(f"DROP TABLE IF EXISTS _replay_blocked_{family}")
+            columns = ", ".join(f"{col} {DB_TYPES[typ]}" for col, typ in schema)
+            self.db.execute(f"CREATE OR REPLACE TEMP TABLE input_{family} (input_position BIGINT, payload STRUCT({columns}))")
+            for position, row in enumerate(facts[family]):
+                self.db.execute(f"INSERT INTO input_{family} VALUES (?, ?)",
+                                [position, {col: row.get(col) for col, _ in schema}])
 
     def seed(self, settings, directory, client, now):
         self.directory = directory
@@ -59,8 +89,9 @@ class LocalPublisher:
         chat = root.collection("conversations").document("annual")
         chat.set({"createdAt": self.start + timedelta(days=1), "updatedAt": self.start + timedelta(days=5),
                   "title": "過去の質問", "attemptContractVersion": 1})
-        for i, record in enumerate(self.records[:4]):
-            q = record["jsonPayload"]
+        # The same Firestore receipts must exist regardless of Cloud Logging delivery order.
+        questions = (r["jsonPayload"] for r in self.records if r["jsonPayload"].get("event_family") == "question_received")
+        for i, q in enumerate(sorted(questions, key=lambda q: (instant(q["event_ts"]), q["event_id"]))):
             at = instant(q["event_ts"])
             turn = q["turn_id"] or "t1"
             user_msg = f"u{i}"
@@ -138,25 +169,19 @@ class LocalPublisher:
                 sql = sql.replace(name, f"DATE '{date_start}'")
             for name in ("event_partition_end", "affected_answer_partition_end", "DATE(@window_end, @replay_timezone)", "DATE(@replay_count_end, @replay_timezone)"):
                 sql = sql.replace(name, f"DATE '{date_end}'")
-            return sql.replace("UNNEST(@replay_questions)", "input_questions").replace("UNNEST(@replay_answers)", "input_answers")
+            return sql
         for table in ("question_events","answer_events"):
             canonical = merge.split(f"MERGE `{self.dataset}.{table}` target", 1)[1].split(";", 1)[0]
             self.sql(partitions(f"MERGE {table} target" + canonical))
         observed = self.db.execute("SELECT turn_id FROM question_events WHERE request_id='r1'").fetchone()
         self.raw_turn = observed[0] if observed else None
-        for family, schema in (("questions", QUESTION_SCHEMA), ("answers", ANSWER_SCHEMA)):
-            self.db.execute(f"DROP TABLE IF EXISTS _replay_{family}")
-            columns = ",".join(f"{col} {DB_TYPES[typ]}" for col, typ in schema)
-            self.db.execute(f"CREATE OR REPLACE TEMP TABLE input_{family} (" + columns + ")")
-            for row in batch.facts[family]:
-                self.db.execute(f"INSERT INTO input_{family} VALUES (" + ",".join("?" for _ in schema) + ")",
-                                [row.get(col) for col, _ in schema])
+        self.stage_replay_inputs(batch.facts)
         self.sql(partitions(render_fallback_sql(render_sql("merge_history.sql", self.settings), self.dataset)))
         affected = merge.split("CREATE TEMP TABLE _run_affected_request_ids AS", 1)[1].split(";", 1)[0]
         self.sql("CREATE OR REPLACE TEMP TABLE _run_affected_request_ids AS " + affected)
         outcome_script = render_sql("finalize_answer_measurement.sql", self.settings)
         # This adapter supplies the replay half of the same union as production.
-        self.db.execute("CREATE OR REPLACE TEMP TABLE empty_hourly_answers AS SELECT *, 'answer' AS family "
+        self.db.execute("CREATE OR REPLACE TEMP TABLE empty_hourly_answers AS SELECT payload.*, 'answer' AS family "
                         "FROM input_answers WHERE FALSE")
         prepare, recovery = outcome_script.split("IF EXISTS (SELECT 1 FROM _stored_answer_receipts) THEN", 1)
         for table in ("_matched_stored_answers", "_stored_answer_receipts"):

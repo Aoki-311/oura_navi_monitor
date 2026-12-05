@@ -32,6 +32,17 @@ class VersionPending(VersionConflict):
     """A transient operation or lease is still in progress."""
 
 
+class SearchObservationPending(VersionPending):
+    """The current search response cannot establish whether the exact ID is visible."""
+
+    # Older receipts persisted these search observations as permanent document conflicts.
+    INCOMPLETE = "検索結果の全ページを確認できません"
+    TIME_LIMIT = "検索結果の全ページを時間内に確認できませんでした。"
+    NO_ID = "検索結果の文書 ID が不明または矛盾しています"
+    BAD_FORMAT = "検索結果の形式を照合できません"
+    OLD_REASONS = frozenset((INCOMPLETE, TIME_LIMIT, NO_ID, BAD_FORMAT))
+
+
 def stored_document_metadata(document):
     """Decode the importer's metadata, without substituting search-derived fields."""
     data = document.get("structData", {})

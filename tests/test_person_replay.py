@@ -25,6 +25,28 @@ class QueueDirectory(Directory):
         return True
 
 
+def test_duckdb_replay_offsets_identify_array_entries_even_when_event_ids_match():
+    from app.jobs.rebuild_history import ANSWER_SCHEMA, QUESTION_SCHEMA
+    from e2e.range_replay_fixture import LocalPublisher
+
+    publisher = LocalPublisher([])
+    publisher.dataset = "local.monitor"
+    for request_ids in (["second", "first"], ["first", "second"], []):
+        rows = [{"event_id": "shared", "request_id": rid} for rid in request_ids]
+        publisher.stage_replay_inputs({"questions": rows, "answers": rows})
+        for family, schema in (("questions", QUESTION_SCHEMA), ("answers", ANSWER_SCHEMA)):
+            publisher.sql(f"""
+                CREATE OR REPLACE TEMP TABLE positions AS
+                SELECT a.*, input_offset FROM UNNEST(@replay_{family}) a WITH OFFSET AS input_offset;
+                CREATE OR REPLACE TEMP TABLE plain AS SELECT a.* FROM UNNEST(@replay_{family}) a;
+            """)
+            payload_columns = [name for name, _ in schema]
+            assert publisher.db.table("plain").columns == payload_columns
+            assert publisher.db.table("positions").columns == [*payload_columns, "input_offset"]
+            result = publisher.db.execute("SELECT input_offset, request_id FROM positions ORDER BY input_offset")
+            assert result.fetchall() == list(enumerate(request_ids))
+
+
 def evidence(batch, *, raw=1, fallback=0, blocked=0, available=True):
     return [dict(roster_id=t.key["roster_id"], raw_count=raw, fallback_count=fallback,
                  quarantined_count=blocked, oldest_partition=t.first if available else None,

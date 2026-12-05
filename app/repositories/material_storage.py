@@ -34,6 +34,20 @@ class MaterialStorage:
     def object_url(self, path):
         return f"{self.root}/{quote(path, safe='')}"
 
+    def registration_page(self, lib, cursor, page_size):
+        prefix = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/"
+        params = {"prefix": prefix, "fields": "items(name),nextPageToken",
+                  "maxResults": min(1000, page_size + int(bool(cursor)))}
+        if cursor:
+            params["startOffset"] = cursor
+        response = self.http.get(self.root, params=params, timeout=(3, 15))
+        response.raise_for_status()
+        page = response.json()
+        names = [item["name"] for item in page.get("items", []) if item["name"] > cursor]
+        if page.get("nextPageToken") and not names:
+            raise InventoryUnavailable("receipt listing made no progress")
+        return names, names[-1] if page.get("nextPageToken") else ""
+
     def metadata(self, path):
         response = self.http.get(self.object_url(path), timeout=(3, 10))
         if response.status_code == 404:

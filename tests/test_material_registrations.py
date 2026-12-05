@@ -32,19 +32,33 @@ def directory_inventory(lib, generations, documents, *, complete=True):
 
 
 class Store:
-    def __init__(self):
+    def __init__(self, *, migrated=True):
         self.receipts, self.generations, self.holds = {}, {}, {}
+        self.migration = {}
+        self.summaries = {}
         self.lock = Lock()
+        if migrated:
+            from app.services.material_admission_migration import migrate
+            for lib in CATALOG.values():
+                migrate(self, lib)
+
+    def registration_page(self, lib, cursor, page_size):
+        prefix = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/"
+        names = sorted(k for k in self.receipts if k.startswith(prefix) and k > cursor)
+        return names[:page_size], names[page_size-1] if len(names) > page_size else ""
 
     def receipt(self, path):
         with self.lock:
-            return deepcopy(self.receipts.get(path, (None, "0")))
+            store = self.migration if "/admission-migration/v1/" in path else self.receipts
+            return deepcopy(store.get(path, (None, "0")))
 
     def save_receipt(self, path, value, version, summary):
         with self.lock:
-            if self.receipts.get(path, (None, "0"))[1] != version:
+            store = self.migration if "/admission-migration/v1/" in path else self.receipts
+            if store.get(path, (None, "0"))[1] != version:
                 return False
-            self.receipts[path] = deepcopy(value), str(int(version) + 1)
+            store[path] = deepcopy(value), str(int(version) + 1)
+            self.summaries[path] = deepcopy(summary)
             return True
 
     def set_import_hold(self, path, generation, token, *, enabled):
@@ -137,7 +151,7 @@ class Cloud:
         assert name == "test-operation"
         return self.op_state, None
 
-    def searchable(self, row):
+    def searchable(self, row, *, cursor=None):
         return row["id"] in self.search_hits
 
 
@@ -208,7 +222,9 @@ def test_explicit_consent_filters_blocked_files_and_scopes_history():
         svc.get(LIB,"other@example.com",batch)
     with pytest.raises(UploadIssue):
         svc.get(CATALOG["lcs-product-base_1791122993584"],ACTOR,batch)
-    assert len(cloud.storage.receipts)==2 and not cloud.imports
+    assert len([path for path in cloud.storage.receipts if "/registrations/" in path]) == 1
+    assert len([path for path in cloud.storage.receipts if "/version-claims/" in path]) == 1
+    assert not cloud.imports
     svc.advance(LIB,ACTOR,batch)
     svc.advance(LIB,ACTOR,batch)
     assert len(cloud.imports)==1 and len(cloud.manifest.splitlines())==1 and len(cloud.rows)==1
@@ -393,8 +409,12 @@ def test_http_feature_gate_and_only_one_dispatch_on_duplicate_consent_and_retry(
                 raise VersionConflict("job unavailable")
 
         def dispatch(self, service, lib, actor, batch_id, record, **kwargs):
+            claimed, won = service.reserve_dispatch(lib, actor, batch_id, "received")
+            if not won:
+                return claimed
             self.kicks.append(record["state"])
-            return record
+            self.worker = (claimed["dispatch"]["token"], "local-execution")
+            return service.worker_dispatch(lib, actor, batch_id, *self.worker)
 
     app, driver = FastAPI(), Driver()
     app.include_router(router)
@@ -423,10 +443,10 @@ def test_http_feature_gate_and_only_one_dispatch_on_duplicate_consent_and_retry(
     driver.is_ready = False
     assert post(payload).status_code == 200 and driver.kicks == ["preparing"]
     driver.is_ready = True
-    service.advance(LIB,ACTOR,batch)
-    service.advance(LIB,ACTOR,batch)
+    service.advance(LIB,ACTOR,batch,worker=driver.worker)
+    service.advance(LIB,ACTOR,batch,worker=driver.worker)
     cloud.op_state = "failed"
-    assert service.advance(LIB,ACTOR,batch)["state"] == "failed"
+    assert service.advance(LIB,ACTOR,batch,worker=driver.worker)["state"] == "failed"
     driver.is_ready = False
     unavailable = post({"retry":True},url+"/advance")
     assert unavailable.status_code == 503 and "受付はそのまま" in unavailable.json()["detail"]

@@ -39,8 +39,9 @@ def test_parse_failure_is_scoped_to_the_matched_original_version():
     docs[2]["structData"]["space_id"] = "another"
     docs[3]["structData"]["source_generation"] = "12"
     catalog = page(names, docs)
+    catalog._searchable = lambda *args: False
     result = rows(catalog)
-    assert [result[n]["registrationStatus"] for n in names] == ["failed", "registered", "review", "review"]
+    assert [result[n]["registrationStatus"] for n in names] == ["failed", "waiting", "review", "review"]
     assert result["locked.pdf"]["reasonCode"] == "parse_failure"
     assert "暗号化" in result["locked.pdf"]["reason"] and "FILE_READ_ERROR" not in result["locked.pdf"]["reason"]
     with pytest.raises(VersionConflict, match="暗号化"):
@@ -336,7 +337,7 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
     assert rows(svc)["early.pdf"]["registrationStatus"] == "review"
 
 
-def test_legacy_evidence_lookup_has_a_per_page_bound_and_incomplete_receipts_never_mark_registered():
+def test_legacy_evidence_lookup_checks_every_group_and_incomplete_receipts_never_mark_registered():
     from app.domain.rag_versions import digest
     from uuid import uuid4
     sha = "f" * 64
@@ -353,4 +354,4 @@ def test_legacy_evidence_lookup_has_a_per_page_bound_and_incomplete_receipts_nev
         return {"phase":"importing"}
     svc._legacy_receipt = read
     assert all(row["registrationStatus"]=="review" for row in rows(svc).values())
-    assert len(reads)==8
+    assert len(reads)==len(items)

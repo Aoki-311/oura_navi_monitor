@@ -1,8 +1,8 @@
 import { escapeHtml as h } from "../components/dom.js";
-import { MaterialRegistration } from "./materialRegistration.js";
+import { MaterialRegistration, checkingFile, failureHeading, recoveryDetail } from "./materialRegistration.js";
 import { dispatchDisplay } from "./materialDispatch.js";
 
-const statuses = { registered: "登録済み", eligible: "登録可能", failed: "登録失敗", review: "要確認" };
+const statuses = { registered: "登録済み", waiting: "検索への反映待ち", eligible: "登録可能", failed: "登録失敗", review: "要確認" };
 const historyStates = {preparing:"取り込み待ち", importing:"取り込み中", verifying:"検索への反映待ち", completed:"登録完了", failed:"登録失敗"};
 const progressLabels = { queued: "取り込み待ち", importing: "取り込み中", verifying: "検索への反映待ち", verified: "登録完了", failed: "登録失敗" };
 
@@ -56,7 +56,7 @@ export class MaterialOriginals {
   }
 
   eligible(file) {
-    return file.registrationStatus === "eligible" && this.validPath(file.path) &&
+    return !file.statusOutdated && file.registrationStatus === "eligible" && this.validPath(file.path) &&
       file.path.slice(0, file.path.lastIndexOf("/")) === this.prefix && typeof file.generation === "string" && /^\d+$/.test(file.generation);
   }
 
@@ -180,10 +180,10 @@ export class MaterialOriginals {
     const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
     const versionUnconfirmed = status === "review" && file.reasonCode === "unknown_generation" &&
       Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
-    const reason = file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
-    return `<tr data-material-original-status="${status}"><td>${selectable ? `<label class="originalFile"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${h(file.name)}</span></label>` : h(file.name)}</td>
-      <td><span class="materialBrowserTag" data-status="${versionUnconfirmed ? "version-unconfirmed" : status}">${versionUnconfirmed ? "登録あり・版は未確認" : statuses[status]}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
-      <details><summary>照合情報</summary><small>現在の原本の版　${h(file.generation || "未確認")}</small>
+    const reason = file.statusOutdated ? "最新の状態を自動で確認しています。" : file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
+    return `<tr data-material-path="${h(file.path)}" data-material-original-status="${file.statusOutdated ? "review" : status}"><td>${selectable ? `<label class="originalFile"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${h(file.name)}</span></label>` : h(file.name)}</td>
+      <td><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statuses[status]}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
+      <details data-material-detail="${h(file.path)}"><summary>照合情報</summary><small>現在の原本の版　${h(file.generation || "未確認")}</small>
         ${versionUnconfirmed && file.reason ? `<small>${h(file.reason)}</small>` : ""}
         ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</details></td><td>${sizeLabel}</td></tr>`;
   }
@@ -203,14 +203,17 @@ export class MaterialOriginals {
     const options = this.history.map(item => {
       const date = new Date(item.updatedAt);
       const time = Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP", {timeZone:"Asia/Tokyo"}) : "";
-      const label = [time, item.firstFilename, (item.fileCount ?? item.files?.length ?? "—") + "件",
-        historyStates[item.batchId === r?.batchId ? r.state : item.state]].filter(Boolean).join(" · ");
+      const isCurrent = item.batchId === r?.batchId;
+      const state = isCurrent && r.state === "failed" ? failureHeading(r) : historyStates[isCurrent ? r.state : item.state];
+      const label = [time, item.firstFilename, (item.fileCount ?? item.files?.length ?? "—") + "件", state].filter(Boolean).join(" · ");
       return `<option value="${h(item.batchId)}" ${item.batchId === r?.batchId ? "selected" : ""}>${h(label)}</option>`;
     }).join("");
     const files = r?.files || [], count = files.filter(f => f.status === "verified").length;
-    const heading = r?.state === "failed" ? "登録失敗" : r?.state === "completed" ? "RAG検索への登録が完了しました" : "RAG検索への登録";
+    const verify = r?.recoveryAction === "verify";
+    const heading = r?.state === "failed" ? failureHeading(r)
+      : r?.state === "completed" ? "RAG検索への登録が完了しました" : r?.observationOnly ? "現在の検索結果を確認しています" : "RAG検索への登録";
     const active = r && ["preparing","importing","verifying"].includes(r.state);
-    const dispatch = active && this.limits.registrationBackground ? dispatchDisplay(r.dispatch) : null;
+    const dispatch = active && !r.observationOnly && this.limits.registrationBackground ? dispatchDisplay(r.dispatch) : null;
     const error = this.error || progress?.error;
     return `<section class="materialOriginalHistory" aria-label="既存原本の登録状況">
       <div class="materialUploadHeader"><h4>既存原本の登録状況</h4>${button("data-original-refresh","状況を再読み込み",busy)}</div>
@@ -220,11 +223,11 @@ export class MaterialOriginals {
       ${r ? `<article tabindex="-1" data-original-receipt="${h(r.batchId)}" data-registration-state="${h(r.state)}">
         <strong role="status">${heading}${count ? `　${count} / ${files.length} 件完了` : ""}</strong>
         ${dispatch && dispatch.state !== "running" ? `<p>${h(dispatch.title)}${dispatch.reason ? "　" + h(dispatch.reason) : ""}</p>` : ""}
-        <ul class="materialUploadList">${files.map(f => `<li data-original-file="${h(f.path)}" data-rag-status="${h(f.status)}"><div><strong>${h(f.path)}</strong>
-          <span>${h(progressLabels[f.status])}</span>${f.error ? `<small class="materialBrowserError">${h(f.error)}</small>` : ""}</div></li>`).join("")}</ul>
-        ${r.error ? `<p class="materialBrowserError">${h(r.error)}</p>` : ""}
-        ${r.state === "failed" && r.retryable ? button("data-original-retry","失敗したファイルだけ再試行",busy || Boolean(progress.error),true) : ""}
-        ${active && (!this.limits.registrationBackground || dispatch?.resume) ? button(`data-original-resume data-dispatch-token="${h(r.dispatch?.token || "")}"`, "この受付から再開",busy || Boolean(progress.error),true) : ""}</article>`
+        <ul class="materialUploadList">${files.map(f => `<li data-original-file="${h(f.path)}" data-rag-status="${h(f.status)}" ${checkingFile(f,r) ? "data-checking" : ""}><div><strong>${h(f.path)}</strong>
+          <span>${h(f.reasonCode === "identity_conflict" ? "要確認" : checkingFile(f,r) && f.status === "failed" ? "登録状況の確認待ち" : progressLabels[f.status])}</span>${f.error && !f.recoveryNote ? `<small class="materialBrowserError">${h(f.error)}</small>` : ""}${recoveryDetail(f)}</div></li>`).join("")}</ul>
+        ${r.error && heading !== "登録状況の確認待ち" ? `<p class="materialBrowserError">${h(r.error)}</p>` : ""}
+        ${r.state === "failed" && r.retryable && !r.observationOnly ? button("data-original-retry",verify ? "登録状況を再確認" : "失敗したファイルだけ再試行",busy || Boolean(progress.error),true) : ""}
+        ${active && !r.observationOnly && (!this.limits.registrationBackground || dispatch?.resume) ? button(`data-original-resume data-dispatch-token="${h(r.dispatch?.token || "")}"`, "この受付から再開",busy || Boolean(progress.error),true) : ""}</article>`
         : !error ? `<p class="materialHelp">${this.reading ? "受付履歴を確認しています…" : "このライブラリには、あなたの既存原本の登録履歴がありません。"}</p>` : ""}</section>`;
   }
 }

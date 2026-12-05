@@ -123,7 +123,7 @@ def test_upload_worker_accepts_only_the_pinned_add_only_configuration(monkeypatc
         assert calls == []
     else:
         job.main()
-        assert calls == [{"originals_only":False, "allow_replacement_uploads":False}]
+        assert calls == [{"for_job":True, "originals_only":False, "allow_replacement_uploads":False}]
 
 
 def test_only_scoped_job_is_started_without_passing_email_or_selectable_runtime_overrides(monkeypatch):

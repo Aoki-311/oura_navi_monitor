@@ -72,6 +72,67 @@ def test_recovery_cancels_an_unsent_intent_before_any_late_sender_can_post(adapt
     assert index.submission_state(uri, token) == "failed"
 
 
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_lost_dispatch_write_can_only_be_recovered_by_same_unsent_call(adapter, monkeypatch, after_commit):
+    index, storage, uri, token = adapter
+    index.prepare_submission(uri, token)
+    save, posts, dropped = storage.save_receipt, [], []
+    operation = LIB.resource + "/branches/0/operations/one"
+
+    def fail_once(path, value, generation, summary):
+        if value.get("state") == "sending" and not dropped:
+            dropped.append(value["sender"])
+            if after_commit:
+                assert save(path, value, generation, summary)
+                # Even during the ambiguous call, a second caller cannot borrow its claim.
+                with pytest.raises(VersionConflict):
+                    index.submit_manifest(uri, attempt_token=token)
+            raise Timeout()
+        return save(path, value, generation, summary)
+
+    def post(method, path, **kwargs):
+        assert method == "POST"
+        posts.append(path)
+        return {"name": operation}
+
+    monkeypatch.setattr(storage, "save_receipt", fail_once)
+    monkeypatch.setattr(index, "_api", post)
+    assert index.submit_manifest(uri, attempt_token=token) == operation
+    with pytest.raises(VersionConflict):
+        index.submit_manifest(uri, attempt_token=token)
+    assert len(dropped) == len(posts) == 1
+
+
+def test_dead_sender_without_evidence_cannot_resubmit_then_recovers_exact_terminal_proof(adapter, monkeypatch):
+    index, storage, uri, token = adapter
+    index.prepare_submission(uri, token)
+    prefix = index._attempt_prefix(uri, token)
+    assert index._claim_dispatch(storage, prefix, uri, token, "sending")
+    ops = []
+
+    def only_list(method, path, **kwargs):
+        assert method == "GET" and path.endswith("/operations")
+        return {"operations": ops}
+
+    monkeypatch.setattr(index, "_api", only_list)
+    assert index.submission_result(uri, token) == ("unknown", None)
+    with pytest.raises(VersionConflict):
+        index.submit_manifest(uri, attempt_token=token)
+    ops.append({"name": LIB.resource + "/branches/0/operations/one", "done": True,
+                "response": {"@type": "type.googleapis.com/google.cloud.discoveryengine.v1.ImportDocumentsResponse",
+                             "errorConfig": {"gcsPrefix": prefix}}})
+    assert index.submission_result(uri, token, read_only=True) == ("succeeded", None)
+    path = index._operation_receipt(prefix) + ".terminal"
+    assert path not in storage.files
+    assert index.submission_result(uri, token) == ("succeeded", None)
+    ops.clear()
+    assert index.submission_result(uri, token) == ("succeeded", None)
+    assert storage.files[path]["operation"].endswith("/operations/one")
+    storage.files[path]["attempt"] = str(uuid4())
+    with pytest.raises(VersionConflict):
+        index.submission_result(uri, token)
+
+
 @pytest.mark.parametrize(("failures", "reported"), [(0, "succeeded"), (1, "failed")])
 def test_no_journal_uses_only_the_exact_scoped_terminal_response(adapter, monkeypatch, failures, reported):
     index, _, uri, token = adapter

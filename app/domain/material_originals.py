@@ -8,12 +8,25 @@ from pydantic import ValidationError
 
 from app.domain.material_paths import IndexedPaths, comparison_path
 from app.domain.production_rag.wire import SourceOwnership
-from app.domain.rag_versions import LIBRARIES, MIME_TYPES, VersionConflict, digest
+from app.domain.rag_versions import LIBRARIES, MIME_TYPES, VersionConflict, canonical_lcs_document, digest
 
 
 GENERATION = re.compile(r"[1-9][0-9]{0,19}")
 DOCUMENT_ID = re.compile(r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,126}[a-zA-Z0-9])?")
 VERSION_MISMATCH = "登録時の原本と現在の原本の版が異なります。差し替えの対象を確認してください。"
+MANIFEST_MISMATCH = "検索に登録された内容が、確認済みのメタデータと一致しません。原本と引用先を確認してください。"
+
+
+def manifest_fingerprint(row):
+    return digest(canonical_lcs_document({k: row.get(k) for k in ("id", "content", "structData")}))
+
+
+class SourceObjects(dict):
+    """Keep storage pointers private; never include operator identifiers in directory rows."""
+
+    def __init__(self):
+        super().__init__()
+        self.tags = {}
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,8 @@ class DocumentEvidence:
     metadata_issue: str
     parse_failure: str
     index_time: str
+    title: str
+    manifest_fingerprint: str
 
     def registration_state(self):
         if self.parse_failure:
@@ -43,7 +58,7 @@ class OriginalIndex(IndexedPaths):
         self.unlinked_documents = False
 
     def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name, metadata_issue="",
-                parse_failure="", index_time=""):
+                parse_failure="", index_time="", content=None):
         claimed = metadata.get("source_relative_path")
         if isinstance(claimed, str) and claimed.startswith(lib.folder + "/") and claimed != path:
             self.conflicting_paths.add(comparison_path(claimed))
@@ -79,7 +94,9 @@ class OriginalIndex(IndexedPaths):
         checksum = metadata.get("content_sha256", "")
         evidence = DocumentEvidence(uri, version if isinstance(version, str) else None,
                                     checksum if isinstance(checksum, str) else "", scope_matches, ownership_valid,
-                                    frozenset(citation_keys), metadata_issue, parse_failure, index_time)
+                                    frozenset(citation_keys), metadata_issue, parse_failure, index_time,
+                                    metadata.get("title") if isinstance(metadata.get("title"), str) else "",
+                                    manifest_fingerprint({"id": document_id, "content": content, "structData": metadata}))
         # The same ID can appear twice during paged enumeration when a concurrent
         # update changes its source, version, or scope. Never choose either result.
         if self.documents.setdefault(document_id, evidence) != evidence:
@@ -148,6 +165,8 @@ class OriginalInventory:
             return False  # A document GET may precede its appearance in the paged list.
         if verdict["documentId"] == row["id"]:
             if verdict["registrationStatus"] == "registered":
+                if self.index.documents[row["id"]].manifest_fingerprint != manifest_fingerprint(row):
+                    raise VersionConflict(MANIFEST_MISMATCH)
                 return True
             if verdict.get("reasonCode") == "unknown_generation" and "source_generation" not in row["structData"]:
                 # Before source_generation was emitted, the confirmed upload receipt
@@ -156,7 +175,9 @@ class OriginalInventory:
                 if evidence.checksum == row["structData"]["content_sha256"]:
                     if evidence.parse_failure:
                         raise VersionConflict(evidence.parse_failure)
-                    return True
+                    if evidence.manifest_fingerprint == manifest_fingerprint(row):
+                        return True
+                    raise VersionConflict(MANIFEST_MISMATCH)
         raise VersionConflict(verdict["reason"] or "確認した文書IDと一覧の登録先が一致しません。")
 
     def classify(self, source):
@@ -169,9 +190,9 @@ class OriginalInventory:
             return {**result, "reason": reason}
 
         if not self.complete:
-            return review("原本または検索登録の一覧を最後まで照合できませんでした。再読み込みしてください。")
+            return {**review("原本と検索登録の一覧をもう一度照合しています。"), "retryable": True}
         if not GENERATION.fullmatch(str(source.get("generation", ""))) or self.sources.get(path) != source:
-            return review("一覧の表示中に原本が変更されたか、版を確認できません。再読み込みしてください。")
+            return {**review("一覧の表示中に原本が変更されたか、版を確認できません。再読み込みしてください。"), "retryable": True}
         if path in self.index and self.index[path] is None:
             return review("文書IDと登録先の対応を確認できません。管理者に確認してください。")
         if len(ids) > 1:

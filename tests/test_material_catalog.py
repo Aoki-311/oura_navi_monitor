@@ -47,6 +47,12 @@ class Pages(MaterialCatalog):
             raise value
         return value
 
+    def _receipt_rows(self, lib, rows, tags, *, targeted=False):
+        return {r["path"]: [] for r in rows}
+
+    def _searchable(self, lib, row, title):
+        return True
+
     def _parse_failures(self, lib, rows):
         return {}
 

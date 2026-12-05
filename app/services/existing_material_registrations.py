@@ -6,17 +6,20 @@ from math import isfinite
 from pathlib import PurePosixPath
 import re
 from time import time
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid5
 
 from app.domain.material_paths import MaterialPathConflict, comparison_path, path_reservation
 from app.domain.rag_diagnostics import import_guidance, parse_failure_guidance
-from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
+from app.domain.rag_versions import MIME_TYPES, SearchObservationPending, VersionConflict, digest
+from app.repositories.material_directory_requests import index_existing_consent
 from app.repositories.material_catalog import CLOUD_ERRORS, business_file
 from app.repositories.material_storage import ImportProtectionUnavailable
 from app.repositories.material_parse_failures import record_parse_failure
 from app.repositories.material_registration import DocumentParseFailure, ImportRejected
 from app.services.material_dispatch import dispatch_view, require_dispatch_worker, validate_dispatch
-from app.services.material_import_holds import release_sources, submit_protected, validate_protection
+from app.services.material_import_holds import (
+    next_lease, recovery_details, release_sources, save_progress, submit_protected, validate_protection,
+)
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, paths
 
@@ -80,13 +83,18 @@ def confirmed_parse_failure(cloud, lib, path, generation, row, *, diagnostic=Non
     return ""
 
 
-def verified_now(cloud, path, generation, row, *, allow_self_parent):
+def verified_now(cloud, path, generation, row, *, allow_self_parent, search_cursor=None):
     """Read the exact current source, indexed metadata/ownership and search hit together."""
     item = {"targetPath": path}
     cloud.check_generation(item, generation)
     if not cloud.current_document(row, allow_self_parent=allow_self_parent):
         return False
-    if not cloud.index.searchable(row):
+    try:
+        found = cloud.index.searchable(row) if search_cursor is None else cloud.index.searchable(row, cursor=search_cursor)
+    except SearchObservationPending:
+        # Only the observation is incomplete. Continue this receipt at verification.
+        return False
+    if not found:
         return False
     cloud.check_generation(item, generation)
     return True
@@ -112,6 +120,41 @@ class ExistingRegistration:
         record = {"kind":KIND, "parseDiagnostics": True, "binding":fingerprint(self.base, self.batch_id, entries.values()), "entries":entries}
         self.validate(record)
         return record
+
+    def index_directory(self, record):
+        if (record.get("kind") != KIND or record.get("directoryIndexVersion") == 1
+                or record.get("directoryIndexRetryAt", 0) > self.clock()):
+            return False
+        indexed = set(record.get("directoryIndexedFiles", []))
+        missing = [key for key in record["entries"] if key not in indexed]
+
+        def publish(key):
+            file = record["entries"][key]
+            try:
+                if self.verification_cloud is None or len(missing) == 1:
+                    index_existing_consent(self.storage, self.lib, self.owner, self.batch_id, file)
+                else:
+                    with self.verification_cloud(self.lib) as cloud:
+                        index_existing_consent(cloud.storage, self.lib, self.owner, self.batch_id, file)
+                return key
+            except (VersionConflict, *CLOUD_ERRORS):
+                # An auxiliary folder locator must not interrupt the Job or undo
+                # another file's migration. The authoritative receipt stays intact.
+                return None
+
+        if self.verification_cloud is None or len(missing) <= 1:
+            indexed.update(filter(None, map(publish, missing)))
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
+                indexed.update(filter(None, pool.map(publish, missing)))
+        if indexed == record["entries"].keys():
+            record["directoryIndexVersion"] = 1
+            record.pop("directoryIndexedFiles", None)
+            record.pop("directoryIndexRetryAt", None)
+        else:
+            record["directoryIndexedFiles"] = sorted(indexed)
+            record["directoryIndexRetryAt"] = self.clock() + 30
+        return True
 
     def validate_scope(self, record):
         if (record["kind"] != KIND or
@@ -180,11 +223,15 @@ class ExistingRegistration:
             status = {"prepared":"queued", "submitting":"importing"}.get(f["status"], f["status"])
             files.append({"fileId":key, "path":f["path"], "generation":f["generation"], "status":status,
                           "documentId":self.row(f)["id"] if "sha256" in f else "",
-                          "stage":f["status"], "error":f.get("error",""), "retryable":f.get("retryable",False)})
+                          "stage":f["status"], "error":f.get("error",""), "retryable":f.get("retryable",False),
+                          **recovery_details(f)})
         failed = [f for f in files if f["status"] == "failed"]
         result = {"batchId":self.batch_id, "kind":KIND, "library":self.lib.id, "bu":self.lib.bu, "state":phase,
                   "files":files, "error":f"{len(failed)}件の資料を登録できませんでした。" if phase == "failed" else "",
                   "retryable":phase == "failed" and any(f["retryable"] for f in failed)}
+        if result["retryable"] and all(f["resume"] in {"verifying", "importing"}
+                                       for f in rows.values() if f.get("retryable")):
+            result["recoveryAction"] = "verify"
         if phase not in {"failed","completed"}:
             result["dispatch"] = dispatch_view(record, self.clock())
         return result
@@ -241,24 +288,27 @@ class ExistingRegistration:
     def fail(f, error, *, retryable, resume):
         f.update(status="failed", error=error, retryable=retryable, resume=resume)
 
-    def advance(self, worker, retry, lease_seconds, index_wait):
+    def advance(self, worker, retry, lease_seconds, index_wait, job_lease=None):
         record, version = self.read()
         phase = state_of(record["entries"])
         if phase == "completed" or (phase == "failed" and not retry):
             return self.public(record)
         require_dispatch_worker(record, worker)
-        if record.get("leaseUntil", 0) > self.clock():
+        lease = next_lease(record, job_lease, self.clock())
+        if lease is None:
             return self.public(record)
         if phase == "failed":
             self.reset(record)
+        self.index_directory(record)
         entries = record["entries"]
         active = [key for key,f in entries.items() if f["status"] in ACTIVE]
         if not active:
             return self.public(record)
         keys = list(entries)
         start = keys.index(record["cursor"]) + 1 if record.get("cursor") in entries else 0
-        key = next(k for k in keys[start:] + keys[:start] if k in active)
-        lease = str(uuid4())
+        key = record.get("cursor") if record.get("lease") else None
+        if key not in active:
+            key = next(k for k in keys[start:] + keys[:start] if k in active)
         record.update(lease=lease, leaseUntil=self.clock()+lease_seconds, cursor=key)
         if not self.write(record, version):
             return self.public(self.read()[0])
@@ -284,15 +334,7 @@ class ExistingRegistration:
                 self.fail(f, TRY_LATER, retryable=True, resume=f["status"])
         if state_of(entries) == "completed":
             self.check_batch(entries, index_wait)
-        saved, version = self.read()
-        if saved.get("lease") != lease:
-            return self.public(saved)
-        require_dispatch_worker(saved, worker)
-        if saved.get("dispatch"):
-            record["dispatch"] = saved["dispatch"]
-        record.pop("lease")
-        record.pop("leaseUntil")
-        return self.public(record if self.write(record, version) else self.read()[0])
+        return self.public(save_progress(self, record, worker, finish=True))
 
     def check_batch(self, entries, index_wait):
         # A file can change while another file in the same request waits for the index.
@@ -310,7 +352,8 @@ class ExistingRegistration:
                     raise VersionConflict("確認した manifest が変更されています。登録内容を確認してください。")
                 row = self.row(entry)
                 listed = inventory is not None and inventory.confirms_registration(entry["path"], entry["generation"], row)
-                if listed and verified_now(cloud, entry["path"], entry["generation"], row, allow_self_parent=True):
+                if listed and verified_now(cloud, entry["path"], entry["generation"], row, allow_self_parent=True,
+                                           search_cursor=entry.setdefault("searchCursor", {})):
                     entry.pop("finalCheckSince", None)
                     return
                 self.observe(entry)
@@ -446,7 +489,8 @@ class ExistingRegistration:
                 reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row, diagnostic=diagnostic)
                 self.fail(f, reason, retryable=False, resume="prepared")
                 return
-        visible = verified_now(cloud, f["path"], f["generation"], row, allow_self_parent=True)
+        visible = verified_now(cloud, f["path"], f["generation"], row, allow_self_parent=True,
+                               search_cursor=f.setdefault("searchCursor", {}))
         expired = self.clock() - f["since"] >= index_wait
         if uncertain:
             if state in {"pending", "unknown"}:
@@ -474,5 +518,9 @@ def released_existing_path(storage, lib, key, marker):
     if (record["kind"] != KIND or record["binding"] != fingerprint(base, batch, record["entries"].values())
             or str(uuid5(UUID(batch), f["path"])) != marker["fileId"] or path_reservation(lib, f["path"]) != key):
         raise ValueError("invalid existing source reservation")
-    return not f.get("holdingSources") and (f["status"] == "verified" or (
-        f["status"] == "failed" and not f.get("uncertain") and f["resume"] not in {"submitting", "importing"}))
+    return file_registration_released(f)
+
+
+def file_registration_released(entry):
+    return not entry.get("holdingSources") and (entry["status"] == "verified" or (
+        entry["status"] == "failed" and not entry.get("uncertain") and entry["resume"] not in {"submitting", "importing"}))

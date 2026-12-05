@@ -15,7 +15,7 @@ async function open(page) {
 
 async function registrationApi(page, options = {}) {
   const api = { state: "not_started", background: false, enabled: true, blocked: ["file-1"],
-    retryable: false, error: "", writes: [], reads: 0, denied: false, ...options };
+    retryable: false, error: "", writes: [], reads: 0, folderReads: 0, directoryChecks: [], denied: false, ...options };
   const status = () => ({ batchId: upload.batchId, bu: lib.bu, library: lib.id, state: api.state,
     error: api.error, retryable: api.retryable,
     ...(["preparing", "importing", "verifying"].includes(api.state) && api.background
@@ -33,11 +33,26 @@ async function registrationApi(page, options = {}) {
     const parts = url.pathname.split("/").slice(4);
     expect(url.searchParams.get("bu")).toBe("misw");
     if (parts[0] === "libraries") return reply({ libraries: [lib], uploadEnabled: true, registrationEnabled: api.enabled,
-      registrationBackground: api.background, maxFileBytes: 31457280, maxFiles: 100 });
+      registrationBackground: api.background, existingRegistrationEnabled: api.showOriginals === true, maxFileBytes: 31457280, maxFiles: 100 });
     expect(parts[0]).toBe(lib.id);
     if (parts[1] === "folders") {
-      api.folderReads = (api.folderReads || 0) + 1;
+      api.folderReads++;
       return reply({ prefix: lib.folder, folders: [], files: [], nextPageToken: "" });
+    }
+    if (api.showOriginals && parts[1] === "original-registrations") return reply({receipts:[], nextPageToken:""});
+    if (api.showOriginals && parts[1] === "originals") {
+      const file = upload.files[0];
+      const row = {name:file.relativePath, path:file.targetPath, generation:file.generation, size:80,
+        documentId:"selected-document", registrationStatus:api.state === "completed" ? "registered" : "waiting"};
+      if (parts[2] === "status") {
+        expect(request.method()).toBe("POST");
+        const query = request.postDataJSON();
+        expect(query).toEqual({prefix:lib.folder, files:[{path:row.path, generation:row.generation}]});
+        api.directoryChecks.push(query);
+        return reply({files:[row], missingPaths:[]});
+      }
+      api.folderReads++;
+      return reply({prefix:lib.folder, folders:[], files:[row], nextPageToken:""});
     }
     expect(parts[1]).toBe("uploads");
     if (!parts[2]) return reply({ batches: [{ ...upload, fileCount: 2, uploadedCount: 2 }], nextPageToken: "" });
@@ -198,10 +213,12 @@ test("rejects another BU's status and refuses to display completion for unverifi
 
 for (const oldResponse of ["old progress", "old error"]) {
   test(`an older background read cannot cover completed registration (${oldResponse})`, async ({page}) => {
-    const api = await registrationApi(page, {background:true, state:"verifying"});
+    const api = await registrationApi(page, {background:true, state:"verifying", showOriginals:true});
     await open(page);
     const panel = page.locator(header);
     await expect(panel).toHaveAttribute("data-material-registration-state", "verifying");
+    const row = page.locator(`tr[data-material-path="${upload.files[0].targetPath}"]`);
+    await expect(row).toContainText("検索への反映待ち");
     let started, release;
     const firstRead = new Promise(resolve => { started = resolve; });
     const gate = new Promise(resolve => { release = resolve; });
@@ -218,12 +235,15 @@ for (const oldResponse of ["old progress", "old error"]) {
     api.state = "completed";
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await expect(panel).toContainText("1件の登録が完了しました");
-    await expect.poll(() => api.folderReads).toBe(readsBefore + 1);
+    await expect(row).toContainText("登録済み");
+    expect(api.directoryChecks.length).toBeGreaterThan(0);
+    expect(api.folderReads).toBe(readsBefore);
     const delivered = page.waitForResponse(r => r.url().includes("/registration?"));
     release();
     await (await delivered).finished();
     await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
     await expect(panel).toContainText("1件の登録が完了しました");
+    await expect(row).toContainText("登録済み");
     await expect(panel.locator("[data-material-register-refresh]")).toHaveCount(0);
     expect(api.writes).toEqual([]);
   });

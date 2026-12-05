@@ -5,6 +5,7 @@ from functools import cached_property
 from hashlib import md5, sha256
 import json
 import re
+from time import monotonic
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
 from app.domain.rag_versions import (
-    LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document, stored_document_metadata,
+    LIBRARIES, SEARCH_PROJECT_NUMBER, SearchObservationPending, VersionConflict, VersionPending, digest, single_document, stored_document_metadata,
 )
 from app.domain.rag_diagnostics import import_parse_failure, rpc_diagnostic
 from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id, validated_tombstone_disposition
@@ -293,30 +294,64 @@ class VertexLibrary:
             return None
         return identity == ("lcs-general", "global", "default_collection", self.library.id, "default_branch", doc_id)
 
-    def searchable(self, row):
+    def searchable(self, row, *, deadline=None, cursor=None):
         body = {"query": row["structData"]["title"], "pageSize": 50,
                 "contentSearchSpec": {"searchResultMode": "CHUNKS"}}
-        seen = set()
-        missing_identity = False
+        if deadline is None:
+            deadline = monotonic() + 15
+        progress = cursor if cursor is not None else {}
+        hint = progress.get("hitPage", "")
+        token = hint or progress.get("nextPage", "")
+        seen = {token} if token else set()
+        missing_identity = bool(progress.get("incomplete"))
+        pages = 0
         while True:
-            result = self._api("POST", self.library.resource + "/servingConfigs/default_config:search", json=body)
+            pages += 1
+            request = {**body, "pageToken": token} if token else body
+            try:
+                result = self._api("POST", self.library.resource + "/servingConfigs/default_config:search", json=request)
+            except requests.HTTPError as exc:
+                if not token or exc.response is None or exc.response.status_code != 400:
+                    raise
+                progress.clear()
+                raise SearchObservationPending(SearchObservationPending.INCOMPLETE) from exc
             if not isinstance(result, dict) or not isinstance(result.get("results", []), list):
-                raise VersionConflict("検索結果の形式を照合できません")
+                raise SearchObservationPending(SearchObservationPending.BAD_FORMAT)
             for item in result.get("results", []):
                 match = self._hit(item, row["id"])
                 if match:
+                    progress.clear()
+                    if token:
+                        progress["hitPage"] = token
                     return True
                 if match is None:
                     missing_identity = True
+            if hint:
+                # The hit moved. Recheck from the beginning and save any new
+                # continuation; a previous hit page is never proof of absence.
+                hint = token = ""
+                seen.clear()
+                progress.clear()
+                missing_identity = False
+                if monotonic() >= deadline:
+                    raise SearchObservationPending(SearchObservationPending.TIME_LIMIT)
+                continue
             page = result.get("nextPageToken")
-            if not page:
+            if page is None or page == "":
+                progress.clear()
                 if missing_identity:
-                    raise VersionConflict("検索結果の文書 ID が不明または矛盾しています")
+                    raise SearchObservationPending(SearchObservationPending.NO_ID)
                 return False
+            if not isinstance(page, str):
+                raise SearchObservationPending(SearchObservationPending.BAD_FORMAT)
             if page in seen:
-                raise VersionConflict("検索結果の全ページを確認できません")
+                progress.clear()
+                raise SearchObservationPending(SearchObservationPending.INCOMPLETE)
             seen.add(page)
-            body = {**body, "pageToken": page}
+            token = page
+            progress.update(nextPage=token, incomplete=missing_identity)
+            if monotonic() >= deadline or (cursor is not None and pages >= 3):
+                raise SearchObservationPending(SearchObservationPending.TIME_LIMIT)
 
 
 COMPLETE = {"completed", "restored", "cancelled"}

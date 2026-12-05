@@ -87,7 +87,7 @@ def main():
         parser.error("このジョブでは RAG検索への登録を実行できません。")
     execution = os.environ.get("CLOUD_RUN_EXECUTION")
     launch = {"dispatch_token": args.dispatch_token, "execution": execution} if args.dispatch_token or execution else {}
-    service = MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
+    service = MaterialRegistrations(for_job=True, originals_only=not settings.material_storage_upload_enabled,
                                     allow_replacement_uploads=False)
     record = run_registration(service, CATALOG[args.library], args.owner.digest,
                               args.batch, retry=args.retry, **launch)

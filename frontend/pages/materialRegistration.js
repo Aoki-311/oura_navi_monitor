@@ -17,6 +17,23 @@ const stages = {
   verifying: "各資料がRAG検索の結果に表示されるか確認しています",
 };
 
+export function checkingFile(file, receipt) {
+  return file.status !== "verified" && (Boolean(file.recoveryNote) || receipt.recoveryAction === "verify" && file.retryable);
+}
+
+export function failureHeading(receipt) {
+  if (receipt.files.some(file => file.reasonCode === "identity_conflict")) return "要確認";
+  if (receipt.recoveryAction === "verify" && receipt.files.every(file => file.status !== "failed" || checkingFile(file,receipt)))
+    return "登録状況の確認待ち";
+  return "登録失敗";
+}
+
+export function recoveryDetail(file) {
+  const note = file.recoveryNote ? `<small>${h(file.recoveryNote)}</small>` : "";
+  const reference = file.recoveryReference ? `<small>照会番号　${h(file.recoveryReference)}</small>` : "";
+  return note + reference;
+}
+
 function waitForNextCheck(ms, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -46,7 +63,7 @@ export class MaterialRegistration {
     this.epoch = 0;
     this.pollDelay = 1000;
     this.signal.addEventListener("abort", () => clearTimeout(this.timer), {once: true});
-    if (background) document.addEventListener("visibilitychange", () => this.watch(0), {signal: this.signal});
+    document.addEventListener("visibilitychange", () => this.watch(0), {signal: this.signal});
   }
 
   close() { this.controller.abort(); }
@@ -82,25 +99,31 @@ export class MaterialRegistration {
     const eligible = receipt.files.filter(row => row.status !== "blocked");
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
     const previousState = this.receipt?.state;
-    const newlyFailed = receipt.files.filter(row => row.status === "failed" && this.items.get(row.fileId)?.status !== "failed");
+    const fileTransitions = receipt.files.filter(row => {
+      const previous = this.items.get(row.fileId)?.status;
+      return previous !== row.status && (row.status === "failed" || row.status === "verified" || previous === "failed");
+    });
     const changed = Boolean(this.error) || JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
       || this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
-      || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
+      || this.receipt?.recoveryAction !== receipt.recoveryAction || this.receipt?.observationOnly !== receipt.observationOnly || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
         const previous = this.items.get(row.fileId);
-        return previous?.status !== row.status || previous?.stage !== row.stage || previous?.error !== row.error;
+        return previous?.status !== row.status || previous?.stage !== row.stage || previous?.error !== row.error
+            || previous?.recoveryNote !== row.recoveryNote || previous?.recoveryReference !== row.recoveryReference
+            || previous?.reasonCode !== row.reasonCode;
       });
     this.error = "";
     this.receipt = receipt;
     this.items = items;
     if (changed) { this.recheck = ""; this.render(); }
-    if (previousState !== receipt.state && ["completed", "failed"].includes(receipt.state)) this.onSettled(receipt);
-    else if (active.has(receipt.state) && newlyFailed.length) this.onSettled({ ...receipt, files: newlyFailed });
+    const started = active.has(receipt.state) && !active.has(previousState);
+    if (started || (previousState !== receipt.state && ["completed", "failed"].includes(receipt.state))) this.onSettled(receipt);
+    else if (active.has(receipt.state) && fileTransitions.length) this.onSettled({ ...receipt, files: fileTransitions });
     return changed;
   }
 
   watch(wait = this.pollDelay) {
     clearTimeout(this.timer);
-    if (!this.background || this.signal.aborted || document.hidden || this.busy || !active.has(this.receipt?.state)) return;
+    if ((!this.background && !this.receipt?.observationOnly) || this.signal.aborted || document.hidden || this.busy || !active.has(this.receipt?.state)) return;
     this.timer = setTimeout(async () => {
       const epoch = ++this.epoch;
       try {
@@ -132,7 +155,7 @@ export class MaterialRegistration {
 
   async run(action, dispatchToken) {
     const state = this.receipt?.state;
-    if (this.busy || this.signal.aborted || !this.receipt || this.error) return;
+    if (this.busy || this.signal.aborted || !this.receipt || this.receipt.observationOnly || this.error) return;
     const fileIds = this.eligible().map(file => file.fileId);
     if (!fileIds.length) return;
     if (action === "confirm" && state !== "not_started") return;
@@ -177,15 +200,16 @@ export class MaterialRegistration {
   fileMarkup(file) {
     const item = this.items.get(file.fileId);
     if (!item || (this.receipt.state === "not_started" && item.status === "pending")) return "";
-    const label = uploadFileLabels[item.status];
-    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}">${label}${item.error ? " · " + h(item.error) : ""}</small>`;
+    const recovering = checkingFile(item,this.receipt);
+    const label = item.reasonCode === "identity_conflict" ? "要確認" : recovering && item.status === "failed" ? "登録状況の確認待ち" : uploadFileLabels[item.status];
+    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}" ${recovering ? "data-checking" : ""}>${label}${item.error && !recovering ? " · " + h(item.error) : ""}</small>${recoveryDetail(item)}`;
   }
 
   markup(uploadBusy) {
     const r = this.receipt;
     const state = r?.state || "loading";
     const eligible = this.eligible().length, total = this.files.length, excluded = total - eligible;
-    const launch = this.background && active.has(state) ? dispatchDisplay(r.dispatch) : null;
+    const launch = this.background && !r?.observationOnly && active.has(state) ? dispatchDisplay(r.dispatch) : null;
     const disabled = this.busy || uploadBusy ? "disabled" : "";
     const button = (attr, text, primary = false) =>
       `<button type="button" class="${primary ? "primaryButton" : "ghostButton"}" ${attr} ${disabled}>${text}</button>`;
@@ -196,6 +220,9 @@ export class MaterialRegistration {
       control = button("data-material-register-refresh", "登録状況を再読み込み");
     } else if (!r) {
       heading = "RAG検索の登録状況を確認しています…";
+    } else if (r.observationOnly && active.has(state)) {
+      heading = "現在の検索結果を確認しています";
+      control = button("data-material-register-refresh", "状況を再確認");
     } else if (state === "not_started") {
       if (!eligible) {
         heading = "この受付に登録できる資料はありません";
@@ -210,11 +237,11 @@ export class MaterialRegistration {
       heading = `${eligible}件の登録が完了しました`;
       detail = `登録した${eligible}件はRAG検索で確認できました。` + (excluded ? `対象外の${excluded}件は含まれていません。` : "");
     } else if (state === "failed") {
-      heading = "登録失敗";
-      detail = h(r.error || "登録状況を再読み込みしてください。");
+      heading = failureHeading(r);
+      detail = heading === "登録状況の確認待ち" ? "この受付から現在の登録状況を確認できます。" : h(r.error || "登録状況を再読み込みしてください。");
       const verified = r.files.filter(row => row.status === "verified").length;
       if (verified) progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
-      if (r.retryable) control = button("data-material-register-retry", "登録を再試行", true);
+      if (r.retryable && !r.observationOnly) control = button("data-material-register-retry", r.recoveryAction === "verify" ? "登録状況を再確認" : "登録を再試行", true);
     } else if (launch && (launch.state !== "running" || launch.resume)) {
       heading = launch.title;
       detail = h(launch.reason || "");
@@ -240,7 +267,7 @@ export class MaterialRegistration {
       detail += " 旧版はそのまま保持されます。";
     const spinner = !this.error && (!r || active.has(state) && (this.busy || !launch?.resume && (launch?.waiting || launch?.state === "running")))
       ? '<i class="loadingSpinner" aria-hidden="true"></i>' : '';
-    return `<section class="materialRegistration" data-material-registration-state="${h(state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""} ${state === "not_started" && eligible ? "data-material-await-rag" : ""} aria-label="RAG検索への登録">
+    return `<section class="materialRegistration" data-material-registration-state="${h(state)}" ${heading === "登録状況の確認待ち" ? "data-checking" : ""} ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""} ${state === "not_started" && eligible ? "data-material-await-rag" : ""} aria-label="RAG検索への登録">
       <strong role="status">${spinner}${heading}</strong>${detail ? `<p>${detail}</p>` : ""}${progress}${control}</section>`;
   }
 }

@@ -88,9 +88,9 @@
 .materialRegistration > strong { display: flex; align-items: center; gap: 8px; }
 .materialRegistration button { justify-self: start; max-width: 100%; }
 .materialUploads .materialRegistration p { margin: 0; font-size: 14px; }
-.materialRegistration[data-material-registration-state=failed] { border-color: #ffd7c5; }
+.materialRegistration[data-material-registration-state=failed]:not([data-checking]) { border-color: #ffd7c5; }
 .materialUploadList [data-rag-status=verified] { color: #a6e8ce; }
-.materialUploadList [data-rag-status=blocked], .materialUploadList [data-rag-status=failed],
+.materialUploadList [data-rag-status=blocked], .materialUploadList [data-rag-status=failed]:not([data-checking]),
 .materialBrowserTag[data-status=failed] { color: #ffd7c5; }
 
 .materialMutations, .materialMutationConfirm { display: grid; gap: 10px; min-width: 0; }
@@ -145,6 +145,7 @@
 .materialDirectoryOriginals td { vertical-align: top; }
 .materialDirectoryOriginals .materialBrowserTag { display: inline-block; white-space: nowrap; }
 .materialDirectoryOriginals .materialBrowserTag[data-status=version-unconfirmed] { max-width: 100%; white-space: normal; }
+.materialBrowserTag[data-status=waiting] { color: #f4d59a; }
 .materialBrowserTag[data-status=registered], .materialOriginalHistory li[data-rag-status=verified] span { color: #a6e8ce; }
 .materialBrowserTag[data-status=review] { color: #f5d79b; }
 .materialOriginalHistory, .materialOriginalHistory article { display: grid; gap: 10px; min-width: 0; }
