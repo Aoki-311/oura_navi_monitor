@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     monitor_iap_audience: str = Field(default="")
     material_storage_upload_enabled: bool = False
     material_registration_enabled: bool = False
+    material_legacy_misw_intake_paused: bool = False
     material_mutations_enabled: bool = False
     monitor_iap_roster_sync_enabled: bool = False
     monitor_iap_job_image: str = ""
@@ -54,6 +55,9 @@ class Settings(BaseSettings):
 
     monitor_misw_chat_collection: str = ""
     monitor_misw_source_evidence: str = ""
+
+    def material_new_registration_paused(self, bu: str) -> bool:
+        return self.material_legacy_misw_intake_paused and bu == "misw"
 
     @property
     def misw_logs_enabled(self) -> bool:

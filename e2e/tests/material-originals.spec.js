@@ -53,6 +53,31 @@ async function open(page) {
 const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
 const submit = (page) => page.locator("[data-material-original-confirm]");
 
+test("a BU intake pause preserves its directory, upload and receipt history and leaves other BUs open", async ({page}) => {
+  const api = await setup(page);
+  const lcs = {...library, bu:"lcs", id:"lcs-example"};
+  await page.route("**/libraries?**", route => {
+    const paused = new URL(route.request().url()).searchParams.get("bu") === "misw";
+    return route.fulfill({json:{...features, libraries:[paused ? library : lcs], newRegistrationPaused:paused}});
+  });
+  api.receipt = {batchId:"saved-1", kind:"existing_originals", bu:library.bu, library:library.id, state:"completed",
+    files:[{path:folder+"/登録済み.pdf", generation:"102", fileId:"f-1", documentId:"previous-id", status:"verified"}]};
+  await open(page);
+  await expect(page.locator("[data-material-intake-paused]")).toBeVisible();
+  await expect(page.getByText("資料A.pdf",{exact:true})).toBeVisible();
+  await expect(page.locator("[data-select-files]")).toBeEnabled();
+  await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-original-receipt","saved-1");
+  await expect(page.locator("[data-material-original],[data-material-original-review],[data-material-original-confirm]")).toHaveCount(0);
+  api.receipt = null;
+  await page.locator("[data-material-bu=lcs]").click();
+  await page.locator('[data-material-library="'+lcs.id+'"]').click();
+  await expect(page.locator("[data-material-intake-paused]")).toHaveCount(0);
+  await original(page,"資料A.pdf").check();
+  await page.locator("[data-material-original-review]").click();
+  await expect(submit(page)).toBeEnabled();
+  expect(api.post).toHaveLength(0);
+});
+
 test("existing originals can be registered and reopened with storage uploads disabled", async ({page}) => {
   const api = await setup(page, {uploadEnabled:false, registrationEnabled:false, existingRegistrationEnabled:true,
     registrationBackground:true, mutationEnabled:false, maxFiles:8});

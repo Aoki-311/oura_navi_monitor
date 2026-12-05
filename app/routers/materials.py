@@ -46,6 +46,7 @@ def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends
     return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
             "uploadEnabled": settings.material_storage_upload_enabled,
             "registrationEnabled": can_register, "existingRegistrationEnabled": settings.material_registration_enabled,
+            "newRegistrationPaused": settings.material_new_registration_paused(bu),
             "registrationBackground": driver.background,
             "mutationEnabled": settings.material_mutations_enabled and settings.material_storage_upload_enabled,
             "mutationBackground": driver.background,
@@ -196,7 +197,7 @@ class AdvanceRegistration(BaseModel):
 
 def material_registrations(settings: Settings = Depends(get_settings)):
     return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
-                                 allow_replacement_uploads=settings.material_mutations_enabled)
+                                 allow_replacement_uploads=settings.material_mutations_enabled, settings=settings)
 
 
 class OriginalVersion(BaseModel):

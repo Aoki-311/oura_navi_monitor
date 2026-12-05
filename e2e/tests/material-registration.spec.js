@@ -33,7 +33,7 @@ async function registrationApi(page, options = {}) {
     const parts = url.pathname.split("/").slice(4);
     expect(url.searchParams.get("bu")).toBe("misw");
     if (parts[0] === "libraries") return reply({ libraries: [lib], uploadEnabled: true, registrationEnabled: api.enabled,
-      registrationBackground: api.background, maxFileBytes: 31457280, maxFiles: 100 });
+      registrationBackground: api.background, newRegistrationPaused: api.paused === true, maxFileBytes: 31457280, maxFiles: 100 });
     expect(parts[0]).toBe(lib.id);
     if (parts[1] === "folders") {
       api.folderReads = (api.folderReads || 0) + 1;
@@ -79,6 +79,21 @@ async function registrationApi(page, options = {}) {
   });
   return api;
 }
+
+test("a BU intake pause keeps stored uploads and can resume an accepted registration without fresh consent", async ({page}) => {
+  const api = await registrationApi(page, {paused:true, background:true});
+  await open(page);
+  await expect(page.locator("[data-material-intake-paused]")).toBeVisible();
+  await expect(page.getByText("Cloud Storage に2件のファイルを保存しました。")).toBeVisible();
+  await expect.poll(() => api.reads).toBeGreaterThan(0);
+  await expect(page.locator("[data-material-register], [data-material-await-rag]")).toHaveCount(0);
+  api.state = "preparing";
+  api.dispatch = {state:"failed", canResume:true, token:"accepted-earlier", reason:"前回の処理が中断されました。"};
+  await open(page);
+  await page.locator("[data-material-register-resume]").click();
+  await expect(page.locator(header)).toHaveAttribute("data-material-dispatch-state","accepted");
+  expect(api.writes.map(x=>x.action)).toEqual(["advance"]);
+});
 
 test("background registration confirms only eligible files and completes only after search verification", async ({ page }) => {
   const api = await registrationApi(page, { background: true });

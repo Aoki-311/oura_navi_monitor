@@ -139,12 +139,13 @@ export class MaterialsPage {
       if (seq === this.navigation) {
         this.libraries = result.libraries.filter(row => row.bu === bu);
         const validFileLimit = Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0;
+        const newRegistrationPaused = result.newRegistrationPaused === true;
         if (result.existingRegistrationEnabled === true && validFileLimit)
-          this.originalLimits = {maxFiles:result.maxFiles, registrationBackground:result.registrationBackground === true};
+          this.originalLimits = {maxFiles:result.maxFiles, registrationBackground:result.registrationBackground === true, newRegistrationPaused};
         if (result.uploadEnabled === true && validFileLimit && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0)
           this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles, registrationEnabled:result.registrationEnabled === true,
             registrationBackground:result.registrationBackground === true, mutationEnabled:result.mutationEnabled === true,
-            mutationBackground:result.mutationBackground === true};
+            mutationBackground:result.mutationBackground === true, newRegistrationPaused};
       }
     } catch(e) {
       if (seq === this.navigation) this.navigationError = e.message;
@@ -334,8 +335,9 @@ export class MaterialsPage {
       const crumb=parts.map((v,i)=>button('data-material-folder="'+h(parts.slice(0,i+1).join("/"))+'"',v,"linkButton")).join('<span aria-hidden="true"> / </span>');
       body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
         <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
+        ${this.originalLimits?.newRegistrationPaused || this.uploadLimits?.newRegistrationPaused ? '<p class="materialHelp" role="status" data-material-intake-paused>このBUでは、RAG検索への新規登録を一時停止しています。受付済みの登録は引き続き確認・再開できます。</p>' : ""}
         ${this.showModeSwitch() ? `<div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>` : ""}
-        ${this.originals && !this.uploadLimits ? '<section class="materialDraft"><h4>保存済みのファイルをRAG検索に登録</h4><p class="materialHelp">パソコンからのアップロードは現在ご利用いただけません。</p></section>' : `
+        ${this.originals && !this.uploadLimits ? `<section class="materialDraft"><h4>${this.originalLimits.newRegistrationPaused ? "保存済みのファイル" : "保存済みのファイルをRAG検索に登録"}</h4><p class="materialHelp">パソコンからのアップロードは現在ご利用いただけません。</p></section>` : `
         <fieldset class="materialDraftFields" ${this.uploads.view?.busy || this.mutations?.proposal ? "disabled" : ""}>
         ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>`}
         ${state.mode==="delete" ? "" : this.uploads.markup()}
@@ -350,7 +352,7 @@ export class MaterialsPage {
   }
   folderTable() {
     const {folders,files,nextPageToken}=this.listing;
-    const originals = this.originals, select = originals && this.state().mode === "add";
+    const originals = this.originals, select = originals && !originals.limits.newRegistrationPaused && this.state().mode === "add";
     const rows=folders.map(f=>`<tr><td>${button('data-material-folder="'+h(f.path)+'"',f.name,"linkButton materialFolder")}</td><td>フォルダ</td><td>—</td></tr>`)
       .concat(files.map(f=>originals ? originals.row(f,byteLabel(f.size),select) : `<tr><td>${h(f.name)}</td><td>ファイル</td><td>${byteLabel(f.size)}</td></tr>`));
     let guidance = "";

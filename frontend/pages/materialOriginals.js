@@ -76,14 +76,14 @@ export class MaterialOriginals {
   }
 
   toggle(file, checked) {
-    if (this.busy || this.proposal || !file || !this.eligible(file)) return;
+    if (this.limits.newRegistrationPaused || this.busy || this.proposal || !file || !this.eligible(file)) return;
     if (checked && this.selected.size < this.limits.maxFiles) this.selected.set(file.path, file.generation);
     else this.selected.delete(file.path);
     this.render();
   }
 
   review() {
-    if (this.busy || !this.selected.size || this.proposal) return;
+    if (this.limits.newRegistrationPaused || this.busy || !this.selected.size || this.proposal) return;
     this.error = "";
     this.proposal = { batchId: crypto.randomUUID(), files: [...this.selected].map(([path, generation]) => ({path, generation})) };
     this.render();
@@ -91,7 +91,7 @@ export class MaterialOriginals {
 
   async submit() {
     const proposal = this.proposal;
-    if (this.busy || !proposal) return;
+    if (this.limits.newRegistrationPaused || this.busy || !proposal) return;
     // A slow read of older receipts must not delay a new, independently scoped instruction.
     this.historyEpoch++; this.reading = false;
     this.busy = true; this.error = ""; this.render();

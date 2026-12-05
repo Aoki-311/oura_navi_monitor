@@ -113,7 +113,7 @@ export class MaterialUploads {
         v.registration = new MaterialRegistration(batch, v.limits.registrationBackground, v.signal, (path, options) =>
           this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), this.render, receipt => {
             if (batch.mode === "add" && this.view === v && v.batch?.batchId === receipt.batchId) this.onSettled(v.library, receipt.files);
-          });
+          }, v.limits.newRegistrationPaused);
         void v.registration.refresh();
       }
     } else if (refreshRegistration) void v.registration.refresh();

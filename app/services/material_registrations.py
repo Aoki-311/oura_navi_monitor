@@ -18,6 +18,7 @@ from app.services.material_dispatch import DispatchReceipts, dispatch_view, requ
 from app.services.material_import_holds import LEASE_SECONDS, release_sources, submit_protected, validate_protection
 from app.services.material_manifests import build_registration_row, encode_registration_manifest, matches_confirmed_row
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, claim_workflow, paths
+from app.settings import Settings, get_settings
 
 
 INDEX_WAIT = 900
@@ -275,12 +276,17 @@ class UploadedFiles(ExistingRegistration):
 
 class MaterialRegistrations(DispatchReceipts):
     def __init__(self, sessions=authenticated_session, cloud_factory=RegistrationCloud, clock=time, *,
-                 originals_only=False, allow_replacement_uploads=True):
+                 originals_only=False, allow_replacement_uploads=True, settings: Settings | None = None):
         self.sessions = sessions
         self.cloud_factory = cloud_factory
         self.clock = clock
         self.originals_only = originals_only
         self.allow_replacement_uploads = allow_replacement_uploads
+        self.settings = get_settings() if settings is None else settings
+
+    def require_new_registration(self, lib):
+        if self.settings.material_new_registration_paused(lib.bu):
+            raise UploadIssue(503, "MisWのRAG検索への新規登録は一時停止中です。受付済みの申請は引き続き確認できます。")
 
     @contextmanager
     def verification_cloud(self, lib):
@@ -326,6 +332,7 @@ class MaterialRegistrations(DispatchReceipts):
                     return ctx.public(record), False
                 if cloud.storage.metadata(f"{ctx.base}/batches/{ctx.batch_id}.json"):
                     raise UploadIssue(409, "この受付番号は別のアップロードで使用されています。")
+                self.require_new_registration(lib)
                 try:
                     checked = cloud.original_selection(files)
                 except VersionConflict as exc:
@@ -410,6 +417,8 @@ class MaterialRegistrations(DispatchReceipts):
                 saved, version = ctx.read()
                 if saved is None and ctx.mode == "replace" and not allow_new_replacement:
                     raise UploadIssue(409, "差し替えの対象を確認し、差し替え画面から開始してください。")
+                if saved is None:
+                    self.require_new_registration(lib)
                 record = saved or self.preview(ctx)
                 allowed = sorted(key for key, entry in record["entries"].items() if entry["status"] != "blocked")
                 if not allowed or sorted(str(key) for key in file_ids) != allowed:

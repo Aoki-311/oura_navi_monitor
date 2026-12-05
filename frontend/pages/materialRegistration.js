@@ -27,9 +27,10 @@ function waitForNextCheck(ms, signal) {
 }
 
 export class MaterialRegistration {
-  constructor(batch, background, parentSignal, request, render, onSettled = () => {}) {
+  constructor(batch, background, parentSignal, request, render, onSettled = () => {}, newRegistrationPaused = false) {
     this.batch = batch;
     this.background = background;
+    this.newRegistrationPaused = newRegistrationPaused;
     this.request = request;
     this.render = render;
     this.onSettled = onSettled;
@@ -133,7 +134,7 @@ export class MaterialRegistration {
     if (this.busy || this.signal.aborted || !this.receipt || this.error) return;
     const fileIds = this.eligible().map(file => file.fileId);
     if (!fileIds.length) return;
-    if (action === "confirm" && state !== "not_started") return;
+    if (action === "confirm" && (state !== "not_started" || this.newRegistrationPaused)) return;
     if (action === "resume" && !active.has(state)) return;
     if (action === "resume" && this.background && (!this.receipt.dispatch?.canResume || this.receipt.dispatch.token !== dispatchToken)) return;
     if (action === "retry" && !(state === "failed" && this.receipt.retryable)) return;
@@ -195,6 +196,7 @@ export class MaterialRegistration {
     } else if (!r) {
       heading = "RAG検索の登録状況を確認しています…";
     } else if (state === "not_started") {
+      if (this.newRegistrationPaused) return "";
       if (!eligible) {
         heading = "この受付に登録できる資料はありません";
         detail = "各ファイルの理由を確認してください。";
