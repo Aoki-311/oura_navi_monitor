@@ -26,6 +26,85 @@ def select(catalog, name, version="980123"):
     return catalog.select_originals(LIB, [{"path": ROOT + "/" + name, "generation": version}])
 
 
+def test_parse_failure_is_scoped_to_the_matched_original_version():
+    # Vertex returns this status on a PASSWORD-protected PDF even when its document ID exists.
+    sample = {"code": 3, "message": "Document parsing stage failure: Failed to parse the PDF file: FILE_READ_ERROR."}
+    names = ["locked.pdf", "pending.pdf", "other.pdf", "older.pdf"]
+    docs = [tagged(name, "d-" + str(i)) for i, name in enumerate(names)]
+    for document in docs:
+        document["content"]["mimeType"] = "application/pdf"
+        document["parentDocumentId"] = document["id"]
+        document["indexStatus"] = {"errorSamples": [sample]}
+    docs[1]["indexStatus"] = {"pendingMessage": "Document indexing is working in progress."}
+    docs[2]["structData"]["space_id"] = "another"
+    docs[3]["structData"]["source_generation"] = "12"
+    catalog = page(names, docs)
+    result = rows(catalog)
+    assert [result[n]["registrationStatus"] for n in names] == ["failed", "registered", "review", "review"]
+    assert result["locked.pdf"]["reasonCode"] == "parse_failure"
+    assert "暗号化" in result["locked.pdf"]["reason"] and "FILE_READ_ERROR" not in result["locked.pdf"]["reason"]
+    with pytest.raises(VersionConflict, match="暗号化"):
+        select(catalog, "locked.pdf")
+
+
+def test_import_diagnostic_distinguishes_source_parsing_from_metadata_and_temporary_errors():
+    from app.domain.rag_diagnostics import import_parse_failure
+
+    issue = "Document parsing stage failure: Failed to parse the PDF file: FILE_READ_ERROR."
+    details = 'Document("name": "private/document") is imported but failed to process. The error is: ' + issue
+    message = import_parse_failure([{"code": 3, "message": details}], "application/pdf")
+    assert "暗号化" in message and "private" not in message
+    assert import_parse_failure([{"code": 3, "message": issue}], "application/pdf") == message
+    assert "暗号化" not in import_parse_failure([{"code": 3, "message": issue}], "text/plain")
+    assert import_parse_failure([{"code": 14, "message": issue}], "application/pdf") == ""
+    assert import_parse_failure([{"code": 3, "message": "invalid JSON in Document"}], "application/pdf") == ""
+
+
+def test_file_specific_operation_failure_survives_missing_document_and_allows_later_success():
+    from types import SimpleNamespace
+    from app.repositories.material_parse_failures import read_parse_failures, record_parse_failure
+    from app.repositories.material_storage import MaterialStorage
+    from app.services.material_manifests import build_registration_row
+    from test_material_upload_batches import MemoryStorage
+
+    storage = MemoryStorage()
+    path = ROOT + "/locked.pdf"
+    row = build_registration_row(LIB, {"targetPath": path, "status": "uploaded", "sha256": "f" * 64},
+                                 path, source_generation="980123")
+    for date in ("2026-11-30", "2026-12-01", "2026-11-30", "2026-12-01"):
+        record_parse_failure(storage, LIB, path, "980123", row, failed_at=date + "T12:00:00Z")
+    assert len(storage.receipts) == 1
+    marker, version = next(iter(storage.receipts.values()))
+    assert marker["failedAt"] == "2026-12-01T12:00:00Z" and version == "2"
+    list_calls = []
+
+    def listing(url, params, timeout):
+        list_calls.append(params["prefix"])
+        assert "/misw_rag_source/o" in url and "metadata" in params["fields"]
+        items = [{"name": key, "metadata": {"monitor-summary": MaterialStorage._pack(value)},
+                  "timeCreated": "2026-12-04T12:00:00Z"}
+                 for key, (value, version) in storage.receipts.items() if key.startswith(params["prefix"])]
+        return SimpleNamespace(raise_for_status=lambda:None, json=lambda:{"items":items})
+
+    svc = page(["locked.pdf", "fresh.pdf"], [])
+    svc._parse_failures = lambda lib, sources: read_parse_failures(SimpleNamespace(get=listing), lib, sources)
+    found = rows(svc)
+    assert found["fresh.pdf"]["registrationStatus"] == "eligible" and len(list_calls) == 1
+    assert found["locked.pdf"]["registrationStatus"] == "failed"
+    assert found["locked.pdf"]["docIds"] == [] and "暗号化" in found["locked.pdf"]["reason"]
+    with pytest.raises(VersionConflict, match="暗号化"):
+        select(svc, "locked.pdf")
+    doc_row = {**row, "name": LIB.resource + "/branches/0/documents/" + row["id"]}
+    svc.documents[""]["documents"].append(doc_row)
+    for indexed, state in [("2026-11-30T05:00:00Z", "failed"), ("2026-12-03T05:00:00Z", "registered")]:
+        doc_row["indexStatus"] = {"indexTime": indexed}
+        assert rows(svc)["locked.pdf"]["registrationStatus"] == state
+    doc_row["structData"]["space_id"] = "wrong"
+    assert rows(svc)["locked.pdf"]["registrationStatus"] == "review"
+    svc.documents[""]["documents"] = []
+    svc.objects[""]["items"][0]["generation"] = "980124"
+    assert rows(svc)["locked.pdf"]["registrationStatus"] == "eligible"
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_directory_and_direct_get_agree_on_metadata_and_document_parent(encoded):
     from app.domain.rag_versions import replacement_metadata_supported
@@ -221,7 +300,7 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
     receipt_id = str(uuid4())
     owner, sha = "b" * 64, "f" * 64
     items, docs, entries = [], [], {}
-    for name in ("early.pdf","copied.pdf","other.pdf","invalid.pdf"):
+    for name in ("early.pdf","copied.pdf","other.pdf","invalid.pdf","locked.pdf"):
         file_id = str(uuid4())
         path = ROOT + "/" + name
         ident = "v-" + digest([LIB.id, path, sha])[:40]
@@ -232,6 +311,9 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
             current["metadata"]["monitor-batch"] = "../outside"
         metadata = {"content_sha256":sha}
         document = {**doc(name,ident), "structData":metadata}
+        if name == "locked.pdf":
+            document["content"]["mimeType"] = "application/pdf"
+            document["indexStatus"] = {"errorSamples": [{"code": 3, "message": "Document parsing stage failure: FILE_READ_ERROR."}]}
         docs.append(document)
         entries[file_id] = {"status":"verified","generation":"980122" if name=="copied.pdf" else "980123",
                             "row":document if name!="other.pdf" else {**document,"id":"another"}}
@@ -244,7 +326,8 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
     svc._legacy_receipt = read
     found = rows(svc)
     assert [(r["name"],r["registrationStatus"]) for r in found.values()] == [
-        ("early.pdf","registered"),("copied.pdf","review"),("other.pdf","review"),("invalid.pdf","review")]
+        ("early.pdf","registered"),("copied.pdf","review"),("other.pdf","review"),("invalid.pdf","review"),
+        ("locked.pdf","failed")]
     assert "reasonCode" not in found["copied.pdf"] and "版が異なります" in found["copied.pdf"]["reason"]
     assert found["other.pdf"]["reasonCode"] == "unknown_generation"
     assert reads == {(owner,receipt_id):1}

@@ -84,6 +84,9 @@ class OriginalsCloud:
             raise ConnectionError("accepted but response lost")
         return op
 
+    def submission_result(self, uri, attempt_token, *, read_only=False):
+        return self.submission_state(uri, attempt_token), None
+
     def submission_state(self, uri, attempt_token):
         assert uri.startswith(f"gs://{self.lib.bucket}/") and attempt_token
         self.pending_checks += 1

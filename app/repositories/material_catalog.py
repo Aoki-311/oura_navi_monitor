@@ -13,9 +13,11 @@ from requests import RequestException
 
 from app.domain.material_originals import GENERATION, VERSION_MISMATCH, LegacyReceiptPointer, OriginalIndex, OriginalInventory
 from app.domain.material_paths import citation_paths, comparison_path
+from app.domain.rag_diagnostics import document_parse_failure
 from app.domain.rag_versions import (
     LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, replacement_metadata_supported, stored_document_metadata,
 )
+from app.repositories.material_parse_failures import apply_parse_failure, read_parse_failures
 
 
 @dataclass(frozen=True)
@@ -125,7 +127,8 @@ class MaterialCatalog:
     @staticmethod
     def _documents(http, lib, token):
         params = {"pageSize": 1000,
-                  "fields": "documents(name,id,content/uri,structData,jsonData,parentDocumentId,aclInfo,schemaId),nextPageToken"}
+                  "fields": "documents(name,id,content(uri,mimeType),structData,jsonData,parentDocumentId,"
+                            "aclInfo,schemaId,indexStatus(errorSamples,indexTime,pendingMessage)),nextPageToken"}
         if token:
             params["pageToken"] = token
         response = http.get(f"https://discoveryengine.googleapis.com/v1/{lib.resource}/branches/default_branch/documents",
@@ -175,8 +178,12 @@ class MaterialCatalog:
                                 issue = "親文書、アクセス制限、または検索スキーマが通常の登録と異なります。登録先を確認してください。"
                             citations = citation_paths(lib, metadata)
                             valid_name = bool(tail and parent + "/" in expected_parents and tail == doc.get("id", tail))
+                            status = doc.get("indexStatus")
+                            index_time = (status.get("indexTime", "") if isinstance(status, dict)
+                                          and not status.get("pendingMessage") and not status.get("errorSamples") else "")
                             values.observe(lib, source, uri, doc_id, metadata, citations,
-                                           valid_name=valid_name, metadata_issue=issue)
+                                           valid_name=valid_name, metadata_issue=issue, parse_failure=document_parse_failure(doc),
+                                           index_time=index_time)
                             for key in citations:
                                 values.citations.setdefault(key, set()).add((source, doc_id))
                             if not uri:
@@ -231,7 +238,20 @@ class MaterialCatalog:
             inventory = OriginalInventory(self._snapshot(lib, fresh=True))
             page["files"] = [inventory.classify(source) for source in page["files"]]
             self._match_legacy_receipts(lib, inventory, page["files"], tags)
+            self._apply_parse_failures(lib, inventory, page["files"])
         return page
+
+    def _parse_failures(self, lib, rows):
+        with self.sessions() as http:
+            return read_parse_failures(http, lib, rows)
+
+    def _apply_parse_failures(self, lib, inventory, rows):
+        candidates = [r for r in rows if r["registrationStatus"] in ("registered", "eligible")]
+        if candidates:
+            failures = self._parse_failures(lib, candidates)
+            for row in candidates:
+                if row["path"] in failures:
+                    apply_parse_failure(row, inventory.index, failures[row["path"]])
 
     def _legacy_receipt(self, lib, key):
         from app.repositories.material_storage import MaterialStorage
@@ -273,7 +293,7 @@ class MaterialCatalog:
                         continue
                     row.pop("reasonCode", None)
                     if version == row["generation"]:
-                        row.update(registrationStatus="registered", reason="")
+                        row.update(inventory.index.documents[row["documentId"]].registration_state())
                     else:
                         row["reason"] = VERSION_MISMATCH
 
@@ -301,11 +321,12 @@ class MaterialCatalog:
             source = inventory.sources.get(path)
             if not source or str(source["generation"]) != generation:
                 raise VersionConflict(f"{path}：選択後に原本が変更されました。再読み込みして選び直してください。")
-            state = inventory.classify(source)
+            selected[path] = inventory.classify(source)
+        self._apply_parse_failures(lib, inventory, selected.values())
+        for path, state in selected.items():
             if state["registrationStatus"] != "eligible":
                 reason = state["reason"] or "この版は登録済みです。"
                 raise VersionConflict(f"{path}：{reason}")
-            selected[path] = state
         return selected
 
     def lookup(self, lib, query, *, fresh=False):

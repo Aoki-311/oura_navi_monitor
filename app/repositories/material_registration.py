@@ -9,7 +9,7 @@ from uuid import UUID
 
 from requests import HTTPError
 
-from app.domain.rag_diagnostics import exception_diagnostic, import_guidance
+from app.domain.rag_diagnostics import document_parse_failure, exception_diagnostic, import_guidance
 from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, path_reservation
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, replacement_metadata_supported
 from app.repositories.material_catalog import CLOUD_ERRORS, InventoryUnavailable, MaterialCatalog
@@ -17,6 +17,10 @@ from app.repositories.material_storage import MaterialStorage, upload_metadata
 from app.repositories.rag_versions import VertexLibrary
 from app.services.material_manifests import build_registration_row, matches_confirmed_row
 from app.services.rag_versions import matches
+
+
+class DocumentParseFailure(VersionConflict):
+    """The exact approved document could not be parsed by Vertex."""
 
 
 class ImportRejected(Exception):
@@ -65,10 +69,13 @@ class RegistrationIndex(VertexLibrary):
         return gate["state"] == "ready" and storage.save_receipt(path, {**gate, "state": state}, generation, {})
 
     def submission_state(self, uri, attempt_token):
+        return self.submission_result(uri, attempt_token)[0]
+
+    def submission_result(self, uri, attempt_token, *, read_only=False):
         # ImportDocumentsMetadata contains counts and timestamps, but no input URI.
         # Only the terminal ImportDocumentsResponse echoes our unique error directory.
         if not attempt_token:
-            return "unknown"
+            return "unknown", None
         prefix = self._attempt_prefix(uri, attempt_token)
         storage = MaterialStorage(self.http, self.library)
         receipt, _ = storage.receipt(self._operation_receipt(prefix))
@@ -76,16 +83,16 @@ class RegistrationIndex(VertexLibrary):
             if not isinstance(receipt, dict) or receipt.get("manifest") != uri or receipt.get("attempt") != attempt_token:
                 raise VersionConflict("インポートの受付と処理番号を照合できません。")
             if receipt.get("outcome") == "rejected" and "operation" not in receipt:
-                return "failed"
+                return "failed", None
             if not self.valid_operation(receipt.get("operation")):
                 raise VersionConflict("インポートの受付と処理番号を照合できません。")
-            state, _ = self.operation(receipt["operation"])
+            state, diagnostic = self.operation(receipt["operation"])
             if state != "missing":
-                return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state]
-        if self._claim_dispatch(storage, prefix, uri, attempt_token, "cancelled"):
+                return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state], diagnostic
+        if not read_only and self._claim_dispatch(storage, prefix, uri, attempt_token, "cancelled"):
             # This CAS won against the only permitted POST. Even a delayed old worker
             # must now fail its own CAS, so a fresh attempt can safely retry.
-            return "failed"
+            return "failed", None
         path = self.library.resource + "/branches/0/operations"
         cursor_path = self._operation_receipt(prefix) + ".scan"
         cursor, generation = storage.receipt(cursor_path)
@@ -110,16 +117,16 @@ class RegistrationIndex(VertexLibrary):
                 if (op.get("done") is True and self.valid_operation(op.get("name"))
                         and reply.get("@type") == "type.googleapis.com/google.cloud.discoveryengine.v1.ImportDocumentsResponse"
                         and (reply.get("errorConfig") or {}).get("gcsPrefix") == prefix):
-                    failures = int((op.get("metadata") or {}).get("failureCount", 0))
-                    return "failed" if op.get("error") or reply.get("errorSamples") or failures else "succeeded"
+                    state, diagnostic = self.operation_result(op)
+                    return ("failed" if state == "failed" else "succeeded"), diagnostic
             token = page.get("nextPageToken")
             if not token or token in seen:
                 token = ""
                 break
             seen.add(token)
-        if token or cursor:
+        if (token or cursor) and not read_only:
             storage.save_receipt(cursor_path, {"pageToken": token}, generation, {})
-        return "unknown"
+        return "unknown", None
 
     def _remember(self, storage, prefix, receipt):
         try:
@@ -349,6 +356,10 @@ class RegistrationCloud:
             return False
         if not doc.get("name") or not matches(doc, row, allowed_self_parent=row["id"] if allow_self_parent else None):
             raise VersionConflict("同じ文書IDに異なる登録内容があります。資料の登録を停止しました。")
+        if allow_self_parent:
+            failure = document_parse_failure(doc)
+            if failure:
+                raise DocumentParseFailure(failure)
         return True
 
     def check_generation(self, item, generation):

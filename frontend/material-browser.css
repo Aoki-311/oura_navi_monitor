@@ -90,7 +90,8 @@
 .materialUploads .materialRegistration p { margin: 0; font-size: 14px; }
 .materialRegistration[data-material-registration-state=failed] { border-color: #ffd7c5; }
 .materialUploadList [data-rag-status=verified] { color: #a6e8ce; }
-.materialUploadList [data-rag-status=blocked] { color: #ffd7c5; }
+.materialUploadList [data-rag-status=blocked], .materialUploadList [data-rag-status=failed],
+.materialBrowserTag[data-status=failed] { color: #ffd7c5; }
 
 .materialMutations, .materialMutationConfirm { display: grid; gap: 10px; min-width: 0; }
 .materialMutations { padding-block: 14px; border-block: 1px solid var(--line); }

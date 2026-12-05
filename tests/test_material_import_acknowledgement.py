@@ -154,3 +154,27 @@ def test_long_operation_list_yields_to_other_files_and_resumes_its_page(adapter,
     assert scanned == [0, 1, 2]
     assert index.submission_state(uri, token) == "succeeded"
     assert scanned == [0, 1, 2, 3, 4]
+
+
+def test_error_directory_recovers_diagnostic_without_leaking_raw_error(adapter, monkeypatch):
+    index, _, uri, token = adapter
+    scoped = index._attempt_prefix(uri, token)
+    op = {"name": LIB.resource + "/branches/0/operations/recovered", "done":True,
+          "response":{"@type":"type.googleapis.com/google.cloud.discoveryengine.v1.ImportDocumentsResponse",
+                      "errorConfig":{"gcsPrefix":scoped},
+                      "errorSamples":[{"code":3,"message":"Document parsing stage failure: Failed to parse the PDF file: FILE_READ_ERROR."}]},
+          "metadata":{"failureCount":"1", "updateTime":"2026-12-04T18:11:18.309006Z"}}
+    monkeypatch.setattr(index, "_api", lambda *a,**kw:{"operations":[op]})
+    state, diagnostic = index.submission_result(uri, token)
+    assert state=="failed" and diagnostic["parseFailure"] and diagnostic["parseFailureTime"]==op["metadata"]["updateTime"]
+    assert "FILE_READ_ERROR" not in str(diagnostic)
+    assert index.submission_result(uri, str(uuid4())) == ("unknown", None)
+
+
+def test_reading_history_never_cancels_an_unsubmitted_intent(adapter, monkeypatch):
+    index, storage, uri, token = adapter
+    index.prepare_submission(uri, token)
+    monkeypatch.setattr(index, "_api", lambda *_args, **kw: {"operations":[]})
+    assert index.submission_result(uri, token, read_only=True) == ("unknown", None)
+    gate = index._operation_receipt(index._attempt_prefix(uri, token)) + ".dispatch"
+    assert storage.files[gate]["state"] == "ready"

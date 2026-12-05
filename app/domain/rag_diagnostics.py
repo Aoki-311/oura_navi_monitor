@@ -6,6 +6,41 @@ from google.auth.exceptions import GoogleAuthError, TransportError
 from app.domain.rag_versions import VersionConflict, VersionPending
 
 
+def parse_failure_guidance(mime_type):
+    if mime_type == "application/pdf":
+        return "PDFを読み取れませんでした。暗号化やパスワード保護の有無を確認し、保護されている場合は解除したPDFをご用意ください。"
+    return "ファイルを読み取れませんでした。元のファイルを開けるか、ファイル形式が正しいかを確認してください。"
+
+
+def import_parse_failure(samples, mime_type=""):
+    """Recognize the source parser's diagnostic without exposing provider text."""
+    if not isinstance(samples, list):
+        return ""
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get("code") not in (3, 9, 15):
+            continue
+        message = sample.get("message")
+        if not isinstance(message, str):
+            continue
+        message = message.strip().lower()
+        # ImportDocuments wraps the same parser message returned by Document.indexStatus.
+        if message.startswith("document("):
+            _, separator, message = message.rpartition(") is imported but failed to process. the error is: ")
+            if not separator:
+                continue
+        if message.startswith(("document parsing stage failure:", "failed to parse the pdf file:")):
+            return parse_failure_guidance(mime_type)
+    return ""
+
+
+def document_parse_failure(document):
+    if not isinstance(document, dict) or not isinstance(document.get("indexStatus"), dict):
+        return ""
+    content = document.get("content")
+    mime_type = content.get("mimeType") if isinstance(content, dict) else None
+    return import_parse_failure(document["indexStatus"].get("errorSamples"), mime_type)
+
+
 def import_guidance(category):
     return {
         "permission": "管理者に資料庫と原本のアクセス権を確認してもらってください。",

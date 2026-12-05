@@ -2,9 +2,9 @@ import { escapeHtml as h } from "../components/dom.js";
 import { MaterialRegistration } from "./materialRegistration.js";
 import { dispatchDisplay } from "./materialDispatch.js";
 
-const statuses = { registered: "登録済み", eligible: "登録可能", review: "要確認" };
-const historyStates = {preparing:"取り込み待ち", importing:"取り込み中", verifying:"検索への反映待ち", completed:"登録完了", failed:"要確認"};
-const progressLabels = { queued: "取り込み待ち", importing: "取り込み中", verifying: "検索への反映待ち", verified: "登録完了", failed: "登録できませんでした" };
+const statuses = { registered: "登録済み", eligible: "登録可能", failed: "登録失敗", review: "要確認" };
+const historyStates = {preparing:"取り込み待ち", importing:"取り込み中", verifying:"検索への反映待ち", completed:"登録完了", failed:"登録失敗"};
+const progressLabels = { queued: "取り込み待ち", importing: "取り込み中", verifying: "検索への反映待ち", verified: "登録完了", failed: "登録失敗" };
 
 function button(attr, text, disabled, primary = false) {
   return `<button type="button" class="${primary ? "primaryButton" : "ghostButton"}" ${attr} ${disabled ? "disabled" : ""}>${h(text)}</button>`;
@@ -208,6 +208,7 @@ export class MaterialOriginals {
       return `<option value="${h(item.batchId)}" ${item.batchId === r?.batchId ? "selected" : ""}>${h(label)}</option>`;
     }).join("");
     const files = r?.files || [], count = files.filter(f => f.status === "verified").length;
+    const heading = r?.state === "failed" ? "登録失敗" : r?.state === "completed" ? "RAG検索への登録が完了しました" : "RAG検索への登録";
     const active = r && ["preparing","importing","verifying"].includes(r.state);
     const dispatch = active && this.limits.registrationBackground ? dispatchDisplay(r.dispatch) : null;
     const error = this.error || progress?.error;
@@ -217,7 +218,7 @@ export class MaterialOriginals {
       ${this.nextPageToken ? button("data-original-older","以前の受付を表示",busy) : ""}
       ${error ? `<p class="materialBrowserError" data-original-error role="alert" tabindex="-1">${h(error)}</p>` : ""}
       ${r ? `<article tabindex="-1" data-original-receipt="${h(r.batchId)}" data-registration-state="${h(r.state)}">
-        <strong role="status">${r.state === "completed" ? "RAG検索への登録が完了しました" : "RAG検索への登録"}　${count} / ${files.length} 件完了</strong>
+        <strong role="status">${heading}${count ? `　${count} / ${files.length} 件完了` : ""}</strong>
         ${dispatch && dispatch.state !== "running" ? `<p>${h(dispatch.title)}${dispatch.reason ? "　" + h(dispatch.reason) : ""}</p>` : ""}
         <ul class="materialUploadList">${files.map(f => `<li data-original-file="${h(f.path)}" data-rag-status="${h(f.status)}"><div><strong>${h(f.path)}</strong>
           <span>${h(progressLabels[f.status])}</span>${f.error ? `<small class="materialBrowserError">${h(f.error)}</small>` : ""}</div></li>`).join("")}</ul>

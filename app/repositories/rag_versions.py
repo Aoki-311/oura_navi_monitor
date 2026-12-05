@@ -17,7 +17,7 @@ from google.cloud import firestore
 from app.domain.rag_versions import (
     LIBRARIES, SEARCH_PROJECT_NUMBER, VersionConflict, VersionPending, digest, single_document, stored_document_metadata,
 )
-from app.domain.rag_diagnostics import rpc_diagnostic
+from app.domain.rag_diagnostics import import_parse_failure, rpc_diagnostic
 from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id, validated_tombstone_disposition
 
 
@@ -196,7 +196,10 @@ class VertexLibrary:
             raise VersionConflict("対象ライブラリの処理番号を確認できません")
         # Resolve even a numeric alias through our configured project and branch.
         path = self.library.resource + "/branches/0/operations/" + tail[1]
-        op = self._api("GET", path)
+        return self.operation_result(self._api("GET", path))
+
+    @staticmethod
+    def operation_result(op):
         if op is None:
             return "missing", {"category": "review"}
         if not op.get("done"):
@@ -208,6 +211,27 @@ class VertexLibrary:
             errors = [op["error"], *samples] if op.get("error") else samples
             diagnostic = rpc_diagnostic(errors, failed)
             diagnostic["sampleCount"] = len(samples)
+            parse_errors = [error for error in errors if import_parse_failure([error], "")]
+            if parse_errors:
+                diagnostic["parseFailure"] = True
+                event_time = (op.get("metadata") or {}).get("updateTime")
+                if isinstance(event_time, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", event_time):
+                    diagnostic["parseFailureTime"] = event_time
+                # Older requests imported several rows together. Keep only a hashed
+                # manifest URI and its line number, never Google's raw error string.
+                lines = []
+                for error in parse_errors:
+                    details = error.get("details")
+                    if not isinstance(details, list):
+                        continue
+                    for detail in details:
+                        if not isinstance(detail, dict) or detail.get("@type") != "type.googleapis.com/google.rpc.ResourceInfo":
+                            continue
+                        uri, _, line = str(detail.get("resourceName", "")).rpartition(":")
+                        if uri.startswith("gs://") and uri.endswith("/manifest.jsonl") and re.fullmatch(r"[1-9][0-9]{0,2}", line):
+                            lines.append([sha256(uri.encode()).hexdigest(), int(line)])
+                if lines:
+                    diagnostic["parseFailureLines"] = lines
             return "failed", diagnostic
         return "done", None
 

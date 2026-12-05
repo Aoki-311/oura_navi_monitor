@@ -8,12 +8,12 @@ from time import time
 from uuid import UUID, uuid4
 
 from app.domain.material_paths import check_new_source_reference, check_path_owners, citation_paths, comparison_path, destination
-from app.domain.rag_diagnostics import import_guidance
+from app.domain.rag_diagnostics import import_guidance, parse_failure_guidance
 from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.material_storage import ImportProtectionUnavailable
 from app.repositories.material_registration import ImportRejected, RegistrationCloud
-from app.services.existing_material_registrations import KIND, ExistingRegistration, fingerprint, previous_import, state_of, verified_now
+from app.services.existing_material_registrations import KIND, ExistingRegistration, confirmed_parse_failure, fingerprint, previous_import, state_of, verified_now
 from app.services.material_dispatch import DispatchReceipts, dispatch_view, require_dispatch_worker, validate_dispatch
 from app.services.material_import_holds import LEASE_SECONDS, release_sources, submit_protected, validate_protection
 from app.services.material_manifests import build_registration_row, encode_registration_manifest, matches_confirmed_row
@@ -173,7 +173,9 @@ class RegistrationContext:
         return {**launch, "batchId": self.batch_id, "library": self.lib.id, "bu": self.lib.bu,
                 "state": "importing" if phase in {"submit","submitting"} else phase,
                 "files": [{"fileId": key, "path": destination(self.items[key]["targetPath"], self.items[key].get("old")), "status": "failed" if value["status"] == "conflict" else value["status"],
-                           "error": value.get("error", "")} for key, value in record["entries"].items()],
+                           "error": value.get("error", ""),
+                           "retryable": phase == "failed" and record["retryable"] and value["status"] not in {"conflict","blocked","verified"}}
+                          for key, value in record["entries"].items()],
                 "error": record.get("error", ""), "retryable": phase == "failed" and record.get("retryable", False)}
 
     def import_targets(self, record):
@@ -211,7 +213,7 @@ class UploadedFiles(ExistingRegistration):
             item = self.upload.items[key]
             entries[key] = {"path": item["targetPath"], "generation": item["generation"], "size": item["size"],
                             "sha256": item["sha256"], "row": source["row"], "status": "queued", "manifestFormat": 2}
-        record = {"kind": PER_FILE, "binding": self.upload.binding, "selection": digest(sorted(entries)),
+        record = {"kind": PER_FILE, "parseDiagnostics": True, "binding": self.upload.binding, "selection": digest(sorted(entries)),
                   "entries": entries, "excluded": excluded}
         self.validate(record)
         return record
@@ -381,9 +383,94 @@ class MaterialRegistrations(DispatchReceipts):
         entries = self.map_items(ctx, ctx.items, inspect)
         return {"binding": ctx.binding, "entries": entries, "phase": "not_started"}
 
+    @staticmethod
+    def historical_diagnostic(ctx, entry, manifest_path):
+        index = ctx.cloud.index
+        operation = entry.get("operation")
+        if operation and index.valid_operation(operation):
+            state, diagnostic = index.operation(operation)
+            if state != "missing":
+                return diagnostic if state == "failed" else None
+        if entry.get("attemptToken"):
+            uri = f"gs://{ctx.lib.bucket}/{manifest_path}"
+            state, diagnostic = index.submission_result(uri, entry["attemptToken"], read_only=True)
+            if state == "failed":
+                return diagnostic
+        return None
+
+    def refresh_file_failures(self, ctx, record):
+        changed = False
+        for entry in record["entries"].values():
+            old_wait = entry["status"] == "verifying" and not record.get("parseDiagnostics")
+            retryable = entry["status"] == "failed" and entry["retryable"] and entry["resume"] in {
+                "verifying", "prepared", "importing",
+            }
+            if not (old_wait or retryable) or entry.get("uncertain") or entry.get("holdingSources"):
+                continue
+            row = ctx.row(entry)
+            try:
+                reason = confirmed_parse_failure(ctx.cloud, ctx.lib, entry["path"], entry["generation"], row)
+                if not reason and (entry.get("operation") or entry.get("attemptToken")):
+                    diag = self.historical_diagnostic(ctx, entry, ctx.manifest(entry)[1])
+                    if (diag or {}).get("parseFailure"):
+                        reason = confirmed_parse_failure(ctx.cloud, ctx.lib, entry["path"], entry["generation"],
+                                                         row, diagnostic=diag)
+            except (VersionConflict, *CLOUD_ERRORS):
+                continue  # Keep the old result when attribution to this version cannot be established.
+            if reason:
+                ctx.fail(entry, reason, retryable=False, resume="prepared")
+                changed = True
+        return changed
+
+    def refresh_legacy_failures(self, ctx, record):
+        old_wait = record["phase"] == "verifying" and not record.get("parseDiagnostics")
+        if ctx.mode != "add" or not (old_wait or record["phase"] == "failed" and record["retryable"]):
+            return False
+        reasons = {}
+        try:
+            if record.get("operation") or record.get("attemptToken"):
+                diagnostic = self.historical_diagnostic(ctx, record, ctx.manifest(record)[0])
+                reasons = self.legacy_parse_errors(ctx, record, diagnostic)
+        except (VersionConflict, *CLOUD_ERRORS):
+            pass
+        for key, entry in record["entries"].items():
+            if entry["status"] != "prepared" or key in reasons:
+                continue
+            try:
+                reason = confirmed_parse_failure(ctx.cloud, ctx.lib, ctx.items[key]["targetPath"],
+                                                 entry["generation"], entry["row"])
+            except (VersionConflict, *CLOUD_ERRORS):
+                continue
+            if reason:
+                reasons[key] = reason
+        for key, reason in reasons.items():
+            record["entries"][key].update(status="conflict", error=reason)
+        if reasons and all(e["status"] in {"conflict", "verified", "blocked"} for e in record["entries"].values()):
+            self.fail(record, next(iter(reasons.values())), retryable=False, resume="submit")
+        return bool(reasons)
+
+    def read_request(self, ctx):
+        # Earlier workers saved parsing failures as indexing waits. Reconcile only
+        # those still waiting or retryable on access, using the receipt's generation.
+        for _ in range(4):
+            record, version = ctx.read()
+            if not record or record.get("lease") or record.get("unknown") or record.get("holdingSources"):
+                return record, version
+            if record.get("kind") == PER_FILE and not isinstance(ctx, UploadedFiles):
+                ctx = UploadedFiles(ctx)
+            if isinstance(ctx, ExistingRegistration):
+                changed = self.refresh_file_failures(ctx, record)
+            else:
+                changed = self.refresh_legacy_failures(ctx, record)
+            if not changed:
+                return record, version
+            if ctx.write(record, version):
+                return ctx.read()
+        return ctx.read()
+
     def get(self, lib, actor, batch_id, *, existing_only=False):
         with self.context(lib, actor, batch_id) as ctx:
-            record, _ = ctx.read()
+            record, _ = self.read_request(ctx)
             if existing_only and record is None:
                 entries = {key: {"status": "pending"} for key in ctx.items}
                 return ctx.public({"phase": "not_started", "entries": entries})
@@ -428,7 +515,7 @@ class MaterialRegistrations(DispatchReceipts):
                     if batch.write(record, version):
                         return batch.public(record), True
                     continue
-                record.update(phase="preparing", selection=digest(allowed))
+                record.update(phase="preparing", parseDiagnostics=True, selection=digest(allowed))
                 if ctx.write(record, version):
                     return ctx.public(record), True
         raise UploadIssue(503, "登録の受付状況を再確認してください。")
@@ -448,7 +535,7 @@ class MaterialRegistrations(DispatchReceipts):
     def retry_once(self, lib, actor, batch_id):
         with self.context(lib, actor, batch_id) as ctx:
             for _ in range(4):
-                record, version = ctx.read()
+                record, version = self.read_request(ctx)
                 if not record:
                     raise UploadIssue(409, "RAG検索への登録を確認してください。")
                 saved = ctx.public(record)
@@ -467,6 +554,8 @@ class MaterialRegistrations(DispatchReceipts):
 
     def advance(self, lib, actor, batch_id, retry=False, *, worker=None):
         with self.context(lib, actor, batch_id) as ctx:
+            if retry:
+                self.read_request(ctx)
             if isinstance(ctx, ExistingRegistration):
                 return ctx.advance(worker, retry, LEASE_SECONDS, INDEX_WAIT)
             record, version = ctx.read()
@@ -532,6 +621,29 @@ class MaterialRegistrations(DispatchReceipts):
             # Pre-upgrade submitting receipts could still contain the prior attempt's ID.
             record.pop("operation", None)
         record.update(phase="verifying", unknown=True, observeSince=now)
+
+    def legacy_parse_errors(self, ctx, record, diagnostic):
+        """Map errors from a legacy multi-row operation to the exact line of its frozen manifest."""
+        if ctx.mode != "add" or not (diagnostic or {}).get("parseFailure"):
+            return {}
+        selected = record.get("attemptIds") or [key for key, e in record["entries"].items() if e["status"] != "blocked"]
+        path, _ = ctx.manifest(record)
+        manifest_sha = sha256(f"gs://{ctx.lib.bucket}/{path}".encode()).hexdigest()
+        lines = {line for hashed_uri, line in diagnostic.get("parseFailureLines", []) if hashed_uri == manifest_sha}
+        result = {}
+        for line, key in enumerate(selected, 1):
+            entry = record["entries"][key]
+            attributed = len(selected) == 1 or line in lines
+            if entry["status"] == "conflict":
+                # A probe may already have seen the parser error. Persist the
+                # corresponding operation evidence, but never override an ownership conflict.
+                if not attributed or entry.get("error") != parse_failure_guidance(entry["row"]["content"]["mimeType"]):
+                    continue
+            reason = confirmed_parse_failure(ctx.cloud, ctx.lib, ctx.items[key]["targetPath"],
+                                             entry["generation"], entry["row"], diagnostic=diagnostic if attributed else None)
+            if reason:
+                result[key] = reason
+        return result
 
     def step(self, ctx, record):
         entries = {k:v for k,v in record["entries"].items() if v["status"] != "blocked"}
@@ -604,7 +716,16 @@ class MaterialRegistrations(DispatchReceipts):
                 return
             ctx.release_attempt(record)
             if state == "failed":
+                reasons = self.legacy_parse_errors(ctx, record, diagnostic) if manifest_current else {}
+                for key, reason in reasons.items():
+                    entries[key].update(status="conflict", error=reason)
                 count = (diagnostic or {}).get("failureCount")
+                if reasons and len(reasons) == len(entries):
+                    self.fail(record, next(iter(reasons.values())), retryable=False, resume="submit")
+                    return
+                if reasons and count == len(reasons):
+                    record.update(phase="verifying", observeSince=self.clock())
+                    return
                 message = "RAG検索に登録できませんでした。" + import_guidance((diagnostic or {}).get("category"))
                 if count:
                     message += f" 未登録は {count} 件です。"
@@ -653,8 +774,8 @@ class MaterialRegistrations(DispatchReceipts):
         all_observed = all(e["status"] in {"verified", "conflict"} for e in entries.values())
         if record.get("unknown"):
             uri = f"gs://{ctx.lib.bucket}/{path}"
-            if all_observed or expired or conflicts or record.get("recheckAcknowledgement"):
-                state = previous_import(ctx.cloud.index, uri, record)
+            if ctx.mode == "add" or all_observed or expired or conflicts or record.get("recheckAcknowledgement"):
+                state, diagnostic = previous_import(ctx.cloud.index, uri, record)
                 if state in {"pending", "unknown"}:
                     if expired:
                         self.fail(record, "前の登録の終了を確認できていません。この受付から状況を再確認してください。",
@@ -665,6 +786,14 @@ class MaterialRegistrations(DispatchReceipts):
                 ctx.release_attempt(record)
                 record["unknown"] = False
                 record.pop("recheckAcknowledgement", None)
+                if state == "failed" and (diagnostic or {}).get("parseFailure") and manifest_current:
+                    reasons = self.legacy_parse_errors(ctx, record, diagnostic)
+                    for key, reason in reasons.items():
+                        entries[key].update(status="conflict", error=reason)
+                    conflicts = [e["error"] for e in entries.values() if e["status"] == "conflict"]
+                    all_observed = all(e["status"] in {"verified", "conflict"} for e in entries.values())
+                    if reasons and diagnostic.get("failureCount") == len(reasons) and not all_observed:
+                        return  # Keep checking the other successfully imported rows.
                 if state == "failed" and not all_observed:
                     # Only an explicit retry may resubmit documents still absent.
                     self.fail(record, "前の登録は終了しました。未登録の資料を再試行できます。",

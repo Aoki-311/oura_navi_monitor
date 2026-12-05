@@ -25,6 +25,13 @@ class DocumentEvidence:
     ownership_valid: bool
     citation_keys: frozenset
     metadata_issue: str
+    parse_failure: str
+    index_time: str
+
+    def registration_state(self):
+        if self.parse_failure:
+            return {"registrationStatus": "failed", "reasonCode": "parse_failure", "reason": self.parse_failure}
+        return {"registrationStatus": "registered", "reason": ""}
 
 
 class OriginalIndex(IndexedPaths):
@@ -35,7 +42,8 @@ class OriginalIndex(IndexedPaths):
         self.unreadable_metadata = False
         self.unlinked_documents = False
 
-    def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name, metadata_issue=""):
+    def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name, metadata_issue="",
+                parse_failure="", index_time=""):
         claimed = metadata.get("source_relative_path")
         if isinstance(claimed, str) and claimed.startswith(lib.folder + "/") and claimed != path:
             self.conflicting_paths.add(comparison_path(claimed))
@@ -71,7 +79,7 @@ class OriginalIndex(IndexedPaths):
         checksum = metadata.get("content_sha256", "")
         evidence = DocumentEvidence(uri, version if isinstance(version, str) else None,
                                     checksum if isinstance(checksum, str) else "", scope_matches, ownership_valid,
-                                    frozenset(citation_keys), metadata_issue)
+                                    frozenset(citation_keys), metadata_issue, parse_failure, index_time)
         # The same ID can appear twice during paged enumeration when a concurrent
         # update changes its source, version, or scope. Never choose either result.
         if self.documents.setdefault(document_id, evidence) != evidence:
@@ -146,6 +154,8 @@ class OriginalInventory:
                 # bound the source generation to its SHA and deterministic document ID.
                 evidence = self.index.documents[row["id"]]
                 if evidence.checksum == row["structData"]["content_sha256"]:
+                    if evidence.parse_failure:
+                        raise VersionConflict(evidence.parse_failure)
                     return True
         raise VersionConflict(verdict["reason"] or "確認した文書IDと一覧の登録先が一致しません。")
 
@@ -195,7 +205,7 @@ class OriginalInventory:
                 return review("検索登録に記録された原本の版を読み取れません。登録内容を確認してください。")
             if evidence.generation != str(source["generation"]):
                 return review(VERSION_MISMATCH)
-            return {**result, "registrationStatus": "registered"}
+            return {**result, **evidence.registration_state()}
         if self.unlinked:
             return review("原本の保存先が記録されていない検索資料があり、この原本の登録有無を確認できません。")
         if PurePosixPath(path).suffix.lower() not in MIME_TYPES:

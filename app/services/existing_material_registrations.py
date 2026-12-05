@@ -9,11 +9,12 @@ from time import time
 from uuid import UUID, uuid4, uuid5
 
 from app.domain.material_paths import MaterialPathConflict, comparison_path, path_reservation
-from app.domain.rag_diagnostics import import_guidance
+from app.domain.rag_diagnostics import import_guidance, parse_failure_guidance
 from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, business_file
 from app.repositories.material_storage import ImportProtectionUnavailable
-from app.repositories.material_registration import ImportRejected
+from app.repositories.material_parse_failures import record_parse_failure
+from app.repositories.material_registration import DocumentParseFailure, ImportRejected
 from app.services.material_dispatch import dispatch_view, require_dispatch_worker, validate_dispatch
 from app.services.material_import_holds import release_sources, submit_protected, validate_protection
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
@@ -56,13 +57,27 @@ def row_for(lib, entry):
 def previous_import(index, uri, receipt):
     operation = receipt.get("operation")
     if operation and index.valid_operation(operation):
-        state, _ = index.operation(operation)
+        state, diagnostic = index.operation(operation)
         if state != "missing":
-            return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state]
-    state = index.submission_state(uri, receipt.get("attemptToken"))
+            return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state], diagnostic
+    state, diagnostic = index.submission_result(uri, receipt.get("attemptToken"))
     if state not in {"pending", "unknown", "succeeded", "failed"}:
         raise VersionConflict("前の登録結果を確認できません。")
-    return state
+    return state, diagnostic
+
+
+def confirmed_parse_failure(cloud, lib, path, generation, row, *, diagnostic=None):
+    """Only attribute a permanent failure to the original generation and document we approved."""
+    cloud.check_generation({"targetPath": path}, generation)
+    try:
+        cloud.current_document(row, allow_self_parent=True)
+    except DocumentParseFailure as exc:
+        if not diagnostic:
+            return str(exc)
+    if diagnostic:
+        record_parse_failure(cloud.storage, lib, path, generation, row, failed_at=diagnostic.get("parseFailureTime"))
+        return parse_failure_guidance(row["content"]["mimeType"])
+    return ""
 
 
 def verified_now(cloud, path, generation, row, *, allow_self_parent):
@@ -94,7 +109,7 @@ class ExistingRegistration:
             path, version, size = source["path"], source["generation"], source["size"]
             key = str(uuid5(UUID(self.batch_id), path))
             entries[key] = {"path":path, "generation":version, "size":size, "status":"queued", "manifestFormat":2}
-        record = {"kind":KIND, "binding":fingerprint(self.base, self.batch_id, entries.values()), "entries":entries}
+        record = {"kind":KIND, "parseDiagnostics": True, "binding":fingerprint(self.base, self.batch_id, entries.values()), "entries":entries}
         self.validate(record)
         return record
 
@@ -331,7 +346,7 @@ class ExistingRegistration:
         f["status"] = "verifying"
         f.setdefault("since", self.clock())
         try:
-            resolved = self.resolve_unknown(f)
+            resolved, _ = self.resolve_unknown(f)
         except (*CLOUD_ERRORS, VersionConflict):
             resolved = "unknown"
         if resolved in {"succeeded", "failed"}:
@@ -342,11 +357,11 @@ class ExistingRegistration:
 
     def resolve_unknown(self, f):
         _, path, _ = self.manifest(f)
-        state = previous_import(self.cloud.index, f"gs://{self.lib.bucket}/{path}", f)
+        state, diagnostic = previous_import(self.cloud.index, f"gs://{self.lib.bucket}/{path}", f)
         if state in {"succeeded", "failed"}:
             self.release_attempt(f)
             f["uncertain"] = False
-        return state
+        return state, diagnostic
 
     def reset(self, record):
         self.retry(record)
@@ -408,7 +423,15 @@ class ExistingRegistration:
                 # The operation ended. A conflicting document found by the following
                 # GET must not leave this path reserved as though it were still importing.
                 f["status"] = "prepared"
-                if cloud.current_document(row, allow_self_parent=True):
+                if (diagnostic or {}).get("parseFailure"):
+                    try:
+                        reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row,
+                                                         diagnostic=diagnostic)
+                    except CLOUD_ERRORS:
+                        f["status"] = "importing"  # Finish recording this result before permitting another import.
+                        raise
+                    self.fail(f, reason, retryable=False, resume="prepared")
+                elif cloud.current_document(row, allow_self_parent=True):
                     self.observe(f)
                 else:
                     reason = import_guidance((diagnostic or {}).get("category"))
@@ -416,10 +439,16 @@ class ExistingRegistration:
                 return
             self.observe(f, unknown=phase == "missing")
             return
+        uncertain = f.get("uncertain")
+        if uncertain:
+            state, diagnostic = self.resolve_unknown(f)
+            if state == "failed" and (diagnostic or {}).get("parseFailure"):
+                reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row, diagnostic=diagnostic)
+                self.fail(f, reason, retryable=False, resume="prepared")
+                return
         visible = verified_now(cloud, f["path"], f["generation"], row, allow_self_parent=True)
         expired = self.clock() - f["since"] >= index_wait
-        if f.get("uncertain"):
-            state = self.resolve_unknown(f)
+        if uncertain:
             if state in {"pending", "unknown"}:
                 if expired:
                     self.fail(f, "前の登録の終了を確認できていません。この受付から状況を再確認してください。",

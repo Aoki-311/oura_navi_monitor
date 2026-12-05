@@ -47,6 +47,9 @@ class Pages(MaterialCatalog):
             raise value
         return value
 
+    def _parse_failures(self, lib, rows):
+        return {}
+
 
 def test_root_registry_can_browse_nine_libraries_without_enlarging_write_registry():
     assert len(LIBRARIES) == 4 and {CATALOG[key].bu for key in LIBRARIES} == {"lcs"}

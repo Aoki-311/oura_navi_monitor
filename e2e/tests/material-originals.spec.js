@@ -53,6 +53,38 @@ async function open(page) {
 const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
 const submit = (page) => page.locator("[data-material-original-confirm]");
 
+test("a parsing failure updates the folder while a sibling is still being indexed", async ({page}) => {
+  const api = await setup(page);
+  const pdf = {name: "保護あり.pdf", path: folder + "/保護あり.pdf", generation: "200", size: 450, registrationStatus: "eligible"};
+  const reason = "PDFを読み取れませんでした。暗号化やパスワード保護の有無を確認してください。";
+  api.extraFiles.push(pdf);
+  await open(page);
+  await original(page, pdf.name).check();
+  await original(page, "資料A.pdf").check();
+  await page.locator("[data-material-original-review]").click();
+  await submit(page).click();
+  const receipt = page.locator("[data-original-receipt]");
+  await expect(receipt).toHaveAttribute("data-registration-state", "preparing");
+
+  Object.assign(pdf, {registrationStatus: "failed", reason});
+  const failed = api.receipt.files.find(file => file.path === pdf.path);
+  const sibling = api.receipt.files.find(file => file !== failed);
+  Object.assign(failed, {status: "failed", error: reason, retryable: false});
+  sibling.status = "verifying";
+  api.receipt.state = "verifying";
+  await expect(receipt.locator("[data-rag-status=failed]")).toContainText("登録失敗");
+  await expect(receipt.locator("[data-rag-status=verifying]")).toContainText("検索への反映待ち");
+  const failedRow = page.locator('[data-material-original-status="failed"]').filter({hasText: pdf.name});
+  await expect(failedRow).toContainText(reason);
+  await expect(failedRow.getByRole("checkbox")).toBeDisabled();
+
+  sibling.status = "verified";
+  api.receipt.state = "failed";
+  await expect(receipt.getByRole("status")).toContainText("登録失敗");
+  await expect(receipt.locator("[data-original-retry], [data-original-resume]")).toHaveCount(0);
+  expect(api.retries).toHaveLength(0);
+});
+
 test("existing originals can be registered and reopened with storage uploads disabled", async ({page}) => {
   const api = await setup(page, {uploadEnabled:false, registrationEnabled:false, existingRegistrationEnabled:true,
     registrationBackground:true, mutationEnabled:false, maxFiles:8});

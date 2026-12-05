@@ -123,6 +123,9 @@ class Cloud:
             raise ConnectionError("after acceptance")
         return "test-operation"
 
+    def submission_result(self, uri, attempt_token, *, read_only=False):
+        return self.submission_state(uri, attempt_token), None
+
     def submission_state(self, uri, attempt_token):
         self.observations.append((uri, attempt_token))
         return self.ack_state if attempt_token else "unknown"

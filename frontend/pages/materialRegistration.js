@@ -5,7 +5,7 @@ const active = new Set(["preparing", "importing", "verifying"]);
 const states = new Set(["not_started", ...active, "completed", "failed"]);
 const uploadFileLabels = {
   pending: "登録準備待ち", queued: "取り込み待ち", prepared: "メタデータ準備済み", importing: "取り込み中",
-  verifying: "検索への反映待ち", verified: "RAG検索で確認済み", failed: "登録できませんでした", blocked: "今回の登録対象外",
+  verifying: "検索への反映待ち", verified: "RAG検索で確認済み", failed: "登録失敗", blocked: "今回の登録対象外",
 };
 const fileStates = new Set(Object.keys(uploadFileLabels));
 const originalFileStates = new Set(["queued", "importing", "verifying", "verified", "failed"]);
@@ -82,6 +82,7 @@ export class MaterialRegistration {
     const eligible = receipt.files.filter(row => row.status !== "blocked");
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
     const previousState = this.receipt?.state;
+    const newlyFailed = receipt.files.filter(row => row.status === "failed" && this.items.get(row.fileId)?.status !== "failed");
     const changed = Boolean(this.error) || JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
       || this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
       || this.receipt?.retryable !== receipt.retryable || receipt.files.some(row => {
@@ -93,6 +94,7 @@ export class MaterialRegistration {
     this.items = items;
     if (changed) { this.recheck = ""; this.render(); }
     if (previousState !== receipt.state && ["completed", "failed"].includes(receipt.state)) this.onSettled(receipt);
+    else if (active.has(receipt.state) && newlyFailed.length) this.onSettled({ ...receipt, files: newlyFailed });
     return changed;
   }
 
@@ -208,7 +210,7 @@ export class MaterialRegistration {
       heading = `${eligible}件の登録が完了しました`;
       detail = `登録した${eligible}件はRAG検索で確認できました。` + (excluded ? `対象外の${excluded}件は含まれていません。` : "");
     } else if (state === "failed") {
-      heading = "登録を完了できませんでした";
+      heading = "登録失敗";
       detail = h(r.error || "登録状況を再読み込みしてください。");
       const verified = r.files.filter(row => row.status === "verified").length;
       if (verified) progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
