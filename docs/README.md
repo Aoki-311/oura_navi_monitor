@@ -1,5 +1,7 @@
 # OurA Navi Monitor 文档入口
 
+[当前主线交接](handoff/MAINLINE_HANDOFF.md)与[换机入口](../START_HERE.md)记录最新交付状态、H01–H10后续顺序及历史验收范围。生产状态需按[快照](handoff/CURRENT_STATE.md)的时间刷新，早期文档中的人数和待办按后续封账回执判断。
+
 ## 权威分工
 
 - [OURA_NAVI_MONITOR_FINAL_SPEC.md](OURA_NAVI_MONITOR_FINAL_SPEC.md)：产品口径、
