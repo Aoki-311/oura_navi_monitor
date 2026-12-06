@@ -210,6 +210,7 @@ def _validate_target_service(
         label="post-promotion candidate",
         tag=CANDIDATE_TAG,
         revision=target_revision,
+        percent=100,
     )
 
 

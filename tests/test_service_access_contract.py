@@ -160,3 +160,13 @@ def test_latest_revision_desired_traffic_is_resolved_before_comparison() -> None
     after = _service(generation=8)
 
     verify(before, after, _iam(), _iam())
+
+
+def test_positive_allocations_are_compared_per_revision_after_controller_combines_rows() -> None:
+    before = _service()
+    after = _service(generation=8)
+    target = after["status"]["latestReadyRevisionName"]
+    after["spec"]["traffic"] = [{"revisionName": target, "percent": 60, "tag": "candidate"},
+                                {"revisionName": target, "percent": 40}]
+    after["status"]["traffic"] = [{"revisionName": target, "percent": 100, "tag": "candidate"}]
+    verify(before, after, _iam(), _iam())

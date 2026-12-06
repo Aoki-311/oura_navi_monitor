@@ -18,11 +18,11 @@ from app.iap_job_contract import PROJECT, PROJECT_NUMBER, REGION, WEB_SERVICE
 from app.material_registration_contract import (
     FEATURE_FLAGS, MODULE, MUTATION_JOB_ENV, MUTATION_MODULE, PRE_MATERIALS_IMAGE,
     registration_job_name, registration_peer_compatible, validate_image, validate_mutation_name,
-    material_web_container, material_web_revision,
+    material_traffic_routes, material_web_container, material_web_revision,
     retiring_web_writers, verified_mutation_job, verified_registration_job,
 )
 from scripts.release_workloads import has_rag_command_fence
-from scripts.verify_service_access_contract import require_reconciled_traffic, traffic_planes
+from scripts.verify_service_access_contract import traffic_planes
 
 LEGACY_MODULE = "app.jobs.rag_versions"
 MODULES = {MODULE, MUTATION_MODULE, LEGACY_MODULE}
@@ -31,13 +31,13 @@ JOB_PREFIX = WEB_SERVICE + "-rag-"
 
 def _routes(service):
     planes = traffic_planes(service, label=WEB_SERVICE)
-    require_reconciled_traffic(planes, label=WEB_SERVICE)
-    def endpoints(rows):
-        return sorted((r["revisionName"], r["tag"] or "", r["percent"]) for r in rows if r["tag"] or r["percent"])
-    result = endpoints(planes["status"])
-    if endpoints(planes["spec"]) != result:
-        raise ValueError("Desired and actual tagged material entry points disagree")
-    return result
+    routes = {
+        plane: material_traffic_routes((row["revisionName"], row["tag"] or "", row["percent"]) for row in rows)
+        for plane, rows in planes.items()
+    }
+    if routes["spec"] != routes["status"]:
+        raise ValueError("Desired and actual material traffic or tagged entry points disagree")
+    return routes["status"]
 
 
 def _web_ingress(gcloud, revision, name, target, image, *, rollback_manifest):
@@ -361,8 +361,11 @@ def collect_material_ingress(gcloud, *, candidate_revision, candidate_image, rol
                     "requiredJobs": {}, "reason": str(exc)}
         ingress.append(peer)
     paused = [peer for peer in ingress if peer["legacyApi"] == "startup-disabled"]
-    pending = []
-    if paused or not tolerate_unverified_peers:
+    for peer in paused:
+        peer["pauseHoldsTraffic"] = any(name == peer["revision"] and percent for name, _, percent in routes)
+    blocked_at_entry = any(not peer["registrationCompatible"] or peer.get("pauseHoldsTraffic") for peer in ingress)
+    pending, reason = None, ""
+    if not tolerate_unverified_peers or not blocked_at_entry:
         try:
             revisions = gcloud("run", "revisions", "list", f"--service={WEB_SERVICE}", f"--region={REGION}")
             pending = retiring_web_writers(revisions, names, candidate_image)
@@ -373,12 +376,11 @@ def collect_material_ingress(gcloud, *, candidate_revision, candidate_image, rol
             pending, reason = None, "Cannot verify prior web infrastructure retirement: " + str(exc)
         for peer in paused:
             peer["retiringRevisions"] = pending
-            peer["pauseHoldsTraffic"] = any(name == peer["revision"] and percent for name, _, percent in routes)
             if reason:
                 peer["compatible"] = peer["registrationCompatible"] = False
                 peer["reason"] = reason
     return {"serviceGeneration": service["metadata"]["generation"], "routes": routes,
-            "ingress": ingress, "retiringRevisions": pending}
+            "ingress": ingress, "retiringRevisions": pending, "retirementCheckReason": reason}
 
 
 def governed_job_read(credentials, name):
@@ -409,6 +411,12 @@ def _selected_jobs(web, jobs, image, read_job):
     return receipts
 
 
+def verify_material_routes_unchanged(gcloud, web):
+    after = gcloud("run", "services", "describe", WEB_SERVICE, f"--region={REGION}")
+    if after["metadata"]["generation"] != web["serviceGeneration"] or _routes(after) != web["routes"]:
+        raise ValueError("Service routing changed while reading material writers; repeat the check")
+
+
 def collect_material_writers(gcloud, firestore, *, candidate_revision, candidate_image,
                              list_operations, read_job, rollback_manifest=None):
     web = collect_material_ingress(gcloud, candidate_revision=candidate_revision, candidate_image=candidate_image,
@@ -417,9 +425,7 @@ def collect_material_writers(gcloud, firestore, *, candidate_revision, candidate
     legacy = legacy_work(firestore)
     jobs, operations, active = _job_inventory(gcloud, list_operations)
     selected = _selected_jobs(web, jobs, candidate_image, read_job)
-    after = gcloud("run", "services", "describe", WEB_SERVICE, f"--region={REGION}")
-    if after["metadata"]["generation"] != web["serviceGeneration"] or _routes(after) != web["routes"]:
-        raise ValueError("Service routing changed while reading material writers; repeat the check")
+    verify_material_routes_unchanged(gcloud, web)
     return {"candidateRevision": candidate_revision, "candidateImage": candidate_image,
             "capturedAt": datetime.now(timezone.utc).isoformat(), **web, "jobs": jobs, "activeExecutions": active,
             "selectedJobs": selected, "activeWebRequests": active_requests, "pendingOperations": operations, "legacyWork": legacy,
@@ -433,9 +439,11 @@ def require_material_cutover(report):
     blockers = []
     if report.get("unfencedRagRevisions"):
         blockers.append("Retire old writable document ingress: " + ", ".join(report["unfencedRagRevisions"]))
-    retiring = set(report.get("retiringRevisions", []))
+    if report.get("retiringRevisions") is None:
+        blockers.append(report.get("retirementCheckReason") or "Prior web infrastructure retirement was not verified")
+    retiring = set(report.get("retiringRevisions") or [])
     for web in report["ingress"]:
-        retiring.update(web.get("retiringRevisions", []))
+        retiring.update(web.get("retiringRevisions") or [])
         if not web["compatible"]:
             detail = (": " + web["reason"]) if web.get("reason") else ""
             blockers.append(f"Unverified material writer on a reachable revision: {web['revision']}{detail}")

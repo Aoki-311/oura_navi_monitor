@@ -224,15 +224,14 @@ def traffic_planes(
 def positive_traffic(
     rows: list[dict[str, Any]], *, label: str
 ) -> list[dict[str, Any]]:
-    normalized = [
-        {"revisionName": row["revisionName"], "percent": row["percent"]}
-        for row in rows
-        if row["percent"] > 0
-    ]
-    normalized.sort(key=lambda row: (row["revisionName"], row["percent"]))
-    if sum(row["percent"] for row in normalized) != 100:
+    allocations: dict[str, int] = {}
+    for row in rows:
+        if row["percent"]:
+            revision = row["revisionName"]
+            allocations[revision] = allocations.get(revision, 0) + row["percent"]
+    if sum(allocations.values()) != 100:
         raise ValueError(label + " positive traffic does not total 100 percent")
-    return normalized
+    return [{"revisionName": revision, "percent": allocations[revision]} for revision in sorted(allocations)]
 
 
 def require_reconciled_traffic(
@@ -253,7 +252,7 @@ def require_exact_tagged_revision(
     revision: str,
     percent: int = 0,
 ) -> dict[str, dict[str, Any]]:
-    """Require one explicitly pinned tagged revision in both traffic planes."""
+    """Verify the tag's pinned target and the total share routed to that revision."""
 
     if not isinstance(tag, str) or not tag:
         raise ValueError(label + " traffic tag is invalid")
@@ -279,7 +278,10 @@ def require_exact_tagged_revision(
                 label
                 + f" {display_plane} traffic tag is not pinned to the exact revision"
             )
-        if row.get("percent") != percent:
+        # The controller can attach the tag to a positive allocation even when
+        # the spec describes the alias and its revision's share separately.
+        revision_percent = sum(item["percent"] for item in planes[plane] if item["revisionName"] == revision)
+        if revision_percent != percent:
             if percent == 0:
                 raise ValueError(
                     label
@@ -287,7 +289,7 @@ def require_exact_tagged_revision(
                 )
             raise ValueError(
                 label
-                + f" {display_plane} tagged traffic percentage is not {percent}"
+                + f" {display_plane} tagged revision's total traffic is not {percent}%"
             )
         matched[plane] = row
     return matched

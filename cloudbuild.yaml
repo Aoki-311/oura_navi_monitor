@@ -185,6 +185,7 @@ steps:
           --region "${_REGION}" \
           --platform managed \
           --service-account "${_RUNTIME_SERVICE_ACCOUNT}" \
+          --min=1 \
           --no-traffic \
           --tag candidate \
           --revision-suffix "$${revision_suffix}" \

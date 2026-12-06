@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 import os
 from types import SimpleNamespace
 
@@ -8,7 +9,8 @@ from app import material_registration_contract as contract
 from app.iap_job_contract import JOB_ACCOUNT, PROJECT_NUMBER, REGION, WEB_ACCOUNT, WEB_SERVICE
 from app.release_scope import MONITOR_RELEASE_OWNER, service_lock_document_id
 from scripts import material_writer_preflight as audit
-from scripts.release_workloads import RAG_FENCE_ENV, RAG_FENCE_VERSION, RAG_JOB
+from scripts.promotion_receipt_state import _validate_target_service
+from scripts.release_workloads import RAG_FENCE_ENV, RAG_FENCE_VERSION, RAG_JOB, record_candidate_material_access
 
 IMAGE = contract.IMAGE_REPOSITORY + "@sha256:" + "a" * 64
 OLD = contract.IMAGE_REPOSITORY + "@sha256:" + "b" * 64
@@ -136,6 +138,75 @@ class Cloud:
         return audit.collect_material_writers(self.call, self.fs, candidate_revision=TARGET, candidate_image=IMAGE, list_operations=self.list_operations, read_job=self.read_job)
 
 
+def test_promoted_candidate_alias_is_one_writer_but_no_longer_a_zero_traffic_candidate(tmp_path):
+    # The promoted service's request and Cloud Run readback encode the same
+    # candidate alias and 100% allocation on two rows and one row respectively.
+    cloud = Cloud(upload=True)
+    cloud.service["metadata"]["name"] = WEB_SERVICE
+    cloud.service["spec"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate"},
+                                        {"revisionName": TARGET, "percent": 100}]
+    cloud.service["status"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate", "percent": 100}]
+    del cloud.revisions[PREVIOUS]
+
+    report = cloud.inventory()
+    audit.require_material_cutover(report)
+    assert report["routes"] == [(TARGET, "", 100), (TARGET, "candidate", 0)]
+    assert [row["revision"] for row in report["ingress"]] == [TARGET]
+    assert report["ingress"][0]["registrationCompatible"]
+    assert report["ingress"][0]["flags"]["MATERIAL_STORAGE_UPLOAD_ENABLED"]
+    _validate_target_service(cloud.service, project=contract.PROJECT, region=REGION,
+                             service_name=WEB_SERVICE, target_revision=TARGET)
+    with pytest.raises(ValueError, match="zero-traffic"):
+        record_candidate_material_access(cloud.call, TARGET, IMAGE, 1, tmp_path / "readback.json")
+    assert not (tmp_path / "readback.json").exists()
+
+
+def test_tag_moving_to_a_different_revision_is_still_a_routing_conflict():
+    cloud = Cloud()
+    cloud.service["status"]["traffic"] = [{"revisionName": PREVIOUS, "percent": 100, "tag": "candidate"}]
+    with pytest.raises(ValueError, match="entry points disagree"):
+        cloud.inventory()
+
+
+@pytest.mark.parametrize("old_revision", ["active", "unverified", "retired"])
+def test_candidate_and_strict_release_check_old_processes_even_without_a_tag(tmp_path, old_revision):
+    cloud = Cloud(upload=True)
+    prior = WEB_SERVICE + "-draining"
+    cloud.revisions[prior] = revision(prior, OLD, {})
+    if old_revision == "retired":
+        cloud.revisions[prior]["status"]["conditions"] = [{"type": "Active", "status": "False", "reason": "Retired"}]
+
+    def read(*parts):
+        if parts[:3] == ("run", "revisions", "list") and old_revision == "unverified":
+            raise ValueError("Revision inventory not available")
+        return cloud.call(*parts)
+
+    output = tmp_path / "candidate.json"
+    record_candidate_material_access(read, TARGET, IMAGE, 1, output)
+    candidate = json.loads(output.read_text())
+    allowed = old_revision == "retired"
+    assert candidate["registrationCompatibility"] == ("compatible" if allowed else "browse-only")
+    if allowed:
+        assert not candidate["retirementCheckReason"]
+    else:
+        assert (prior if old_revision == "active" else "not available") in candidate["retirementCheckReason"]
+
+    # The formal URL and the candidate alias have converged. The old process
+    # remains relevant even though both URLs now target the same new revision.
+    cloud.service["spec"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate"},
+                                        {"revisionName": TARGET, "percent": 100}]
+    cloud.service["status"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate", "percent": 100}]
+    def strict():
+        report = audit.collect_material_writers(read, cloud.fs, candidate_revision=TARGET, candidate_image=IMAGE,
+                                              list_operations=cloud.list_operations, read_job=cloud.read_job)
+        audit.require_material_cutover(report)
+    if allowed:
+        strict()
+    else:
+        with pytest.raises(ValueError, match=prior if old_revision == "active" else "not available"):
+            strict()
+
+
 @pytest.mark.parametrize(("upload", "mutate"), [(False, False), (True, False), (True, True)])
 def test_first_cutover_inventories_originals_upload_and_versioned_workers(upload, mutate):
     cloud = Cloud(upload=upload, mutate=mutate)
@@ -250,6 +321,24 @@ def test_routing_change_while_draining_requires_another_preflight():
     with pytest.raises(ValueError, match="routing changed"):
         audit.collect_material_writers(race, cloud.fs, candidate_revision=TARGET, candidate_image=IMAGE,
                                       list_operations=cloud.list_operations, read_job=cloud.read_job)
+
+
+def test_candidate_receipt_refuses_promotion_during_retirement_inventory(tmp_path):
+    cloud = Cloud(upload=True)
+
+    def read(*parts):
+        result = cloud.call(*parts)
+        if parts[:3] == ("run", "revisions", "list"):
+            cloud.service["metadata"]["generation"] = cloud.service["status"]["observedGeneration"] = 2
+            cloud.service["spec"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate"},
+                                                {"revisionName": TARGET, "percent": 100}]
+            cloud.service["status"]["traffic"] = [{"revisionName": TARGET, "tag": "candidate", "percent": 100}]
+        return result
+
+    output = tmp_path / "candidate.json"
+    with pytest.raises(ValueError, match="routing changed"):
+        record_candidate_material_access(read, TARGET, IMAGE, 1, output)
+    assert not output.exists()
 
 
 def pending_op(kind="Execution", **meta):

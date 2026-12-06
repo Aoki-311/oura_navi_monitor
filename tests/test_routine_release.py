@@ -64,7 +64,7 @@ class FakeCloud:
         return {"candidateImage": self.m["image"],
                 "ingress": [{"revision": self.m["revision"], "compatible": True, "legacyApi": "service-lock",
                              "flags": {}, "requiredJobs": {}}],
-                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [],
+                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [], "retiringRevisions": [],
                 "legacyWork": {"pendingCommands": False, "leasedLibraries": []}}
 
     def inventory(self):
@@ -484,14 +484,18 @@ def real_invariant_fixture(tmp_path, monkeypatch):
     return m, live, state_for(m, live, "freeze")
 
 
-@pytest.mark.parametrize("phase", ["candidate", "promoted"])
+@pytest.mark.parametrize("phase", ["candidate", "promoted", "promoted-merged"])
 def test_real_invariant_accepts_candidate_zero_and_promoted_tag_hundred(tmp_path, monkeypatch, phase):
     m, live, state = real_invariant_fixture(tmp_path, monkeypatch)
-    if phase == "promoted":
+    promoted = phase != "candidate"
+    if promoted:
         traffic = [{"revisionName": m["revision"], "percent": 100, "tag": "candidate"}]
         live["service"]["spec"]["traffic"] = copy.deepcopy(traffic)
         live["service"]["status"]["traffic"] = copy.deepcopy(traffic)
-    r.check_invariant(state, live, reader_promoted=phase == "promoted", new_job=phase == "promoted")
+    if phase == "promoted-merged":
+        live["service"]["spec"]["traffic"] = [{"revisionName": m["revision"], "tag": "candidate"},
+                                              {"revisionName": m["revision"], "percent": 100}]
+    r.check_invariant(state, live, reader_promoted=promoted, new_job=promoted)
 
 
 @pytest.mark.parametrize("drift", ["iam", "access", "job-env", "image", "schedule", "dts-enable", "dts-v2-schedule", "dts-query", "dependency"])

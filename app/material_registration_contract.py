@@ -41,6 +41,30 @@ uvicorn.run("app.main:app", host="0.0.0.0", port=int(os.environ.get("PORT", "808
 """]
 
 
+def material_traffic_routes(rows):
+    """Represent reachable tags and a revision's total traffic independently.
+
+    Cloud Run can attach the entire revision share to a tag in its status
+    even when the service requested that share on a separate untagged row.
+    """
+    shares = {}
+    tags = {}
+    for revision, tag, percent in rows:
+        if type(percent) is not int or not 0 <= percent <= 100:
+            raise ValueError("Invalid traffic allocation")
+        if percent:
+            shares[revision] = shares.get(revision, 0) + percent
+        if tag:
+            if tag in tags:
+                raise ValueError("Duplicate traffic tag")
+            tags[tag] = revision
+    if sum(shares.values()) != 100:
+        raise ValueError("Incomplete traffic allocation")
+    routes = [(revision, "", percent) for revision, percent in shares.items()]
+    routes.extend((revision, tag, 0) for tag, revision in tags.items())
+    return sorted(routes)
+
+
 def reviewed_pause_flags(image, env):
     if image != PAUSABLE_MATERIAL_IMAGE or not isinstance(env, list):
         return False
@@ -68,10 +92,13 @@ def retiring_web_writers(rows, routes, candidate_image):
     found = set()
     pending = []
     for row in rows:
-        meta, status = row.get("metadata") or {}, row.get("status") or {}
+        if not isinstance(row, dict) or not isinstance(row.get("metadata"), dict):
+            raise ValueError("Invalid entry in Monitor revision inventory")
+        meta, status = row["metadata"], row.get("status") or {}
         name = meta.get("name", "")
         labels = meta.get("labels") or {}
-        if (not isinstance(name, str) or not re.fullmatch(re.escape(WEB_SERVICE) + r"-[a-z0-9-]+", name)
+        if (not isinstance(labels, dict) or not isinstance(status, dict)
+                or not isinstance(name, str) or not re.fullmatch(re.escape(WEB_SERVICE) + r"-[a-z0-9-]+", name)
                 or name in found or meta.get("namespace") != PROJECT_NUMBER
                 or labels.get("serving.knative.dev/service") != WEB_SERVICE
                 or labels.get("cloud.googleapis.com/location") != REGION):
@@ -83,9 +110,12 @@ def retiring_web_writers(rows, routes, candidate_image):
             web, actual, paused = material_web_revision(row.get("spec") or {}, status)
             if paused or registration_peer_compatible(candidate_image, actual, web.get("env", [])):
                 continue
-        except ValueError:
+        except (ValueError, AttributeError, TypeError):
             pass  # Unknown code or entrypoint must have retired before promotion.
-        active = [item for item in status.get("conditions") or [] if item.get("type") == "Active"]
+        conditions = status.get("conditions") or []
+        if not isinstance(conditions, list) or not all(isinstance(item, dict) for item in conditions):
+            raise ValueError("Invalid conditions in Monitor revision inventory")
+        active = [item for item in conditions if item.get("type") == "Active"]
         if len(active) != 1 or active[0].get("status") != "False" or active[0].get("reason") != "Retired":
             pending.append(name)
     if not set(routes) <= found:

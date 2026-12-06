@@ -61,8 +61,13 @@ def test_release_steps_use_actual_routed_images_and_the_selected_job(tmp_path, m
     reads = []
     def gcloud(command, **kwargs):
         reads.append(command)
-        assert command[:2] == ["gcloud", "run"] and command[3] == "describe"
-        payload = {WEB_SERVICE: service, TARGET: candidate, PRODUCTION: old}[command[4]]
+        assert command[:2] == ["gcloud", "run"]
+        if command[2:4] == ["revisions", "list"]:
+            assert expected == "compatible"
+            payload = [candidate, old]
+        else:
+            assert command[3] == "describe"
+            payload = {WEB_SERVICE: service, TARGET: candidate, PRODUCTION: old}[command[4]]
         return SimpleNamespace(stdout=json.dumps(payload))
     monkeypatch.setattr(web.subprocess, "run", gcloud)
     for name, data in (("revision", candidate), ("service", service), ("iam", {"bindings": []})):
@@ -79,7 +84,8 @@ def test_release_steps_use_actual_routed_images_and_the_selected_job(tmp_path, m
     assert job_spec(IMAGE, upload_enabled=upload)["name"].endswith("/" + selected)
     assert next(row for row in report["ingress"] if row["revision"] == TARGET)["requiredJobs"] == {
         selected: "app.jobs.material_registration"}
-    assert {command[4] for command in reads} == {WEB_SERVICE, TARGET, PRODUCTION}
+    assert {command[4] for command in reads if command[3] == "describe"} == {WEB_SERVICE, TARGET, PRODUCTION}
+    assert any(command[3] == "list" for command in reads) == (expected == "compatible")
 
 
 @pytest.mark.parametrize("mode", ["existing-only", "upload-and-register"])
@@ -122,5 +128,7 @@ def test_candidate_shell_steps_pass_the_same_mode_without_needing_a_mutation_pin
     assert len(mutation) == (0 if mode == "existing-only" else 2)
     assert (tmp_path / "monitor-mutation-job.txt").exists() == bool(mutation)
     assert sum("--mutation-job test-mutation" in call for call in calls) == len(mutation)
-    assert any("run deploy " in call and "--no-traffic --tag candidate" in call for call in calls)
+    deploy, = (call for call in calls if call.startswith("run deploy "))
+    assert "--no-traffic --tag candidate" in deploy
+    assert "--min=1" in deploy.split() and "--min-instances" not in deploy
     assert not any("update-traffic" in call or "jobs execute" in call for call in calls)

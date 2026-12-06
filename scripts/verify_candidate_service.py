@@ -147,10 +147,6 @@ def _candidate_traffic_rows(
         target_rows = [
             item for item in rows if item.get("revisionName") == expected_revision
         ]
-        if any(item["percent"] > 0 for item in target_rows):
-            raise ValueError(
-                f"candidate {plane} traffic unexpectedly gives the revision production traffic"
-            )
         if len(target_rows) != 1:
             raise ValueError(
                 f"candidate {plane} revision traffic must resolve exactly once"

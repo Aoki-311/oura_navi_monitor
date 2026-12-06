@@ -151,7 +151,7 @@ def has_rag_command_fence(revision):
 
 
 def record_candidate_material_access(gcloud, revision, image, generation, output):
-    from scripts.material_writer_preflight import collect_material_ingress
+    from scripts.material_writer_preflight import collect_material_ingress, verify_material_routes_unchanged
     inventory = collect_material_ingress(gcloud, candidate_revision=revision, candidate_image=image,
                                          tolerate_unverified_peers=True)
     routes = inventory["routes"]
@@ -164,11 +164,13 @@ def record_candidate_material_access(gcloud, revision, image, generation, output
                for row in peers):
         raise ValueError("The candidate's own revision cannot accept registrations with this release configuration")
     blocked = [row["revision"] for row in peers if not row["registrationCompatible"] or row.get("pauseHoldsTraffic")]
-    status = "browse-only" if blocked else "compatible"
+    status = "browse-only" if blocked or inventory["retirementCheckReason"] else "compatible"
     report = {**inventory, "candidateRevision": revision, "candidateImage": image,
               "registrationCompatibility": status, "incompatibleRevisions": blocked}
+    verify_material_routes_unchanged(gcloud, inventory)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"candidateMaterialCompatibility": status, "routes": inventory["routes"],
+                      "retirementCheckReason": inventory["retirementCheckReason"],
                       "revisions": [{"revision": row["revision"], "image": row["image"],
                                      "compatible": row["registrationCompatible"]} for row in peers]}))
 

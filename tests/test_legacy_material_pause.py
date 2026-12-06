@@ -106,6 +106,37 @@ def test_unroute_alone_does_not_prove_a_legacy_process_finished():
     audit.require_material_cutover(cloud.inventory())
 
 
+@pytest.mark.parametrize("bad_row", [None, {"metadata": "unknown"}])
+def test_malformed_revision_inventory_is_unverified(bad_row):
+    with pytest.raises(ValueError, match="revision inventory"):
+        contract.retiring_web_writers([bad_row], [NEW], IMAGE)
+
+
+def test_same_revision_alias_waits_for_old_writer_to_finish(routing, monkeypatch):
+    service, _, _, _ = routing
+    service.update(traffic=[{"tag": "candidate", "revision": NEW}, {"percent": 100, "revision": NEW}],
+                   trafficStatuses=[{"tag": "candidate", "percent": 100, "revision": NEW}])
+    running = revision(EARLIER, PAUSE_IMAGE, contract.FEATURE_FLAGS)
+    running["status"]["conditions"] = [{"type": "Active", "status": "True"}]
+    listed = []
+    with ingress.authenticated_session() as original:
+        def get(url, **kwargs):
+            if url != ingress.REVISIONS:
+                return original.get(url, **kwargs)
+            listed.append(url)
+            data = {"kind": "RevisionList", "items": [revision(NEW, IMAGE, {}), running]}
+            return SimpleNamespace(json=lambda: data, raise_for_status=lambda: None)
+        monkeypatch.setattr(ingress, "authenticated_session", lambda: nullcontext(SimpleNamespace(get=get)))
+        assert ingress.registration_access_reason() == ingress.MIXED
+        running["status"]["conditions"] = [RETIRED]
+        assert ingress.registration_access_reason() == ""
+        assert ingress.registration_access_reason() == ""
+        assert len(listed) == 2
+        service.update(generation="13", observedGeneration="13")
+        assert ingress.registration_access_reason() == ""
+        assert len(listed) == 3
+
+
 def test_candidate_preview_stays_readonly_then_retained_paused_tag_is_rechecked(routing, revision_options, monkeypatch):
     service, _, _, extra = routing
     revision_options[OLD] = {"actual": PAUSE_IMAGE, "container": {"command": contract.PAUSED_LEGACY_COMMAND,

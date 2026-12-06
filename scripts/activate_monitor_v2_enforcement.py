@@ -111,7 +111,7 @@ def _require_exact_target_traffic(
         label="Cloud Run service",
         tag=_CANDIDATE_TAG,
         revision=target_revision,
-        percent=0,
+        percent=100,
     )
 
 

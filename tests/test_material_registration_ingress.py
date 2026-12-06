@@ -41,6 +41,13 @@ def routing(monkeypatch, revision_options):
         calls.append(url)
         if url == ingress.RUN + ingress.SERVICE_PATH:
             data = {"traffic": service["trafficStatuses"], **service}
+        elif url == REVISIONS:
+            # The revision inventory is independent of the tagged endpoints.
+            data = {"kind": "RevisionList", "items": [
+                {"metadata": {"name": name, "namespace": PROJECT_NUMBER, "labels": {
+                    "cloud.googleapis.com/location": REGION, "serving.knative.dev/service": ingress.SERVICE}},
+                 "status": {"conditions": [{"type": "Active", "status": "False", "reason": "Retired"}]}}
+                for name in markers]}
         else:
             rev = url.rsplit("/", 1)[-1]
             marker = markers[rev]
@@ -65,8 +72,10 @@ def routing(monkeypatch, revision_options):
     monkeypatch.setenv(ingress.IMAGE_ENV, IMAGE)
     monkeypatch.setattr(ingress, "authenticated_session", lambda: nullcontext(SimpleNamespace(get=get)))
     ingress._revision_binding.cache_clear()
+    ingress._verify_retired_generation.cache_clear()
     yield service, markers, calls, extra
     ingress._revision_binding.cache_clear()
+    ingress._verify_retired_generation.cache_clear()
 
 
 @pytest.mark.parametrize("old_percent", [0, 50, 100])
@@ -81,6 +90,56 @@ def test_mixed_routes_keep_candidate_read_only_until_every_entry_is_compatible(r
     calls.clear()
     assert ingress.registration_access_reason() == ""
     assert calls == [ingress.RUN + ingress.SERVICE_PATH]
+
+
+def test_formal_and_candidate_alias_after_cutover(routing, monkeypatch):
+    # Cloud Run v2 readback, Monitor service generation 113 on 2026-12-06.
+    revision = ingress.SERVICE + "-c86bd92-c764fcaf"
+    service, markers, calls, _ = routing
+    markers[revision] = "2"
+    monkeypatch.setenv("K_REVISION", revision)
+    route = {"revision": revision, "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"}
+    service.update(
+        generation="113", observedGeneration="113",
+        traffic=[{**route, "tag": "candidate"}, {**route, "percent": 100}],
+        trafficStatuses=[{**route, "tag": "candidate", "percent": 100}],
+    )
+    assert ingress._targets(service) == {revision: 100}
+    assert ingress.registration_access_reason() == ""
+    assert calls.count(f"{REVISIONS}/{revision}") == 1
+
+
+@pytest.mark.parametrize("observed", [
+    # Correct percentages, but the tagged URL moved to the other revision.
+    [{"revision": OLD, "tag": "candidate", "percent": 30}, {"revision": NEW, "percent": 70}],
+    # Correct tag, different traffic percentages.
+    [{"revision": NEW, "tag": "candidate", "percent": 30}, {"revision": OLD, "percent": 70}],
+    # An ambiguous tag, even if both entries claim the same revision.
+    [{"revision": NEW, "tag": "candidate", "percent": 70}, {"revision": OLD, "percent": 30},
+     {"revision": NEW, "tag": "candidate"}],
+])
+def test_same_total_cannot_hide_a_route_conflict(routing, observed):
+    service, _, _, _ = routing
+    service.update(
+        traffic=[{"revision": NEW, "tag": "candidate"}, {"revision": NEW, "percent": 70},
+                 {"revision": OLD, "percent": 30}],
+        trafficStatuses=observed,
+    )
+    assert ingress.registration_access_reason() == ingress.UNVERIFIED
+
+
+def test_cutover_during_revision_inventory_is_rechecked(routing, monkeypatch):
+    service, _, _, _ = routing
+    service["trafficStatuses"] = [{"revision": NEW, "percent": 100, "tag": "candidate"}]
+    with ingress.authenticated_session() as original:
+        def get(url, **kwargs):
+            if url == REVISIONS:
+                service.update(generation="13", observedGeneration="13", trafficStatuses=[
+                    {"revision": OLD, "percent": 100}, {"revision": NEW, "tag": "candidate"}])
+            return original.get(url, **kwargs)
+        monkeypatch.setattr(ingress, "authenticated_session", lambda: nullcontext(SimpleNamespace(get=get)))
+        assert ingress.registration_access_reason() == ingress.UNVERIFIED
+        assert ingress.registration_access_reason() == ingress.MIXED
 
 
 @pytest.mark.parametrize("changes", [

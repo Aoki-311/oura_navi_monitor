@@ -229,7 +229,7 @@ class Provider:
         return {"candidateImage": self.m["image"],
                 "ingress": [{"revision": self.m["revision"], "compatible": True, "legacyApi": "service-lock",
                              "flags": {}, "requiredJobs": {}}],
-                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [],
+                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [], "retiringRevisions": [],
                 "legacyWork": {"pendingCommands": False, "leasedLibraries": []}}
 
     def inventory(self):
