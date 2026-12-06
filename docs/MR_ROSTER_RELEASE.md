@@ -4,7 +4,28 @@
 
 1. 向 `main` 推送后，按现有 Cloud Build 流程审批。构建执行后端、浏览器及镜像检查，再把新版部署到生产 Monitor 服务的 `candidate` 标签，分配 0% 正式流量。
 2. 发布人读回构建结果、Git 提交、镜像摘要、运行账号和正式流量，把就绪的 revision 名称交给切流量的管理员。
-3. 管理员在 Cloud Run 的 `oura-navi-monitor` 服务选择「管理流量」，把 100% 分给该 revision 并保存。随后用平时的 Monitor 网址登录，确认总览、个人分析、管理页及 CSV 实际下载。也可以在切流量前用标签网址预览。
+3. 涉及资料操作的网页切换，应安排资料停写窗口。在窗口内用下列只读命令重新核对正式网址、全部标签、尚在处理的资料请求和 Job。`$CANDIDATE_REVISION` 和 `$MONITOR_IMAGE` 取自本次构建回执，`$WRITER_EVIDENCE` 指向本次新核对文件。发现不兼容入口、在途任务或读取失败时先保留当前流量；恢复时用新文件重新核对。控制台切流不会自动调用这项检查，核对后到切换结束期间要保持停写。
+
+   ```sh
+   python scripts/material_writer_preflight.py \
+     --candidate-revision "$CANDIDATE_REVISION" --candidate-image "$MONITOR_IMAGE" \
+     --credential-file "$RELEASE_CREDENTIAL" --evidence-file "$WRITER_EVIDENCE"
+   ```
+
+4. 核对通过后，管理员在 Cloud Run 的 `oura-navi-monitor` 服务选择「管理流量」，把 100% 分给核对过的 revision。随后用原网址验收。联合发布的 `promote-reader` 步骤会持锁执行同一项检查。
+
+### 正式网页仍用 88e2447 时的资料停写窗口
+
+1. 用正式网页当前 revision 的 Cloud Run JSON 回读运行 `python -m scripts.prepare_material_intake_pause --revision-file "$OLD_WEB_JSON"`。它在本地生成要修改的设置。获准停写时，从该正式配置复制一份 revision，固定输出中的旧镜像摘要，采用完整的 `command` 和 `args`，按 `updateEnv` 逐项更新三个资料开关。其他网页设置沿用这份正式配置。启动命令保留旧接口的查询功能，移除其资料写入入口。仅关闭三个开关仍会留下旧换版接口。
+2. 在获准的停写窗口内，让旧镜像的暂停用 revision 承接正式网址。检查全部标签。原来的可写 revision 即使只剩一个 0% 标签，也还可以受理。切换检查会核实各入口实际使用的镜像、启动命令和开关。
+3. 等平台确认先前的可写网页实例已经退出，并让已经提交的任务自然结束。重新运行上面的只读检查。查看同一份报告中的网页请求、Job 交接标记、旧命令、库占用、Cloud Run 启动操作和正在执行的 Job。一个申请可能同时出现在网页和 Job 两处，各项数量按来源分别计算。候选可先构建为 0%。暂停用旧版仍持有正式流量时，候选资料入口保持只读。[Cloud Run 版本状态说明](https://docs.cloud.google.com/run/docs/managing/revisions)
+4. 若某份申请已经重试成功，报告仍列出旧的 `job_handoff`，从该行复制 `receiptPath`、`dispatchToken`，用下列命令核对。它会核对同一申请的已完成回执、旧执行以及成功接手的执行。输出 `verified` 后，经授权在同一命令末尾加 `--apply`，只清除该版本的旧标记；已清除时返回 `absent`。输出 `blocked` 时保留原标记，根据具体原因查证。不要手工删除标记或重复登记资料。随后再跑一次完整检查，保存新的只读报告。
+
+   ```sh
+   python -m scripts.reconcile_material_handoffs \
+     --credential-file "$RELEASE_CREDENTIAL" \
+     --receipt "$RECEIPT_PATH" --dispatch-token "$STALE_TOKEN"
+   ```
 
 这条流程只发布网页。现有统计定时任务照常运行，资料换版 Job 和人员 IAP 联动另行启用。
 

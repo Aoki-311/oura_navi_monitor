@@ -30,7 +30,8 @@ def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_docu
 
     old = item.get("old")
     if old is not None:
-        if (not isinstance(old_document, dict) or not replacement_metadata_supported(old_document)
+        if (not isinstance(old_document, dict) or not isinstance(old, dict)
+                or not replacement_metadata_supported(old_document, allowed_self_parent=old.get("docId"))
                 or old_document.get("id") != old.get("docId")
                 or not business_file(lib, old["path"])
                 or (old_document.get("content") or {}).get("uri") != f"gs://{lib.bucket}/{old['path']}"):

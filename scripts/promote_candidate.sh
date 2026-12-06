@@ -317,6 +317,14 @@ fi
 
 UPDATE_RETURN_CODE=-1
 if [[ "${PROMOTION_STATE}" == "pre" ]]; then
+  # Material libraries belong to the production Monitor. The candidate and
+  # every live writer are read again under the same lock as the traffic change.
+  if [[ "${PROJECT_ID}" == "lcs-developer-483404" && "${SERVICE_NAME}" == "oura-navi-monitor" ]]; then
+    [[ "${REGION}" == "us-central1" ]] || { echo "Unexpected Monitor region" >&2; exit 2; }
+    python3 "${ROOT_DIR}/scripts/material_writer_preflight.py" \
+      --candidate-revision "${REVISION}" --candidate-image "${EXPECTED_IMAGE}" \
+      --credential-file "${CREDENTIAL_FILE}" --evidence-file "${SNAPSHOT_OUTPUT}.material-writers.$(date -u +%Y%m%dT%H%M%SZ).$$.json"
+  fi
   # This is the actual traffic authorization point. Recompute freshness from
   # the exact receipt bytes bound into the durable intent after every slow
   # lock-held readback and immediately before update-traffic. Failure retains

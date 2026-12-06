@@ -2,18 +2,23 @@ import { escapeHtml as h } from "../components/dom.js";
 import { metadataReviewMarkup, validMetadataReview } from "./materialMetadataReview.js";
 import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 
+export const restorationLabels = {
+  awaiting_restore: "旧版の復元待ち", restoring_source: "旧版の原本を復旧中",
+  removing_candidate: "新版の検索登録を取り消し中", verifying_restoration: "旧版の原本と検索結果を照合中"
+};
 const stageLabels = {
   queued: "開始待ち", freezing: "旧版と復旧用の原本を確認中", promoting: "新版の原本を保存中",
-  submitting: "新版の登録情報を送信中", awaiting_import: "新版を検索に登録中", verifying_new: "新版の検索結果を確認中",
+  submitting: "新版の登録状況を確認中", awaiting_import: "新版を検索に登録中", verifying_new: "検索への反映待ち",
   removing_old_document: "旧版の検索登録を削除中", removing_old_source: "旧版の原本を整理中",
+  deleting_source: "原本の版と保護設定を確認して削除中", deleting_document: "文書IDを照合して検索登録を削除中",
   verifying_absence: "旧版が検索結果から消えたことを確認中", completed: "確認完了",
-  reviewing_metadata: "登録内容の確認待ち", restoring_source: "旧版の原本を復旧中",
-  removing_candidate: "新版の検索登録を取り消し中", verifying_restoration: "旧版の原本と検索結果を照合中",
+  reviewing_metadata: "登録内容の確認待ち", ...restorationLabels,
   restored: "旧版の原本と検索登録を確認しました", verifying_retained_original: "更新された原本と検索結果を確認中"
 };
 const operationNames = {replace: "差し替え", delete: "削除"};
 const states = new Set(["running", "failed", "completed", "reviewing_metadata", "restored"]);
 const itemStates = new Set(["pending", ...states]);
+class MutationConnectionError extends Error {}
 const validId = id => typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
 const statusError = "受付の内容を確認できません。状況を再読み込みしてください。";
 const control = (attr, text, primary = false, disabled = false) =>
@@ -25,6 +30,20 @@ function displayTime(value) {
 }
 const stateLabel = { running: "未完了", completed: "完了", failed: "要確認", reviewing_metadata: "登録内容の確認待ち", restored: "処理済み（旧版を保持）" };
 const finished = state => state === "completed" || state === "restored";
+export function fileStatus(file, action) {
+  if (file.supersededBy) return "この版は後続の受付で処理済みです。";
+  if (file.archivedOriginal) return "当時の受付記録です。現在の原本は更新または移動されています。";
+  if (file.status === "failed")
+    return ["parse_failure", "import_rejected"].includes(file.errorKind) ? "登録失敗" : "要確認";
+  if (file.stage === "restored" && file.keptCurrentOriginal) return "更新後の原本を保持しました";
+  if (action === "replace" && file.stage === "deleting_source") {
+    return file.newPath && materialPathKey(file.newPath) === materialPathKey(file.path)
+      ? "同じ場所に保存した新版を確認中" : "旧版の原本と保護設定を確認して削除中";
+  }
+  if (action === "replace" && file.stage === "deleting_document") return "旧版の文書IDを照合して検索登録を削除中";
+  if (action === "replace" && file.stage === "restored" && file.restoredReplacement) return "旧版に復元済み";
+  return stageLabels[file.stage];
+}
 const allowedRepairs = new Set(["reselect", "restore", "correct", "retain"]);
 const recoveryNames = {reselect: "現在の原本を再確認", restore: "旧版に戻す", correct: "修正版をアップロード",
   retain: "更新された原本を残して終了"};
@@ -60,23 +79,26 @@ function validate(lib, receipt, expectedId, plan) {
 }
 
 export class MaterialMutations {
-  constructor(library, background, signal, render, onDenied, onComplete, stageCorrection) {
+  constructor(library, background, signal, render, onDenied, onComplete, stageCorrection, onFilesChanged) {
     this.library = library;
     this.background = background;
     this.render = render;
     this.onDenied = onDenied;
     this.onComplete = onComplete;
+    this.onFilesChanged = onFilesChanged;
     this.stageCorrection = stageCorrection;
     this.controller = new AbortController();
     this.signal = AbortSignal.any([signal, this.controller.signal]);
     this.signal.addEventListener("abort", () => clearTimeout(this.timer), {once: true});
     document.addEventListener("visibilitychange", () => this.watch(0), {signal: this.signal});
+    window.addEventListener("online", () => this.watch(0), {signal: this.signal});
     this.rows = [];
     this.receipt = null;
     this.proposal = null;
     this.restorePrompt = null;
     this.correction = null;
     this.progress = "";
+    this.reconnecting = false;
     this.next = "";
     this.error = "";
     this.ready = false;
@@ -97,8 +119,13 @@ export class MaterialMutations {
     if (body) Object.assign(options, {method: "POST", headers: {...options.headers, "Content-Type": "application/json"}, body: JSON.stringify(body)});
     let response;
     try { response = await fetch(url, options); }
-    catch { this.signal.throwIfAborted(); throw new Error("通信が途切れました。受付状況を再確認してください。"); }
+    catch {
+      this.signal.throwIfAborted();
+      throw new MutationConnectionError("通信が途切れました。受付状況を再確認してください。");
+    }
     if ([401, 403].includes(response.status)) { this.onDenied(); throw new Error("資料管理の権限を確認してください。"); }
+    if (!body && [408, 429, 502, 503, 504].includes(response.status))
+      throw new MutationConnectionError("受付状況を取得できません。少し時間をおいて再確認してください。");
     const data = await response.json().catch(() => null);
     this.signal.throwIfAborted();
     if (!response.ok || !data) throw new Error(typeof data?.detail === "string" ? data.detail : statusError);
@@ -119,6 +146,12 @@ export class MaterialMutations {
     if (!belongs(this.correction)) this.correction = null;
     const summary = { ...receipt, fileCount: receipt.files.length };
     this.rows = [summary, ...this.rows.filter(r => r.operationId !== id)];
+    const prior = new Map((previous?.operationId === id ? previous.files : []).map(f => [f.fileId, f]));
+    const changedFiles = receipt.files.filter(f => {
+      const old = prior.get(f.fileId);
+      return !old || old.stage !== f.stage || old.status !== f.status || old.error !== f.error;
+    });
+    if (changedFiles.length) this.onFilesChanged?.(changedFiles);
     if (finished(receipt.state) && previous?.operationId === id && previous.state !== receipt.state)
       this.onComplete(receipt);
   }
@@ -176,7 +209,7 @@ export class MaterialMutations {
 
   async advanceLoop() {
     if (this.background) return;
-    while (this.receipt?.state === "running") {
+    while (this.receipt?.state === "running" && !this.receipt.observationOnly) {
       const id = this.receipt.operationId;
       const before = JSON.stringify(this.receipt.files.map(f => [f.status, f.stage]));
       this.useReceipt(await this.request("/" + id + "/advance", {retry: false}), id);
@@ -214,7 +247,7 @@ export class MaterialMutations {
 
   resume(retry, dispatchToken) {
     const r = this.receipt;
-    if (!r || this.proposal || (retry ? !r.retryable : r.state !== "running")) return;
+    if (!r || r.observationOnly || this.proposal || (retry ? !r.retryable : r.state !== "running")) return;
     if (!retry && this.background && (!r.dispatch?.canResume || r.dispatch.token !== dispatchToken)) return;
     return this.work(async () => {
       if (retry || this.background) {
@@ -299,30 +332,47 @@ export class MaterialMutations {
 
   watch(delay = this.interval) {
     clearTimeout(this.timer);
-    if (!this.background || this.busy || this.proposal || this.signal.aborted || document.hidden
-        || this.error || this.receipt?.state !== "running") return;
-    const epoch = this.epoch, current = this.receipt;
+    const current = this.receipt;
+    if (!current || this.busy || this.proposal || this.signal.aborted || document.hidden || this.error) return;
+    const watchingWorker = current.state === "running" && (this.background || current.observationOnly);
+    const checkingOld = current.observationOnly && current.files.some(f => f.errorKind === "retired_document_visible");
+    const completedReplacement = current.action === "replace" && current.files.some(f => finished(f.stage) && !f.archivedOriginal);
+    const reopenedDeletion = delay === 0 && current.action === "delete" &&
+      (current.observationOnly || current.files.some(f => finished(f.stage)));
+    if (!watchingWorker && !checkingOld && !completedReplacement && !reopenedDeletion) return;
+    const epoch = this.epoch;
     this.timer = setTimeout(async () => {
       try {
         const value = await this.request("/" + current.operationId);
-        if (epoch !== this.epoch || this.proposal || this.signal.aborted) return;
+        if (this.receipt !== current || epoch !== this.epoch || this.proposal || this.signal.aborted) return;
         this.useReceipt(value, current.operationId);
         const changed = value.state !== current.state || JSON.stringify(value.dispatch) !== JSON.stringify(current.dispatch)
           || JSON.stringify(value.files) !== JSON.stringify(current.files);
         this.interval = changed ? 1000 : Math.min(this.interval * 2, 10000);
-        if (changed) this.render();
+        if (changed || this.reconnecting) {
+          this.reconnecting = false;
+          this.render();
+        }
         this.watch();
       } catch (e) {
-        if (epoch === this.epoch && !this.signal.aborted && !this.proposal) { this.error = e.message; this.render(); }
+        if (epoch !== this.epoch || this.signal.aborted || this.proposal) return;
+        if (e instanceof MutationConnectionError) {
+          this.reconnecting = true;
+          this.interval = Math.min(this.interval * 2, 10000);
+          this.watch();
+        } else {
+          this.error = e.message;
+        }
+        this.render();
       }
-    }, delay);
+    }, completedReplacement && !watchingWorker && !checkingOld && delay !== 0 ? 60000 : delay);
   }
 
   confirmation() {
     const p = this.proposal, replace = p.action === "replace";
     return `<section class="materialMutationConfirm" data-material-mutation-review aria-label="${operationNames[p.action]}の確認">
       <h4>${p.items.length}件の${operationNames[p.action]}を確認</h4>
-      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : ""}</li>`).join("")}</ul>
+      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : `<span>削除する原本の版　${h(item.old.generation)}</span>`}</li>`).join("")}</ul>
       <p>${replace ? "旧版と新版の登録内容を照合します。分類・製品・リンクを確認してから差し替えに進みます。" : "選択した資料の原本とRAG検索の登録を削除します。この操作は取り消せません。"}</p>
       <div class="materialActions">${control("data-material-mutation-cancel", "戻る", false, this.busy)}
       ${control("data-material-mutation-confirm", this.busy ? "受け付けています…" : replace ? "登録内容を照合する" : "確認して削除する", true, this.busy)}</div></section>`;
@@ -330,8 +380,14 @@ export class MaterialMutations {
 
   markup() {
     const r = this.receipt, locked = this.busy || Boolean(this.proposal);
-    const history = this.rows.map(row => `<option value="${h(row.operationId)}" ${row.operationId === r?.operationId ? "selected" : ""}>${h(operationNames[row.action])} ${h(row.fileCount)}件 · ${h(stateLabel[row.state])}${h(displayTime(row.updatedAt))}</option>`).join("");
+    const history = this.rows.map(row => {
+      const selected = row.operationId === r?.operationId;
+      const archived = selected && r.files.every(file => file.archivedOriginal);
+      const label = archived ? "復元の履歴" : selected ? stateLabel[r.state] : "";
+      return `<option value="${h(row.operationId)}" ${selected ? "selected" : ""}>${h(operationNames[row.action])} ${h(row.fileCount)}件${label ? " · " + h(label) : ""}${h(displayTime(row.updatedAt))}</option>`;
+    }).join("");
     return `<section class="materialMutations" aria-label="差し替え・削除の状況">
+      ${this.reconnecting ? '<p role="status">通信が戻り次第、受付状況を確認します。</p>' : ""}
       ${this.proposal ? this.confirmation() : ""}
       ${this.error ? `<p class="materialBrowserError" role="alert">${h(this.error)}</p>` : ""}
       <div class="materialUploadHeader"><h4>差し替え・削除の履歴</h4>${control("data-material-mutation-refresh", "状況を再読み込み", false, locked)}</div>
@@ -342,14 +398,22 @@ export class MaterialMutations {
 
   statusMarkup(r, locked) {
     const done = r.files.filter(f => f.status === "completed").length;
-    const restored = r.files.filter(f => f.status === "restored").length;
+    const archived = r.files.filter(f => f.archivedOriginal).length;
+    const restored = r.files.filter(f => f.status === "restored" && !f.archivedOriginal).length;
+    const restoredVersion = r.files.filter(f => f.status === "restored" && f.restoredReplacement && !f.keptCurrentOriginal && !f.archivedOriginal).length;
+    const checkingRestore = r.files.some(f => f.status === "failed" && Object.hasOwn(restorationLabels, f.stage));
+    const retryText = r.files.some(f => f.errorKind === "source_delete_unconfirmed") ? "削除記録を再確認"
+      : r.files.some(f => f.errorKind === "manual_confirmation_required") ? "取り込み結果を再確認"
+      : checkingRestore ? "復元の状況を再確認" : "未完了の処理を再試行";
     const failed = r.files.filter(f => f.status === "failed").length;
     const name = operationNames[r.action];
-    const launch = this.background && r.state === "running" ? dispatchDisplay(r.dispatch) : null;
-    const title = r.state === "completed" ? r.files.length + "件の" + name + "が完了しました"
+    const launch = this.background && r.state === "running" && !r.observationOnly ? dispatchDisplay(r.dispatch) : null;
+    const title = archived === r.files.length ? "復元の履歴"
+      : r.state === "completed" ? r.files.length + "件の" + name + "が完了しました"
+      : r.state === "restored" && restoredVersion === r.files.length ? "旧版に復元しました"
       : r.state === "restored" && !done ? "元の資料を保持しました" : name + "の状況";
     return `<article data-material-operation-state="${h(r.state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""}><h5>${h(title)}</h5>
-      <p>${restored ? `${name}済み ${done} 件 · 元の資料を保持 ${restored} 件` : `${done} / ${r.files.length} 件完了`}${failed ? " · 要確認 " + failed + " 件" : ""}</p>
+      <p>${restored || archived ? `${name}済み ${done} 件` : `${done} / ${r.files.length} 件完了`}${restoredVersion ? " · 旧版に復元 " + restoredVersion + " 件" : ""}${restored > restoredVersion ? " · 元の資料を保持 " + (restored - restoredVersion) + " 件" : ""}${archived ? " · 過去の受付記録 " + archived + " 件" : ""}${failed ? " · 要確認 " + failed + " 件" : ""}</p>
       ${launch ? `<div class="materialDispatchNotice"><strong role="status">${h(launch.title)}</strong>
         ${launch.reason ? `<p>${h(launch.reason)}</p>` : ""}
         ${launch.resume ? control(`data-material-mutation-resume data-dispatch-token="${h(r.dispatch.token)}"`, launch.resume, true, locked) : ""}
@@ -357,14 +421,15 @@ export class MaterialMutations {
       ${this.progress ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(this.progress)}</p>` : ""}
       <ul class="materialMutationRows">${r.files.map(f => `<li data-material-mutation-file="${h(f.fileId)}" data-material-mutation-stage="${h(f.stage)}"><strong>${h(f.path)}</strong>
         ${f.newPath && f.newPath !== f.path ? `<span data-material-target-path>新版の保存先　${h(f.newPath)}</span>` : ""}
-        ${!launch || launch.state === "running" && !launch.resume || !["pending","running"].includes(f.status) ? `<span>${f.status === "failed" ? "要確認 · " : ""}${h(f.stage === "restored" && f.keptCurrentOriginal ? "更新後の原本を保持しました" : stageLabels[f.stage])}</span>` : ""}${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}
+        ${r.action === "delete" || !launch || ["verifying_new", "deleting_source", "deleting_document", "verifying_absence"].includes(f.stage) || Object.hasOwn(restorationLabels, f.stage) || launch.state === "running" && !launch.resume || !["pending","running"].includes(f.status) ? `<span>${h(fileStatus(f, r.action))}</span>` : ""}${f.error ? `<span class="materialBrowserError">${h(f.error)}</span>` : ""}
+        ${f.errorKind === "retired_document_visible" && f.oldDocumentId ? `<small>旧版の文書ID　<code>${h(f.oldDocumentId)}</code></small>` : ""}
         ${f.status === "completed" && f.keptConcurrentSource ? "<span>更新された原本は元の場所に残しました。</span>" : ""}
         ${f.status === "reviewing_metadata" ? `${metadataReviewMarkup(f.metadataReview)}
           <p>${materialPathKey(f.newPath || f.path) === materialPathKey(f.path) ? "同名の原本は復旧用に保存してから、新版に入れ替えます。" : ""}新版がRAG検索に表示されたことを確認してから、旧版の検索登録を削除します。</p>
           ${control(`data-material-metadata-confirm="${h(f.fileId)}" data-review-digest="${h(f.metadataReview.digest)}"`, "この内容で差し替える", true, locked)}` : ""}
-        ${this.recoveryMarkup(f, r.action, locked)}</li>`).join("")}</ul>
-      ${r.retryable ? control("data-material-mutation-retry", "未完了の処理を再試行", false, locked) : ""}
-      ${r.state === "running" && !this.background ? control("data-material-mutation-resume","この受付から続ける",false,locked) : ""}</article>`;
+        ${!r.observationOnly || (f.observationOnly && f.recoveryActions?.includes("restore")) ? this.recoveryMarkup(f, r.action, locked) : ""}</li>`).join("")}</ul>
+      ${r.retryable && !r.observationOnly ? control("data-material-mutation-retry", retryText, false, locked) : ""}
+      ${r.state === "running" && !this.background && !r.observationOnly ? control("data-material-mutation-resume","この受付から続ける",false,locked) : ""}</article>`;
   }
 
   recoveryMarkup(row, operation, locked) {

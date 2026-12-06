@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from re import fullmatch
 
 from app.domain.rag_versions import VersionConflict, digest
+from app.material_registration_protocol import REGISTRATION_PROTOCOL_VERSION
 from app.repositories.material_catalog import CLOUD_ERRORS
 from app.services.material_upload_batches import StoredOwner, UploadIssue, paths
 
@@ -199,6 +200,7 @@ def admit(ctx, record, files):
                     return ctx.public(restored), False
                 intent, version = refreshed, refreshed_version
             _claim(ctx, {**owner, "file": key}, (path, generation), now)
+        record = {**record, "registrationProtocol": REGISTRATION_PROTOCOL_VERSION}
         committed = {**intent, "state": "committed", "initial": record}
         if not ctx.storage.save_receipt(receipt, committed, version, {}):
             other, _ = ctx.storage.receipt(receipt)

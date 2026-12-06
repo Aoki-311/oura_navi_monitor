@@ -5,7 +5,8 @@ from urllib.error import HTTPError
 import pytest
 
 from app.iap_job_contract import IMAGE_REPOSITORY, JOB_ACCOUNT, WEB_ACCOUNT, WEB_SERVICE
-from app.material_registration_contract import IMAGE_ENV, JOB_ENV, JOB_PERMISSIONS, JOB_RESOURCE as ORIGINALS_JOB, job_spec, upload_job_name, verified_registration_job
+from app.material_registration_contract import (IMAGE_ENV, JOB_ENV, JOB_PERMISSIONS, JOB_RESOURCE as ORIGINALS_JOB,
+                                                PROTOCOL_ENV, job_spec, upload_job_name, verified_registration_job)
 from scripts import release_material_registration_job as release
 
 IMAGE = IMAGE_REPOSITORY + "@sha256:" + "a" * 64
@@ -27,12 +28,20 @@ def test_offline_plan_does_not_contact_metadata_or_run_work(monkeypatch, capsys)
     assert JOB_NAME.endswith("-rag-add-" + "a" * 16)
     assert spec["name"] == JOB_RESOURCE != ORIGINALS_JOB and task["serviceAccount"] == JOB_ACCOUNT
     assert {"name": IMAGE_ENV, "value": IMAGE} in task["containers"][0]["env"]
+    assert {"name": PROTOCOL_ENV, "value": "2"} in task["containers"][0]["env"]
     assert spec["template"]["parallelism"] == spec["template"]["taskCount"] == 1
     assert task["timeout"] == "3600s" and task["maxRetries"] == 0
     assert task["containers"][0]["command"] == ["python"]
     assert task["containers"][0]["args"] == ["-m", "app.jobs.material_registration"]
     assert JOB_ENV["MATERIAL_STORAGE_UPLOAD_ENABLED"] == JOB_ENV["MATERIAL_REGISTRATION_ENABLED"] == "true"
     assert JOB_ENV["MATERIAL_MUTATIONS_ENABLED"] == "false"
+    release.main(["plan", "--image", OLD, "--registration-mode", "existing-only"])
+    originals = json.loads(capsys.readouterr().out)
+    assert originals["name"].endswith("-rag-reg-" + "b" * 16) and originals["name"] != ORIGINALS_JOB
+    env = {entry["name"]: entry["value"] for entry in originals["template"]["template"]["containers"][0]["env"]}
+    assert env[PROTOCOL_ENV] == "2" and env[IMAGE_ENV] == OLD
+    assert env["MATERIAL_REGISTRATION_ENABLED"] == "true"
+    assert env["MATERIAL_STORAGE_UPLOAD_ENABLED"] == env["MATERIAL_MUTATIONS_ENABLED"] == "false"
     for wrong in (IMAGE.rsplit("@", 1)[0] + ":latest", IMAGE.replace("oura-navi-monitor@", "lcs-rag-app@")):
         with pytest.raises(ValueError):
             release.main(["deploy", "--image", wrong, "--apply", "--cloud-build"])
@@ -111,6 +120,21 @@ def test_approved_candidate_creates_or_reuses_its_immutable_job_without_touching
     assert result["image"] == IMAGE and result["permissions"] == sorted(JOB_PERMISSIONS)
     assert len(calls) == (2 if already_exists else 4)
     assert not any(path.startswith(ORIGINALS_JOB) for _, path in calls)
+    assert all(upload_job_name(OLD) not in path for _, path in calls)
+
+
+def test_candidate_does_not_reconfigure_an_existing_legacy_job_with_the_same_digest(monkeypatch):
+    old_job = ready()
+    env = old_job["template"]["template"]["containers"][0]["env"]
+    env[:] = [row for row in env if row["name"] != PROTOCOL_ENV]
+    def read_only(method, path):
+        assert (method, path) == ("GET", JOB_RESOURCE)
+        return old_job
+    monkeypatch.setattr(release, "require_web_identity", lambda: None)
+    monkeypatch.setattr(release, "cloud_request", lambda _: read_only)
+    with pytest.raises(ValueError, match="leaving it intact"):
+        release.main(["deploy", "--image", IMAGE, "--cloud-build", "--apply"])
+    assert not any(row["name"] == PROTOCOL_ENV for row in env)
 
 
 @pytest.mark.parametrize("collision", [True, False])
@@ -160,3 +184,33 @@ def test_identity_comes_from_the_regional_build_resource_with_its_attached_crede
     monkeypatch.setenv("REGISTRATION_BUILD_ACCOUNT", JOB_ACCOUNT)
     with pytest.raises(ValueError, match="Cloud Build ID and account"):
         release.require_web_identity()
+
+
+def test_existing_only_deploy_and_verify_never_touch_upload_or_formal_jobs(monkeypatch, capsys):
+    expected = job_spec(IMAGE, upload_enabled=False)
+    resource = expected["name"]
+    create_url = resource.rsplit("/", 1)[0] + "?jobId=" + resource.rsplit("/", 1)[1]
+    calls = []
+    def request(method, path, body=None):
+        calls.append((method, path))
+        if (method, path) == ("GET", resource):
+            if len(calls) == 1:
+                raise HTTPError("fixture", 404, "missing", {}, None)
+            return {**ready(), **expected}
+        if (method, path) == ("POST", create_url):
+            assert body == {"template": expected["template"]}
+            return {"done": True}
+        assert (method, path) == ("POST", resource + ":testIamPermissions")
+        assert set(body["permissions"]) == set(JOB_PERMISSIONS)
+        return body
+    monkeypatch.setattr(release, "require_web_identity", lambda: None)
+    monkeypatch.setattr(release, "cloud_request", lambda _: request)
+    for argv in (["deploy", "--apply"], ["verify"]):
+        assert release.main([*argv, "--image", IMAGE, "--cloud-build", "--registration-mode", "existing-only"]) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["job"] == resource and receipt["serviceAccount"] == JOB_ACCOUNT
+        assert receipt["dispatchAccount"] == WEB_ACCOUNT and receipt["image"] == IMAGE
+    assert calls == [("GET", resource), ("POST", create_url), ("GET", resource),
+                     ("POST", resource + ":testIamPermissions"), ("GET", resource),
+                     ("POST", resource + ":testIamPermissions")]
+    assert resource not in (ORIGINALS_JOB, JOB_RESOURCE)

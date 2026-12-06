@@ -50,6 +50,12 @@ class Pages(MaterialCatalog):
     def _receipt_rows(self, lib, rows, tags, *, targeted=False):
         return {r["path"]: [] for r in rows}
 
+    def _output_reviews(self, lib, folder, rows, folders, **kwargs):
+        pass  # This source listing has no approved output journals.
+
+    def _apply_deletions(self, lib, folder, rows, **kwargs):
+        pass  # This inventory-only fixture contains no deletion requests.
+
     def _searchable(self, lib, row, title):
         return True
 
@@ -177,6 +183,27 @@ def test_long_paging_stops_without_treating_the_missing_tail_as_absent():
     assert not reply["complete"] and reply["matches"][0]["indexStatus"] == "unknown"
     assert not svc.reads["index","later"]
 
+def test_delete_directory_reads_work_with_registration_disabled():
+    from app.settings import Settings
+
+    catalog = SimpleNamespace(originals=lambda *_: {"files": []},
+                              original_statuses=lambda *_: {"files": []})
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[material_catalog] = lambda: catalog
+    app.dependency_overrides[require_admin] = lambda: "admin"
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None, material_registration_enabled=False,
+        material_storage_upload_enabled=True, material_mutations_enabled=True)
+    client = TestClient(app)
+    base = f"/api/admin/materials/{LIB.id}"
+    params = {"bu": LIB.bu}
+    assert client.get(base + "/originals", params=params).status_code == 200
+    assert client.post(base + "/originals/status", params=params,
+                       json={"prefix": ROOT, "files": [{"path": ROOT + "/test.pdf", "generation": "1"}]}).status_code == 200
+    assert client.get(base + "/original-registrations", params=params).status_code == 403
+
+
 def test_mutation_lookup_returns_new_identity_or_absence_immediately_after_completion():
     source = item("same.pdf")
     catalog = Pages({"": {"items": [source]}}, {"": {"documents": [doc("same.pdf", "old-id")]}})
@@ -196,6 +223,53 @@ def test_mutation_lookup_returns_new_identity_or_absence_immediately_after_compl
     catalog.documents[""]["documents"] = []
     assert client.get(url, params={"bu": "misw", "q": "same.pdf"}).json()["matches"] == []
     assert catalog.reads["index", ""] == 3
+
+
+@pytest.mark.parametrize("source_change,doc_change,allowed", [
+    ({}, {}, True), ({}, {"parentDocumentId": "old-id"}, True),
+    ({"temporaryHold": True}, {}, False), ({"eventBasedHold": True}, {}, False),
+    ({"retentionExpirationTime": "2999-12-01T00:00:00Z"}, {}, False),
+    ({"retention": {"mode": "Locked", "retainUntilTime": "2999-12-01T00:00:00Z"}}, {}, False),
+    ({"retention": {"mode": "Unlocked", "retainUntilTime": "2000-12-01T00:00:00Z"}}, {}, True),
+    ({"retention": {"mode": "Locked"}}, {}, False),
+    ({}, {"parentDocumentId": "foreign"}, False), ({}, {"aclInfo": {}}, False),
+    ({}, {"schemaId": "other_schema"}, False),
+    ({}, {"structData": {"source_generation": "567"}}, False),
+])
+def test_deletion_lookup_and_live_document_guard_agree(source_change, doc_change, allowed):
+    from app.domain.material_deletion import deletion_document_issue, deletion_selection, deletion_source_issue
+
+    source = {**item("sample.pdf"), "metageneration": "1", **source_change}
+    document = {**doc("sample.pdf", "old-id"), **doc_change}
+    catalog = Pages({"": {"items": [source]}}, {"": {"documents": [document]}})
+    row, = catalog.lookup(LIB, "sample.pdf", for_delete=True)["matches"]
+    issue = deletion_source_issue(source) or deletion_document_issue(
+        document, LIB, source["name"], "old-id", generation=source["generation"])
+    assert row["selectable"] is allowed and bool(issue) is not allowed
+    if allowed:
+        assert row["deleteSelection"] == deletion_selection(source, document, LIB)
+    else:
+        assert row["deleteReason"] and "deleteSelection" not in row
+
+
+def test_delete_selection_expires_after_source_settings_or_stored_document_changes():
+    from app.domain.material_deletion import deletion_selection
+
+    source = {**item("sample.pdf"), "metageneration": "1"}
+    document = {**doc("sample.pdf", "old-id"), "structData": {"url": "one"}}
+    selection = deletion_selection(source, document, LIB)
+    assert selection != deletion_selection({**source, "metageneration": "2"}, document, LIB)
+    assert selection != deletion_selection(source, {**document, "structData": {"url": "two"}}, LIB)
+    assert selection == deletion_selection(source, {**document, "parentDocumentId": "old-id",
+                                                     "indexStatus": {"indexTime": "later"}}, LIB)
+
+
+def test_delete_excludes_a_document_used_as_another_documents_parent():
+    source = {**item("parent.pdf"), "metageneration": "1"}
+    parent, child = doc("parent.pdf", "parent"), {**doc("child.pdf", "child"), "parentDocumentId": "parent"}
+    catalog = Pages({"": {"items": [source]}}, {"": {"documents": [parent, child]}})
+    row, = catalog.lookup(LIB, "parent.pdf", for_delete=True)["matches"]
+    assert not row["selectable"] and "親文書" in row["deleteReason"]
 
 
 def test_lists_both_actual_sharepoint_links_while_preserving_exact_content_uri():

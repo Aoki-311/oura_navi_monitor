@@ -16,7 +16,7 @@ const draftRow = () => ({ query: "", term: "", result: null, target: null, file:
 const newLibrary = () => ({ mode: "add", prefix: "", drafts: new Map(), replace: [draftRow()], delete: [draftRow()],
   uploads: {sources: new Map(), proposal: null} });
 const baseName = path => path.split("/").pop();
-const sameObject = (a,b) => a && b && a.path === b.path && a.generation === b.generation
+const sameObject = (a,b) => a && b && a.path === b.path && a.generation === b.generation && a.deleteSelection === b.deleteSelection
   && JSON.stringify(a.docIds) === JSON.stringify(b.docIds) && a.sourceStatus === b.sourceStatus && a.indexStatus === b.indexStatus;
 const formatSize = size => size >= 1048576 ? (size / 1048576).toLocaleString("ja-JP", {maximumFractionDigits: 1}) + " MB"
   : size >= 1024 ? Math.ceil(size / 1024) + " KB" : size + " B";
@@ -69,6 +69,7 @@ export class MaterialsPage {
     this.listing = null;
     this.uploadLimits = null;
     this.originalLimits = null;
+    this.registrationReadOnlyReason = "";
     this.uploads = new MaterialUploads(this.signal, {
       render: () => this.render(), onAccessDenied: () => this.clearAccess(),
       replacementAction: (batch, busy) => this.replacementAction(batch, busy),
@@ -153,15 +154,17 @@ export class MaterialsPage {
     const signal = this.navigationRequest();
     const seq = ++this.navigation;
     this.uploads.close(); this.originals?.close(); this.originals=null; this.mutations?.close(); this.mutations=null; this.uploadLimits=null; this.originalLimits=null;
-    Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:""});
+    Object.assign(this,{bu,library:null,libraries:[],listing:null,navigationBusy:true,navigationError:"",registrationReadOnlyReason:""});
     this.render();
     try {
       const result = await this.get("/libraries",{bu},{signal});
       if (seq === this.navigation) {
         this.libraries = result.libraries.filter(row => row.bu === bu);
+        this.registrationReadOnlyReason = result.registrationReadOnlyReason || "";
         const validFileLimit = Number.isSafeInteger(result.maxFiles) && result.maxFiles > 0;
-        if (result.existingRegistrationEnabled === true && validFileLimit)
-          this.originalLimits = {maxFiles:result.maxFiles, registrationBackground:result.registrationBackground === true};
+        if ((result.existingRegistrationEnabled === true || result.directoryStatusEnabled === true) && validFileLimit)
+          this.originalLimits = {maxFiles:result.maxFiles, canRegister:result.existingRegistrationEnabled === true,
+            registrationBackground:result.registrationBackground === true};
         if (result.uploadEnabled === true && validFileLimit && Number.isSafeInteger(result.maxFileBytes) && result.maxFileBytes > 0)
           this.uploadLimits = {maxFileBytes:result.maxFileBytes, maxFiles:result.maxFiles, registrationEnabled:result.registrationEnabled === true,
             registrationBackground:result.registrationBackground === true, mutationEnabled:result.mutationEnabled === true,
@@ -184,7 +187,7 @@ export class MaterialsPage {
     this.originals = this.originalLimits ? new MaterialOriginals(lib, this.originalLimits, this.signal,
       () => this.render(), () => this.clearAccess(), files => this.refreshRegisteredFiles(lib, files)) : null;
     const listing = this.openFolder(this.state().prefix || lib.folder);
-    if (this.originals) void this.originals.loadHistory();
+    if (this.originalLimits?.canRegister) void this.originals.loadHistory();
     this.uploads.open(lib, this.uploadLimits, this.state().uploads);
     if (this.uploadLimits?.mutationEnabled) {
       this.mutations = new MaterialMutations(lib, this.uploadLimits.mutationBackground, this.signal,
@@ -192,8 +195,18 @@ export class MaterialsPage {
           const paths = new Set(receipt.files.map(f => f.path));
           for (const rows of [this.state().replace, this.state().delete])
             for (const row of rows) if (row.result?.matches.some(entry => paths.has(entry.path))) Object.assign(row, draftRow(), {requestId: row.requestId + 1});
-          void this.openFolder(this.state().prefix);
-        }, (operationId, row, file) => this.uploads.stageCorrection(operationId, row, file));
+          const visible = new Set(this.listing?.files.map(f => f.path));
+          if (receipt.files.some(f => f.newPath && parentPath(f.newPath) === this.state().prefix && !visible.has(f.newPath)))
+            void this.openFolder(this.state().prefix);
+        }, (operationId, row, file) => this.uploads.stageCorrection(operationId, row, file),
+        changed => {
+          const deletedPaths = new Set(changed.filter(f => f.approvedGeneration).map(f => f.path));
+          for (const row of this.state().delete) {
+            if (row.result?.matches.some(match => deletedPaths.has(match.path)))
+              Object.assign(row, draftRow(), {query:row.query, requestId:row.requestId + 1});
+          }
+          this.refreshRegisteredFiles(lib, changed.flatMap(f => f.newPath && f.newPath !== f.path ? [f, {path:f.newPath}] : [f]));
+        });
       void this.mutations.history();
     }
     return listing;
@@ -209,14 +222,19 @@ export class MaterialsPage {
     const previous = this.listing.files;
     const checked = this.originals.selected.size;
     const hasEligible = rows => !this.uploadLimits && rows.some(row => this.originals.eligible(row));
-    this.listing.files = previous.map(row => changes.has(row.path) ? changes.get(row.path) : row).filter(Boolean);
+    const current = new Map(previous.map(row => [row.path,row]));
+    for (const [path,file] of changes) {
+      if (!file) current.delete(path);
+      else if (current.has(path) || file.mutationAction === "delete") current.set(path,file);
+    }
+    this.listing.files = [...current.values()];
     this.originals.reconcile(this.listing.files);
-    if (checked !== this.originals.selected.size || previous.length !== this.listing.files.length
+    if (checked !== this.originals.selected.size || previous.length !== this.listing.files.length || previous.some(file => !current.has(file.path))
         || hasEligible(previous) !== hasEligible(this.listing.files)) {
       this.render();
       return;
     }
-    const select = this.state()?.mode === "add";
+    const select = this.originalLimits.canRegister && this.state()?.mode === "add";
     for (const file of previous) {
       const next = changes.get(file.path);
       if (!next) continue;
@@ -312,7 +330,7 @@ export class MaterialsPage {
     const id=++row.requestId;
     row.loading=true; row.error=""; this.render();
     try {
-      const result=await this.get("/"+encodeURIComponent(l.id)+"/lookup",{bu:l.bu,q:term});
+      const result=await this.get("/"+encodeURIComponent(l.id)+"/lookup",{bu:l.bu,q:term,action:mode});
       if (row.requestId!==id || !rows.includes(row)) return;
       const old=row.target;
       row.result=result;row.term=term;row.target=null;
@@ -412,7 +430,7 @@ export class MaterialsPage {
   }
 
   showModeSwitch() {
-    return this.uploadLimits ? this.uploadLimits.mutationEnabled : !this.originalLimits;
+    return !this.registrationReadOnlyReason && (this.uploadLimits ? this.uploadLimits.mutationEnabled : !this.originalLimits);
   }
 
   libraryLayout(l) {
@@ -427,12 +445,12 @@ export class MaterialsPage {
       body=`<header><h3>${h(baseName(prefix))}</h3><small class="materialDatastore">Datastore　${h(l.id)}</small></header>
         <nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav><code class="materialUri">gs://${h(l.bucket)}/${h(prefix)}/</code>
         ${this.showModeSwitch() ? `<div class="materialModeBar" role="group" aria-label="資料の操作">${Object.entries(modes).map(([key,name])=>button('data-material-mode="'+key+'" aria-pressed="'+(key===state.mode)+'"',name)).join("")}</div>` : ""}
-        ${this.originals && !this.uploadLimits ? '<section class="materialDraft"><h4>保存済みのファイルをRAG検索に登録</h4><p class="materialHelp">パソコンからのアップロードは現在ご利用いただけません。</p></section>' : `
+        ${this.registrationReadOnlyReason ? `<p class="materialHelp" role="status" data-material-read-only>${h(this.registrationReadOnlyReason)}</p>` : this.originals && !this.uploadLimits ? '<section class="materialDraft"><h4>保存済みのファイルをRAG検索に登録</h4><p class="materialHelp">パソコンからのアップロードは現在ご利用いただけません。</p></section>' : `
         <fieldset class="materialDraftFields" ${this.uploads.view?.busy || this.mutations?.proposal ? "disabled" : ""}>
         ${state.mode==="add"?this.uploadSection():this.searchSection()}</fieldset>`}
         ${state.mode==="delete" ? "" : this.uploads.markup()}
         ${this.originals && this.listing ? this.folderTable() : ""}
-        ${this.originals && state.mode === "add" ? this.originals.historyMarkup() : ""}
+        ${this.originalLimits?.canRegister && state.mode === "add" ? this.originals.historyMarkup() : ""}
         ${this.mutations && (state.mode !== "add" || this.mutations.proposal || this.mutations.receipt) ? this.mutations.markup() : ""}
         ${this.navigationError?warning(this.navigationError)+button("data-material-retry","一覧を再読み込み"):""}
         ${this.navigationBusy?busy("フォルダを読み込んでいます…"):""}
@@ -442,7 +460,7 @@ export class MaterialsPage {
   }
   folderTable() {
     const {folders,files,nextPageToken}=this.listing;
-    const originals = this.originals, select = originals && this.state().mode === "add";
+    const originals = this.originals, select = this.originalLimits?.canRegister && this.state().mode === "add";
     const rows=folders.map(f=>`<tr><td>${button('data-material-folder="'+h(f.path)+'"',f.name,"linkButton materialFolder")}</td><td>フォルダ</td><td>—</td></tr>`)
       .concat(files.map(f=>originals ? originals.row(f,byteLabel(f.size),select) : `<tr><td>${h(f.name)}</td><td>ファイル</td><td>${byteLabel(f.size)}</td></tr>`));
     let guidance = "";
@@ -487,14 +505,15 @@ export class MaterialsPage {
     const rows = this.state().delete;
     if (rows.some(r => r.loading || r.query.trim() && (!r.target || !r.result?.complete || r.result.truncated))) return [];
     const chosen = rows.filter(r => r.target).map(r => r.target);
-    if (chosen.some(t => t.sourceStatus !== "present" || t.indexStatus !== "present" || !t.generation || t.docIds.length !== 1)
+    if (chosen.some(t => !this.eligible(t, "delete"))
         || new Set(chosen.map(t => t.docIds[0])).size !== chosen.length) return [];
     return chosen;
   }
   reviewDeletion() {
     const chosen = this.deletionRows();
     if (!this.mutations || !chosen.length || chosen.length > this.uploadLimits.maxFiles) return;
-    this.mutations.review("delete", chosen.map(t => ({fileId:crypto.randomUUID(), old:{path:t.path, docId:t.docIds[0], generation:t.generation}})));
+    this.mutations.review("delete", chosen.map(t => ({fileId:crypto.randomUUID(), deleteSelection:t.deleteSelection,
+      old:{path:t.path, docId:t.docIds[0], generation:t.generation}})));
     this.focusReview();
   }
   focusReview() {
@@ -550,7 +569,8 @@ export class MaterialsPage {
   }
   eligible(found, mode) {
     if (mode === "delete" && this.mutations)
-      return found.sourceStatus === "present" && found.indexStatus === "present" && Boolean(found.generation) && found.docIds.length === 1;
+      return found.selectable && /^[0-9a-f]{64}$/.test(found.deleteSelection || "") &&
+        found.sourceStatus === "present" && found.indexStatus === "present" && Boolean(found.generation) && found.docIds.length === 1;
     return selectMode(found,mode);
   }
   candidate(row,found,index,mode) {
@@ -561,7 +581,7 @@ export class MaterialsPage {
       <label><input type="checkbox" data-material-match="${index}" ${selected?"checked":""} ${enabled?"":"disabled"}><strong>${h(found.name)}</strong></label>
       <code class="materialUri">${h(found.uri)}</code><div class="materialTags">${statusTags(found)}</div>
       ${found.docIds.length?`<details><summary>文書IDを確認</summary>${found.docIds.map(id=>`<code class="materialUri">${h(id)}</code>`).join("")}</details>`:""}
-      ${other?'<small>ほかの行で選択済みです。</small>':!enabled&&row.result.complete&&!row.result.truncated?'<small>資料を特定できるまで選択できません。</small>':""}
+      ${other?'<small>ほかの行で選択済みです。</small>':!enabled&&row.result.complete&&!row.result.truncated?`<small>${h(found.deleteReason || "資料を特定できるまで選択できません。")}</small>`:""}
       ${mode==="replace"&&selected?`<div class="materialPairFile"><span>差し替え用の新版</span><label class="materialPickerButton">${row.file?"新版を選び直す":"新版を選ぶ"}<input class="srOnly" type="file" data-material-new-file aria-label="${h(found.name)}の新版を選ぶ" accept=".pdf,.docx,.pptx,.xlsx,.txt"></label>
       ${row.file?`<strong>${h(row.file.name)} <small>${byteLabel(row.file.size)}</small></strong>`:""}</div>`:""}</div>`;
   }

@@ -225,6 +225,13 @@ class Provider:
         self.interrupt_resume = True
         self.fs = object()
 
+    def material_writers(self):
+        return {"candidateImage": self.m["image"],
+                "ingress": [{"revision": self.m["revision"], "compatible": True, "legacyApi": "service-lock",
+                             "flags": {}, "requiredJobs": {}}],
+                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [],
+                "legacyWork": {"pendingCommands": False, "leasedLibraries": []}}
+
     def inventory(self):
         return copy.deepcopy(self.live)
 
@@ -483,6 +490,28 @@ def test_software_cli_all_stages_with_no_personnel_writes(tmp_path, monkeypatch,
             assert release.load(state_path)["pendingStage"] == "freeze"
             live["ragWork"]["pendingCommands"] = False
             args.append("--recover")
+        if stage == "promote-reader" and first and interruptions:
+            # A versioned worker can appear after candidate acceptance. Resume
+            # the same intent with a fresh inventory before any traffic change.
+            read_writers = cloud.material_writers
+            busy = {"job": "old-versioned-worker", "execution": "pending-documents"}
+            live["ragWork"]["pendingCommands"] = True
+            live["unfencedRagRevisions"] = ["unfenced-ingress"]
+            monkeypatch.setattr(cloud, "material_writers", lambda: read_writers() | {
+                "activeExecutions": [busy], "activeWebRequests": [{"requestId": "in-flight-http"}],
+                "legacyWork": {"pendingCommands": True, "pendingCommandRows": [{"commandId": "in-flight-command"}],
+                               "leasedLibraries": []}})
+            with pytest.raises(ValueError, match="pending-documents") as blocked:
+                cli(args)
+            assert all(name in str(blocked.value) for name in ["in-flight-http", "in-flight-command", "unfenced-ingress"])
+            assert release.load(state_path)["materialWriterPreflight"]["activeExecutions"] == [busy]
+            assert not any(cmd[:3] == ["run", "services", "update-traffic"] for cmd in cloud.commands)
+            args.append("--recover")
+            with pytest.raises(ValueError, match="pending-documents"):
+                cli(args)
+            monkeypatch.setattr(cloud, "material_writers", read_writers)
+            live["ragWork"]["pendingCommands"] = False
+            live["unfencedRagRevisions"] = []
         if stage == "update-rag-job" and existing:
             # A late queued execution can be visible even after the command terminal receipt.
             live["ragWork"]["unfinishedExecutions"] = 1
@@ -621,35 +650,16 @@ def test_unfinished_document_work_blocks_old_image_rollback(blocked):
 def test_document_drain_checks_four_live_slots_all_command_owners_and_unstarted_executions():
     from datetime import datetime, timedelta, timezone
     from app.domain.rag_versions import LIBRARIES
+    from test_material_writer_preflight import Store
     libraries = list(LIBRARIES)
-    class Ref:
-        def __init__(self, *parts):
-            self.parts = parts
-        def collection(self, key):
-            return Ref(*self.parts, key)
-        document = collection
-        def get(self, *, field_paths):
-            assert field_paths == ["leaseUntil", "token", "job.stage"]
-            library = self.parts[1]
-            data = {"job": {"stage": "restored"}}
-            if library == libraries[0]:
-                data.update(job={"stage": "verify_old"}, leaseUntil=datetime.now(timezone.utc) + timedelta(minutes=3))
-            return SimpleNamespace(to_dict=lambda: data)
-        def select(self, fields):
-            assert fields == []
-            return self
-        def limit(self, n):
-            assert n == 1
-            return self
-        def where(self, *, filter):
-            assert (filter.field_path, filter.op_string, filter.value) == ("state", "in", ["queued", "running"])
-            return self
-        def stream(self):
-            present = self.parts == ("monitor_rag_commands",) or (
-                self.parts[1] == libraries[1] and self.parts[-1] in {"paused", "reserved_resources"})
-            return iter([object()] if present else [])
     cloud = object.__new__(release.Cloud)
-    cloud.fs = Ref()
+    cloud.fs = Store(contents={
+        ("monitor_rag_commands",): {"command-a": {"kind": "advance", "state": "running", "body": {"library": libraries[0]}}},
+        ("monitor_rag_replacements", libraries[0]): {"job": {"stage": "verify_old"},
+                                                   "leaseUntil": datetime.now(timezone.utc) + timedelta(minutes=3)},
+        ("monitor_rag_replacements", libraries[1], "paused"): True,
+        ("monitor_rag_replacements", libraries[1], "reserved_resources"): True,
+    })
     def provider(*args):
         assert args == ("run", "jobs", "executions", "list", f"--job={release.RAG_JOB}", f"--region={release.REGION}")
         return [{"status": {"completionTime": "done"}}] * 101 + [{"status": {"runningCount": 1}}, {"status": {}}]
@@ -659,8 +669,14 @@ def test_document_drain_checks_four_live_slots_all_command_owners_and_unstarted_
     assert no_job["unfinishedExecutions"] == 0
     assert cloud.rag_activity(job_exists=True, rollback=True) == {
         "pendingCommands": True, "unfinishedExecutions": 2, "leasedLibraries": [libraries[0]],
+        "leaseRows": [{"library": libraries[0], "runId": None, "stage": "verify_old",
+                       "leaseUntil": cloud.fs.contents[("monitor_rag_replacements", libraries[0])]["leaseUntil"].isoformat()}],
+        "pendingCommandRows": [{"commandId": "command-a", "library": libraries[0], "runId": None,
+                                "kind": "advance", "state": "running"}],
         "openReplacements": [libraries[0]], "pausedRuns": [libraries[1]], "reservedResources": [libraries[1]],
     }
+    with pytest.raises(release.Pending, match="command-a"):
+        release.require_idle_rag(no_job)
 
 def test_document_release_fence_checks_traffic_and_old_tagged_ingress(monkeypatch):
     from scripts import csv_rollback

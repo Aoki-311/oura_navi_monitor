@@ -29,7 +29,8 @@ async function fixture(page, withUpload=false) {
     if (parts[1]==="lookup") {
       const name=url.searchParams.get("q"),o=old(name);
       return send({complete:true,truncated:false,matches:name==="未登録.pdf"?[]:[{name,path:o.path,docIds:[o.docId],generation:o.generation,
-        uri:"gs://"+lib.bucket+"/"+o.path,selectable:true,sourceStatus:"present",indexStatus:"present"}]});
+        uri:"gs://"+lib.bucket+"/"+o.path,selectable:true,deleteSelection:"a".repeat(64),
+        sourceStatus:"present",indexStatus:"present"}]});
     }
     if (parts[1]==="uploads") {
       expect(req.method()).toBe("GET");
@@ -41,7 +42,7 @@ async function fixture(page, withUpload=false) {
     expect(parts[1]).toBe("mutations");
     if (req.method()==="GET") {
       if (api.reject) return send({detail:"forbidden"},403);
-      if (!parts[2]) return send({operations:api.receipt?[{...api.receipt,fileCount:api.receipt.files.length}]:[],nextPageToken:""});
+      if (!parts[2]) return send({operations:api.history ?? (api.receipt?[{...api.receipt,fileCount:api.receipt.files.length}]:[]),nextPageToken:""});
       return api.receipt?send(api.transform(current())):send({},404);
     }
     const body=req.postDataJSON();
@@ -118,6 +119,7 @@ test("bulk deletion confirms precisely the displayed IDs, survives missing ackno
   const confirm=page.locator("[data-material-mutation-review]");
   await expect(confirm).toContainText("2件の削除を確認");
   for(const id of ["indexed-a","indexed-b"]) await expect(confirm).toContainText(id);
+  await expect(confirm.getByText("削除する原本の版　123")).toHaveCount(2);
   expect(api.posts).toEqual([]);
   await confirm.locator("[data-material-mutation-cancel]").click();
   await page.locator("[data-material-delete-review]").click();
@@ -125,6 +127,7 @@ test("bulk deletion confirms precisely the displayed IDs, survives missing ackno
   await page.locator("[data-material-mutation-confirm]").click();
   await expect(page.locator("[data-material-operation-state]")).toHaveAttribute("data-material-operation-state","running");
   expect(api.posts[0].body.items.map(row=>row.old)).toEqual([old("資料A.pdf"),old("資料B.pdf")]);
+  expect(api.posts[0].body.items.map(row=>row.deleteSelection)).toEqual(["a".repeat(64),"a".repeat(64)]);
   api.receipt.files[0].status="completed";api.receipt.files[0].stage="completed";
   api.receipt.files[1].status="failed";api.receipt.files[1].error="検索結果の更新を待っています。";
   api.receipt.state="failed";api.receipt.retryable=true;
@@ -194,6 +197,29 @@ test("previous registration stays visible and refuses an overlapping cutover",as
   expect(api.posts).toEqual([]);
 });
 
+test("a replacement awaiting search can report a PDF parse failure without offering another import", async ({page}) => {
+  const api = await fixture(page);
+  const file = {
+    fileId, path:old("資料A.pdf").path, newPath:old("資料A.pdf").path,
+    stage:"verifying_new", status:"running", error:""
+  };
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"running", retryable:false, files:[file]};
+  await open(page, "replace");
+  const progress = page.locator("[data-material-operation-state]");
+  await expect(progress).toContainText("検索への反映待ち");
+
+  api.receipt.state = "failed";
+  Object.assign(file, {status:"failed", errorKind:"parse_failure",
+    error:"PDFにパスワードが設定されていないか確認してください。", recoveryActions:["restore"], recoveryToken:repairToken});
+  await page.locator("[data-material-mutation-refresh]").first().click();
+  await expect(progress).toContainText("登録失敗");
+  await expect(progress).toContainText(file.error);
+  await expect(progress.getByRole("button", {name:"旧版に戻す"})).toBeVisible();
+  await expect(progress.locator("[data-material-mutation-retry]")).toHaveCount(0);
+  expect(api.posts).toEqual([]);
+});
+
 for (const operation of ["delete", "replace"]) {
   test(`${operation} shows the dispatch issue on the open receipt and reconciles one explicit restart`, async ({page})=>{
     const api=await fixture(page,operation==="replace");
@@ -248,6 +274,25 @@ test("a receipt with incomplete metadata cannot authorize a cutover", async ({pa
   expect(api.posts).toEqual([]);
 });
 
+test("a historical restoration shows its current evidence and can resume only after confirmation", async ({page}) => {
+  const api = await fixture(page);
+  const row = {fileId, path:old("資料A.pdf").path, status:"restored", stage:"restored", archivedOriginal:true};
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"restored", retryable:false, files:[row]};
+  await open(page, "replace");
+  const panel = page.locator("[data-material-operation-state]");
+  await expect(panel.getByRole("heading")).toHaveText("復元の履歴");
+  await expect(panel).toContainText("現在の原本は更新または移動されています");
+  api.receipt.state = "running";
+  api.receipt.observationOnly = true;
+  Object.assign(row, {status:"running", stage:"awaiting_restore", archivedOriginal:false,
+    observationOnly:true, recoveryToken:repairToken, recoveryActions:["restore"]});
+  await page.locator("[data-material-mutation-refresh]").first().click();
+  await panel.locator("[data-material-recovery-action=restore]").click();
+  await expect(panel.locator("[data-material-recovery-confirm]")).toBeVisible();
+  expect(api.posts).toEqual([]);
+});
+
 test("preserving an externally updated original waits for both ID checks and identifies the retained source", async ({page}) => {
   const api = await fixture(page);
   const row = {fileId, path:old("資料A.pdf").path, newPath:lib.folder+"/資料B.pdf",
@@ -285,5 +330,74 @@ test("an unreadable operation does not offer writes and access loss clears all m
   api.reject=true;
   await expect(page.getByText("ログイン状態と資料管理の権限を確認してください。")).toBeVisible({timeout:15000});
   await expect(page.getByText("資料A.pdf",{exact:false})).toHaveCount(0);
+  expect(api.posts).toEqual([]);
+});
+
+test("returning to a completed replacement rechecks a retired ID without submitting another operation", async ({page}) => {
+  const api = await fixture(page);
+  const source = old("資料A.pdf");
+  const file = {fileId, path:source.path, newPath:source.path, oldDocumentId:source.docId,
+    status:"completed", stage:"completed"};
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"completed", retryable:false, files:[file]};
+  await open(page, "replace");
+  const panel = page.locator("[data-material-operation-state]");
+  await expect(panel).toHaveAttribute("data-material-operation-state", "completed");
+
+  api.receipt.state = "failed";
+  api.receipt.observationOnly = true;
+  Object.assign(file, {status:"failed", stage:"verifying_absence", observationOnly:true,
+    errorKind:"retired_document_visible", error:"旧版の文書IDが再び見つかりました。検索結果を再確認してください。"});
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(panel).toContainText("旧版の文書IDが再び見つかりました");
+  await expect(panel).toContainText(source.docId);
+  await expect(panel.locator("[data-material-mutation-retry], [data-material-recovery-action]")).toHaveCount(0);
+
+  Object.assign(api.receipt, {state:"completed", observationOnly:false});
+  Object.assign(file, {status:"completed", stage:"completed", observationOnly:false, error:"", errorKind:""});
+  await expect(panel).toHaveAttribute("data-material-operation-state", "completed", {timeout:15000});
+  expect(api.posts).toEqual([]);
+});
+
+test("a reopened rollback shows completion only after the old ID is searchable and the new ID is absent", async ({page}) => {
+  const api = await fixture(page);
+  const path = old("資料A.pdf").path;
+  const file = {fileId, path, newPath:path, newDocumentId:"candidate", oldDocumentId:"indexed-a",
+    stage:"verifying_restoration", status:"running", observationOnly:true};
+  api.receipt = {operationId:batchId, action:"replace", library:lib.id, bu:lib.bu,
+    state:"running", observationOnly:true, retryable:false, files:[file]};
+  await open(page, "replace");
+  const panel = page.locator("[data-material-operation-state]");
+  await expect(panel).toContainText("旧版の原本と検索結果を照合中");
+  await expect(panel).not.toContainText("旧版に復元済み");
+
+  Object.assign(file, {status:"restored", stage:"restored", observationOnly:false, restoredReplacement:true});
+  Object.assign(api.receipt, {state:"restored", observationOnly:false});
+  await expect(panel).toContainText("旧版に復元済み", {timeout:15000});
+
+  Object.assign(file, {status:"running", stage:"verifying_restoration", observationOnly:true, recoveryActions:[]});
+  Object.assign(api.receipt, {state:"running", observationOnly:true});
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(panel).toContainText("旧版の原本と検索結果を照合中");
+  await expect(panel).not.toContainText("旧版に復元済み");
+  await expect(panel.locator("[data-material-recovery-action], [data-material-mutation-retry]")).toHaveCount(0);
+  expect(api.posts).toEqual([]);
+});
+
+test("returning to a deletion refreshes the selected receipt and leaves unopened history unlabelled", async ({page}) => {
+  const api = await fixture(page);
+  const row = {fileId, path:old("資料A.pdf").path, oldDocumentId:"indexed-a", status:"completed", stage:"completed"};
+  api.receipt = {operationId:batchId, action:"delete", library:lib.id, bu:lib.bu, state:"completed", retryable:false, files:[row]};
+  api.history = [{...api.receipt, fileCount:1}, {...api.receipt, operationId:"33333333-aaaa-4bbb-8ccc-123456789abc", fileCount:2}];
+  await open(page, "delete");
+  const menu = page.locator("[data-material-mutation-select]");
+  await expect(menu.locator("option:checked")).toContainText("完了");
+  await expect(menu.locator("option").nth(1)).toHaveText("削除 2件");
+
+  Object.assign(api.receipt, {state:"failed", observationOnly:true});
+  Object.assign(row, {status:"failed", stage:"verifying_absence", errorKind:"delete_conflict", observationOnly:true});
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(menu.locator("option:checked")).toContainText("要確認");
+  await expect(page.locator("[data-material-operation-state]")).toHaveAttribute("data-material-operation-state", "failed");
   expect(api.posts).toEqual([]);
 });

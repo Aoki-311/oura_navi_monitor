@@ -2,6 +2,7 @@
 from math import isfinite
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from app.domain.rag_versions import digest
 from app.services.material_upload_batches import UploadIssue
 
 
@@ -23,6 +24,12 @@ class DispatchSuperseded(Exception):
     """A late execution has no authority to advance this receipt."""
 
 
+def dispatch_args(module, library_id, owner, batch_id, token):
+    """The accepted Cloud Run override and its release-time proof use the same argument contract."""
+    return ["-m", module, "--library", library_id, "--owner", owner, "--batch", str(UUID(str(batch_id))),
+            "--dispatch-token", str(UUID(str(token)))]
+
+
 def validate_dispatch(record):
     launch = record.get("dispatch")
     if launch is None:
@@ -32,6 +39,25 @@ def validate_dispatch(record):
             or launch.get("reason", "") not in {"", *REASONS}
             or (launch["state"] == "running" and not launch.get("execution"))):
         raise ValueError("invalid dispatch receipt")
+
+
+def terminal_binding(record):
+    # Old releases preserve unknown fields on later writes, including restoration.
+    # Bind the winner to the actual business result, ignoring only dispatch metadata and the save timestamp.
+    return digest({key: value for key, value in record.items() if key not in {"completedDispatch", "dispatch", "updatedAt"}})
+
+
+def retain_terminal_dispatch(record, state):
+    """Retain the winning execution in the same conditional write as business completion."""
+    if state not in {"completed", "restored"}:
+        record.pop("completedDispatch", None)
+    if state in {"completed", "restored", "failed", "reviewing_metadata"}:
+        launch = record.pop("dispatch", None)
+        if launch and state in {"completed", "restored"}:
+            if launch.get("state") == "running" and launch.get("execution"):
+                record["completedDispatch"] = {**launch, "receiptDigest": terminal_binding(record)}
+            else:
+                record.pop("completedDispatch", None)
 
 
 def dispatch_view(record, now):

@@ -242,9 +242,10 @@ class VertexLibrary:
         while True:
             path = self.library.resource + "/branches/0/operations"
             result = self._api("GET", path, params={"pageToken": page, "pageSize": 100})
-            if result is None:
+            if (not isinstance(result, dict) or not isinstance(result.get("operations", []), list)
+                    or not isinstance(result.get("nextPageToken", ""), str)):
                 raise VersionConflict("対象ライブラリの実行中操作を確認できません")
-            if any(not op.get("done") for op in result.get("operations", [])):
+            if any(not isinstance(op, dict) or op.get("done") is not True for op in result.get("operations", [])):
                 return True
             page = result.get("nextPageToken", "")
             if not page:

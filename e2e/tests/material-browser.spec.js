@@ -236,3 +236,29 @@ test("Japan midnight preserves the selected library and an upload in progress", 
   await expect(page.locator("[data-material-await-rag]")).toContainText("1件のアップロードが完了しました");
   expect(api.attempted).toEqual(["overnight.pdf"]);
 });
+
+test("a mixed release lists folders without offering actions on a shared receipt", async ({ page }) => {
+  const reason = "現在、資料管理画面を切り替えています。この画面ではフォルダを閲覧できます。";
+  const files = ["例.pdf"];
+  const operations = [];
+  await page.route("**/api/admin/materials/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    operations.push(url.pathname);
+    const lib = libraries.misw;
+    if (url.pathname.endsWith("/libraries")) return route.fulfill({json: {
+      libraries: [lib], maxFiles: 10, maxFileBytes: 1024, registrationReadOnlyReason: reason,
+      directoryStatusEnabled: true, existingRegistrationEnabled: false, uploadEnabled: false, mutationEnabled: false,
+    }});
+    expect(url.pathname).toMatch(/\/originals$/);
+    return route.fulfill({json: {prefix: lib.folder, folders: [], files: files.map(name => ({
+      path: lib.folder + "/" + name, name, generation: "1", size: 20, registrationStatus: "eligible"
+    })), nextPageToken: ""}});
+  });
+  await page.goto("/dashboard?page=materials");
+  await selectLibrary(page, "misw");
+  await expect(page.locator("[data-material-read-only]")).toHaveText(reason);
+  await expect(page.getByText(files[0], {exact: true})).toBeVisible();
+  await expect(page.locator("[data-material-mode], [data-select-files], [data-material-original], [data-material-original-review]")).toHaveCount(0);
+  expect(operations.every(path => path.endsWith("/libraries") || path.endsWith("/originals"))).toBeTruthy();
+});

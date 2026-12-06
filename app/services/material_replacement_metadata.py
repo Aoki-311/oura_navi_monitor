@@ -6,10 +6,10 @@ from urllib.parse import quote, unquote
 
 from pydantic import ValidationError
 
-from app.domain.production_rag.registry import production_registry
-from app.domain.production_rag.wire import SourceOwnershipError, validate_source_ownership_preflight
+from app.domain.production_rag.registry import edition_registry, production_registry
+from app.domain.production_rag.wire import EntityRegistrySnapshot, SourceOwnershipError, validate_source_ownership_preflight
 from app.domain.rag_versions import (
-    LIBRARIES, SHAREPOINT_PATH, VersionConflict, checked_citation_link, compact_lcs_ownership, digest, ownership_status,
+    LIBRARIES, SHAREPOINT_PATH, VersionConflict, checked_citation_link, compact_lcs_ownership, digest,
 )
 from app.services.material_manifests import MISW_SHAREPOINT_PATH, build_registration_row
 from app.services.rag_uploads import rebind_lcs_ownership
@@ -62,10 +62,14 @@ def _citation(lib, old, staged, fallback):
 
 def _check_predecessor_ownership(lib, old):
     meta = old["structData"]
-    historical = ownership_status(old) == "legacy_registry"
     try:
-        ownership = validate_source_ownership_preflight(old, registry=production_registry(historical=historical))
-    except SourceOwnershipError as exc:
+        ref = EntityRegistrySnapshot.model_validate(meta["source_ownership"]["registry_ref"])
+        known = (production_registry(), production_registry(historical=True), edition_registry())
+        registry = next((item for item in known if item.snapshot == ref), None)
+        if registry is None:
+            raise VersionConflict("旧版の製品の帰属情報で使われた製品台帳を確認できません。")
+        ownership = validate_source_ownership_preflight(old, registry=registry)
+    except (TypeError, KeyError, ValidationError, SourceOwnershipError) as exc:
         raise VersionConflict("旧版の製品の帰属情報を検証できません。") from exc
     proven = ownership.provenance
     if (proven.source_id != old["id"] or proven.doc_id != old["id"] or proven.uri != old["content"]["uri"]
@@ -73,6 +77,7 @@ def _check_predecessor_ownership(lib, old):
             or proven.product_scope_label != meta.get("product_scope_label", "")
             or proven.document_linkage_scope != meta.get("document_linkage_scope", "")):
         raise VersionConflict("製品の帰属情報が選択した旧版に対応していません。")
+    return ownership
 
 
 def _values(fields, before, after):
@@ -119,18 +124,22 @@ def replacement_metadata(lib, staged, old_document, *, legacy_ownership_fields=F
     meta.update(url=citation, source_url=citation)
     if lib.bu == "lcs":
         reader = LIBRARIES[lib.id]
+        inherited = None
         if "source_ownership" in source:
-            _check_predecessor_ownership(lib, old_document)
+            verified = _check_predecessor_ownership(lib, old_document)
+            if verified.registry_ref == edition_registry().snapshot:
+                inherited = verified
             meta["source_ownership"] = deepcopy(source["source_ownership"])
         else:
             meta.pop("source_ownership")
         try:
-            rebind_lcs_ownership(meta, reader, row["id"], meta["title"], row["content"]["uri"])
+            rebind_lcs_ownership(meta, reader, row["id"], meta["title"], row["content"]["uri"],
+                                 inherited=inherited)
         except (ValidationError, SourceOwnershipError) as exc:
             raise VersionConflict("新版に引き継ぐ製品の帰属情報を確認できません。") from exc
         if not legacy_ownership_fields:
             meta["source_ownership"] = compact_lcs_ownership(meta["source_ownership"])
-        reader.validate_document(row, row["id"], replacement_citation=citation)
+        reader.validate_document(row, row["id"], replacement_citation=citation, inherited_ownership=inherited)
     elif "source_ownership" in source:
         raise VersionConflict("この資料庫では旧版の製品帰属の登録形式を確認できません。")
 

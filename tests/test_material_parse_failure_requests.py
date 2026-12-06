@@ -46,7 +46,7 @@ def test_parse_error_without_document_stops_immediately_and_reopen_cannot_resubm
 
 @pytest.mark.parametrize("method", ["upload", "original"])
 def test_preupgrade_timeout_is_reconciled_on_reopen_before_offering_retry(monkeypatch, method):
-    service, cloud, batch, _, clock = accept(method)
+    service, cloud, batch, keys, clock = accept(method)
     cloud.op_state = "done"
     run(service, LIB, ACTOR, batch, lambda r:r["state"] == "verifying")
     clock[0] += INDEX_WAIT + 1
@@ -60,6 +60,29 @@ def test_preupgrade_timeout_is_reconciled_on_reopen_before_offering_retry(monkey
     assert fresh["state"] == "failed" and not fresh["retryable"] and fresh["files"][0]["error"] == PDF_ERROR
     unchanged, accepted = service.retry_once(LIB, ACTOR, batch)
     assert not accepted and unchanged == fresh
+    assert not fresh.get("observationOnly")  # Reconciliation has already persisted the confirmed failure.
+    if method == "original":
+        duplicate = service.confirm_existing(LIB, ACTOR, batch, [{"path": LIB.folder + "/check.pdf", "generation": "12"}])
+    else:
+        duplicate = service.accept_once(LIB, ACTOR, batch, keys)
+    assert duplicate == (fresh, False)
+    assert len(cloud.ops if method == "original" else cloud.imports) == 1
+
+
+@pytest.mark.parametrize("method", ["upload", "original"])
+def test_retry_observes_changed_manifest_even_when_stored_timeout_allowed_a_retry(method):
+    service, cloud, batch, _, clock = accept(method)
+    cloud.op_state = "done"
+    run(service, LIB, ACTOR, batch, lambda view: view["state"] == "verifying")
+    clock[0] += INDEX_WAIT + 1
+    assert service.advance(LIB, ACTOR, batch)["retryable"]
+    manifest, = [p for p in cloud.storage.generations if p.endswith("/manifest.jsonl")]
+    cloud.storage.generations[manifest] = "987654"
+    reopened = service.get(LIB, ACTOR, batch)
+    assert reopened["observationOnly"] and not reopened["retryable"]
+    assert reopened["files"][0]["reasonCode"] == "identity_conflict"
+    assert service.retry_once(LIB, ACTOR, batch) == (reopened, False)
+    assert len(cloud.ops if method == "original" else cloud.imports) == 1
 
 
 def test_legacy_mixed_import_uses_only_the_attributed_manifest_line(monkeypatch):
@@ -156,3 +179,58 @@ def test_lost_ack_finds_terminal_parse_error_before_search_timeout_and_releases_
     assert len([key for key in cloud.storage.receipts if "/parse-failures/" in key]) == 1
     assert result["state"] == "failed" and result["files"][0]["error"] == PDF_ERROR
     assert not result["retryable"] and not service.retry_once(LIB, ACTOR, batch)[1]
+
+
+@pytest.mark.parametrize("method", ["upload", "original", "legacy-batch"])
+@pytest.mark.parametrize("proof", ["matching", "other-generation", "other-manifest"])
+def test_document_parse_failure_with_no_provider_receipt_requires_exact_idle_target(monkeypatch, method, proof):
+    if method == "legacy-batch":
+        service, cloud, batch, keys, clock = scenario(("good.pdf", "check.pdf"))
+        legacy_consent(service, batch, keys)
+        run(service, LIB, ACTOR, batch, lambda _: bool(cloud.imports))
+    else:
+        service, cloud, batch, keys, clock = accept(method)
+    operations = cloud.ops if method == "original" else cloud.imports
+    rows = list(cloud.ops.values() if method == "original" else cloud.rows.values())
+    bad = next(r for r in rows if r["structData"]["title"] == "check.pdf")
+    for row in rows:
+        cloud.docs[row["id"]] = row
+        cloud.search_hits.add(row["id"])
+    metadata = dict(bad["structData"])
+    if proof == "other-generation":
+        metadata["source_generation"] = "9876"
+    cloud.docs[bad["id"]] = {**bad, "structData": metadata, "indexStatus": {"errorSamples": [PARSE_SAMPLE]}}
+    if proof == "other-manifest":
+        path, = [p for p in cloud.storage.holds if p.endswith("/manifest.jsonl")]
+        cloud.storage.generations[path] = "1234"
+
+    def direct_document(row, **_):
+        if row["id"] == bad["id"]:
+            raise DocumentParseFailure(PDF_ERROR)
+        return row["id"] in cloud.docs
+
+    monkeypatch.setattr(cloud, "current_document", direct_document)
+    monkeypatch.setattr(cloud, "operation", lambda *_: ("missing", None))
+    monkeypatch.setattr(cloud, "submission_result", lambda *_args, **_kw: ("unknown", None))
+    monkeypatch.setattr(cloud, "imports_pending", lambda: True)
+    run(service, LIB, ACTOR, batch, lambda r: r["state"] == "verifying")
+    clock[0] += INDEX_WAIT + 1
+    manual = run(service, LIB, ACTOR, batch, terminal)
+    assert manual["reasonCode"] == "manual_confirmation_required" and cloud.storage.holds
+    assert not any("/parse-failures/" in p for p in cloud.storage.receipts)
+    assert service.retry_once(LIB, ACTOR, batch)[1]
+    monkeypatch.setattr(cloud, "imports_pending", lambda: False)
+    clock[0] += INDEX_WAIT + 1
+    result = run(service, LIB, ACTOR, batch, terminal)
+    assert len(operations) == 1
+    if proof != "matching":
+        assert result["reasonCode"] == "manual_confirmation_required" and cloud.storage.holds
+        assert not any("/parse-failures/" in p for p in cloud.storage.receipts)
+        return
+    assert result["state"] == "failed" and not result["retryable"] and not cloud.storage.holds
+    assert [f["error"] for f in result["files"] if f["status"] == "failed"] == [PDF_ERROR]
+    if method == "legacy-batch":
+        assert result["files"][0]["status"] == "verified"
+    markers = [v for p, (v, _) in cloud.storage.receipts.items() if "/parse-failures/" in p]
+    assert len(markers) == 1 and markers[0]["documentId"] == bad["id"]
+    assert not service.retry_once(LIB, ACTOR, batch)[1]

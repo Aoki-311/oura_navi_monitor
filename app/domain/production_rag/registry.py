@@ -32,3 +32,11 @@ def production_registry(*, historical=False):
     if historical:
         contract["registry_ref"] = contract["recovery"]["registry_ref"]
     return FrozenRegistry(contract)
+
+
+@lru_cache(maxsize=1)
+def edition_registry():
+    """Reviewed source package for indexed editions. It extends all 64 reader identities unchanged."""
+    contract = json.loads(Path(__file__).with_name("edition_registry.json").read_text(encoding="utf-8"))
+    contract["identities"] = [*production_registry().identities.values(), *contract["additional_identities"]]
+    return FrozenRegistry(contract)

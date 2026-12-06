@@ -10,6 +10,7 @@ from google.auth.exceptions import GoogleAuthError
 from requests import RequestException
 
 from app.domain.rag_versions import LIBRARIES, Replacement, VersionConflict
+from app.services.material_release_window import material_write_window
 from app.services.rag_commands import Commands, UnknownCommand
 from app.services.rag_uploads import DOCUMENT_ID, MAX_UPLOAD_BYTES, MaterialUploads, uploaded_filename
 from app.services.rag_versions import public
@@ -30,7 +31,7 @@ def legacy_writer_available(request: Request, settings: Settings = Depends(get_s
 
 
 router = APIRouter(prefix="/api/admin/rag-versions", tags=["資料管理"],
-                   dependencies=[Depends(require_admin), Depends(legacy_writer_available)])
+                   dependencies=[Depends(require_admin), Depends(legacy_writer_available), Depends(material_write_window)])
 
 
 @lru_cache(maxsize=1)

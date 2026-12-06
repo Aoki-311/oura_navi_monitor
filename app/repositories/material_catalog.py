@@ -13,16 +13,20 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from requests import RequestException
 
+from app.domain.material_deletion import deletion_binding, deletion_evidence_issue, deletion_hierarchy_issue, deletion_source_issue
 from app.domain.material_originals import (
     GENERATION, MANIFEST_MISMATCH, VERSION_MISMATCH, LegacyReceiptPointer, OriginalIndex, OriginalInventory,
     SourceObjects, manifest_fingerprint,
 )
-from app.domain.material_paths import citation_paths, comparison_path
+from app.domain.material_paths import check_path_owners, citation_paths, comparison_path
 from app.domain.rag_diagnostics import document_parse_failure
 from app.domain.rag_versions import (
     LIBRARIES, SEARCH_PROJECT_NUMBER, SearchObservationPending, VersionConflict, replacement_metadata_supported, stored_document_metadata,
 )
-from app.repositories.material_directory_requests import receipt_files, receipt_pointers
+from app.repositories.material_directory_requests import (
+    delete_facts, deletion_locators, deletion_status, deletion_view, receipt_files, receipt_pointers,
+)
+from app.repositories.material_lineage import output_reviews
 from app.repositories.material_parse_failures import apply_parse_failure, read_parse_failures
 
 
@@ -94,6 +98,8 @@ class MaterialCatalog:
     @staticmethod
     def _objects(http, lib, prefix, token, *, directory=False):
         fields = "name,size,generation,metadata"
+        if not directory:
+            fields += ",metageneration,temporaryHold,eventBasedHold,retentionExpirationTime,retention"
         params = {"prefix": prefix, "fields": f"items({fields}),prefixes,nextPageToken",
                   "maxResults": 24 if directory else 1000}
         if directory:
@@ -173,6 +179,9 @@ class MaterialCatalog:
                             name = doc.get("name") if isinstance(doc.get("name"), str) else ""
                             parent, _, tail = name.rpartition("/")
                             doc_id = doc.get("id") if isinstance(doc.get("id"), str) else tail
+                            parent_id = doc.get("parentDocumentId")
+                            if isinstance(parent_id, str) and parent_id and parent_id != doc_id:
+                                values.parents_with_children.add(parent_id)
                             source = uri[len(bucket_prefix):] if uri.startswith(bucket_prefix) else None
                             issue = ""
                             try:
@@ -215,6 +224,9 @@ class MaterialCatalog:
                             if business_file(lib, item["name"]):
                                 path = item["name"]
                                 record = self._file(lib, item)
+                                protection = (str(item.get("metageneration", "")), deletion_source_issue(item))
+                                if values.deletion_versions.setdefault(path, protection) != protection:
+                                    values.deletion_versions[path] = ("", "一覧の取得中に原本が更新されました。もう一度検索してください。")
                                 if item.get("metadata"):
                                     values.tags[path] = item["metadata"]
                                 if values.setdefault(path, record) != record:
@@ -241,15 +253,143 @@ class MaterialCatalog:
             self._cache[lib.id] = (self.clock() + ttl, result)
             return result
 
+    _output_reviews = output_reviews
+
     def originals(self, lib, folder, token):
         page, tags = self._folder_listing(lib, folder, token)
+        inventory = None
         if page["files"]:
             inventory = OriginalInventory(self._snapshot(lib, fresh=not token))
             page["files"] = [inventory.classify(source) for source in page["files"]]
             self._match_legacy_receipts(lib, inventory, page["files"], tags)
             self._apply_parse_failures(lib, inventory, page["files"])
             self._apply_search_state(lib, inventory, page["files"], tags)
+        if not token:
+            self._output_reviews(lib, folder, page["files"], page["folders"], inventory=inventory)
+        self._apply_deletions(lib, folder, page["files"], selected=[r["path"] for r in page["files"]] if token else None,
+                              include_missing=not token, folders=page["folders"])
         return page
+
+    def _apply_deletions(self, lib, folder, rows, *, selected=None, include_missing=False,
+                         missing=None, unavailable=None, folders=None):
+        """Join exact source versions to accepted deletes, even after the original has gone."""
+        from app.repositories.material_mutations import MutationCloud
+        from app.repositories.material_storage import MaterialStorage
+        from app.services.material_upload_batches import UploadIssue
+
+        listed = {r["path"]: r for r in rows}
+        with self.sessions() as http:
+            locators = deletion_locators(http, lib, folder, selected)
+        folder_paths = {item["path"] for item in folders or ()}
+        def child_for(path):
+            child = path[len(folder) + 1:].partition("/")
+            return folder + "/" + child[0] if child[1] else None
+        locators = {p: refs for p, refs in locators.items() if child_for(p) not in folder_paths}
+        if not locators:
+            return
+        # Read each immutable request's current progress once per page. Never
+        # infer an operation or its progress from the existence of a locator.
+        keys = {(p["owner"], p["operation"]) for refs in locators.values() for p in refs}
+        def journal(key):
+            try:
+                with self.sessions() as http:
+                    return delete_facts(http, lib, *key)
+            except (ValueError, TypeError, KeyError, UploadIssue, VersionConflict, *CLOUD_ERRORS):
+                return None
+        with ThreadPoolExecutor(max_workers=min(6, len(keys))) as workers:
+            records = dict(zip(keys, workers.map(journal, keys)))
+
+        def observe(path):
+            source = listed.get(path)
+            if not source and not include_missing:
+                return None
+            with self.sessions() as http:
+                if not source and selected is None:
+                    # On a paged listing an existing object may simply be on a
+                    # later page. Only missing objects need a progress-only row.
+                    if MaterialStorage(http, lib).metadata(path) is not None:
+                        return None
+                if unavailable is not None and path in unavailable:
+                    return None
+                cloud = MutationCloud(http, lib)
+                states = []
+                rejected = []
+                removed_ids = set()
+                removed_generations = set()
+                for locator in locators[path]:
+                    journal_rows = records[(locator["owner"], locator["operation"])]
+                    if journal_rows is None or locator.get("settled") and path not in journal_rows:
+                        states.append((locator, {"stage": "verifying_absence", "status": "failed",
+                                                 "errorKind": "delete_receipt_unavailable",
+                                                 "error": "削除受付を照合できません。元の受付を確認してください。"}))
+                        continue
+                    entry = journal_rows.get(path)
+                    if entry is None:  # consent never committed
+                        continue
+                    old = entry["old"]
+                    if any(old[k] != locator[k] for k in ("path", "docId", "generation")):
+                        states.append((locator, {"stage": "verifying_absence", "status": "failed",
+                                                 "errorKind": "delete_conflict", "error": "削除受付と原本の版が一致しません。"}))
+                        continue
+                    view = deletion_view(cloud, lib, entry)
+                    if view["status"] == "completed":
+                        removed_ids.add(old["docId"])
+                        if entry.get("frozen"):
+                            removed_generations.add(old["generation"])
+                    elif entry.get("errorKind") == "delete_blocked" and not entry.get("frozen"):
+                        # This rejected selection never took possession. Keep
+                        # its warning on its own generation, not on a successor.
+                        if not source or source["generation"] == old["generation"]:
+                            rejected.append((old, view))
+                    elif view["status"] != "restored":
+                        states.append((old, view))
+                states.extend((old, view) for old, view in rejected if old["docId"] not in removed_ids)
+                if not states:
+                    if source and source["generation"] in removed_generations:
+                        # The folder listing can precede the very last worker
+                        # save. Do not expose its already-deleted generation
+                        # as a file that can be selected for registration.
+                        current = cloud.storage.metadata(path)
+                        if current is None:
+                            return {"path": path, "deletedSinceListing": True}
+                        if str(current["generation"]) != source["generation"]:
+                            return {**self._file(lib, current), "registrationStatus": "review", "retryable": True,
+                                    "reason": "表示中に原本の版が変わりました。現在の版を確認しています。",
+                                    "documentId": None, "docIds": []}
+                    return None
+                # A rejected rival request cannot hide another operation that
+                # still owns this path. Use a stable order for simultaneous failures.
+                states.sort(key=lambda pair: (pair[1]["status"] == "failed",
+                                              bool(source and pair[0]["generation"] != source["generation"]),
+                                              pair[0]["docId"], pair[0]["generation"], pair[1]["stage"], pair[1]["error"]))
+                old, view = states[0]
+                base = source or {"name": path.rsplit("/", 1)[-1], "path": path, "uri": f"gs://{lib.bucket}/{path}",
+                                  "size": None, "generation": old["generation"]}
+                return {**base, **deletion_status(old, view, bool(source))}
+        with ThreadPoolExecutor(max_workers=min(6, len(locators))) as workers:
+            for result in workers.map(observe, locators):
+                if result is None:
+                    continue
+                path = result["path"]
+                if result.get("deletedSinceListing"):
+                    previous = listed[path]
+                    previous.update(registrationStatus="review", reason="選択した原本は既に削除されています。")
+                    rows.remove(previous)
+                    if missing is not None and path not in missing:
+                        missing.append(path)
+                    continue
+                child = child_for(path)
+                if child:
+                    if folders is not None and child not in folder_paths:
+                        folders.append({"path": child, "name": child.rpartition("/")[2]})
+                        folder_paths.add(child)
+                    continue
+                if path in listed:
+                    listed[path].update(result)
+                else:
+                    rows.append(result)
+                    if missing is not None and path in missing:
+                        missing.remove(path)
 
     def observation_inventory(self, lib):
         snapshot = self._snapshot(lib)
@@ -310,7 +450,52 @@ class MaterialCatalog:
             self._match_legacy_receipts(lib, inventory, external, tags)
             self._apply_parse_failures(lib, inventory, external)
             self._apply_search_state(lib, inventory, external, tags, facts=facts)
+        versions = {item["path"]: item.get("generation") for item in selections}
+        changed = [row["path"] for row in files if versions[row["path"]] and versions[row["path"]] != row["generation"]]
+        if missing or changed:
+            self._output_reviews(lib, folder, files, [], missing=missing, changed=changed)
+        self._apply_deletions(lib, folder, files, selected=wanted, include_missing=True, missing=missing, unavailable=unavailable)
+        if missing or changed:
+            self._check_unlinked_outputs(lib, selections, files, missing, unavailable, changed)
         return {"files": files, "missingPaths": missing, "unavailablePaths": unavailable}
+
+    def _check_unlinked_outputs(self, lib, selections, files, missing, unavailable, changed):
+        """Look up a selected old generation even when its receipt predates folder output links."""
+        from app.repositories.material_lineage import changed_output_state, fact_document_id, retired_by
+        from app.repositories.material_storage import MaterialStorage
+
+        listed = {row["path"]: row for row in files}
+        requested = set(missing) | {path for path in changed if not listed.get(path, {}).get("approvedGeneration")
+                                    and not listed.get(path, {}).get("mutationAction")}
+        selected = [item for item in selections if item["path"] in requested]
+        if not selected:
+            return
+        facts = self._receipt_rows(lib, selected, {}, targeted=True)
+        for item in selected:
+            path = item["path"]
+            entries = facts.get(path)
+            if entries is not None:
+                ids = sorted({doc_id for entry in entries if (doc_id := fact_document_id(entry))})
+                try:
+                    with self.sessions() as http:
+                        storage = MaterialStorage(http, lib)
+                        unresolved = next((doc_id for doc_id in ids if not retired_by(storage, lib, {**item, "docId": doc_id})), None)
+                    if unresolved:
+                        row = listed.get(path)
+                        if row is None:
+                            row = {**item, "name": path.rpartition("/")[2], "uri": f"gs://{lib.bucket}/{path}", "size": None}
+                            files.append(row)
+                            missing.remove(path)
+                        row.update(changed_output_state(item["generation"], unresolved, present=path in listed))
+                    continue
+                except (KeyError, ValueError, *CLOUD_ERRORS):
+                    pass
+            # A failed lookup cannot establish that the selected item disappeared.
+            if path in missing:
+                missing.remove(path)
+                unavailable.append(path)
+            elif path in listed:
+                listed[path].update(registrationStatus="review", retryable=True, reason="申請した原本の版を照合しています。")
 
     def _receipt_rows(self, lib, rows, tags, *, targeted=False):
         from app.repositories.material_storage import MaterialStorage
@@ -338,13 +523,8 @@ class MaterialCatalog:
                 if row["path"] in uncertain_paths:
                     return [{"unknown_legacy_version": True}]
                 identity = (row["path"], row["generation"])
-                if row["path"] in claims:
-                    locator = claims[row["path"]]
-                    if locator is None:
-                        return None
-                    approved = journal(locator).get(identity)
-                    if approved and not (migrated.get(row["path"], set()) - {locator}):
-                        return [approved]
+                if row["path"] in claims and claims[row["path"]] is None:
+                    return None
                 with self.sessions() as http:
                     keys = receipt_pointers(http, lib, row, tags.get(row["path"], {}), deadline)
                 keys.update(migrated.get(row["path"], ()))
@@ -354,7 +534,8 @@ class MaterialCatalog:
                 for key in keys:
                     if monotonic() >= deadline:
                         raise InventoryUnavailable("registration history timed out")
-                    fact = journal(key).get(identity)
+                    receipt = journal(key)
+                    fact = receipt.get(identity) or receipt.get((row["path"], None))
                     if fact:
                         records.append(fact)
                     elif key in migrated.get(row["path"], ()):
@@ -371,7 +552,89 @@ class MaterialCatalog:
         with ThreadPoolExecutor(max_workers=min(6, len(rows))) as workers:
             return dict(zip((r["path"] for r in rows), workers.map(read, rows)))
 
+    def _restoration_progress(self, lib, path, entries):
+        """Show the same live IDs on a full folder read and a one-row refresh."""
+        from app.repositories.material_mutations import MutationCloud
+
+        view = {"registrationStatus": "review", "reasonCode": "restoration_needs_review",
+                "retryable": True, "docIds": [], "documentId": None}
+        if len(entries) != 1:
+            return {**view, "reason": "同じ資料に複数の復元受付があります。元の受付をご確認ください。"}
+        entry = entries[0]
+        old, frozen = entry["old"], entry["frozen"]
+        candidate = frozen["newRow"]["id"]
+        view.update(restoreOldDocumentId=old["docId"], restoreNewDocumentId=candidate)
+        targets = [(old["path"], old["docId"]), (frozen["staged"]["targetPath"], candidate)]
+        try:
+            with self.sessions() as http:
+                index = MutationCloud(http, lib).index
+                for target_path, doc_id in targets:
+                    if path != target_path:
+                        continue
+                    doc = index.document(doc_id)
+                    if doc is None:
+                        continue
+                    if doc.get("id") != doc_id or (doc.get("content") or {}).get("uri") != f"gs://{lib.bucket}/{path}":
+                        raise VersionConflict("復元対象の文書IDと原本の保存先が一致しません。")
+                    view["docIds"].append(doc_id)
+        except (VersionConflict, *CLOUD_ERRORS):
+            return {**view, "docIds": [], "reason": entry.get("error") or "現在の文書IDを照合できません。元の受付をご確認ください。"}
+        if len(view["docIds"]) == 1:
+            view["documentId"] = view["docIds"][0]
+        if entry.get("error"):
+            return {**view, "reason": entry["error"]}
+        return {**view, "registrationStatus": "waiting", "reasonCode": entry["stage"], "reason": ""}
+
+    def _restored_state(self, lib, row, facts, restorations):
+        from app.repositories.material_mutations import MutationCloud
+        from app.services.material_registration_status import observe_restoration
+
+        old = restorations[0]["restoration"][1]
+        # The old registration and this request's late-arriving candidate may
+        # coexist. Only the live check can establish whether restoration finished.
+        expected_ids = {old["docId"]}
+        for fact in restorations:
+            frozen, target = fact["restoration"]
+            if target != old:
+                return {"registrationStatus": "review", "reasonCode": "identity_conflict", "reason": MANIFEST_MISMATCH}
+            if frozen.get("newRow"):
+                expected_ids.add(frozen["newRow"]["id"])
+        competing_registration = any(
+            f.get("status") != "verified" or (f.get("approved_row") or {}).get("id") != old["docId"]
+            for f in facts if "restoration" not in f)
+        if competing_registration or set(row.get("docIds", ())) - expected_ids:
+            return {"registrationStatus": "review", "reasonCode": "identity_conflict", "reason": MANIFEST_MISMATCH}
+
+        identity = {"documentId": old["docId"], "docIds": [old["docId"]]}
+        pending = next((f for f in restorations if f.get("active")), None)
+        if pending:
+            return {**identity, "registrationStatus": "waiting", "reasonCode": pending["restoration_stage"],
+                    "retryable": True, "reason": ""}
+        # Several renamed candidates can have shared the same unchanged old
+        # generation. One settled candidate cannot attest to another's absence.
+        with self.sessions() as http:
+            cloud = MutationCloud(http, lib)
+            for fact in restorations:
+                frozen, _ = fact["restoration"]
+                observation = observe_restoration(cloud, lib, frozen, old, bool(fact.get("preserved")), fact["restoration_entry"])
+                if observation == "superseded":
+                    return {"registrationStatus": "review", "reasonCode": "original_changed",
+                            "reason": "復元の確認後に原本が更新されています。現在の版をご確認ください。",
+                            "documentId": None, "docIds": []}
+                if observation == "review":
+                    return {"registrationStatus": "review", "reasonCode": "identity_conflict",
+                            "reason": "現在の資料と復元記録を照合できません。管理者にご確認ください。",
+                            "documentId": None, "docIds": []}
+                if observation != "verified":
+                    return {**identity, "registrationStatus": "waiting", "reasonCode": observation,
+                            "reason": "", "retryable": True}
+        if any(f.get("preserved") for f in restorations):
+            return {**identity, "registrationStatus": "review", "reasonCode": "preserved_external_version",
+                    "reason": "更新後の原本を保持しました。旧版の文書IDは検索できます。現在の原本の内容は再登録されていません。"}
+        return {**identity, "registrationStatus": "registered", "reasonCode": "restoration_verified", "reason": "", "retryable": False}
+
     def _receipt_state(self, lib, row, facts, *, inventory=None):
+        from app.repositories.material_mutations import MutationCloud
         from app.repositories.material_registration import RegistrationCloud
         from app.services.material_registration_status import observe_approved
 
@@ -379,6 +642,12 @@ class MaterialCatalog:
             return {"registrationStatus": "review", "retryable": True, "reason": "受付状況をもう一度確認しています。"}
         if not facts:
             return None
+        deleting = next((fact["deletion"] for fact in facts if "deletion" in fact), None)
+        if deleting:
+            return deleting
+        restoring = [f["restore_progress"] for f in facts if "restore_progress" in f]
+        if restoring:
+            return self._restoration_progress(lib, row["path"], restoring)
         claim = next((f["unconfirmed_claim"] for f in facts if "unconfirmed_claim" in f), None)
         if claim:
             preparing = claim == "preparing"
@@ -391,30 +660,126 @@ class MaterialCatalog:
         if any(f.get("unknown_legacy_version") for f in facts):
             return {"registrationStatus": "review", "reasonCode": "unknown_generation",
                     "reason": "以前の登録申請で原本の版を特定できません。申請内容を確認してください。"}
+        changed = next((f["changed_during_import"] for f in facts if "changed_during_import" in f), None)
+        if changed:
+            if changed in {"awaiting_restore", "restoring_source"}:
+                return {"registrationStatus": "waiting", "reasonCode": changed, "retryable": True,
+                        "documentId": None, "docIds": [],
+                        "reason": "申請後に原本が更新されています。現在のファイルを保持したまま、元の受付で処理を確認しています。"}
+            return {"registrationStatus": "review", "reasonCode": "original_changed",
+                    "documentId": None, "docIds": [],
+                    "reason": "申請後に原本が更新されています。元の受付で処理の状況を確認してください。"}
+        restorations = [f for f in facts if "restoration" in f]
+        if restorations:
+            return self._restored_state(lib, row, facts, restorations)
         approvals = [f["approved_row"] for f in facts if f["approved_row"]]
         if len({manifest_fingerprint(r) for r in approvals}) > 1:
             return {"registrationStatus": "review", "reasonCode": "identity_conflict", "reason": MANIFEST_MISMATCH}
+        completed_replacements = [f["replacement_entry"] for f in facts if f.get("status") == "verified"
+                                  and f.get("replacement_entry", {}).get("stage") == "completed"]
         identity = {}
         if approvals:
             doc_id = approvals[0]["id"]
-            if row.get("documentId") and row["documentId"] != doc_id:
+            allowed = {doc_id}
+            # During a same-name replacement the old ID legitimately refers to
+            # these bytes until the approved new ID is searchable.
+            allowed.update(f["previous_id"] for f in facts if "previous_id" in f and f["status"] != "verified")
+            # The receipt observer below also checks the live old ID and search,
+            # including when the list still contains both versions.
+            allowed.update(entry["old"]["docId"] for entry in completed_replacements)
+            listed = set(row.get("docIds", ()))
+            if row.get("documentId"):
+                listed.add(row["documentId"])
+            if listed - allowed:
                 return {"registrationStatus": "review", "reasonCode": "identity_conflict", "reason": MANIFEST_MISMATCH}
             identity = {"documentId": doc_id, "docIds": [doc_id]}
+        conflict = next((f for f in facts if f.get("reason_code") == "identity_conflict"), None)
+        if conflict:
+            return {**identity, "registrationStatus": "review", "reasonCode": "identity_conflict", "reason": conflict["reason"]}
+        def current_failure(fact):
+            if fact.get("replacement_entry") or not fact.get("manifest_version") or not fact.get("approved_row"):
+                return None
+            with self.sessions() as http:
+                observation = observe_approved(RegistrationCloud(http, lib), lib, row["path"], row["generation"],
+                                               fact["approved_row"], in_flight=True, manifest_versions=(fact["manifest_version"],))
+            return {**identity, **observation} if observation["registrationStatus"] in {"review", "failed"} else None
+
+        unresolved = next((f for f in facts if f.get("reason_code") == "manual_confirmation_required"), None)
+        if unresolved:
+            current = current_failure(unresolved)
+            if current:
+                return current
+            return {**identity, "registrationStatus": "review", "reasonCode": "manual_confirmation_required",
+                    "reason": unresolved.get("reason") or unresolved.get("recovery_note")}
         active = [f for f in facts if f["active"] and f["status"] != "failed"]
+        for fact in active:
+            if "replacement_entry" in fact:
+                from app.services.material_mutations import MaterialMutations, REPAIR_STAGES
+                stage = fact["replacement_entry"]["stage"]
+                if stage in REPAIR_STAGES:
+                    return {**identity, "registrationStatus": "waiting", "reasonCode": stage, "retryable": True, "reason": ""}
+                try:
+                    with self.sessions() as http:
+                        reason = MaterialMutations.project_parse_failure(
+                            MutationCloud(http, lib), fact["replacement_entry"])
+                except (SearchObservationPending, *CLOUD_ERRORS):
+                    return {**identity, "registrationStatus": "waiting", "retryable": True, "reason": ""}
+                except VersionConflict as exc:
+                    return {**identity, "registrationStatus": "review", "reason": str(exc)}
+                if reason:
+                    return {**identity, "registrationStatus": "failed", "reasonCode": "parse_failure", "reason": reason}
         verified = any(f["status"] == "verified" for f in facts)
-        if active and not (approvals and any(f["status"] in {"importing", "verifying"} for f in active)):
+        if active and not (approvals and any(f.get("manifest_version") or f["status"] in {"importing", "verifying"} for f in active)):
             return {**identity, "registrationStatus": "waiting", "retryable": True, "reason": ""}
+        if completed_replacements:
+            with self.sessions() as http:
+                cloud = MutationCloud(http, lib)
+                for entry in completed_replacements:
+                    try:
+                        result = cloud.completed_observation(entry, lambda: inventory or self.observation_inventory(lib))
+                    except CLOUD_ERRORS:
+                        result = {"registrationStatus": "waiting", "retryable": True,
+                                  "reason": "現在の検索結果を確認しています。"}
+                    if result is None or result["registrationStatus"] == "superseded":
+                        return {"registrationStatus": "review", "retryable": True, "docIds": [], "documentId": None,
+                                "reason": "表示中に原本が更新されました。現在の版を確認しています。"}
+                    if result["registrationStatus"] != "registered":
+                        return {**identity, **result}
+            if not active:
+                return {**identity, "registrationStatus": "registered", "reason": ""}
         if (active or verified) and approvals:
             approved = approvals[0]
             with self.sessions() as http:
                 cursor = next((f["search_cursor"] for f in facts if f.get("search_cursor") and f["status"] == "verified"), None)
+                pins = tuple(dict.fromkeys(f["manifest_version"] for f in facts
+                                           if f.get("manifest_version") and (f["status"] == "verified" or f["active"])))
                 result = observe_approved(RegistrationCloud(http, lib), lib, row["path"], row["generation"], approved,
                                           cursor, in_flight=bool(active),
-                                          inventory=None if active else inventory or self.observation_inventory(lib))
+                                          manifest_versions=pins,
+                                          inventory=inventory,
+                                          read_inventory=None if active else lambda: self.observation_inventory(lib))
             return {**result, "documentId": approved["id"], "docIds": [approved["id"]]}
         failures = [f for f in facts if f["status"] == "failed"]
         if failures:
-            return {**identity, "registrationStatus": "failed", "reason": failures[0]["reason"] or "元の受付で登録結果を確認してください。"}
+            failure = failures[0]
+            # A confirmed parser error remains visible unless the approved
+            # source or manifest has changed since the error was recorded.
+            current = current_failure(failure)
+            if current:
+                return current
+            if failure.get("reason_code") == "parse_failure":
+                return {**identity, "registrationStatus": "failed", "reasonCode": "parse_failure", "reason": failure["reason"]}
+            if failure.get("recovery_note"):
+                return {**identity, "registrationStatus": "waiting", "retryable": True, "reason": failure["recovery_note"]}
+            verdict = {**identity, "registrationStatus": "failed",
+                       "reason": failure["reason"] or "元の受付で登録結果を確認してください。"}
+            if "replacement_entry" in failure:
+                kind = failure["replacement_entry"].get("errorKind")
+                if kind == "parse_failure":
+                    verdict["reasonCode"] = kind
+                elif kind != "import_rejected":
+                    verdict["registrationStatus"] = "review"
+            return verdict
         return {"registrationStatus": "waiting", "retryable": True, "reason": ""}
 
     def _searchable(self, lib, row, title):
@@ -428,14 +793,34 @@ class MaterialCatalog:
                                     deadline=monotonic() + _SCAN_SECONDS, cursor=cursor)
 
     def _apply_search_state(self, lib, inventory, rows, tags, *, facts=None):
+        from app.services.material_mutations import REPAIR_STAGES
+
         candidates = [r for r in rows if r["registrationStatus"] in {"eligible", "registered"}
-                      or r.get("reasonCode") == "unknown_generation"]
+                      or r.get("reasonCode") == "unknown_generation"
+                      or r.get("reason") == VERSION_MISMATCH
+                      or (r["registrationStatus"] == "review" and len(r.get("docIds", ())) > 1)
+                      or (r["registrationStatus"] == "failed" and tags.get(r["path"], {}).get("monitor-owner"))]
         if not candidates:
             return
         if facts is None:
             facts = self._receipt_rows(lib, candidates, tags)
         def check(row):
-            result = self._receipt_state(lib, row, facts.get(row["path"]), inventory=inventory)
+            evidence = facts.get(row["path"])
+            if ((row.get("reason") == VERSION_MISMATCH or
+                 row["registrationStatus"] == "review" and len(row.get("docIds", ())) > 1)
+                    and not any("replacement_entry" in f or "restoration" in f or "changed_during_import" in f or "restore_progress" in f or "deletion" in f
+                                for f in evidence or ())):
+                return
+            # An indexed parse failure remains valid until this generation's
+            # replacement receipt records an explicit decision to restore.
+            if row["registrationStatus"] == "failed" and not any(
+                "deletion" in fact or "restoration" in fact or "restore_progress" in fact
+                or (fact.get("manifest_version") and not fact.get("replacement_entry"))
+                or fact.get("replacement_entry", {}).get("stage") in REPAIR_STAGES
+                for fact in evidence or ()
+            ):
+                return
+            result = self._receipt_state(lib, row, evidence, inventory=inventory)
             if result:
                 row.pop("reasonCode", None)
                 row.update(result)
@@ -558,13 +943,16 @@ class MaterialCatalog:
             selected[path] = inventory.classify(source)
         self._apply_parse_failures(lib, inventory, selected.values())
         self._apply_search_state(lib, inventory, selected.values(), getattr(inventory.sources, "tags", {}))
+        for folder in {p.rpartition("/")[0] for p in selected}:
+            members = [r for r in selected.values() if r["path"].rpartition("/")[0] == folder]
+            self._apply_deletions(lib, folder, members, selected=[r["path"] for r in members])
         for path, state in selected.items():
             if state["registrationStatus"] != "eligible":
                 reason = state["reason"] or ("この原本は検索への反映待ちです。" if state["registrationStatus"] == "waiting" else "この版は登録済みです。")
                 raise VersionConflict(f"{path}：{reason}")
         return selected
 
-    def lookup(self, lib, query, *, fresh=False):
+    def lookup(self, lib, query, *, fresh=False, for_delete=False):
         query = normalize("NFC", query.strip()).casefold()
         if not query:
             raise ValueError("旧ファイル名を入力してください。")
@@ -585,11 +973,29 @@ class MaterialCatalog:
             ids = sorted(doc_ids or ())
             index_state = "present" if ids else (
                 "absent" if doc_ids is not None and index_complete and not unlinked else "unknown")
-            matches.append({"name": name, "path": path, "uri": uri, "size": source.get("size"),
-                            "generation": source.get("generation"), "docIds": ids,
-                            "sourceStatus": source_state,
-                            "indexStatus": index_state,
-                            "selectable": bool(source and source_complete and index_complete and len(ids) == 1)})
+            match = {"name": name, "path": path, "uri": uri, "size": source.get("size"),
+                     "generation": source.get("generation"), "docIds": ids, "sourceStatus": source_state,
+                     "indexStatus": index_state,
+                     "selectable": bool(source and source_complete and index_complete and len(ids) == 1)}
+            if for_delete:
+                issue = "原本の版と対象の文書IDを一つに特定できません。"
+                if match["selectable"]:
+                    doc_id = ids[0]
+                    evidence = indexed.documents.get(doc_id)
+                    metageneration, issue = sources.deletion_versions[path]
+                    issue = (issue or deletion_hierarchy_issue(indexed, doc_id)
+                             or deletion_evidence_issue(evidence, uri, doc_id, source["generation"]))
+                    if not issue:
+                        try:
+                            check_path_owners({comparison_path(path), *evidence.citation_keys}, sources, indexed,
+                                              {path}, {(path, doc_id)})
+                        except VersionConflict as exc:
+                            issue = str(exc)
+                    if not issue:
+                        match["deleteSelection"] = deletion_binding(lib, path, source["generation"],
+                                                                   metageneration, evidence.manifest_fingerprint)
+                match.update(selectable=not issue, deleteReason=issue)
+            matches.append(match)
             if len(matches) > _RESULT_LIMIT:
                 break
         # A row's identity is checked separately from whether both enumerations finished.

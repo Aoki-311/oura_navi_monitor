@@ -123,20 +123,26 @@ def manifest_bytes(row):
     return data
 
 
-def rebind_lcs_ownership(meta, library, new_id, filename, uri):
-    # A replacement inherits the selected document's product scope. Rebind its
-    # document-level identity to the current registry; the strict reader check
-    # below rejects any identity which no longer has the same canonical record.
+def rebind_lcs_ownership(meta, library, new_id, filename, uri, *, inherited=None):
+    # A replacement inherits the selected document's product scope and receives
+    # the identity of the newly reviewed document.
     envelope = meta.get("source_ownership", {"resolution_reason": "transport_untrusted",
                                              "lineage": ["legacy_document_without_ownership"]})
-    envelope.update(registry_ref=production_registry().snapshot.model_dump(mode="json"),
+    # A reviewed edition-only registry includes entities outside the reader registry.
+    # Keep its exact ownership semantics and do not promote them to currently trusted bindings.
+    registry_ref = inherited.registry_ref if inherited is not None else production_registry().snapshot
+    lineage = inherited.provenance.lineage if inherited is not None else ()
+    if "monitor_document_replacement" not in lineage:
+        lineage = (*lineage, "monitor_document_replacement")
+    envelope.update(registry_ref=registry_ref.model_dump(mode="json"),
                     provenance=SourceProvenance(
                         source_id=new_id, doc_id=new_id, source_scope=library.scope,
                         product_scope_label=meta.get("product_scope_label", ""),
                         document_linkage_scope=meta.get("document_linkage_scope", ""),
-                        title=filename, uri=uri, lineage=("monitor_document_replacement",),
+                        title=filename, uri=uri, lineage=lineage,
                     ).model_dump(mode="json"))
-    meta["source_ownership"] = SourceOwnership.model_validate(envelope).to_transport_dict()
+    validated = SourceOwnership.model_validate(envelope)
+    meta["source_ownership"] = envelope if inherited is not None else validated.to_transport_dict()
 
 
 def replacement_row(library, old, filename, checksum):

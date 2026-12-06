@@ -60,6 +60,13 @@ class FakeCloud:
         self.m, self.live, self.commands = m, live, []
         self.permissions_ok = True
         self.fail_resume_readback = False
+    def material_writers(self):
+        return {"candidateImage": self.m["image"],
+                "ingress": [{"revision": self.m["revision"], "compatible": True, "legacyApi": "service-lock",
+                             "flags": {}, "requiredJobs": {}}],
+                "jobs": {}, "activeExecutions": [], "activeWebRequests": [], "pendingOperations": [],
+                "legacyWork": {"pendingCommands": False, "leasedLibraries": []}}
+
     def inventory(self):
         if self.fail_resume_readback and self.live["schedulers"][r.SCHEDULER]["state"] == "ENABLED":
             self.fail_resume_readback = False

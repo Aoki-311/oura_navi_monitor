@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -11,6 +12,58 @@ from app.services.material_registrations import MaterialRegistrations
 from app.services.material_registration_driver import MaterialMutationDriver
 from app.settings import Settings, get_settings
 from test_material_mutation_service import ACTOR, Cloud, LIB, inputs
+
+
+@pytest.mark.parametrize("action", ["replace", "restore", "delete"])
+def test_duplicate_confirmation_observes_the_same_result_as_reopening_without_a_worker(action):
+    from types import SimpleNamespace
+    from app.repositories.material_mutations import MutationCloud
+    from test_material_mutation_service import setup, start_candidate_cleanup, step
+
+    if action == "restore":
+        service, cloud, plan, _, repair = start_candidate_cleanup()
+        assert step(service, plan, 5)["state"] == "restored"
+        cloud.visible.add("old-a")  # The withdrawn candidate becomes searchable again.
+    else:
+        service, cloud, plan, _ = setup(action)
+        if action == "replace":
+            step(service, plan, 4)
+            cloud.visible.add("old-a")
+            assert step(service, plan, 5)["state"] == "completed"
+            cloud.visible.clear()
+        else:
+            assert step(service, plan, 8)["state"] == "completed"
+            readback = SimpleNamespace(storage=SimpleNamespace(metadata=lambda path: None),
+                                       old_index_visibility=lambda frozen, cursor: "search")
+            cloud.delete_observation = lambda entry, cursor: MutationCloud.delete_observation(readback, entry, cursor)
+
+    app = FastAPI()
+    app.include_router(router)
+    settings = Settings(_env_file=None, material_storage_upload_enabled=True, material_mutations_enabled=True)
+    driver = SimpleNamespace(ready=lambda: pytest.fail("already accepted"), dispatch=lambda *a: pytest.fail("dispatched"))
+    app.dependency_overrides.update({material_mutations: lambda: service, mutation_driver: lambda: driver,
+                                     get_settings: lambda: settings,
+                                     require_admin: lambda: AdminIdentity(ACTOR, "iap", True)})
+    collection = f"/api/admin/materials/{LIB.id}/mutations"
+    detail = f"{collection}/{plan.operationId}"
+    params = {"bu": LIB.bu}
+    before = list(cloud.calls)
+    with TestClient(app) as client:
+        observed = client.get(detail, params=params)
+        assert observed.is_success
+        view = observed.json()
+        assert view["state"] == "running" and view["observationOnly"]
+        confirms = [(collection, plan.model_dump(mode="json"))]
+        file_url = f"{detail}/files/{plan.items[0].fileId}"
+        if action != "delete":
+            confirms.append((file_url + "/confirm-metadata",
+                             {"confirmed": True, "digest": view["files"][0]["metadataReview"]["digest"]}))
+        if action == "restore":
+            confirms.append((file_url + "/recover", repair))
+        for url, body in confirms:
+            repeated = client.post(url, params=params, json=body)
+            assert repeated.is_success and repeated.json() == view
+    assert cloud.calls == before
 
 
 def test_delete_requires_admin_confirmation_scope_and_flag_and_resumes_original_receipt():
@@ -102,7 +155,9 @@ def test_recovery_route_binds_one_file_and_schedules_only_an_accepted_action():
     token = "d" * 64
 
     class Service:
-        def recover(self, *args, **kwargs):
+        def recover(self, *args, before_accept, **kwargs):
+            if not calls:
+                before_accept()
             calls.append((args, kwargs))
             return receipt, len(calls) == 1
 

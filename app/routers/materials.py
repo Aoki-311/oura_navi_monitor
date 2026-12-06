@@ -15,7 +15,9 @@ from app.domain.rag_versions import VersionConflict
 
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, MaterialCatalog, business_file
 from app.security.auth import require_admin
+from app.services.material_release_window import material_release_reason, material_write_window
 from app.services.material_registrations import MaterialRegistrations
+from app.services.material_registration_ingress import registration_access_reason
 from app.repositories.rag_worker import JobAccessDenied
 from app.services.material_registration_driver import JobServiceUnavailable, mutation_driver, registration_driver
 from app.services.material_mutations import MaterialMutations, MutationPlan
@@ -24,7 +26,7 @@ from app.services.rag_uploads import MAX_UPLOAD_BYTES
 from app.settings import Settings, get_settings
 
 
-router = APIRouter(prefix="/api/admin/materials", tags=["資料管理"], dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/api/admin/materials", tags=["資料管理"], dependencies=[Depends(require_admin), Depends(material_write_window)])
 BU = Literal["lcs", "misw"]
 
 
@@ -41,13 +43,18 @@ def selected_library(library: str, bu: BU):
 
 
 @router.get("/libraries")
-def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends(registration_driver)):
-    can_register = settings.material_storage_upload_enabled and settings.material_registration_enabled
+def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends(registration_driver),
+              access_reason: str = Depends(registration_access_reason), release_reason: str = Depends(material_release_reason)):
+    access_reason = release_reason or access_reason
+    uploads = settings.material_storage_upload_enabled and not access_reason
+    registration = settings.material_registration_enabled and not access_reason
+    configured_mutations = settings.material_mutations_enabled and settings.material_storage_upload_enabled
+    can_mutate = configured_mutations and not access_reason
     return {"libraries": [asdict(lib) for lib in CATALOG.values() if lib.bu == bu],
-            "uploadEnabled": settings.material_storage_upload_enabled,
-            "registrationEnabled": can_register, "existingRegistrationEnabled": settings.material_registration_enabled,
+            "uploadEnabled": uploads, "registrationReadOnlyReason": access_reason,
+            "registrationEnabled": uploads and registration, "existingRegistrationEnabled": registration,
             "registrationBackground": driver.background,
-            "mutationEnabled": settings.material_mutations_enabled and settings.material_storage_upload_enabled,
+            "mutationEnabled": can_mutate, "directoryStatusEnabled": configured_mutations or settings.material_registration_enabled,
             "mutationBackground": driver.background,
             "maxFileBytes": MAX_UPLOAD_BYTES, "maxFiles": MAX_FILES}
 
@@ -64,7 +71,8 @@ def folders(prefix: str = Query(default="", max_length=1024), page_token: str = 
 
 
 @router.get("/{library}/lookup")
-def lookup(q: str = Query(min_length=1, max_length=1150), settings: Settings = Depends(get_settings),
+def lookup(q: str = Query(min_length=1, max_length=1150), action: Literal["delete", "replace"] | None = None,
+           settings: Settings = Depends(get_settings),
            lib=Depends(selected_library), catalog=Depends(material_catalog)):
     if not q.strip():
         raise HTTPException(400, "旧ファイル名を入力してください。")
@@ -72,13 +80,20 @@ def lookup(q: str = Query(min_length=1, max_length=1150), settings: Settings = D
         if settings.material_mutations_enabled:
             # An administrator may look up the same filename immediately after a
             # verified cutover. Resolve the newly indexed identity on this request.
+            if action == "delete":
+                return catalog.lookup(lib, q, fresh=True, for_delete=True)
             return catalog.lookup(lib, q, fresh=True)
         return catalog.lookup(lib, q)
     except CLOUD_ERRORS as exc:
         raise HTTPException(503, "原本と検索登録を照合できません。再試行してください。") from exc
 
 
-def storage_enabled(settings: Settings = Depends(get_settings)):
+def require_compatible_ingress(reason: str = Depends(registration_access_reason)):
+    if reason:
+        raise HTTPException(503, reason)
+
+
+def storage_enabled(settings: Settings = Depends(get_settings), _=Depends(require_compatible_ingress)):
     if not settings.material_storage_upload_enabled:
         raise HTTPException(403, "この環境では原本のアップロードを利用できません。")
 
@@ -171,9 +186,15 @@ def exclude_file(batch_id: UUID, file_id: UUID, lib=Depends(selected_library),
     return storage_result(service.exclude, lib, admin.email, batch_id, file_id)
 
 
-def registration_enabled(settings: Settings = Depends(get_settings)):
+def registration_enabled(settings: Settings = Depends(get_settings), _=Depends(require_compatible_ingress)):
     if not settings.material_registration_enabled:
         raise HTTPException(403, "この環境では RAG検索への登録を利用できません。")
+
+
+def directory_status_enabled(settings: Settings = Depends(get_settings)):
+    if not (settings.material_registration_enabled or
+            (settings.material_mutations_enabled and settings.material_storage_upload_enabled)):
+        raise HTTPException(403, "この環境では資料の処理状況を表示できません。")
 
 
 class ConfirmRegistration(BaseModel):
@@ -218,7 +239,7 @@ class DirectoryStatusRequest(BaseModel):
     files: list[OriginalVersion] = Field(min_length=1, max_length=100)
 
 
-@router.post("/{library}/originals/status", dependencies=[Depends(registration_enabled)])
+@router.post("/{library}/originals/status", dependencies=[Depends(directory_status_enabled)])
 def original_statuses(body: DirectoryStatusRequest, lib=Depends(selected_library), catalog=Depends(material_catalog)):
     try:
         return storage_result(catalog.original_statuses, lib, body.prefix, [f.model_dump() for f in body.files])
@@ -226,7 +247,7 @@ def original_statuses(body: DirectoryStatusRequest, lib=Depends(selected_library
         raise HTTPException(400, "同じフォルダ内の原本を指定してください。") from exc
 
 
-@router.get("/{library}/originals", dependencies=[Depends(registration_enabled)])
+@router.get("/{library}/originals", dependencies=[Depends(directory_status_enabled)])
 def original_folder(prefix: str = Query(default="", max_length=1024), page_token: str = Query(default="", max_length=4096),
                     lib=Depends(selected_library), catalog=Depends(material_catalog)):
     try:
@@ -276,7 +297,7 @@ REGISTER = "/{library}/uploads/{batch_id}/registration"
 @router.get(REGISTER, dependencies=[Depends(registration_enabled)])
 def registration_status(batch_id: UUID, existing_only: bool = False, lib=Depends(selected_library), admin=Depends(require_admin),
                         service=Depends(material_registrations)):
-    return storage_result(service.get, lib, admin.email, batch_id, existing_only=existing_only)
+    return storage_result(service.get, lib, admin.email, batch_id, existing_only=existing_only, read_only=True)
 
 
 @router.post(REGISTER, dependencies=[Depends(storage_enabled), Depends(registration_enabled)])
@@ -314,7 +335,7 @@ def material_mutations():
     return MaterialMutations()
 
 
-def mutations_enabled(settings: Settings = Depends(get_settings)):
+def mutations_enabled(settings: Settings = Depends(get_settings), _=Depends(require_compatible_ingress)):
     if not (settings.material_storage_upload_enabled and settings.material_mutations_enabled):
         raise HTTPException(403, "この環境では資料の差し替え・削除を利用できません。")
 
@@ -343,10 +364,10 @@ class RecoverMutationFile(BaseModel):
 def recover_mutation_file(operation_id: UUID, file_id: UUID, body: RecoverMutationFile,
                           lib=Depends(selected_library), admin=Depends(require_admin),
                           service=Depends(material_mutations), driver=Depends(mutation_driver)):
-    check_job_before_acceptance(driver)
     receipt, changed = storage_result(service.recover, lib, admin.email, operation_id, file_id,
-                                      action=body.action, token=body.token, batch_id=body.batchId,
-                                      upload_file_id=body.uploadFileId)
+                                     action=body.action, token=body.token, batch_id=body.batchId,
+                                     upload_file_id=body.uploadFileId,
+                                     before_accept=lambda: check_job_before_acceptance(driver))
     if not changed:
         return receipt
     return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt, confirmed=True)
@@ -387,8 +408,8 @@ def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEdi
                              service=Depends(material_mutations), driver=Depends(mutation_driver)):
     if not body.confirmed:
         raise HTTPException(400, "旧版と新版の登録内容をご確認ください。")
-    check_job_before_acceptance(driver)
-    receipt, changed = storage_result(service.confirm_metadata, lib, admin.email, operation_id, file_id, body.digest)
+    receipt, changed = storage_result(service.confirm_metadata, lib, admin.email, operation_id, file_id, body.digest,
+                                     before_accept=lambda: check_job_before_acceptance(driver))
     if not changed:
         return receipt
     return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)
@@ -398,6 +419,8 @@ def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEdi
 def advance_mutation(operation_id: UUID, body: AdvanceRegistration, lib=Depends(selected_library),
                      admin=Depends(require_admin), service=Depends(material_mutations), driver=Depends(mutation_driver)):
     receipt = storage_result(service.get, lib, admin.email, operation_id)
+    if receipt.get("observationOnly"):
+        return receipt
     if body.retry:
         if receipt["state"] != "failed" or not receipt["retryable"]:
             return receipt

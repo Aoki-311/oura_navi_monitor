@@ -21,7 +21,15 @@ export function checkingFile(file, receipt) {
   return file.status !== "verified" && (Boolean(file.recoveryNote) || receipt.recoveryAction === "verify" && file.retryable);
 }
 
+export function registrationFileLabel(file, receipt, labels) {
+  if (file.supersededBy) return "後続の受付で差し替え・削除済み";
+  if (file.reasonCode === "manual_confirmation_required" || file.reasonCode === "identity_conflict") return "要確認";
+  if (file.status === "failed" && checkingFile(file,receipt)) return "登録状況の確認待ち";
+  return labels[file.status];
+}
+
 export function failureHeading(receipt) {
+  if (receipt.files.some(file => file.reasonCode === "manual_confirmation_required")) return "登録結果の確認が必要です";
   if (receipt.files.some(file => file.reasonCode === "identity_conflict")) return "要確認";
   if (receipt.recoveryAction === "verify" && receipt.files.every(file => file.status !== "failed" || checkingFile(file,receipt)))
     return "登録状況の確認待ち";
@@ -100,8 +108,9 @@ export class MaterialRegistration {
     if (receipt.state === "completed" && (!eligible.length || eligible.some(row => row.status !== "verified"))) throw new Error(statusError);
     const previousState = this.receipt?.state;
     const fileTransitions = receipt.files.filter(row => {
-      const previous = this.items.get(row.fileId)?.status;
-      return previous !== row.status && (row.status === "failed" || row.status === "verified" || previous === "failed");
+      const previous = this.items.get(row.fileId);
+      return previous?.reasonCode !== row.reasonCode ||
+        (previous?.status !== row.status && (row.status === "failed" || row.status === "verified" || previous?.status === "failed"));
     });
     const changed = Boolean(this.error) || JSON.stringify(this.receipt?.dispatch) !== JSON.stringify(receipt.dispatch)
       || this.receipt?.state !== receipt.state || this.receipt?.error !== receipt.error
@@ -201,8 +210,8 @@ export class MaterialRegistration {
     const item = this.items.get(file.fileId);
     if (!item || (this.receipt.state === "not_started" && item.status === "pending")) return "";
     const recovering = checkingFile(item,this.receipt);
-    const label = item.reasonCode === "identity_conflict" ? "要確認" : recovering && item.status === "failed" ? "登録状況の確認待ち" : uploadFileLabels[item.status];
-    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}" ${recovering ? "data-checking" : ""}>${label}${item.error && !recovering ? " · " + h(item.error) : ""}</small>${recoveryDetail(item)}`;
+    const label = registrationFileLabel(item, this.receipt, uploadFileLabels);
+    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}" ${recovering ? "data-checking" : ""}>${label}${item.error && (!item.recoveryNote || item.reasonCode === "identity_conflict") ? " · " + h(item.error) : ""}</small>${recoveryDetail(item)}`;
   }
 
   markup(uploadBusy) {
@@ -235,10 +244,15 @@ export class MaterialRegistration {
       }
     } else if (state === "completed") {
       heading = `${eligible}件の登録が完了しました`;
-      detail = `登録した${eligible}件はRAG検索で確認できました。` + (excluded ? `対象外の${excluded}件は含まれていません。` : "");
+      const superseded = this.receipt.files.filter(file => file.supersededBy).length;
+      detail = superseded ? `このうち${superseded}件は、登録完了後に別の受付で差し替えまたは削除されました。` : `登録した${eligible}件はRAG検索で確認できました。`;
+      if (excluded) detail += `対象外の${excluded}件は含まれていません。`;
     } else if (state === "failed") {
       heading = failureHeading(r);
       detail = heading === "登録状況の確認待ち" ? "この受付から現在の登録状況を確認できます。" : h(r.error || "登録状況を再読み込みしてください。");
+      const changed = r.files.find(file => file.reasonCode === "identity_conflict");
+      if (heading === "要確認" && changed) detail = h(changed.error);
+      if (r.files.some(file => file.reasonCode === "manual_confirmation_required")) detail = "";
       const verified = r.files.filter(row => row.status === "verified").length;
       if (verified) progress = `<p>${eligible}件中${verified}件を検索結果で確認済み</p>`;
       if (r.retryable && !r.observationOnly) control = button("data-material-register-retry", r.recoveryAction === "verify" ? "登録状況を再確認" : "登録を再試行", true);

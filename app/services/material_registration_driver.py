@@ -1,14 +1,18 @@
 """Dispatch only explicitly accepted registration work to the matching Cloud Run Job."""
 import os
 import re
-from uuid import UUID
+
+from fastapi import Request
 
 from app.domain.rag_diagnostics import exception_diagnostic, rpc_diagnostic
 from app.domain.rag_versions import VersionConflict
-from app.material_registration_contract import IMAGE_ENV, JOB_RESOURCE, MODULE, PARENT, upload_job_name, verified_registration_job
+from app.material_registration_contract import (IMAGE_ENV, JOB_RESOURCE, MODULE, MUTATION_JOB_ENV,
+                                                MUTATION_JOB_NAME, MUTATION_MODULE, PARENT, registration_job_name,
+                                                validate_mutation_name, verified_mutation_job, verified_registration_job)
 from app.repositories.material_catalog import CLOUD_ERRORS, authenticated_session
 from app.repositories.rag_worker import LOCATION, PROJECT_NUMBER, RUN, SERVICE, JobAccessDenied, verified_job
-from app.services.material_dispatch import READY_TOKEN, REASONS
+from app.services.material_dispatch import READY_TOKEN, REASONS, dispatch_args
+from app.services.material_release_window import FIRESTORE_ERRORS, release_marker, start_handoff
 from app.services.material_upload_batches import paths
 from app.settings import get_settings
 
@@ -23,13 +27,13 @@ class JobServiceUnavailable(VersionConflict):
 class RegistrationDriver:
     resource = JOB_RESOURCE
     module = MODULE
-    flag = "MATERIAL_REGISTRATION_ENABLED"
     active_states = ACTIVE
 
-    def __init__(self, *, hosted, revision="", sessions=authenticated_session):
+    def __init__(self, *, hosted, revision="", sessions=authenticated_session, release_lock=None):
         self.background = hosted
         self.revision = revision
         self.sessions = sessions
+        self.release_lock = release_lock
         self.etag = None
 
     def ready(self):
@@ -38,16 +42,25 @@ class RegistrationDriver:
         if os.environ.get("K_SERVICE") != SERVICE or not re.fullmatch(SERVICE + r"-[a-z0-9-]+", self.revision):
             raise VersionConflict("この環境では RAG登録 Job を起動できません。")
         self.etag = None
-        if self.module == MODULE:
-            settings = get_settings()
+        settings = get_settings()
+        pin = os.getenv(IMAGE_ENV, "")
+        if self.module == MUTATION_MODULE:
+            name = os.getenv(MUTATION_JOB_ENV, "")
+            if not settings.material_mutations_enabled:
+                raise VersionConflict("この環境では資料の差し替え・削除を利用できません。")
+            try:
+                validate_mutation_name(pin, name)
+            except ValueError as exc:
+                raise VersionConflict("差し替え・削除用の Job が設定されていません。") from exc
+            self.resource = f"{PARENT}/jobs/{name}"
+        else:
             if not settings.material_registration_enabled:
                 raise VersionConflict("この環境では RAG登録を利用できません。")
-            pin = os.getenv(IMAGE_ENV, "")
-            if settings.material_storage_upload_enabled:
-                try:
-                    self.resource = f"{PARENT}/jobs/{upload_job_name(pin)}"
-                except ValueError as exc:
-                    raise VersionConflict("RAG登録用の Job が設定されていません。") from exc
+            try:
+                name = registration_job_name(pin, upload_enabled=settings.material_storage_upload_enabled)
+            except ValueError as exc:
+                raise VersionConflict("RAG登録用の Job が設定されていません。") from exc
+            self.resource = f"{PARENT}/jobs/{name}"
         try:
             with self.sessions() as http:
                 job = verified_job(http, self.revision, resource=self.resource, module=self.module,
@@ -56,24 +69,18 @@ class RegistrationDriver:
             if exception_diagnostic(exc)["category"] == "permission":
                 raise JobAccessDenied(REASONS["permission"]) from exc
             raise JobServiceUnavailable("処理サービスと通信できません。少し時間をおいて再試行してください。") from exc
-        task = job["template"]["template"]
-        if self.module == MODULE:
-            try:
-                image = pin if settings.material_storage_upload_enabled else task["containers"][0]["image"]
-                verified_registration_job(job, image,
-                                          upload_enabled=settings.material_storage_upload_enabled)
-            except ValueError as exc:
-                raise VersionConflict("RAG登録用の Job の設定が、この画面と一致していません。") from exc
-            self.etag = job["etag"]
-            return
-        flags = [e.get("value") for e in task["containers"][0].get("env", [])
-                 if e.get("name") == self.flag]
-        if (flags != ["true"] or not job.get("etag") or int(job["template"].get("taskCount", 1)) != 1
-                or not re.fullmatch(r"[0-9]+s", task.get("timeout", "")) or int(task["timeout"][:-1]) < 3600):
-            raise VersionConflict("RAG登録 Job の設定を確認してください。")
+        try:
+            if self.module == MUTATION_MODULE:
+                verified_mutation_job(job, pin, name)
+            else:
+                verified_registration_job(job, pin, upload_enabled=settings.material_storage_upload_enabled)
+        except ValueError as exc:
+            raise VersionConflict("資料管理 Job の設定が、この画面と一致していません。") from exc
         self.etag = job["etag"]
 
     def dispatch(self, service, lib, actor, batch_id, record, *, retry=False, confirmed=False, dispatch_token=READY_TOKEN):
+        if record.get("observationOnly"):
+            return record
         active = record["state"] in self.active_states
         requested_retry = retry and record["state"] == "failed" and record["retryable"]
         if not (active or requested_retry):
@@ -86,6 +93,8 @@ class RegistrationDriver:
                 return record
         claimed, won = service.reserve_dispatch(lib, actor, batch_id, dispatch_token)
         if not won:
+            if claimed["state"] in {"completed", "restored"}:
+                return service.get(lib, actor, batch_id)
             return claimed
         token = claimed["dispatch"]["token"]
 
@@ -105,8 +114,16 @@ class RegistrationDriver:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 return result("failed", "permission" if status in {401, 403} else "temporarily_unavailable")
         owner = paths(lib, actor).rsplit("/", 1)[1]
-        args = ["-m", self.module, "--library", lib.id, "--owner", owner, "--batch", str(UUID(str(batch_id))),
-                "--dispatch-token", token]
+        args = dispatch_args(self.module, lib.id, owner, batch_id, token)
+        handoff = None
+        if self.release_lock is not None:
+            section = "mutations" if self.module == MUTATION_MODULE else "registrations"
+            receipt_path = f"gs://{lib.bucket}/{paths(lib, actor)}/{section}/{batch_id}.json"
+            try:
+                handoff = start_handoff(self.release_lock, self.resource, self.revision, lib, batch_id, token, receipt_path)
+            except FIRESTORE_ERRORS:
+                return result("failed", "temporarily_unavailable")
+            args.append("--release-handoff")
         try:
             with self.sessions() as http:
                 response = http.post(RUN + self.resource + ":run",
@@ -115,6 +132,10 @@ class RegistrationDriver:
                 state, reason = self.launch_reply(response)
         except (*CLOUD_ERRORS, ValueError):
             state, reason = "uncertain", "unknown_ack"
+        if handoff and state == "failed":
+            # The provider definitively rejected this launch. A timeout remains
+            # fenced until a real worker checks in or an operator reconciles it.
+            release_marker(*handoff)
         return result(state, reason)
 
     @staticmethod
@@ -140,19 +161,20 @@ class RegistrationDriver:
         return "accepted", ""
 
 
-def registration_driver():
+def registration_driver(request: Request = None):
     return RegistrationDriver(hosted=bool(os.getenv("K_SERVICE") or os.getenv("K_REVISION")),
-                              revision=os.getenv("K_REVISION", ""))
+                              revision=os.getenv("K_REVISION", ""),
+                              release_lock=getattr(request.state, "material_release_lock", None) if request else None)
 
 
 class MaterialMutationDriver(RegistrationDriver):
-    job_name = "oura-navi-monitor-rag-mutate"
+    job_name = MUTATION_JOB_NAME
     resource = f"{LOCATION}/jobs/{job_name}"
-    module = "app.jobs.material_mutations"
-    flag = "MATERIAL_MUTATIONS_ENABLED"
+    module = MUTATION_MODULE
     active_states = {"running"}
 
 
-def mutation_driver():
+def mutation_driver(request: Request = None):
     return MaterialMutationDriver(hosted=bool(os.getenv("K_SERVICE") or os.getenv("K_REVISION")),
-                                  revision=os.getenv("K_REVISION", ""))
+                                  revision=os.getenv("K_REVISION", ""),
+                              release_lock=getattr(request.state, "material_release_lock", None) if request else None)

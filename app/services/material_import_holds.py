@@ -3,7 +3,7 @@ import logging
 from time import sleep
 from uuid import UUID, uuid4
 
-from app.domain.rag_versions import VersionConflict
+from app.domain.rag_versions import VersionConflict, digest
 from app.repositories.material_catalog import CLOUD_ERRORS, InventoryUnavailable
 from app.repositories.material_registration import ImportRejected
 from app.services.material_dispatch import DispatchSuperseded, require_dispatch_worker
@@ -11,15 +11,32 @@ from app.services.material_dispatch import DispatchSuperseded, require_dispatch_
 
 LEASE_SECONDS = 600
 log = logging.getLogger(__name__)
+MANUAL_CONFIRMATION = "manual_confirmation_required"
+MANUAL_MESSAGE = "登録結果を確定できませんでした。管理者が検索結果と処理履歴を確認してください。確認が済むまでファイルは再送しません。"
+PENDING_MESSAGE = "登録処理が続いています。しばらくしてから、この受付で状況を確認してください。"
 
 
 def recovery_details(entry):
     if not (entry.get("uncertain") or entry.get("unknown")):
         return {}
     details = {"recoveryNote": "前回の登録結果を確認しています。同じファイルは再送しません。"}
+    if entry.get("reasonCode") == MANUAL_CONFIRMATION:
+        details.update(reasonCode=MANUAL_CONFIRMATION, recoveryNote=MANUAL_MESSAGE)
     if entry.get("attemptToken"):
         details["recoveryReference"] = entry["attemptToken"]
     return details
+
+
+def recovered_import_proof(uri, entry):
+    return digest([uri, entry["manifestGeneration"], entry.get("attemptToken"), entry.get("recoveredParseLines", [])])
+
+
+def save_recovered_import(ctx, record, entry, uri, worker, *, parse_lines):
+    # Persist the witnessed result under the lease before releasing either hold.
+    # If cleanup is interrupted, the next worker can finish releasing our token.
+    entry["recoveredParseLines"] = parse_lines
+    entry["recoveredImport"] = recovered_import_proof(uri, entry)
+    save_progress(ctx, record, worker)
 
 
 def next_lease(record, job_lease, now):
@@ -69,13 +86,14 @@ def validate_protection(entry):
         raise ValueError("invalid import hold receipt")
 
 
-def release_sources(storage, targets, entry):
+def release_sources(storage, targets, entry, *, metagenerations=None):
     if not entry.get("holdingSources"):
         return
     first_error = None
     for path, generation in targets:
         try:
-            storage.set_import_hold(path, generation, entry["attemptToken"], enabled=False)
+            conditions = {} if metagenerations is None else {"expected_metageneration": metagenerations[path]}
+            storage.set_import_hold(path, generation, entry["attemptToken"], enabled=False, **conditions)
         except (*CLOUD_ERRORS, VersionConflict) as exc:
             # A legacy batch can hold several originals. Unlock the rest even if
             # one object is temporarily unavailable, then retry via this receipt.

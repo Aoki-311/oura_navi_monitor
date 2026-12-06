@@ -1,5 +1,5 @@
-// A folder listing owns the ordering and its page tokens. Rechecking registration
-// updates only known rows; it never replays a folder page or selects a new file.
+// Folder pages own ordering and pagination. Refresh only the affected paths,
+// including a pending deletion whose original has already left the folder.
 const retryDelay = 15000;
 const states = new Set(["eligible", "registered", "waiting", "failed", "review"]);
 const retryable = file => file.registrationStatus === "waiting" || file.retryable === true || file.statusOutdated;
@@ -36,6 +36,7 @@ export class MaterialDirectoryStatus {
     this.controller = new AbortController();
     this.signal = AbortSignal.any([parent, this.controller.signal]);
     this.dirty = new Set();
+    this.unlisted = new Map();
     this.delay = retryDelay;
     this.running = false;
     this.signal.addEventListener("abort", () => clearTimeout(this.timer), {once:true});
@@ -46,6 +47,10 @@ export class MaterialDirectoryStatus {
 
   invalidate(files) {
     const affected = new Set(files.map(file => file.path));
+    const visible = new Set(this.rows().map(row => row.path));
+    for (const file of files) {
+      if (!visible.has(file.path) && file.approvedGeneration) this.unlisted.set(file.path, file.approvedGeneration);
+    }
     for (const path of affected) this.dirty.add(path);
     const changes = new Map(this.rows().filter(row => affected.has(row.path) && ["eligible","registered"].includes(row.registrationStatus))
       .map(row => [row.path, {...row, statusOutdated:true}]));
@@ -58,14 +63,18 @@ export class MaterialDirectoryStatus {
     clearTimeout(this.timer);
     if (document.hidden || this.signal.aborted || this.running || !this.ready()) return;
     const rows = this.rows();
-    const urgent = rows.some(row => this.dirty.has(row.path));
-    if (urgent || rows.some(retryable)) this.timer = setTimeout(() => void this.check(), urgent ? 0 : this.delay);
+    const urgent = rows.some(row => this.dirty.has(row.path)) || [...this.unlisted.keys()].some(path => this.dirty.has(path));
+    if (urgent || this.unlisted.size || rows.some(retryable)) this.timer = setTimeout(() => void this.check(), urgent ? 0 : this.delay);
   }
 
   async check() {
     if (this.signal.aborted || document.hidden || this.running || !this.ready()) return;
     this.running = true;
     const rows = this.rows().filter(row => this.dirty.has(row.path) || retryable(row));
+    const visible = new Set(rows.map(row => row.path));
+    for (const [path,generation] of this.unlisted) {
+      if (!visible.has(path)) rows.push({path,generation});
+    }
     this.dirty.clear();
     try {
       for (let start = 0; start < rows.length; start += 100) {
@@ -75,6 +84,11 @@ export class MaterialDirectoryStatus {
           const changes = readChanges(files, await this.read(versions, this.signal));
           if (this.signal.aborted) return;
           for (const path of this.dirty) changes.delete(path);
+          for (const [path, next] of changes) {
+            if (!this.unlisted.has(path)) continue;
+            if (next?.statusOutdated && !next.name) changes.delete(path);
+            else this.unlisted.delete(path);
+          }
           if (changes.size) this.merge(changes);
         } catch {
           if (this.signal.aborted) return;

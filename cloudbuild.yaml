@@ -2,6 +2,7 @@ steps:
   - id: precheck-files
     env:
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
+      - "RELEASE_REGISTRATION_MODE=${_MATERIAL_REGISTRATION_MODE}"
       - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: python:3.12-slim
     entrypoint: bash
@@ -19,6 +20,10 @@ steps:
         }
         python scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --check-values
+        case "$$RELEASE_REGISTRATION_MODE" in
+          existing-only|upload-and-register) ;;
+          *) echo "Unknown material registration mode" >&2; exit 2 ;;
+        esac
         test -f deploy/cloudrun.env.yaml
         test -f app/main.py
         test -f requirements.txt
@@ -110,6 +115,7 @@ steps:
       - "REGISTRATION_BUILD_ID=${BUILD_ID}"
       - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
+      - "RELEASE_REGISTRATION_MODE=${_MATERIAL_REGISTRATION_MODE}"
       - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
@@ -158,14 +164,21 @@ steps:
           --service="${_SERVICE_NAME}" --service-account="$${current_runtime_service_account}" \
           --candidate-image "$${immutable_image}" --pin-output /workspace/monitor-iap-worker-image.txt
         worker_image="$$(cat /workspace/monitor-iap-worker-image.txt)"
+        set --
+        if [[ "$$RELEASE_REGISTRATION_MODE" == upload-and-register ]]; then
+          bash scripts/cloud_sdk_python.sh scripts/release_material_mutation_job.py deploy \
+            --apply --cloud-build --image "$${immutable_image}" --pin-output /workspace/monitor-mutation-job.txt
+          mutation_job="$$(cat /workspace/monitor-mutation-job.txt)"
+          set -- --mutation-job "$${mutation_job}"
+        fi
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" \
-          --upload-and-register "$${immutable_image}" --output /workspace/monitor-web-env.yaml
+          --registration-mode "$$RELEASE_REGISTRATION_MODE" --material-image "$${immutable_image}" "$$@" --output /workspace/monitor-web-env.yaml
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="$${current_runtime_service_account}"
         bash scripts/cloud_sdk_python.sh scripts/release_material_registration_job.py deploy \
-          --apply --cloud-build --image "$${immutable_image}"
+          --apply --cloud-build --image "$${immutable_image}" --registration-mode "$$RELEASE_REGISTRATION_MODE"
         gcloud run deploy "${_SERVICE_NAME}" \
           --project "${PROJECT_ID}" \
           --image "$${immutable_image}" \
@@ -186,6 +199,7 @@ steps:
       - "REGISTRATION_BUILD_ID=${BUILD_ID}"
       - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
+      - "RELEASE_REGISTRATION_MODE=${_MATERIAL_REGISTRATION_MODE}"
       - "RELEASE_EXPORT_BUCKET=${_MONITOR_EXPORT_BUCKET}"
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
@@ -195,6 +209,11 @@ steps:
         set -euo pipefail
         immutable_image="$$(cat /workspace/monitor-image-digest.txt)"
         worker_image="$$(cat /workspace/monitor-iap-worker-image.txt)"
+        set --
+        if [[ "$$RELEASE_REGISTRATION_MODE" == upload-and-register ]]; then
+          mutation_job="$$(cat /workspace/monitor-mutation-job.txt)"
+          set -- --mutation-job "$${mutation_job}"
+        fi
         revision="$$(cat /workspace/monitor-candidate-revision.txt)"
         [[ "$${revision}" =~ ^${_SERVICE_NAME}-${SHORT_SHA}-[0-9a-f]{8}$ ]] || {
           echo 'candidate revision receipt is invalid' >&2
@@ -228,14 +247,20 @@ steps:
           --poll-seconds 2
         bash scripts/cloud_sdk_python.sh scripts/release_workloads.py --project-number "${PROJECT_NUMBER}" \
           --audience "$$RELEASE_AUDIENCE" --bucket "$$RELEASE_EXPORT_BUCKET" --iap-worker-image "$${worker_image}" --verify-revision "$${revision_json}" \
-          --upload-and-register "$${immutable_image}" --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json
+          --registration-mode "$$RELEASE_REGISTRATION_MODE" --material-image "$${immutable_image}" "$$@" --service-readback "$${service_json}" --iam-readback /workspace/monitor-candidate-iam.json \
+          --material-ingress-output /workspace/monitor-candidate-material-ingress.json
         bash scripts/cloud_sdk_python.sh scripts/release_material_registration_job.py verify \
-          --cloud-build --image "$${immutable_image}"
+          --cloud-build --image "$${immutable_image}" --registration-mode "$$RELEASE_REGISTRATION_MODE"
+        if [[ "$$RELEASE_REGISTRATION_MODE" == upload-and-register ]]; then
+          bash scripts/cloud_sdk_python.sh scripts/release_material_mutation_job.py verify \
+            --cloud-build --image "$${immutable_image}" --job-name "$${mutation_job}"
+        fi
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="${_RUNTIME_SERVICE_ACCOUNT}"
 
 substitutions:
+  _MATERIAL_REGISTRATION_MODE: upload-and-register
   _MONITOR_IAP_AUDIENCE: ""
   _MONITOR_EXPORT_BUCKET: ""
   _SERVICE_NAME: oura-navi-monitor

@@ -49,6 +49,9 @@ from scripts.verify_service_access_contract import (
 from scripts.validate_refresh_job import validate_refresh_job, validate_refresh_execution
 from scripts.render_runtime_env import news_usage_environment
 from scripts.iap_web_release import check_worker, environment_for_revision
+from scripts.material_writer_preflight import (
+    collect_material_writers, governed_job_read, legacy_work, pending_run_operations, require_material_cutover,
+)
 from scripts.release_workloads import (RAG_JOB, RAG_ACCOUNT, rag_deploy_arguments, verify_previous_reader,
                                       verify_rag_job, verify_web_environment, validate_web_values, verify_ingress, read_iap_backend, has_rag_command_fence)
 
@@ -71,8 +74,8 @@ REFRESH_KEY = f"refresh-chain:{JOB}:{LEGACY_SCHEDULER}:{SCHEDULER}"
 LEGACY_TABLES = {f"{PROJECT}.{DATASET}.{name}" for name in (
     "monitor_answer_events", "monitor_user_daily", "monitor_system_hourly", "monitor_dashboard_snapshots")}
 PERMISSIONS = (
-    "run.services.get", "run.services.update", "run.jobs.get", "run.jobs.update",
-    "run.jobs.run", "run.jobs.runWithOverrides", "run.executions.get", "run.executions.list",
+    "run.services.get", "run.services.update", "run.revisions.get", "run.revisions.list", "run.jobs.get", "run.jobs.list", "run.jobs.update",
+    "run.jobs.run", "run.jobs.runWithOverrides", "run.executions.get", "run.executions.list", "run.operations.list",
     "cloudscheduler.jobs.get", "cloudscheduler.jobs.list", "cloudscheduler.jobs.pause",
     "cloudscheduler.jobs.enable", "bigquery.jobs.create", "bigquery.jobs.listAll",
     "bigquery.tables.getData", "datastore.entities.get", "datastore.entities.list",
@@ -115,7 +118,9 @@ def verify_operator_source(sha: str) -> None:
              "scripts/release_workloads.py", "scripts/csv_rollback.py", "scripts/dry_run_monitor_sql.py", "scripts/configure_history_scheduler.py", "scripts/import_monitor_users.py",
              "scripts/verify_monitor_data_contract.py", "scripts/render_runtime_env.py",
              "scripts/iap_web_release.py", "scripts/release_iap_job.py", "scripts/release_iap_warm.py",
-             "scripts/release_material_registration_job.py",
+             "scripts/release_material_registration_job.py", "scripts/release_material_mutation_job.py",
+             "scripts/material_writer_preflight.py", "scripts/reconcile_material_handoffs.py",
+             "scripts/prepare_material_intake_pause.py", "scripts/promote_candidate.sh",
              "scripts/validate_refresh_job.py", "scripts/credential_preflight.py", "scripts/monitor_legacy_dts.py",
              "scripts/collect_legacy_pause_evidence.py",
              "scripts/promotion_release_lock.py", "scripts/release_operation_lock.py",
@@ -338,7 +343,10 @@ def require_idle_rag(activity: dict, *, rollback: bool = False) -> None:
         checks += ["openReplacements", "pausedRuns", "reservedResources"]
     blocked = [key for key in checks if activity[key]]
     if blocked:
-        raise Pending("document writers must finish before proceeding: " + ", ".join(blocked))
+        details = {key: activity[key] for key in blocked}
+        if activity.get("pendingCommandRows"):
+            details["pendingCommands"] = activity["pendingCommandRows"]
+        raise Pending("document writers must finish before proceeding: " + json.dumps(details, ensure_ascii=False))
 
 
 def validate_quiescence(inventory: dict) -> None:
@@ -594,7 +602,6 @@ class Cloud:
                   (f"https://iam.googleapis.com/v1/projects/-/serviceAccounts/{self.m['jobServiceAccount']}:testIamPermissions", ["iam.serviceAccounts.actAs"])]
         if self.m["protocol"] == SOFTWARE_PROTOCOL:
             checks += [(f"https://iam.googleapis.com/v1/projects/-/serviceAccounts/{RAG_ACCOUNT}:testIamPermissions", ["iam.serviceAccounts.actAs"])]
-            checks[0][1].append("run.jobs.list")
             if self.rag_job() is None:
                 checks[0][1].append("run.jobs.create")
         for url, required in checks:
@@ -646,6 +653,7 @@ class Cloud:
         return self.gcloud("run", "jobs", "describe", RAG_JOB, f"--region={REGION}")
 
     def legacy_rag_revisions(self, service: dict, candidate: dict, *, unfenced: list[str]) -> list[str]:
+        from app.material_registration_contract import PAUSABLE_MATERIAL_IMAGE, material_web_revision
         from scripts.release_workloads import BASE_SHA, BASE_IMAGE, RAG_FENCE_ENV, matches_revision_image
 
         planes = traffic_planes(service, label=SERVICE)
@@ -667,6 +675,10 @@ class Cloud:
                 continue  # This exact production reader has no materials routes.
             if standard_entry and matches_revision_image(declared, resolved, self.m["image"]) and has_rag_command_fence(revision):
                 continue
+            if (name != self.m["revision"] and matches_revision_image(declared, resolved, PAUSABLE_MATERIAL_IMAGE)
+                    and material_web_revision(spec, revision["status"])[2]):
+                # The promotion preflight separately drains earlier revisions and accepted jobs.
+                continue
             if name.startswith(SERVICE + "-fb-"):
                 from scripts.csv_rollback import verify_readonly_ingress
                 historical = verify_readonly_ingress(self.gcloud, self.m, revision)
@@ -680,32 +692,18 @@ class Cloud:
 
     def rag_activity(self, *, job_exists: bool, rollback: bool = False) -> dict:
         """Read receipt state only. Never claim, wake, or cancel document work."""
-        from google.cloud.firestore_v1.base_query import FieldFilter
-        from app.domain.rag_versions import LIBRARIES
-        from app.repositories.rag_versions import COMPLETE
-        commands = self.fs.collection("monitor_rag_commands")
-        pending = commands.where(filter=FieldFilter("state", "in", ["queued", "running"]))
-        inventory = {"pendingCommands": bool(list(pending.select([]).limit(1).stream())), "leasedLibraries": []}
-        if rollback:
-            inventory.update(openReplacements=[], pausedRuns=[], reservedResources=[])
-        roots = self.fs.collection("monitor_rag_replacements")
-        for library in LIBRARIES:
-            root = roots.document(library)
-            row = root.get(field_paths=["leaseUntil", "token", "job.stage"]).to_dict() or {}
-            deadline = row.get("leaseUntil")
-            if (deadline and deadline > datetime.now(timezone.utc)) or (row.get("token") and not deadline):
-                inventory["leasedLibraries"].append(library)
-            if rollback:
-                if row.get("job") is not None and row["job"].get("stage") not in COMPLETE:
-                    inventory["openReplacements"].append(library)
-                for child, key in [("paused", "pausedRuns"), ("reserved_resources", "reservedResources")]:
-                    if list(root.collection(child).select([]).limit(1).stream()):
-                        inventory[key].append(library)
+        inventory = legacy_work(self.fs, rollback=rollback)
         # The execution listing is scoped to the dedicated Job. Include queued executions
         # that have not started and avoid hiding an old writer behind a numeric limit.
         executions = self.gcloud("run", "jobs", "executions", "list", f"--job={RAG_JOB}", f"--region={REGION}") if job_exists else []
         inventory["unfinishedExecutions"] = sum(not row.get("status", {}).get("completionTime") for row in executions)
         return inventory
+
+    def material_writers(self) -> dict:
+        return collect_material_writers(self.gcloud, self.fs, candidate_revision=self.m["revision"],
+                                        candidate_image=self.m["image"], rollback_manifest=self.m,
+                                        list_operations=lambda: pending_run_operations(self.credentials),
+                                        read_job=lambda name: governed_job_read(self.credentials, name))
 
     def verify_writer_contract(self) -> dict:
         from app.settings import Settings
@@ -982,7 +980,9 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         own_locks(cloud, state, releasing=bool(stage == "complete" and args.recover and state.get("finalVerifiedAt")))
     if stage not in {"freeze", "complete", "restore-schedulers"}:
         validate_quiescence(live)
-    if software and stage != "freeze" and not (stage == "complete" and state.get("finalVerifiedAt")):
+    # Promotion lists every active request, execution, legacy command and lease
+    # together. A presence-only legacy check would hide the rest of the list.
+    if software and stage not in {"freeze", "promote-reader"} and not (stage == "complete" and state.get("finalVerifiedAt")):
         require_idle_rag(live["ragWork"])
     if "sync-roster" in done:
         if (cloud.roster_summary() != m["expectedRoster"] or cloud.roster_fingerprint() != state.get("syncedRosterSha256")
@@ -1016,11 +1016,14 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
             raise ValueError("proposed roster counts differ from the approved manifest; no sync writes made")
         if args.apply and args.expected_sync_digest != sync_summary["syncDigest"]:
             raise ValueError("sync plan changed; obtain and confirm the current digest")
-    if software and live["unfencedRagRevisions"]:
-        raise Pending("retire old writable document ingress before proceeding: " + ", ".join(live["unfencedRagRevisions"]))
+    unfenced = live["unfencedRagRevisions"] if software else []
+    if unfenced and stage != "promote-reader":
+        raise Pending("retire old writable document ingress before proceeding: " + ", ".join(unfenced))
     if stage == "freeze" and software and live["ragJob"] is None:
         require_idle_rag(live["ragWork"])
     if not args.apply:
+        if stage == "promote-reader":
+            require_material_cutover(cloud.material_writers() | {"unfencedRagRevisions": unfenced})
         print(json.dumps({"mode": "plan", "stage": stage, "requiredConfirmation": confirmation(state, stage), "syncPlan": sync_summary}, ensure_ascii=False))
         return
     if not state.get("pendingStage"):
@@ -1077,6 +1080,11 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         require_idle_rag(live["ragWork"])
         state["ragJobReceipt"] = verify_rag_job(live["ragJob"], m["image"])
     elif stage == "promote-reader":
+        # Use current topology under our service lock on both initial promotion
+        # and recovery. Earlier plan/build receipts cannot attest current workers.
+        state["materialWriterPreflight"] = cloud.material_writers() | {"unfencedRagRevisions": unfenced}
+        save_state(path, state)
+        require_material_cutover(state["materialWriterPreflight"])
         if not promoted:
             cloud.gcloud("run", "services", "update-traffic", SERVICE, f"--region={REGION}", f"--to-revisions={m['revision']}=100")
         live = cloud.inventory()

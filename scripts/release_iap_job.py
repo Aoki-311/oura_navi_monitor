@@ -135,6 +135,17 @@ def reconcile_job(request, spec, image, verify, *, before_change=None):
         spec["etag"] = etag
         operation = request("PATCH", resource, spec)
 
+    wait_for_job_operation(request, operation, job_name)
+    return verify(request("GET", resource), image)
+
+
+class JobOperationError(ValueError):
+    def __init__(self, job_name, code):
+        self.code = code
+        super().__init__(f"{job_name} deployment failed (operation code {code})")
+
+
+def wait_for_job_operation(request, operation, job_name):
     deadline = time.monotonic() + 300
     while not operation.get("done"):
         path = operation.get("name", "")
@@ -145,8 +156,7 @@ def reconcile_job(request, spec, image, verify, *, before_change=None):
         time.sleep(2)
         operation = request("GET", path)
     if "error" in operation:
-        raise ValueError(f"{job_name} deployment failed (operation code {operation['error'].get('code', 'unknown')})")
-    return verify(request("GET", resource), image)
+        raise JobOperationError(job_name, operation["error"].get("code", "unknown"))
 
 
 def main(argv=None):

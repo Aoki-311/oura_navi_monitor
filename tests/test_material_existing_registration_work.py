@@ -87,6 +87,9 @@ class OriginalsCloud:
     def submission_result(self, uri, attempt_token, *, read_only=False):
         return self.submission_state(uri, attempt_token), None
 
+    def imports_pending(self):
+        return self.waiting
+
     def submission_state(self, uri, attempt_token):
         assert uri.startswith(f"gs://{self.lib.bucket}/") and attempt_token
         self.pending_checks += 1
@@ -104,6 +107,76 @@ class OriginalsCloud:
 
     def searchable(self, row, *, cursor=None):
         return row["structData"]["title"] in self.search_hits
+
+
+@pytest.mark.parametrize("lost_reply", [False, True], ids=["expired-operation", "lost-reply"])
+def test_unrecoverable_receipt_checks_result_and_branch_before_unlocking(lost_reply):
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud, now = OriginalsCloud(lib), [1000.0]
+    svc = MaterialRegistrations(nullcontext, lambda *_: cloud, lambda: now[0])
+    actor, batch = "admin@example.org", str(uuid4())
+    cloud.ambiguous = lost_reply
+    cloud.operation = lambda *_: ("missing", None)
+    cloud.submission_result = lambda *_: ("unknown", None)
+    svc.confirm_existing(lib, actor, batch, [cloud.source("proof.pdf")])
+    run(svc, lib, actor, batch, lambda r: r["state"] == "verifying")
+    row, = cloud.ops.values()
+    now[0] += INDEX_WAIT + 1
+    check = run(svc, lib, actor, batch, terminal)
+    assert check["reasonCode"] == check["files"][0]["reasonCode"] == "manual_confirmation_required"
+    assert check["recoveryAction"] == "verify" and len(cloud.storage.holds) == 2
+    assert svc.retry_once(lib, actor, batch)[1]
+    cloud.docs[row["id"]] = row
+    cloud.search_hits.add("proof.pdf")
+    cloud.waiting = True
+    assert svc.advance(lib, actor, batch)["state"] == "verifying"
+    assert len(cloud.storage.holds) == 2
+    cloud.waiting = False
+    assert run(svc, lib, actor, batch, terminal)["state"] == "completed"
+    assert not cloud.storage.holds and len(cloud.ops) == 1
+    assert svc.get(lib, actor, batch)["state"] == "completed"
+
+
+def test_incomplete_listing_and_interrupted_unlock_resume_on_original_receipt(monkeypatch):
+    lib = CATALOG["misw-product-base_1795660923957"]
+    cloud, now = OriginalsCloud(lib), [1000.0]
+    svc = MaterialRegistrations(nullcontext, lambda *_: cloud, lambda: now[0])
+    actor, batch = "admin@example.org", str(uuid4())
+    cloud.ambiguous = True
+    cloud.submission_result = lambda *_: ("unknown", None)
+    svc.confirm_existing(lib, actor, batch, [cloud.source("recovery.pdf")])
+    run(svc, lib, actor, batch, lambda view: view["state"] == "verifying")
+    row, = cloud.ops.values()
+    cloud.docs[row["id"]] = row
+    cloud.search_hits.add("recovery.pdf")
+
+    def incomplete():
+        raise VersionConflict("処理一覧を最後まで確認できません")
+
+    monkeypatch.setattr(cloud, "imports_pending", incomplete)
+    now[0] += INDEX_WAIT + 1
+    view = run(svc, lib, actor, batch, terminal)
+    assert view["reasonCode"] == "manual_confirmation_required" and len(cloud.storage.holds) == 2
+    assert svc.retry_once(lib, actor, batch)[1]
+
+    monkeypatch.setattr(cloud, "imports_pending", lambda: False)
+    release = cloud.storage.set_import_hold
+
+    def interrupted(path, generation, token, *, enabled):
+        if not enabled and path.endswith("/manifest.jsonl"):
+            raise ConnectionError("interrupted during cleanup")
+        return release(path, generation, token, enabled=enabled)
+
+    monkeypatch.setattr(cloud.storage, "set_import_hold", interrupted)
+    assert run(svc, lib, actor, batch, terminal)["state"] == "failed"
+    assert len(cloud.storage.holds) == 1
+    monkeypatch.setattr(cloud.storage, "set_import_hold", release)
+    # Even an unrelated new import cannot invalidate a terminal result already
+    # committed under the original worker's lease before releasing the first hold.
+    monkeypatch.setattr(cloud, "imports_pending", lambda: True)
+    assert svc.retry_once(lib, actor, batch)[1]
+    assert run(svc, lib, actor, batch, terminal)["state"] == "completed"
+    assert len(cloud.ops) == 1 and not cloud.storage.holds
 
 
 def run(svc, lib, actor, batch, done, limit=50):

@@ -1,6 +1,7 @@
 import { escapeHtml as h } from "../components/dom.js";
-import { MaterialRegistration, checkingFile, failureHeading, recoveryDetail } from "./materialRegistration.js";
+import { MaterialRegistration, checkingFile, failureHeading, recoveryDetail, registrationFileLabel } from "./materialRegistration.js";
 import { dispatchDisplay } from "./materialDispatch.js";
+import { fileStatus, restorationLabels } from "./materialMutations.js";
 
 const statuses = { registered: "登録済み", waiting: "検索への反映待ち", eligible: "登録可能", failed: "登録失敗", review: "要確認" };
 const historyStates = {preparing:"取り込み待ち", importing:"取り込み中", verifying:"検索への反映待ち", completed:"登録完了", failed:"登録失敗"};
@@ -56,7 +57,7 @@ export class MaterialOriginals {
   }
 
   eligible(file) {
-    return !file.statusOutdated && file.registrationStatus === "eligible" && this.validPath(file.path) &&
+    return this.limits.canRegister !== false && !file.statusOutdated && !file.mutationAction && file.registrationStatus === "eligible" && this.validPath(file.path) &&
       file.path.slice(0, file.path.lastIndexOf("/")) === this.prefix && typeof file.generation === "string" && /^\d+$/.test(file.generation);
   }
 
@@ -175,6 +176,11 @@ export class MaterialOriginals {
 
   row(file, sizeLabel, selectable) {
     const status = Object.hasOwn(statuses, file.registrationStatus) ? file.registrationStatus : "review";
+    const deleting = file.mutationAction === "delete";
+    const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
+    const restoreLabel = status === "registered" && file.reasonCode === "restoration_verified" ? "旧版に復元済み"
+      : status === "waiting" && Object.hasOwn(restorationLabels, file.reasonCode) ? restorationLabels[file.reasonCode] : "";
+    const statusLabel = progress || restoreLabel || statuses[status];
     const checked = this.selected.has(file.path);
     const disabled = !selectable || !this.eligible(file) || this.busy || this.proposal || (!checked && this.selected.size >= this.limits.maxFiles);
     const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
@@ -182,8 +188,13 @@ export class MaterialOriginals {
       Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
     const reason = file.statusOutdated ? "最新の状態を自動で確認しています。" : file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
     return `<tr data-material-path="${h(file.path)}" data-material-original-status="${file.statusOutdated ? "review" : status}"><td>${selectable ? `<label class="originalFile"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${h(file.name)}</span></label>` : h(file.name)}</td>
-      <td><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statuses[status]}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
-      <details data-material-detail="${h(file.path)}"><summary>照合情報</summary><small>現在の原本の版　${h(file.generation || "未確認")}</small>
+      <td><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statusLabel}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
+      <details data-material-detail="${h(file.path)}"><summary>照合情報</summary><small>${file.sourceStatus === "missing" ? "原本は現在このフォルダにありません。" : "現在の原本の版　" + h(file.generation || "未確認")}</small>
+        ${deleting && file.approvedGeneration && (file.sourceStatus === "missing" || file.generation !== file.approvedGeneration) ? `<small>削除を確認した原本の版　${h(file.approvedGeneration)}</small>` : ""}
+        ${deleting && file.approvedDocumentId ? `<small>削除対象の文書ID</small><code class="materialUri">${h(file.approvedDocumentId)}</code>` : ""}
+        ${file.restoreOldDocumentId ? `<small>復元する旧版の文書ID</small><code class="materialUri">${h(file.restoreOldDocumentId)}</code>` : ""}
+        ${file.restoreNewDocumentId ? `<small>取り消す新版の文書ID</small><code class="materialUri">${h(file.restoreNewDocumentId)}</code>` : ""}
+        ${file.previousDocumentId ? `<small>旧版の文書ID</small><code class="materialUri">${h(file.previousDocumentId)}</code>` : ""}
         ${versionUnconfirmed && file.reason ? `<small>${h(file.reason)}</small>` : ""}
         ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</details></td><td>${sizeLabel}</td></tr>`;
   }
@@ -204,7 +215,7 @@ export class MaterialOriginals {
       const date = new Date(item.updatedAt);
       const time = Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP", {timeZone:"Asia/Tokyo"}) : "";
       const isCurrent = item.batchId === r?.batchId;
-      const state = isCurrent && r.state === "failed" ? failureHeading(r) : historyStates[isCurrent ? r.state : item.state];
+      const state = isCurrent ? (r.state === "failed" ? failureHeading(r) : historyStates[r.state]) : "";
       const label = [time, item.firstFilename, (item.fileCount ?? item.files?.length ?? "—") + "件", state].filter(Boolean).join(" · ");
       return `<option value="${h(item.batchId)}" ${item.batchId === r?.batchId ? "selected" : ""}>${h(label)}</option>`;
     }).join("");
@@ -224,8 +235,8 @@ export class MaterialOriginals {
         <strong role="status">${heading}${count ? `　${count} / ${files.length} 件完了` : ""}</strong>
         ${dispatch && dispatch.state !== "running" ? `<p>${h(dispatch.title)}${dispatch.reason ? "　" + h(dispatch.reason) : ""}</p>` : ""}
         <ul class="materialUploadList">${files.map(f => `<li data-original-file="${h(f.path)}" data-rag-status="${h(f.status)}" ${checkingFile(f,r) ? "data-checking" : ""}><div><strong>${h(f.path)}</strong>
-          <span>${h(f.reasonCode === "identity_conflict" ? "要確認" : checkingFile(f,r) && f.status === "failed" ? "登録状況の確認待ち" : progressLabels[f.status])}</span>${f.error && !f.recoveryNote ? `<small class="materialBrowserError">${h(f.error)}</small>` : ""}${recoveryDetail(f)}</div></li>`).join("")}</ul>
-        ${r.error && heading !== "登録状況の確認待ち" ? `<p class="materialBrowserError">${h(r.error)}</p>` : ""}
+          <span>${h(registrationFileLabel(f, r, progressLabels))}</span>${f.error && (!f.recoveryNote || f.reasonCode === "identity_conflict") ? `<small class="materialBrowserError">${h(f.error)}</small>` : ""}${recoveryDetail(f)}</div></li>`).join("")}</ul>
+        ${r.error && heading !== "登録状況の確認待ち" && heading !== "要確認" && !files.some(f => f.reasonCode === "manual_confirmation_required") ? `<p class="materialBrowserError">${h(r.error)}</p>` : ""}
         ${r.state === "failed" && r.retryable && !r.observationOnly ? button("data-original-retry",verify ? "登録状況を再確認" : "失敗したファイルだけ再試行",busy || Boolean(progress.error),true) : ""}
         ${active && !r.observationOnly && (!this.limits.registrationBackground || dispatch?.resume) ? button(`data-original-resume data-dispatch-token="${h(r.dispatch?.token || "")}"`, "この受付から再開",busy || Boolean(progress.error),true) : ""}</article>`
         : !error ? `<p class="materialHelp">${this.reading ? "受付履歴を確認しています…" : "このライブラリには、あなたの既存原本の登録履歴がありません。"}</p>` : ""}</section>`;

@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .production_rag.registry import production_registry
+from .production_rag.registry import edition_registry, production_registry
 from .production_rag.wire import EntityRegistrySnapshot, SourceOwnershipError, validate_source_ownership_preflight
 
 SEARCH_PROJECT_NUMBER = "944550244370"
@@ -26,6 +26,10 @@ MIME_TYPES = {
 
 class VersionConflict(ValueError):
     """The operation cannot safely advance with the current evidence."""
+
+
+class DocumentParseFailure(VersionConflict):
+    """Vertex could not parse the exact approved document."""
 
 
 class VersionPending(VersionConflict):
@@ -62,7 +66,7 @@ def replacement_metadata_supported(document, *, allowed_self_parent=None):
     # The three-field replacement manifest cannot carry document ACLs,
     # hierarchical parents, or a non-default indexing schema.
     parent = document.get("parentDocumentId")
-    return ("aclInfo" not in document and (not parent or parent == allowed_self_parent == document.get("id"))
+    return ("aclInfo" not in document and (parent in (None, "") or parent == allowed_self_parent == document.get("id"))
             and document.get("schemaId") in (None, "", "default_schema"))
 
 
@@ -131,7 +135,8 @@ class Library:
             raise VersionConflict("単一のオブジェクトを指定してください")
         return name
 
-    def validate_document(self, row, expected_id, *, allow_legacy=False, replacement_citation=None):
+    def validate_document(self, row, expected_id, *, allow_legacy=False, replacement_citation=None,
+                          inherited_ownership=None):
         if not isinstance(row, dict) or row.get("id") != expected_id:
             raise VersionConflict("manifest の文書 ID が一致しません")
         if set(row) != {"id", "content", "structData"}:
@@ -173,11 +178,17 @@ class Library:
         if allow_legacy and "source_ownership" not in meta:
             return row
         registry = production_registry(historical=allow_legacy and ownership_status(row) == "legacy_registry")
+        if inherited_ownership is not None:
+            if replacement_citation is None or inherited_ownership.registry_ref != edition_registry().snapshot:
+                raise VersionConflict("選択した旧版の製品帰属を確認してください")
+            registry = edition_registry()
         try:
             envelope = validate_source_ownership_preflight(row, registry=registry)
         except SourceOwnershipError as exc:
             raise VersionConflict("source_ownership の形式・登録版・製品の帰属を確認してください") from exc
         provenance = envelope.provenance
+        if inherited_ownership is not None and inherited_ownership.model_copy(update={"provenance": provenance}) != envelope:
+            raise VersionConflict("新版が承認済みの旧版の製品帰属と一致しません")
         if (provenance.source_id != expected_id or provenance.doc_id != expected_id
                 or provenance.uri != content["uri"] or provenance.source_scope != self.scope
                 or provenance.title != title or provenance.product_scope_label != meta.get("product_scope_label", "")

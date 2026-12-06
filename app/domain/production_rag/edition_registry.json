@@ -1,0 +1,38 @@
+{
+  "registry_ref": {
+    "schema_version": "entity_registry_snapshot_v1",
+    "package_name": "tmcs_ontology_runtime",
+    "package_version": "tmcs_ontology_runtime_v0_1_draft",
+    "crosswalk_sha256": "eacfb27b6735c3032d534e131c98abbd4af2144784680cd531902dc1a283021b",
+    "active_entity_count": 66,
+    "active_product_entity_count": 51,
+    "active_competitor_entity_count": 15,
+    "competitor_scope_sha256": "ae1466484133123a327e3197156856ce6a13fa695cc380478142a66ae128ec84",
+    "competitor_aliases_sha256": "",
+    "component_relations_sha256": "fcf01efcbc8acdd232ca4438c83a04d90240a666453bf1d0e38ed2de53d96706",
+    "governed_relationship_count": 264
+  },
+  "additional_identities": [
+    {
+      "entity_id": "MS-FKP03",
+      "product_code": "MS-FKP03",
+      "jan_code": "4987892166303",
+      "answer_group_id": "fit_pro2_meter",
+      "family_id": "medisafe_fit_pro3",
+      "official_name": "メディセーフフィットプロⅢ",
+      "sale_name": "メディセーフフィットプロⅢ",
+      "governed_aliases": [
+        "メディセーフフィットプロⅢ"
+      ]
+    },
+    {
+      "entity_id": "ZS-NS16",
+      "product_code": "ZS-NS16",
+      "jan_code": "4987892167751",
+      "answer_group_id": "hr_joint_device_pulse_oximeter",
+      "family_id": "hr_joint_device_pulse_oximeter",
+      "official_name": "テルモパルスオキシメータAファインパルスRR（HRジョイント対応）",
+      "sale_name": "パルスオキシメータAファインパルスRR"
+    }
+  ]
+}

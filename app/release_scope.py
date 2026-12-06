@@ -5,6 +5,7 @@ import hashlib
 import re
 from typing import Any
 
+MATERIAL_INGRESS_COLLECTION = "material_ingress"
 LOCK_CONTRACT_VERSION = "monitor.promotion-lock.v1"
 LOCK_TOMBSTONE_STATE = "retired"
 INTENT_DISPOSITIONS = frozenset(("aborted_pre", "authorized_post_recovery"))

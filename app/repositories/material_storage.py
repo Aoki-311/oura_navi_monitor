@@ -48,17 +48,19 @@ class MaterialStorage:
             raise InventoryUnavailable("receipt listing made no progress")
         return names, names[-1] if page.get("nextPageToken") else ""
 
-    def metadata(self, path):
-        response = self.http.get(self.object_url(path), timeout=(3, 10))
+    def metadata(self, path, *, generation=None):
+        options = {"params": {"generation": generation}} if generation is not None else {}
+        response = self.http.get(self.object_url(path), timeout=(3, 10), **options)
         if response.status_code == 404:
             return None
         response.raise_for_status()
         item = response.json()
-        if item.get("name") != path or not str(item.get("generation", "")).isdecimal():
+        observed = str(item.get("generation", ""))
+        if item.get("name") != path or not observed.isdecimal() or (generation is not None and observed != generation):
             raise InventoryUnavailable("invalid object identity")
         return item
 
-    def set_import_hold(self, path, generation, token, *, enabled):
+    def set_import_hold(self, path, generation, token, *, enabled, expected_metageneration=None):
         """Protect the live URI Vertex will fetch, without releasing another owner's hold."""
         if str(UUID(token)) != token:
             raise ValueError("invalid import hold owner")
@@ -70,24 +72,32 @@ class MaterialStorage:
                 return
             active = info.get("temporaryHold", False)
             owner = (info.get("metadata") or {}).get(IMPORT_HOLD_OWNER)
+            meta = str(info.get("metageneration", ""))
+            retiring = (not enabled and expected_metageneration is not None
+                        and meta == expected_metageneration and not active and owner is None)
             if enabled:
                 if active is True and owner == token:
                     return
                 if active or owner is not None:
                     raise ImportProtectionUnavailable("別の処理で資料を保護しています。保護を解除できるか管理者に確認してください。")
-            elif owner != token:
+            elif owner != token and not retiring:
                 return
-            meta = str(info.get("metageneration", ""))
             if not meta.isdecimal():
                 raise InventoryUnavailable("missing object metageneration")
+            if enabled and expected_metageneration is not None and meta != expected_metageneration:
+                raise VersionConflict("確認後に原本または manifest の保護設定が変わりました。")
             # Do not address a historical generation. Both preconditions must
             # hold on the live object named by the unchanged manifest URI.
             # Keep every upload/ownership tag from the same metageneration.
             # JSON PATCH removes only a custom metadata key whose value is null.
-            tags = {**(info.get("metadata") or {}), IMPORT_HOLD_OWNER: token if enabled else None}
+            # If the worker lost its lease before its first PATCH arrived,
+            # consume its reserved metageneration. A delayed acquire can no
+            # longer succeed after this cleanup releases the object.
+            desired = enabled or retiring
+            tags = {**(info.get("metadata") or {}), IMPORT_HOLD_OWNER: token if desired else None}
             response = self.http.patch(self.object_url(path), params={
                 "ifGenerationMatch": generation, "ifMetagenerationMatch": meta,
-            }, json={"temporaryHold": enabled, "metadata": tags},
+            }, json={"temporaryHold": desired, "metadata": tags},
                 timeout=(3, 15))
             if response.status_code in (404, 412):
                 continue
@@ -99,8 +109,10 @@ class MaterialStorage:
             updated = response.json()
             expected_tags = {key: value for key, value in tags.items() if value is not None}
             if (updated.get("name") == path and str(updated.get("generation")) == generation
-                    and updated.get("temporaryHold", False) is enabled
+                    and updated.get("temporaryHold", False) is desired
                     and (updated.get("metadata") or {}) == expected_tags):
+                if retiring:
+                    continue
                 return
             raise InventoryUnavailable("GCS did not confirm the expected import hold")
         raise InventoryUnavailable("object metadata changed while updating import protection")

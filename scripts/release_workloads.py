@@ -18,15 +18,17 @@ else:
     from validate_refresh_job import _container, _first, _timeout_seconds
     from verify_service_access_contract import require_reconciled_ready
 
-from app.iap_job_contract import WEB_ACCOUNT
-from app.material_registration_contract import ORIGINALS_ONLY_FLAGS, web_upload_environment
+from app.material_registration_contract import (
+    FEATURE_FLAGS, IMAGE_ENV, MUTATION_JOB_ENV, PRE_MATERIALS_IMAGE, PROTOCOL_ENV, material_web_container,
+    registration_environment, resolved_monitor_image, validate_mutation_name,
+)
 
 PROJECT = "lcs-developer-483404"
 REGION = "us-central1"
 SERVICE = "oura-navi-monitor"
 REPOSITORY = f"{REGION}-docker.pkg.dev/{PROJECT}/cloud-run-source-deploy/{SERVICE}"
 BASE_SHA = "6aa78642a4ae453d4b263779d79bd35641373c46"
-BASE_IMAGE = REPOSITORY + "@sha256:855db8af0574c679b3251978471fce53f2ee05b31ab96820a6dc210e4c0397ae"
+BASE_IMAGE = PRE_MATERIALS_IMAGE
 # Build 324f71f7 serves the v2 snapshot with the forward-compatible reader
 # while the previous hourly writer is still in service.
 TRANSITION_READER_REVISION = SERVICE + "-359e30a-324f71f7"
@@ -39,20 +41,13 @@ RAG_ENV = {"MONITOR_PROJECT_ID": PROJECT, "MONITOR_FIRESTORE_DATABASE": "lcs-use
 
 
 def matches_revision_image(declared, resolved, expected_image):
-    """Check the declared image and Cloud Run's optional full or bare resolved digest."""
-    repository, digest = expected_image.rsplit("@", 1)
-    if resolved is not None and resolved not in (expected_image, digest):
+    """Use the same digest evidence as the running web, including historical CSV readers."""
+    if not isinstance(expected_image, str) or "@" not in expected_image:
         return False
-    if declared == digest:
-        return resolved == expected_image
-    if not isinstance(declared, str):
+    try:
+        return resolved_monitor_image(declared, resolved, repository=expected_image.rsplit("@", 1)[0]) == expected_image
+    except ValueError:
         return False
-    reference, separator, pinned = declared.partition("@")
-    if reference != repository and not re.fullmatch(re.escape(repository) + r":[\w.][\w.-]{0,127}", reference):
-        return False
-    if separator:
-        return pinned == digest
-    return resolved in (expected_image, digest)
 
 
 def verify_previous_reader(gcloud, manifest):
@@ -155,12 +150,39 @@ def has_rag_command_fence(revision):
     return [item.get("value") for item in env if item.get("name") == RAG_FENCE_ENV] == [RAG_FENCE_VERSION]
 
 
+def record_candidate_material_access(gcloud, revision, image, generation, output):
+    from scripts.material_writer_preflight import collect_material_ingress
+    inventory = collect_material_ingress(gcloud, candidate_revision=revision, candidate_image=image,
+                                         tolerate_unverified_peers=True)
+    routes = inventory["routes"]
+    if (inventory["serviceGeneration"] != generation or (revision, "candidate", 0) not in routes
+            or any(name == revision and percent for name, _, percent in routes)):
+        raise ValueError("Candidate routing changed after the zero-traffic readback")
+    peers = inventory["ingress"]
+    if not any(row["revision"] == revision and row["image"] == image and row["registrationCompatible"]
+               and row["requiredJobs"]
+               for row in peers):
+        raise ValueError("The candidate's own revision cannot accept registrations with this release configuration")
+    blocked = [row["revision"] for row in peers if not row["registrationCompatible"] or row.get("pauseHoldsTraffic")]
+    status = "browse-only" if blocked else "compatible"
+    report = {**inventory, "candidateRevision": revision, "candidateImage": image,
+              "registrationCompatibility": status, "incompatibleRevisions": blocked}
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps({"candidateMaterialCompatibility": status, "routes": inventory["routes"],
+                      "revisions": [{"revision": row["revision"], "image": row["image"],
+                                     "compatible": row["registrationCompatible"]} for row in peers]}))
+
+
 def verify_web_environment(revision, manifest, *, legacy_reader=False, expected_iap=None,
                            material_flags=None):
-    env = revision["spec"]["containers"][0].get("env") or []
+    spec = revision["spec"]
+    container = material_web_container(spec) if material_flags else spec["containers"][0]
+    env = container.get("env") or []
     if material_flags:
-        if revision["spec"].get("serviceAccountName") != WEB_ACCOUNT:
-            raise ValueError("candidate web runtime account cannot dispatch material registration")
+        if not matches_revision_image(container.get("image"), (revision.get("status") or {}).get("imageDigest"), material_flags[IMAGE_ENV]):
+            raise ValueError("candidate web image differs from its material registration release pin")
+        if MUTATION_JOB_ENV not in material_flags and any(item.get("name", "").upper() == MUTATION_JOB_ENV for item in env):
+            raise ValueError(f"candidate web runtime has an unexpected {MUTATION_JOB_ENV}")
         for name, value in material_flags.items():
             if [item for item in env if item.get("name", "").upper() == name] != [{"name": name, "value": value}]:
                 raise ValueError(f"candidate web runtime {name} differs from the material registration contract")
@@ -213,12 +235,26 @@ def main():
     mode.add_argument("--check-values", action="store_true")
     parser.add_argument("--iap-worker-image")
     materials = parser.add_mutually_exclusive_group()
-    materials.add_argument("--existing-original-registration", dest="material_flags", action="store_const",
-                           const=ORIGINALS_ONLY_FLAGS)
-    materials.add_argument("--upload-and-register", dest="material_flags", type=web_upload_environment,
-                           metavar="IMMUTABLE_IMAGE")
+    materials.add_argument("--existing-original-registration", metavar="IMMUTABLE_IMAGE")
+    materials.add_argument("--upload-and-register", metavar="IMMUTABLE_IMAGE")
+    materials.add_argument("--registration-mode", choices=("existing-only", "upload-and-register"))
+    parser.add_argument("--material-image", metavar="IMMUTABLE_IMAGE")
+    parser.add_argument("--mutation-job", help="prepared material worker to bind to this candidate")
+    parser.add_argument("--material-ingress-output", type=Path, help="record compatibility of all live and tagged revisions")
     mode.add_argument("--verify-revision", type=Path)
     args = parser.parse_args()
+    if bool(args.registration_mode) != bool(args.material_image):
+        parser.error("--registration-mode and --material-image must be supplied together")
+    material_image = args.material_image or args.existing_original_registration or args.upload_and_register
+    upload = bool(args.upload_and_register or args.registration_mode == "upload-and-register")
+    material_flags = registration_environment(material_image, upload_enabled=upload) if material_image else None
+    if args.material_ingress_output and not (args.verify_revision and material_image):
+        parser.error("--material-ingress-output requires --verify-revision and a material image")
+    if args.mutation_job is not None:
+        if not upload:
+            parser.error("--mutation-job is not part of the existing-originals-only release")
+        validate_mutation_name(material_image, args.mutation_job)
+        material_flags[MUTATION_JOB_ENV] = args.mutation_job
     validate_web_values(args.audience, args.bucket, args.project_number)
     if args.check_values:
         return
@@ -231,20 +267,26 @@ def main():
             response = subprocess.run(["gcloud", *command, f"--project={PROJECT}", "--format=json", "--quiet"],
                                       capture_output=True, text=True, timeout=60, check=True)
             return json.loads(response.stdout)
-        verify_ingress(json.loads(args.service_readback.read_text()), json.loads(args.iam_readback.read_text()),
+        service = json.loads(args.service_readback.read_text())
+        verify_ingress(service, json.loads(args.iam_readback.read_text()),
                        args.audience, read_iap_backend(gcloud, args.audience))
-        verify_web_environment(json.loads(args.verify_revision.read_text()), {"iapAudience": args.audience, "exportBucket": args.bucket},
-                               expected_iap=iap_roster, material_flags=args.material_flags)
+        revision = json.loads(args.verify_revision.read_text())
+        verify_web_environment(revision, {"iapAudience": args.audience, "exportBucket": args.bucket},
+                               expected_iap=iap_roster, material_flags=material_flags)
+        if args.material_ingress_output:
+            record_candidate_material_access(gcloud, revision["metadata"]["name"], material_image,
+                                             service["metadata"]["generation"], args.material_ingress_output)
     else:
         source = args.source.read_text().rstrip()
         verify_source_template(source, iap_roster)
         values = {"MONITOR_IAP_AUDIENCE": args.audience, "MONITOR_EXPORT_BUCKET": args.bucket,
                   RAG_FENCE_ENV: RAG_FENCE_VERSION, **iap_roster}
-        if args.material_flags:
-            values.update(args.material_flags)
+        if material_flags:
+            values.update(material_flags)
         defined = {line.partition(":")[0].strip().strip("\"'").upper() for line in source.splitlines()
                    if line.strip() and not line.lstrip().startswith("#")}
-        if values.keys() & defined:
+        material_keys = {*FEATURE_FLAGS, IMAGE_ENV, PROTOCOL_ENV, MUTATION_JOB_ENV}
+        if (values.keys() | material_keys) & defined:
             raise ValueError("duplicate Web release configuration")
         args.output.write_text(source + "\n" + "".join(f"{key}: {json.dumps(value)}\n" for key, value in values.items()))
 

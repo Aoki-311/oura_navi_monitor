@@ -11,7 +11,7 @@ from requests import HTTPError
 
 from app.domain.rag_diagnostics import document_parse_failure, exception_diagnostic, import_guidance
 from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, path_reservation
-from app.domain.rag_versions import MIME_TYPES, VersionConflict, replacement_metadata_supported
+from app.domain.rag_versions import DocumentParseFailure, MIME_TYPES, VersionConflict, replacement_metadata_supported
 from app.repositories.material_catalog import CLOUD_ERRORS, InventoryUnavailable, MaterialCatalog
 from app.repositories.material_storage import MaterialStorage, upload_metadata
 from app.repositories.rag_versions import VertexLibrary
@@ -19,12 +19,12 @@ from app.services.material_manifests import build_registration_row, matches_conf
 from app.services.rag_versions import matches
 
 
-class DocumentParseFailure(VersionConflict):
-    """The exact approved document could not be parsed by Vertex."""
-
-
 class ImportRejected(Exception):
     """The service explicitly rejected the request without accepting an import."""
+
+
+class ImportAlreadyClaimed(VersionConflict):
+    """Another sender owns this attempt, or its unsent gate was cancelled."""
 
 
 class RegistrationIndex(VertexLibrary):
@@ -63,12 +63,9 @@ class RegistrationIndex(VertexLibrary):
         sender = str(uuid4()) if state == "sending" else None
         for retry in range(4):
             try:
-                gate, generation = storage.receipt(path)
+                gate, generation = self._dispatch_gate(storage, path, uri, token)
                 if gate is None:
                     return False
-                if (not isinstance(gate, dict) or gate.get("attempt") != token or gate.get("manifest") != uri
-                        or gate.get("state") not in {"ready", "sending", "cancelled"}):
-                    raise VersionConflict("送信状況と確認済みの manifest が一致しません。")
                 if gate["state"] != "ready":
                     return gate["state"] == state and (sender is None or gate.get("sender") == sender)
                 updated = {**gate, "state": state}
@@ -83,6 +80,22 @@ class RegistrationIndex(VertexLibrary):
 
     def submission_state(self, uri, attempt_token):
         return self.submission_result(uri, attempt_token)[0]
+
+    @staticmethod
+    def _dispatch_gate(storage, path, uri, token):
+        gate, generation = storage.receipt(path)
+        if gate is not None and (
+            not isinstance(gate, dict) or gate.get("attempt") != token or gate.get("manifest") != uri
+            or gate.get("state") not in {"ready", "sending", "cancelled"}
+        ):
+            raise VersionConflict("送信状況と確認済みの manifest が一致しません。")
+        return gate, generation
+
+    def dispatch_ready(self, uri, attempt_token):
+        prefix = self._attempt_prefix(uri, attempt_token)
+        storage = MaterialStorage(self.http, self.library)
+        gate, _ = self._dispatch_gate(storage, self._operation_receipt(prefix) + ".dispatch", uri, attempt_token)
+        return gate is not None and gate["state"] == "ready"
 
     def submission_result(self, uri, attempt_token, *, read_only=False):
         # ImportDocumentsMetadata contains counts and timestamps, but no input URI.
@@ -184,7 +197,7 @@ class RegistrationIndex(VertexLibrary):
             prefix = self._attempt_prefix(uri, attempt_token)
             storage = MaterialStorage(self.http, self.library)
             if not self._claim_dispatch(storage, prefix, uri, attempt_token, "sending"):
-                raise VersionConflict("この受付は送信済みの可能性があります。登録状況を確認します。")
+                raise ImportAlreadyClaimed("この受付は送信済みの可能性があります。登録状況を確認します。")
             request["errorConfig"] = {"gcsPrefix": prefix}
         try:
             result = self._api("POST", self.docs + ":import", json=request)

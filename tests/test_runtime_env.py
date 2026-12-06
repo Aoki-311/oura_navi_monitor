@@ -59,7 +59,18 @@ def test_cloud_build_gates_the_candidate_with_browser_contract_and_immutable_dig
     job_apply = 'release_material_registration_job.py deploy --apply --cloud-build --image "$${immutable_image}"'
     job_readback = 'release_material_registration_job.py verify --cloud-build --image "$${immutable_image}"'
     assert pipeline.index(job_apply) < pipeline.index('gcloud run deploy "${_SERVICE_NAME}"') < pipeline.index(job_readback)
-    assert cloudbuild.count("--upload-and-register") == 2
+    assert cloudbuild.count('--registration-mode "$$RELEASE_REGISTRATION_MODE"') == 4
+    assert cloudbuild.count('--material-image "$${immutable_image}"') == 2
+    assert cloudbuild.count('"RELEASE_REGISTRATION_MODE=${_MATERIAL_REGISTRATION_MODE}"') == 3
+    assert "_MATERIAL_REGISTRATION_MODE: upload-and-register" in cloudbuild
+    prepare_mutations = pipeline.index("release_material_mutation_job.py deploy ")
+    verify_mutations = pipeline.index("release_material_mutation_job.py verify ")
+    deploy_web = pipeline.index('gcloud run deploy "${_SERVICE_NAME}"')
+    assert prepare_mutations < deploy_web < verify_mutations
+    assert cloudbuild.count('--mutation-job "$${mutation_job}"') == 2
+    assert '--pin-output /workspace/monitor-mutation-job.txt' in pipeline
+    assert 'verify --cloud-build --image "$${immutable_image}" --job-name "$${mutation_job}"' in pipeline
+
     assert "--no-allow-unauthenticated" not in cloudbuild
     assert "scripts/verify_candidate_readback.py" in cloudbuild
     assert "scripts/verify_service_access_contract.py" not in cloudbuild

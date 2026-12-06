@@ -80,8 +80,11 @@ class ReceiptReads:
 
 
 @pytest.mark.parametrize("repair", ["normal", "open", "repeat", "worker"])
-def test_directory_tracks_durable_consent_before_vertex_with_version_and_operator_isolation(repair):
+def test_directory_tracks_durable_consent_before_vertex_with_version_and_operator_isolation(repair, monkeypatch):
     cloud = OriginalsCloud(LIB)
+    # ReceiptReads supplies the journal. Use the same original, manifest and Vertex
+    # inventory as the worker when the folder validates its prepared document.
+    monkeypatch.setattr("app.repositories.material_registration.RegistrationCloud", lambda *_: cloud)
     api = MaterialRegistrations(nullcontext, lambda *args:cloud)
     actor, batch = "original@example.com", str(uuid4())
     source = cloud.source("original.pdf")
@@ -143,7 +146,10 @@ def test_directory_tracks_durable_consent_before_vertex_with_version_and_operato
     # Even a direct hit cannot promote a row during verification of this pending request.
     file_view, = api.get(LIB, actor, batch)["files"]
     expected_id = file_view.get("documentId") or "correct"
-    catalog.documents[""] = {"documents":[tagged("original.pdf",expected_id,source_generation=source["generation"])]}
+    approved = next(iter(cloud.manifests.values()), None)
+    document = ({"name": f"{LIB.resource}/branches/0/documents/{expected_id}", **approved} if approved else
+                tagged("original.pdf", expected_id, source_generation=source["generation"]))
+    catalog.documents[""] = {"documents": [document]}
     catalog._searchable = lambda *args: pytest.fail("premature search acceptance")
     assert rows(catalog)["original.pdf"]["registrationStatus"] == "waiting"
     if file_view.get("documentId"):
@@ -172,3 +178,120 @@ def test_uncertain_failed_import_keeps_its_own_row_waiting_while_a_settled_sibli
             entry.update(uncertain=False, holdingSources=True, attemptToken=str(uuid4()))
     assert cloud.storage.save_receipt(journal, record, version, {})
     assert active_files(ReceiptReads(cloud), LIB, owner, batch) == {(a["path"],a["generation"])}
+
+
+def test_delete_receipt_is_visible_after_original_disappears_until_search_confirms_absence(monkeypatch):
+    from app.repositories.material_mutations import MutationCloud
+    from app.repositories.material_storage import MaterialStorage
+    from app.services.material_upload_batches import StoredOwner
+    from test_material_mutation_service import ACTOR, setup
+
+    service, cloud, plan, _ = setup("delete")
+    old = plan.items[0].old.model_dump()
+    path, doc_id = old["path"], old["docId"]
+    selected = [{"path": path, "generation": old["generation"]}]
+    http = ReceiptReads(cloud)
+    catalog = page([], [])
+    catalog.sessions = lambda: nullcontext(http)
+    catalog._apply_deletions = MaterialCatalog._apply_deletions.__get__(catalog)
+    def journal(http, lib, owner, operation):
+        record, _ = service.read(cloud, lib, StoredOwner(owner), operation)
+        return {entry["old"]["path"]: entry for entry in record["files"]}
+
+    def source():
+        obj = cloud.origins.get(doc_id)
+        return {"name": path, "generation": obj["generation"], "size": "2"} if obj else None
+
+    real_meta = MaterialStorage.metadata
+    monkeypatch.setattr("app.repositories.material_catalog.delete_facts", journal)
+    monkeypatch.setattr(MaterialStorage, "metadata", lambda self, key: source() if key == path else real_meta(self, key))
+    def completion(entry, cursor=None):
+        if doc_id in cloud.old_hits:
+            return {"status": "running", "stage": "verifying_absence", "error": "", "observationOnly": True}
+        return None
+    cloud.delete_observation = completion
+    monkeypatch.setattr(MutationCloud, "delete_observation", lambda _, *args: completion(*args))
+    def agreement():
+        catalog.objects[""]["items"] = [source()] if source() else []
+        directory = catalog.originals(LIB, ROOT, "")["files"]
+        refreshed = catalog.original_statuses(LIB, ROOT, selected)
+        assert directory == refreshed["files"]
+        view = service.get(LIB, ACTOR, plan.operationId)["files"][0]
+        if directory:
+            row, = directory
+            assert (row["mutationAction"], row["mutationStage"], row["mutationStatus"]) == ("delete", view["stage"], view["status"])
+            assert row["approvedDocumentId"] == doc_id and row["registrationStatus"] != "eligible"
+            assert refreshed["missingPaths"] == []
+            return row["sourceStatus"], row["mutationStage"]
+        assert refreshed["missingPaths"] == [path]
+        return None
+    assert agreement() == ("present", "queued")
+    service.advance(LIB, ACTOR, plan.operationId)
+    assert agreement() == ("present", "deleting_source")
+    cloud.old_hits.add(doc_id)
+    service.advance(LIB, ACTOR, plan.operationId)
+    assert agreement() == ("missing", "deleting_document")
+    for _ in range(4):
+        service.advance(LIB, ACTOR, plan.operationId)
+    assert agreement() == ("missing", "verifying_absence")
+    cloud.old_hits.clear()
+    assert service.advance(LIB, ACTOR, plan.operationId)["state"] == "completed"
+    assert agreement() is None
+    # Redisplay must also converge if the listing was read immediately before
+    # the delete, but the worker's completion was read immediately after it.
+    stale_row = {"path": path, "generation": old["generation"], "registrationStatus": "eligible"}
+    files, missing = [stale_row], []
+    catalog._apply_deletions(LIB, ROOT, files, selected=[path], include_missing=True, missing=missing)
+    assert files == [] and missing == [path] and stale_row["registrationStatus"] == "review"
+    cloud.old_hits.add(doc_id)
+    assert agreement() == ("missing", "verifying_absence")
+    assert cloud.calls.count(("actually_deleted", doc_id)) == 1
+
+
+def test_delete_keeps_empty_nested_folder_reachable_until_its_last_receipt_settles(monkeypatch):
+    from app.repositories.material_directory_requests import index_deletion, retire_deletion, deletion_locators
+    from app.repositories.material_storage import MaterialStorage
+
+    cloud = OriginalsCloud(LIB)
+    owner, operation = "a" * 64, str(uuid4())
+    old = {"path": ROOT + "/unit/deep/guide.pdf", "generation": "392", "docId": "guide"}
+    index_deletion(cloud.storage, LIB, owner, operation, old)
+    http = ReceiptReads(cloud)
+    cat = MaterialCatalog(lambda: nullcontext(http))
+    monkeypatch.setattr(MaterialStorage, "metadata", lambda self, path: None)
+    entry = {"stage": "deleting_document", "old": old}
+    monkeypatch.setattr("app.repositories.material_catalog.delete_facts", lambda *_: {old["path"]: entry})
+    for parent, child in [(ROOT, "unit"), (ROOT + "/unit", "deep")]:
+        folders, files = [], []
+        cat._apply_deletions(LIB, parent, files, folders=folders, include_missing=True)
+        assert folders == [{"name": child, "path": parent + "/" + child}] and not files
+    assert not deletion_locators(http, LIB, ROOT + "/unrelated")
+    rows = []
+    cat._apply_deletions(LIB, ROOT + "/unit/deep", rows, folders=[], include_missing=True)
+    assert rows[0]["sourceStatus"] == "missing" and rows[0]["mutationStage"] == "deleting_document"
+    retire_deletion(cloud.storage, LIB, owner, operation, old)
+    entry["stage"] = "completed"
+    folders = []
+    cat._apply_deletions(LIB, ROOT, [], folders=folders, include_missing=True)
+    assert not folders
+
+
+def test_rejected_delete_cannot_cover_a_verified_later_delete_or_a_different_generation(monkeypatch):
+    from app.repositories.material_directory_requests import index_deletion
+    from app.repositories.material_storage import MaterialStorage
+
+    cloud, old = OriginalsCloud(LIB), {"path": ROOT + "/locked.pdf", "docId": "i", "generation": "10"}
+    owner, blocked, later = "c" * 64, str(uuid4()), str(uuid4())
+    index_deletion(cloud.storage, LIB, owner, blocked, old)
+    entries = {blocked: {"old": old, "stage": "freezing", "errorKind": "delete_blocked", "error": "保護中"}}
+    catalog = MaterialCatalog(lambda: nullcontext(ReceiptReads(cloud)))
+    monkeypatch.setattr("app.repositories.material_catalog.delete_facts", lambda http, lib, o, key: {old["path"]: entries[key]})
+    monkeypatch.setattr(MaterialStorage, "metadata", lambda *args: None)
+    row = {"path": old["path"], "generation": "11", "registrationStatus": "eligible"}
+    catalog._apply_deletions(LIB, ROOT, [row], selected=[old["path"]])
+    assert row["registrationStatus"] == "eligible"
+    index_deletion(cloud.storage, LIB, owner, later, old)
+    entries[later] = {"old": old, "stage": "completed"}
+    missing, files = [old["path"]], []
+    catalog._apply_deletions(LIB, ROOT, files, selected=[old["path"]], include_missing=True, missing=missing)
+    assert not files and missing == [old["path"]]

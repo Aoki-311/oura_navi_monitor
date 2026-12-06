@@ -4,7 +4,14 @@
 
 候选版支持 LCS 四库和 MisW 五库。管理员选定目标文件夹后，可以从电脑上传文件或整个文件夹。原文保存到 Cloud Storage 后，管理员再次确认，系统才生成 `manifest.jsonl` 并提交元数据导入。每份资料在目标库中能搜到对应文档 ID 后显示完成。桶里已有的原文仍可在文件夹中勾选「登録可能」后补登。换版和删除保持关闭。
 
-Cloud Build 用同一镜像创建 0% 候选网页和 `oura-navi-monitor-rag-add-<镜像摘要前16位>`。两端均开启 `MATERIAL_STORAGE_UPLOAD_ENABLED` 和 `MATERIAL_REGISTRATION_ENABLED`，关闭 `MATERIAL_MUTATIONS_ENABLED`。网页运行账号是 `lcs-agent`，Job 运行账号是 `oura-navi-monitor`。两端使用 `MATERIAL_REGISTRATION_IMAGE` 绑定完整镜像摘要。已有同名 Job 与完整摘要、运行账号、入口和开关相符时才会复用。正式网页原有的 `oura-navi-monitor-rag-register` 继续服务。
+Cloud Build 的 `_MATERIAL_REGISTRATION_MODE` 决定候选网页和登记 Job 可以做哪些操作。网页由 `lcs-agent` 运行，Job 由 `oura-navi-monitor` 运行。网页和 Job 使用同一完整镜像摘要和同一登记协议。
+
+| 发布设置 | 管理员可办理 | 候选登记 Job |
+| --- | --- | --- |
+| `upload-and-register`（默认） | 上传原文、确认登记、补登桶内原文 | `oura-navi-monitor-rag-add-<摘要前16位>` |
+| `existing-only` | 选中桶内已有原文并确认登记 | `oura-navi-monitor-rag-reg-<摘要前16位>` |
+
+两种设置都关闭网页上的换版、恢复和删除。仅补登时只准备登记 Job。默认模式还会准备一个换版 Job，供后续单独开通。已有 Job 通过完整镜像、运行账号、启动命令和环境核对后才能复用。如果旧换版 Job 占用了固定名称，就为候选准备独立的 Job。正式网页原有的登记 Job 继续按原配置运行。
 
 选择 BU 和资料库后，进入目标文件夹，使用「新規追加」上传文件或整个文件夹。分几次选择的文件可以合并为一次上传。每批最多 100 份，每份最多 30 MiB，其中 TXT 最多 2.5 MB。支持 PDF、DOCX、PPTX、XLSX 和 TXT。原文若已占用同一路径，页面会保留原件并提示处理同名文件。
 
@@ -22,7 +29,19 @@ Cloud Build 用同一镜像创建 0% 候选网页和 `oura-navi-monitor-rag-add-
 
 关闭网页后，已启动的 Job 会继续处理这批文件。重新打开同一库可以查看进度。可重试的失败从原回执继续，维持文档 ID，并复核已经入库的资料。搜索索引仍在更新时会显示等待。
 
+### 旧网页和候选网页并存时
+
+候选资料页会核对正式网址及所有流量标签，包括 0% 的标签。网页运行账号用 `run.services.get` 读取 Cloud Run 的目标路由与已生效路由，用 `run.revisions.get` 核对每个入口的实际镜像摘要、运行账号及启动配置。如果部署时使用了镜像标签，必须取得 Cloud Run 解析出的摘要。两个入口要同时办理登记，必须运行相同的已固定镜像、各自绑定正确镜像并启用兼容的资料配置。登记协议编号相同仍需核对实际镜像。已核实没有资料写入接口的 `6aa7864` 镜像可以保留。只关闭旧网页的三个资料开关仍可能留下旧 LCS 换版接口。
+
+原版 `88e2447` 无法识别结案后被改写的 manifest。它在正式网址办理登记期间，可以发布 0% 候选版查看目录。候选资料页在查到不同的可写镜像或读不到路由时，仅允许浏览。允许正式切换前，先核清旧网址及标签、仍在执行的资料 Job，完成旧入口交接。保留原登记 Job 和历史回执。管理员从原申请续办时，网页会复核原文版本、manifest 和可检索的文档 ID。证据变化时，原申请和目录显示「要確認」。
+
 ### 首次升级到按原文版本受理
+
+候选构建会在日志中列出正式网址和各标签运行的镜像及兼容结果。`browse-only` 表示管理员可以检查候选资料页，登记仍受旧入口约束。准备正式切换时，应使用发布工具重新读取当时的状态。直接在 Cloud Run 控制台调整流量会跳过这次检查。
+
+正式发布工具会取得 Monitor 服务锁，核对网页正在办理的请求、已交给 Job 的申请、未结束的 Cloud Run 启动操作、实际执行记录及旧换版队列。遇到未结束或归属不明的工作时，查看回执中的入口、操作号或 Job 名称，待处理完再从原发布步骤重跑。切换窗口须暂停从 Cloud Run 控制台或其他脚本直接启动资料 Job。仍在服务的旧网页若不识别这把锁，还要先落实该网页的资料停写与排空。
+
+发布账号需要能列出所在区域的 Job、执行记录和操作（`run.operations.list`），并读取资料服务锁及在途记录。网页使用原有 `lcs-user-data` 数据库，读取服务锁，按请求建立和清除在途记录。资料 Job 在办理完成后核对自己的申请并清除对应交接记录，需要 `datastore.entities.get` 和 `datastore.entities.delete`。只根据云端时间或记录年龄无法判断任务是否完成。
 
 1. 暂停新旧网页版本的新登记入口，包括仍可通过 0% 标签网址打开的版本。等旧版正在受理的 HTTP 请求结束。已经有回执的登记 Job 可继续，其他 Monitor 页面可正常使用。
 2. 对本次要开放的每一个 datastore，使用新登记 Job 的镜像和运行账号执行下方命令。只有确认所有旧入口已停止接受登记后，才传入 `--old-intake-closed`。程序读取该库的旧登记和上传回执，在原文桶的 Monitor 专用目录建立按文件版本查询的索引。它无需打开原文或调用 Vertex 导入。
@@ -36,6 +55,8 @@ Cloud Build 用同一镜像创建 0% 候选网页和 `oura-navi-monitor-rag-add-
 
 ## 同名换版和批量删除
 
+0% 候选发布会先准备并核对同镜像的专用 Job，首次使用 `oura-navi-monitor-rag-mutate`。以后若该名字已绑定其他镜像，新镜像使用带摘要后缀的 Job。网页通过 `MATERIAL_MUTATION_JOB` 指定本次核对的名字。每次部署都核对运行账号、入口、超时、环境和网页账号的执行权限。候选网页的 `MATERIAL_MUTATIONS_ENABLED` 保持关闭。正式开放换版前，另行核对旧网址的 `/api/admin/rag-versions` 和 `oura-navi-monitor-rag-versions` 是否仍能处理同一资料，以及是否有未结束的旧任务。旧版关闭新版资料管理的三个开关后，仍可能经这个独立入口办理 LCS 换版。
+
 「差し替え」逐行输入旧文件名，核对资料库、完整路径和文档 ID。每一条匹配结果的下方可以选择它的新版。新版先上传到暂存区，管理员再次确认清单后才开始切换。「削除」可以用「＋」添加多条，各自查找并选定。确认框会列出本次处理的路径和文档 ID。只有原文和唯一的索引记录都已找到的资料可以办理。
 
 * 换版会保存旧原文的指定版本及文档元数据。后台核对原文版本和新版内容后，将新版放到正式路径，并使用带有新文档 ID 的 `manifest.jsonl` 增量导入。确认能按新 ID 找到记录且搜索结果中出现新 ID，才按旧 ID 删除索引。完成前再次验证新 ID 可搜、旧 ID 已不存在且在旧标题的搜索结果中也消失。同名资料复用同一原文路径，索引切换期间可能仍返回旧 ID，而该路径已经提供新版内容。
@@ -44,7 +65,7 @@ Cloud Build 用同一镜像创建 0% 候选网页和 `oura-navi-monitor-rag-add-
 
 ### 上线时开通
 
-新入口默认关闭。启用前，先让旧版资料写任务全部结束，并关闭旧入口的新受理。开关生效后，当前网页版本的旧换版入口仅可查看历史。旧版本网页和其他会导入或删除资料的工具须在切换期间避开相同的文件和文档 ID。Vertex 的按 ID 删除接口未提供旧元数据版本的条件删除参数，Monitor 会在删除前重读文档。随后核对专用 Cloud Run Job `oura-navi-monitor-rag-mutate` 和网页使用同一镜像。Job 项目、地区、账号、单任务和超时条件与登记 Job 相同，入口为 `python -m app.jobs.material_mutations`，Job 上开启 `MATERIAL_MUTATIONS_ENABLED=true`。网页启用该开关及 `MATERIAL_STORAGE_UPLOAD_ENABLED=true` 后才接受新的换版／删除。建议同时保留登记开关，以便新增资料及查看过去的登记。
+新入口默认关闭。启用前，先让旧版资料写任务全部结束，并关闭旧入口的新受理。开关生效后，当前网页版本的旧换版入口仅可查看历史。旧版本网页和其他会导入或删除资料的工具须在切换期间避开相同的文件和文档 ID。Vertex 的按 ID 删除接口未提供旧元数据版本的条件删除参数，Monitor 会在删除前重读文档。随后按网页的 `MATERIAL_MUTATION_JOB` 核对专用 Cloud Run Job 和网页使用同一镜像。Job 项目、地区、账号、单任务和超时条件与登记 Job 相同，入口为 `python -m app.jobs.material_mutations`，Job 上开启 `MATERIAL_MUTATIONS_ENABLED=true`。网页启用该开关及 `MATERIAL_STORAGE_UPLOAD_ENABLED=true` 后才接受新的换版／删除。建议同时保留登记开关，以便新增资料及查看过去的登记。
 网页账号需要读取本网页 revision、读取目标 Job、执行该 Job 并覆盖参数，以及读写本操作的回执。后台账号需要读取指定桶配置、以指定版本读取原文、保存恢复副本、更新回执和预约、按原文版本条件写入或删除，以及在指定 datastore 导入元数据、取导入结果、读取／搜索文档和按 ID 删除。开通时须核实原文桶使用统一的桶级访问控制，审核恢复目录的实际可见范围。正式开通前应分别用获批的验证资料测试 LCS 与 MisW 的索引延迟、删除延迟以及实际引用。问答端的认可清单和 SharePoint 原件同步另行办理。[Cloud Storage 版本复制](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/rewrite) · [Vertex 单文档删除](https://docs.cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.collections.dataStores.branches.documents/delete)
 
 ## 管理员查看旧 LCS 换版申请

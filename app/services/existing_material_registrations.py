@@ -10,15 +10,19 @@ from uuid import UUID, uuid5
 
 from app.domain.material_paths import MaterialPathConflict, comparison_path, path_reservation
 from app.domain.rag_diagnostics import import_guidance, parse_failure_guidance
-from app.domain.rag_versions import MIME_TYPES, SearchObservationPending, VersionConflict, digest
+from app.domain.rag_versions import MIME_TYPES, VersionConflict, digest
+from app.material_registration_protocol import require_supported_registration
+from app.repositories.material_lineage import index_output
 from app.repositories.material_directory_requests import index_existing_consent
 from app.repositories.material_catalog import CLOUD_ERRORS, business_file
 from app.repositories.material_storage import ImportProtectionUnavailable
 from app.repositories.material_parse_failures import record_parse_failure
 from app.repositories.material_registration import DocumentParseFailure, ImportRejected
-from app.services.material_dispatch import dispatch_view, require_dispatch_worker, validate_dispatch
+from app.services.material_document_proof import proof_reason_code, verified_now, verify_source_and_manifests
+from app.services.material_dispatch import dispatch_view, require_dispatch_worker, retain_terminal_dispatch, validate_dispatch
 from app.services.material_import_holds import (
-    next_lease, recovery_details, release_sources, save_progress, submit_protected, validate_protection,
+    MANUAL_CONFIRMATION, MANUAL_MESSAGE, PENDING_MESSAGE, next_lease, recovered_import_proof,
+    recovery_details, release_sources, save_progress, save_recovered_import, submit_protected, validate_protection,
 )
 from app.services.material_manifests import build_registration_row, encode_registration_manifest
 from app.services.material_upload_batches import MaterialUploadBatches, StoredOwner, UploadIssue, paths
@@ -31,6 +35,12 @@ TRY_LATER = "登録サービスと通信できませんでした。この受付�
 
 def fingerprint(base, batch, files):
     return digest([KIND, base, batch, sorted((f["path"], f["generation"]) for f in files)])
+
+
+def index_registration_output(ctx, entry, path, generation, *, storage=None):
+    if not entry.get("folderOutputIndexed"):
+        index_output(ctx.storage if storage is None else storage, ctx.lib, ctx.owner, ctx.batch_id, path, generation)
+        entry["folderOutputIndexed"] = True
 
 
 def selection_path(lib, path):
@@ -57,21 +67,48 @@ def row_for(lib, entry):
                                   legacy_ownership_fields="manifestFormat" not in entry)
 
 
-def previous_import(index, uri, receipt):
+def previous_import(index, uri, receipt, *, read_only=False):
     operation = receipt.get("operation")
     if operation and index.valid_operation(operation):
         state, diagnostic = index.operation(operation)
         if state != "missing":
             return {"waiting": "pending", "done": "succeeded", "failed": "failed"}[state], diagnostic
-    state, diagnostic = index.submission_result(uri, receipt.get("attemptToken"))
+    if read_only:
+        state, diagnostic = index.submission_result(uri, receipt.get("attemptToken"), read_only=True)
+    else:
+        state, diagnostic = index.submission_result(uri, receipt.get("attemptToken"))
     if state not in {"pending", "unknown", "succeeded", "failed"}:
         raise VersionConflict("前の登録結果を確認できません。")
     return state, diagnostic
 
 
-def confirmed_parse_failure(cloud, lib, path, generation, row, *, diagnostic=None):
+def registration_import_result(index, uri, receipt):
+    if receipt.get("recoveredImport") == recovered_import_proof(uri, receipt):
+        if lines := receipt.get("recoveredParseLines"):
+            manifest = sha256(uri.encode()).hexdigest()
+            return "failed", {"parseFailure": True, "failureCount": len(lines),
+                              "parseFailureLines": [[manifest, line] for line in lines]}
+        return "succeeded", None
+    try:
+        return previous_import(index, uri, receipt)
+    except VersionConflict:
+        # A mismatched provider receipt cannot prove either success or failure.
+        # Keep its source protected and allow a later recheck of the same request.
+        return "untrusted", None
+
+
+def branch_confirmed_idle(index):
+    try:
+        return index.imports_pending() is False
+    except (*CLOUD_ERRORS, VersionConflict):
+        # Incomplete operation listings cannot prove the import finished. They
+        # also say nothing about the source's identity or the manifest's content.
+        return False
+
+
+def confirmed_parse_failure(cloud, lib, path, generation, row, *, diagnostic=None, manifest_versions=()):
     """Only attribute a permanent failure to the original generation and document we approved."""
-    cloud.check_generation({"targetPath": path}, generation)
+    verify_source_and_manifests(cloud, path, generation, manifest_versions)
     try:
         cloud.current_document(row, allow_self_parent=True)
     except DocumentParseFailure as exc:
@@ -83,21 +120,37 @@ def confirmed_parse_failure(cloud, lib, path, generation, row, *, diagnostic=Non
     return ""
 
 
-def verified_now(cloud, path, generation, row, *, allow_self_parent, search_cursor=None):
-    """Read the exact current source, indexed metadata/ownership and search hit together."""
-    item = {"targetPath": path}
-    cloud.check_generation(item, generation)
-    if not cloud.current_document(row, allow_self_parent=allow_self_parent):
-        return False
-    try:
-        found = cloud.index.searchable(row) if search_cursor is None else cloud.index.searchable(row, cursor=search_cursor)
-    except SearchObservationPending:
-        # Only the observation is incomplete. Continue this receipt at verification.
-        return False
-    if not found:
-        return False
-    cloud.check_generation(item, generation)
-    return True
+def recover_registration(ctx, record, receipt, manifest_path, approved, worker):
+    """Reconcile an unacknowledged attempt from independent, scoped evidence."""
+    manifest = ctx.storage.metadata(manifest_path)
+    if not manifest or str(manifest["generation"]) != receipt["manifestGeneration"]:
+        return "unknown", None
+    inventory = None
+    failed = []
+    for line, (path, generation, row, cursor) in enumerate(approved, 1):
+        parse_failed = False
+        try:
+            if not verified_now(ctx.cloud, path, generation, row, allow_self_parent=True, search_cursor=cursor,
+                                manifest_versions=((manifest_path, receipt["manifestGeneration"]),)):
+                return "unknown", None
+        except DocumentParseFailure:
+            parse_failed = True
+        except VersionConflict:
+            return "unknown", None
+        if inventory is None:
+            inventory = ctx.cloud.final_inventory()
+        try:
+            if not inventory.confirms_registration(path, generation, row, parse_failed=parse_failed):
+                return "unknown", None
+        except VersionConflict:
+            return "unknown", None
+        if parse_failed:
+            failed.append(line)
+    if not branch_confirmed_idle(ctx.cloud.index):
+        return "unknown", None
+    uri = f"gs://{ctx.lib.bucket}/{manifest_path}"
+    save_recovered_import(ctx, record, receipt, uri, worker, parse_lines=failed)
+    return registration_import_result(ctx.cloud.index, uri, receipt)
 
 
 class ExistingRegistration:
@@ -169,6 +222,7 @@ class ExistingRegistration:
         return row_for(self.lib, entry)
 
     def validate(self, record):
+        require_supported_registration(record)
         validate_dispatch(record)
         self.validate_scope(record)
         entries = record["entries"]
@@ -224,7 +278,7 @@ class ExistingRegistration:
             files.append({"fileId":key, "path":f["path"], "generation":f["generation"], "status":status,
                           "documentId":self.row(f)["id"] if "sha256" in f else "",
                           "stage":f["status"], "error":f.get("error",""), "retryable":f.get("retryable",False),
-                          **recovery_details(f)})
+                          **recovery_details(f), **({"reasonCode": f["reasonCode"]} if f.get("reasonCode") else {})})
         failed = [f for f in files if f["status"] == "failed"]
         result = {"batchId":self.batch_id, "kind":KIND, "library":self.lib.id, "bu":self.lib.bu, "state":phase,
                   "files":files, "error":f"{len(failed)}件の資料を登録できませんでした。" if phase == "failed" else "",
@@ -232,15 +286,18 @@ class ExistingRegistration:
         if result["retryable"] and all(f["resume"] in {"verifying", "importing"}
                                        for f in rows.values() if f.get("retryable")):
             result["recoveryAction"] = "verify"
+        if phase == "failed" and any(f.get("reasonCode") == MANUAL_CONFIRMATION for f in failed):
+            result.update(reasonCode=MANUAL_CONFIRMATION, error=MANUAL_MESSAGE)
         if phase not in {"failed","completed"}:
             result["dispatch"] = dispatch_view(record, self.clock())
         return result
 
     def write(self, record, version):
         public = self.public(record)
-        if "dispatch" not in public:
-            record.pop("dispatch", None)
+        retain_terminal_dispatch(record, public["state"])
         summary = {k:public[k] for k in ("batchId","kind","library","bu","state","retryable")}
+        if public.get("reasonCode"):
+            summary["reasonCode"] = public["reasonCode"]
         rows = record["entries"].values()
         summary.update(updatedAt=datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
                        firstFilename=PurePosixPath(next(iter(record["entries"].values()))["path"]).name,
@@ -256,6 +313,7 @@ class ExistingRegistration:
                 f.pop("finalCheckSince", None)
                 f.pop("retryable")
                 f.pop("error")
+                f.pop("reasonCode", None)
                 if f["status"] == "verifying":
                     f.pop("since", None)
 
@@ -285,8 +343,12 @@ class ExistingRegistration:
         self.cloud.check_original_registration(f, row)
 
     @staticmethod
-    def fail(f, error, *, retryable, resume):
+    def fail(f, error, *, retryable, resume, reason_code=None):
         f.update(status="failed", error=error, retryable=retryable, resume=resume)
+        if reason_code:
+            f["reasonCode"] = reason_code
+        else:
+            f.pop("reasonCode", None)
 
     def advance(self, worker, retry, lease_seconds, index_wait, job_lease=None):
         record, version = self.read()
@@ -326,7 +388,8 @@ class ExistingRegistration:
                 self.reconcile_conflict(f, str(exc), index_wait)
             else:
                 retryable = isinstance(exc, MaterialPathConflict) or isinstance(exc, UploadIssue) and exc.status in (409,429,503)
-                self.fail(f, str(exc), retryable=retryable, resume=f["status"])
+                self.fail(f, str(exc), retryable=retryable, resume=f["status"],
+                          reason_code=proof_reason_code(exc) if not retryable and isinstance(exc, VersionConflict) else None)
         except CLOUD_ERRORS:
             if f["status"] == "submitting":
                 self.observe(f, unknown=True)
@@ -346,14 +409,14 @@ class ExistingRegistration:
 
         def check(cloud, entry):
             try:
+                index_registration_output(self, entry, entry["path"], entry["generation"], storage=cloud.storage)
                 _, manifest_path, _ = self.manifest(entry)
-                manifest = cloud.storage.metadata(manifest_path)
-                if not manifest or str(manifest["generation"]) != entry["manifestGeneration"]:
-                    raise VersionConflict("確認した manifest が変更されています。登録内容を確認してください。")
                 row = self.row(entry)
+                found = verified_now(cloud, entry["path"], entry["generation"], row, allow_self_parent=True,
+                                     search_cursor=entry.setdefault("searchCursor", {}),
+                                     manifest_versions=((manifest_path, entry["manifestGeneration"]),))
                 listed = inventory is not None and inventory.confirms_registration(entry["path"], entry["generation"], row)
-                if listed and verified_now(cloud, entry["path"], entry["generation"], row, allow_self_parent=True,
-                                           search_cursor=entry.setdefault("searchCursor", {})):
+                if found and listed:
                     entry.pop("finalCheckSince", None)
                     return
                 self.observe(entry)
@@ -363,7 +426,7 @@ class ExistingRegistration:
                               retryable=True, resume="verifying")
             except VersionConflict as exc:
                 entry.setdefault("since", self.clock())
-                self.fail(entry, str(exc), retryable=False, resume="verifying")
+                self.fail(entry, str(exc), retryable=False, resume="verifying", reason_code=proof_reason_code(exc))
             except CLOUD_ERRORS:
                 entry.setdefault("since", self.clock())
                 self.fail(entry, TRY_LATER, retryable=True, resume="verifying")
@@ -393,14 +456,15 @@ class ExistingRegistration:
         except (*CLOUD_ERRORS, VersionConflict):
             resolved = "unknown"
         if resolved in {"succeeded", "failed"}:
-            self.fail(f, message, retryable=False, resume="verifying")
+            self.fail(f, message, retryable=False, resume="verifying", reason_code="identity_conflict")
         elif self.clock() - f["since"] >= index_wait:
-            self.fail(f, "前の登録処理の終了を確認できません。この受付から状況を再確認してください。",
-                      retryable=True, resume="verifying")
+            self.fail(f, PENDING_MESSAGE if resolved == "pending" else MANUAL_MESSAGE,
+                      retryable=True, resume="verifying",
+                      reason_code=None if resolved == "pending" else MANUAL_CONFIRMATION)
 
     def resolve_unknown(self, f):
         _, path, _ = self.manifest(f)
-        state, diagnostic = previous_import(self.cloud.index, f"gs://{self.lib.bucket}/{path}", f)
+        state, diagnostic = registration_import_result(self.cloud.index, f"gs://{self.lib.bucket}/{path}", f)
         if state in {"succeeded", "failed"}:
             self.release_attempt(f)
             f["uncertain"] = False
@@ -420,7 +484,9 @@ class ExistingRegistration:
     def step(self, record, key, f, worker, index_wait):
         cloud = self.cloud
         status = f["status"]
-        if f.get("conflict"):
+        if not f.get("uncertain") and status not in {"submitting", "importing"}:
+            index_registration_output(self, f, f["path"], f["generation"])
+        if f.get("conflict") and f["conflict"] != parse_failure_guidance(self.row(f)["content"]["mimeType"]):
             self.reconcile_conflict(f, f["conflict"], index_wait)
             return
         if status == "prepared" and f.get("uncertain"):
@@ -445,9 +511,7 @@ class ExistingRegistration:
         if status == "prepared":
             self.release_attempt(f)
             self.reserve(key, f)
-            meta = self.storage.metadata(manifest_path)
-            if not meta or str(meta["generation"]) != f["manifestGeneration"]:
-                raise VersionConflict("確認した manifest が変更されています。管理者に確認してください。")
+            verify_source_and_manifests(cloud, f["path"], f["generation"], ((manifest_path, f["manifestGeneration"]),))
             self.check_registration(key, f, row)
             if cloud.current_document(row, allow_self_parent=True):
                 self.observe(f)
@@ -469,11 +533,12 @@ class ExistingRegistration:
                 if (diagnostic or {}).get("parseFailure"):
                     try:
                         reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row,
-                                                         diagnostic=diagnostic)
+                                                         diagnostic=diagnostic,
+                                                         manifest_versions=((manifest_path, f["manifestGeneration"]),))
                     except CLOUD_ERRORS:
                         f["status"] = "importing"  # Finish recording this result before permitting another import.
                         raise
-                    self.fail(f, reason, retryable=False, resume="prepared")
+                    self.fail(f, reason, retryable=False, resume="prepared", reason_code="parse_failure")
                 elif cloud.current_document(row, allow_self_parent=True):
                     self.observe(f)
                 else:
@@ -485,19 +550,28 @@ class ExistingRegistration:
         uncertain = f.get("uncertain")
         if uncertain:
             state, diagnostic = self.resolve_unknown(f)
+            if state == "unknown":
+                approved = [(f["path"], f["generation"], row, f.setdefault("searchCursor", {}))]
+                state, diagnostic = recover_registration(self, record, f, manifest_path, approved, worker)
+                if state in {"succeeded", "failed"}:
+                    self.release_attempt(f)
+                    f["uncertain"] = False
+            if state in {"pending", "unknown", "untrusted"}:
+                if self.clock() - f["since"] >= index_wait:
+                    self.fail(f, PENDING_MESSAGE if state == "pending" else MANUAL_MESSAGE,
+                              retryable=True, resume="verifying",
+                              reason_code=None if state == "pending" else MANUAL_CONFIRMATION)
+                return
             if state == "failed" and (diagnostic or {}).get("parseFailure"):
-                reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row, diagnostic=diagnostic)
-                self.fail(f, reason, retryable=False, resume="prepared")
+                reason = confirmed_parse_failure(cloud, self.lib, f["path"], f["generation"], row, diagnostic=diagnostic,
+                                                 manifest_versions=((manifest_path, f["manifestGeneration"]),))
+                self.fail(f, reason, retryable=False, resume="prepared", reason_code="parse_failure")
                 return
         visible = verified_now(cloud, f["path"], f["generation"], row, allow_self_parent=True,
-                               search_cursor=f.setdefault("searchCursor", {}))
+                               search_cursor=f.setdefault("searchCursor", {}),
+                               manifest_versions=((manifest_path, f["manifestGeneration"]),))
         expired = self.clock() - f["since"] >= index_wait
         if uncertain:
-            if state in {"pending", "unknown"}:
-                if expired:
-                    self.fail(f, "前の登録の終了を確認できていません。この受付から状況を再確認してください。",
-                              retryable=True, resume="verifying")
-                return
             if state == "failed" and not visible and not cloud.current_document(row, allow_self_parent=True):
                 self.fail(f, "前の登録は終了しました。この資料の登録を再試行できます。",
                           retryable=True, resume="prepared")
@@ -514,6 +588,7 @@ def released_existing_path(storage, lib, key, marker):
     batch = str(UUID(marker["existingBatch"]))
     base = paths(lib, StoredOwner(marker["owner"]))
     record, _ = storage.receipt(f"{base}/registrations/{batch}.json")
+    require_supported_registration(record)
     f = record["entries"][marker["fileId"]]
     if (record["kind"] != KIND or record["binding"] != fingerprint(base, batch, record["entries"].values())
             or str(uuid5(UUID(batch), f["path"])) != marker["fileId"] or path_reservation(lib, f["path"]) != key):

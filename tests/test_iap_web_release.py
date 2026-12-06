@@ -4,6 +4,7 @@ import sys
 import pytest
 
 from app import iap_job_contract as contract
+from app.material_registration_contract import MUTATION_JOB_ENV, registration_environment, versioned_mutation_name
 from scripts import iap_web_release as web
 from scripts import release_workloads
 from scripts.release_iap_job import job_spec
@@ -36,8 +37,12 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
     rendered = tmp_path / "web-env.yaml"
     audience = f"/projects/{contract.PROJECT_NUMBER}/locations/{contract.REGION}/services/{contract.WEB_SERVICE}"
     manifest = {"iapAudience": audience, "exportBucket": "test-monitor-exports"}
-    option = ["--upload-and-register", IMAGE] if upload else ["--existing-original-registration"]
-    expected = release_workloads.web_upload_environment(IMAGE) if upload else release_workloads.ORIGINALS_ONLY_FLAGS
+    mutation_job = versioned_mutation_name(IMAGE)
+    option = (["--upload-and-register", IMAGE, "--mutation-job", mutation_job]
+              if upload else ["--existing-original-registration", IMAGE])
+    expected = registration_environment(IMAGE, upload_enabled=upload)
+    if upload:
+        expected[MUTATION_JOB_ENV] = mutation_job
     monkeypatch.setattr(sys, "argv", ["release_workloads.py", "--audience", audience,
                         "--bucket", manifest["exportBucket"], "--project-number", contract.PROJECT_NUMBER,
                         "--source", str(web.ROOT / "deploy/cloudrun.env.yaml"), "--output", str(rendered),
@@ -50,7 +55,9 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
             env.append({"name": name, "value": json.loads(value)})
     assert [row["value"] for row in env if row["name"] == web.FLAG] == [str(enabled).lower()]
     assert [row["value"] for row in env if row["name"] == web.IMAGE] == ([IMAGE] if enabled else [])
-    revision = {"spec": {"serviceAccountName": contract.WEB_ACCOUNT, "containers": [{"env": env}]}}
+    assert [row["value"] for row in env if row["name"] == MUTATION_JOB_ENV] == ([mutation_job] if upload else [])
+    assert [row["value"] for row in env if row["name"] == "MATERIAL_MUTATIONS_ENABLED"] == ["false"]
+    revision = {"spec": {"serviceAccountName": contract.WEB_ACCOUNT, "containers": [{"env": env, "image": IMAGE}]}}
     release_workloads.verify_web_environment(revision, manifest, material_flags=expected)
     for name, value in expected.items():
         row = next(item for item in env if item["name"] == name)

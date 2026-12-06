@@ -140,6 +140,9 @@ class Cloud:
     def submission_result(self, uri, attempt_token, *, read_only=False):
         return self.submission_state(uri, attempt_token), None
 
+    def imports_pending(self):
+        return self.op_state == "waiting"
+
     def submission_state(self, uri, attempt_token):
         self.observations.append((uri, attempt_token))
         return self.ack_state if attempt_token else "unknown"
@@ -182,6 +185,44 @@ def legacy_consent(svc, batch, ids):
         assert ctx.write(record, "0")
 
 
+@pytest.mark.parametrize("implementation", ["single", "multi", "legacy-batch"])
+def test_upload_closes_only_after_confirming_a_lost_receipt(implementation):
+    names = ("one.pdf",) if implementation == "single" else ("one.pdf", "two.pdf")
+    svc, cloud, batch, ids, clock = scenario(names)
+    if implementation == "legacy-batch":
+        legacy_consent(svc, batch, ids)
+    else:
+        svc.confirm(LIB, ACTOR, batch, ids)
+    cloud.lose_ack, cloud.op_state = True, "done"
+    for _ in range(16):
+        if svc.advance(LIB, ACTOR, batch)["state"] == "verifying":
+            break
+    expected = 2 if implementation == "multi" else 1
+    assert len(cloud.imports) == expected
+    clock[0] += INDEX_WAIT + 1
+    for _ in range(8):
+        view = svc.advance(LIB, ACTOR, batch)
+        if view["state"] == "failed":
+            break
+    assert view["recoveryAction"] == "verify" and view["reasonCode"] == "manual_confirmation_required"
+    assert all(f["reasonCode"] == view["reasonCode"] and f["status"] == "failed" for f in view["files"])
+    assert len(cloud.storage.holds) == len(ids) + expected
+    assert svc.retry_once(LIB, ACTOR, batch)[1]
+    cloud.docs.update(cloud.rows)
+    # Per-file uploads are prepared directly from the upload receipt.
+    if implementation == "multi":
+        with svc.context(LIB, ACTOR, batch) as ctx:
+            record, _ = ctx.read()
+            from app.services.material_registrations import UploadedFiles
+            cloud.docs.update((r["id"], r) for r in (UploadedFiles(ctx).row(f) for f in record["entries"].values()))
+    cloud.search_hits.update(cloud.docs)
+    for _ in range(10):
+        if svc.advance(LIB, ACTOR, batch)["state"] == "completed":
+            break
+    assert svc.get(LIB, ACTOR, batch)["state"] == "completed"
+    assert len(cloud.imports) == expected and not cloud.storage.holds
+
+
 def test_existing_originals_only_worker_cannot_resume_an_accepted_upload(monkeypatch):
     import sys
     from app.jobs import material_registration as job
@@ -191,7 +232,11 @@ def test_existing_originals_only_worker_cannot_resume_an_accepted_upload(monkeyp
     full.confirm(LIB, ACTOR, batch, ids)
     restricted = MaterialRegistrations(nullcontext, lambda *_: cloud, originals_only=True)
     owner = paths(LIB, ACTOR).rsplit("/", 1)[1]
-    monkeypatch.setenv("CLOUD_RUN_JOB", job.JOB_NAME)
+    from app.iap_job_contract import IMAGE_REPOSITORY
+    image = IMAGE_REPOSITORY + "@sha256:" + "a" * 64
+    monkeypatch.setenv(job.IMAGE_ENV, image)
+    monkeypatch.setenv(job.PROTOCOL_ENV, str(job.REGISTRATION_PROTOCOL_VERSION))
+    monkeypatch.setenv("CLOUD_RUN_JOB", job.registration_job_name(image, upload_enabled=False))
     monkeypatch.setattr(sys, "argv", ["worker", "--library", LIB.id, "--owner", owner, "--batch", batch])
     monkeypatch.setattr(job, "get_settings", lambda: Settings(_env_file=None, material_registration_enabled=True,
                                                                material_storage_upload_enabled=False))

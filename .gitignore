@@ -12,6 +12,7 @@ credentials/
 !deploy/iap-roster-sync.json
 !app/contracts/news_usage_catalog.json
 !app/domain/production_rag/registry.json
+!app/domain/production_rag/edition_registry.json
 !tests/fixtures/lcs_e4e74d4_edit_and_retry.json
 *.log
 .pytest_cache/

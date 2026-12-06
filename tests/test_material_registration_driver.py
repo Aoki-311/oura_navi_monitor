@@ -7,10 +7,12 @@ from uuid import uuid4
 import pytest
 
 from app.domain.rag_versions import VersionConflict
+from app.iap_job_contract import IMAGE_REPOSITORY, PROJECT_NUMBER, REGION, WEB_ACCOUNT
 from app.jobs.material_registration import run_registration
-from app.material_registration_contract import IMAGE_ENV, job_spec
+from app.material_registration_contract import (IMAGE_ENV, MUTATION_JOB_ENV, MUTATION_JOB_NAME, PROTOCOL_ENV, job_spec,
+                                                mutation_job_spec, versioned_mutation_name)
 from app.repositories.material_catalog import CATALOG
-from app.repositories.rag_worker import LOCATION, RUN, SERVICE, WORKER_ACCOUNT
+from app.repositories.rag_worker import LOCATION, REVISIONS, RUN, SERVICE, WORKER_ACCOUNT
 from app.services.material_registration_driver import JOB_RESOURCE, MODULE, RegistrationDriver, MaterialMutationDriver
 from app.services.material_upload_batches import StoredOwner, UploadIssue, paths
 from test_material_registrations import scenario, LIB as REG_LIB, ACTOR as REG_ACTOR
@@ -24,15 +26,19 @@ OWNER = sha256(b"operator@example.invalid").hexdigest()
 
 @pytest.fixture(autouse=True)
 def enable_registration(monkeypatch):
-    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=True)
+    monkeypatch.setenv(PROTOCOL_ENV, "2")
+    settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=True, material_mutations_enabled=True)
     monkeypatch.setenv(IMAGE_ENV, LocalWorkerControl.image)
+    monkeypatch.setenv(MUTATION_JOB_ENV, MUTATION_JOB_NAME)
     monkeypatch.setattr("app.services.material_registration_driver.get_settings", lambda: settings)
 
 
 class JobAPI:
-    def __init__(self, fault=None, driver_type=RegistrationDriver):
+    def __init__(self, fault=None, driver_type=RegistrationDriver, mutation_name=MUTATION_JOB_NAME):
         self.worker = driver_type
-        self.resource = job_spec(LocalWorkerControl.image)["name"] if driver_type is RegistrationDriver else self.worker.resource
+        self.mutation_name = mutation_name
+        self.resource = (job_spec(LocalWorkerControl.image)["name"] if driver_type is RegistrationDriver
+                         else mutation_job_spec(LocalWorkerControl.image, mutation_name)["name"])
         self.fault = fault
         self.executions = []
 
@@ -43,15 +49,12 @@ class JobAPI:
         assert url == RUN + self.resource
         if self.fault == "missing":
             return response(404, {})
-        if self.worker.resource == JOB_RESOURCE:
+        if self.worker is RegistrationDriver:
             spec = job_spec(LocalWorkerControl.image)["template"]
-            task = spec["template"]
-            worker = task["containers"][0]
         else:
-            worker = {"command": ["python"], "args": ["-m", self.worker.module], "image": LocalWorkerControl.image,
-                  "env": [{"name": self.worker.flag, "value": "true"}]}
-            task = {"containers": [worker], "serviceAccount": WORKER_ACCOUNT, "timeout": "3600s"}
-            spec = {"template": task, "taskCount": 1}
+            spec = mutation_job_spec(LocalWorkerControl.image, self.mutation_name)["template"]
+        task = spec["template"]
+        worker = task["containers"][0]
         if self.fault == "account":
             task["serviceAccount"] = "other"
         if self.fault == "disabled":
@@ -82,6 +85,45 @@ def test_misbound_or_unready_worker_cannot_be_dispatched(monkeypatch, fault):
     assert not api.executions
 
 
+@pytest.mark.parametrize(("case", "can_send", "v1_reads"), [
+    ("pinned", True, 0), ("tag", True, 1), ("wrong-repository", False, 0),
+    ("other-digest", False, 1), ("unresolved-tag", False, 1), ("wrong-revision", False, 1),
+])
+def test_dispatch_resolves_tag_to_the_actual_web_image_before_run(monkeypatch, case, can_send, v1_reads):
+    monkeypatch.setenv("K_SERVICE", SERVICE)
+    api = JobAPI()
+    get_job = api.get
+    revision = SERVICE + "-candidate"
+    web = f"{LOCATION}/services/{SERVICE}/revisions/{revision}"
+    declared = {"pinned": LocalWorkerControl.image, "wrong-repository": "foreign/monitor:release"}.get(
+        case, IMAGE_REPOSITORY + ":release")
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        if url == RUN + web:
+            return response(200, {"name": web, "containers": [{"image": declared}]})
+        if url == f"{REVISIONS}/{revision}":
+            digest = {"other-digest": "sha256:" + "f" * 64, "unresolved-tag": None}.get(case, LocalWorkerControl.image)
+            return response(200, {
+                "metadata": {"name": SERVICE + "-another" if case == "wrong-revision" else revision,
+                             "namespace": PROJECT_NUMBER,
+                             "labels": {"cloud.googleapis.com/location": REGION, "serving.knative.dev/service": SERVICE}},
+                "spec": {"serviceAccountName": WEB_ACCOUNT, "containers": [{"image": declared}]},
+                "status": {"imageDigest": digest},
+            })
+        return get_job(url, **kwargs)
+
+    api.get = get
+    driver = RegistrationDriver(hosted=True, revision=revision, sessions=lambda: nullcontext(api))
+    service, _, batch, ids, _ = scenario()
+    record = service.confirm(REG_LIB, REG_ACTOR, batch, ids)
+    receipt = driver.dispatch(service, REG_LIB, REG_ACTOR, batch, record, confirmed=True)
+    assert calls.count(f"{REVISIONS}/{revision}") == v1_reads
+    assert receipt["dispatch"]["state"] == ("accepted" if can_send else "failed")
+    assert len(api.executions) == int(can_send)
+
+
 @pytest.mark.parametrize("upload_enabled", [False, True])
 def test_registration_candidate_requires_the_matching_upload_mode(monkeypatch, upload_enabled):
     settings = SimpleNamespace(material_registration_enabled=True, material_storage_upload_enabled=upload_enabled)
@@ -104,20 +146,22 @@ def test_registration_candidate_requires_the_matching_upload_mode(monkeypatch, u
     assert not api.executions
 
 
-@pytest.mark.parametrize("wrong_name,mutation_enabled", [(False, False), (True, False), (False, True)])
-def test_upload_worker_accepts_only_the_pinned_add_only_configuration(monkeypatch, wrong_name, mutation_enabled):
+@pytest.mark.parametrize("wrong_name,mutation_enabled,protocol", [(False, False, "2"), (True, False, "2"),
+                                                                 (False, True, "2"), (False, False, "1")])
+def test_upload_worker_accepts_only_the_pinned_add_only_configuration(monkeypatch, wrong_name, mutation_enabled, protocol):
     import sys
     from app.jobs import material_registration as job
 
     expected = job_spec(LocalWorkerControl.image)["name"].rsplit("/", 1)[1]
-    monkeypatch.setenv("CLOUD_RUN_JOB", job.JOB_NAME if wrong_name else expected)
+    monkeypatch.setenv(PROTOCOL_ENV, protocol)
+    monkeypatch.setenv("CLOUD_RUN_JOB", JOB_RESOURCE.rsplit("/", 1)[-1] if wrong_name else expected)
     monkeypatch.setattr(sys, "argv", [job.__name__, "--library", LIB.id, "--owner", OWNER, "--batch", str(uuid4())])
     monkeypatch.setattr(job, "get_settings", lambda: SimpleNamespace(material_registration_enabled=True,
                         material_storage_upload_enabled=True, material_mutations_enabled=mutation_enabled))
     calls = []
     monkeypatch.setattr(job, "MaterialRegistrations", lambda **scope: calls.append(scope))
     monkeypatch.setattr(job, "run_registration", lambda *_, **__: {"state":"completed"})
-    if wrong_name or mutation_enabled:
+    if wrong_name or mutation_enabled or protocol != "2":
         with pytest.raises(SystemExit):
             job.main()
         assert calls == []
@@ -163,9 +207,11 @@ def test_worker_resumes_from_receipt_and_consumes_operator_retry_once():
     assert waits == [5]  # Only the transient error requires backoff.
 
 
-def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registration(monkeypatch):
+@pytest.mark.parametrize("name", [MUTATION_JOB_NAME, versioned_mutation_name(LocalWorkerControl.image)])
+def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registration(monkeypatch, name):
     monkeypatch.setenv("K_SERVICE", SERVICE)
-    api = JobAPI(driver_type=MaterialMutationDriver)
+    monkeypatch.setenv(MUTATION_JOB_ENV, name)
+    api = JobAPI(driver_type=MaterialMutationDriver, mutation_name=name)
     driver = MaterialMutationDriver(hosted=True, revision=SERVICE+"-candidate", sessions=lambda: nullcontext(api))
     api.fault = "no-overrides"
     with pytest.raises(VersionConflict):
@@ -178,7 +224,7 @@ def test_mutations_require_the_separate_worker_and_do_not_dispatch_to_registrati
     owner = paths(MUT_LIB, MUT_ACTOR).rsplit("/", 1)[1]
     sent = driver.dispatch(service, MUT_LIB, MUT_ACTOR, batch, service.get(MUT_LIB, MUT_ACTOR, batch), confirmed=True)
     args = api.executions[0]["overrides"]["containerOverrides"][0]["args"]
-    assert driver.resource.endswith("/jobs/oura-navi-monitor-rag-mutate")
+    assert driver.resource.endswith("/jobs/" + name)
     assert args == ["-m", "app.jobs.material_mutations", "--library", MUT_LIB.id, "--owner", owner, "--batch", str(batch),
                     "--dispatch-token", sent["dispatch"]["token"]]
     driver.dispatch(None, LIB, "operator@example.invalid", batch, {"state": "completed"})
@@ -194,7 +240,8 @@ def test_mutation_job_exits_cleanly_at_operator_handoff(monkeypatch, state):
     operation = uuid4()
     monkeypatch.setenv("CLOUD_RUN_JOB", MaterialMutationDriver.job_name)
     monkeypatch.setattr(sys, "argv", [job.__name__, "--library", LIB.id, "--owner", OWNER, "--batch", str(operation)])
-    monkeypatch.setattr(job, "get_settings", lambda: SimpleNamespace(material_mutations_enabled=True))
+    monkeypatch.setattr(job, "get_settings", lambda: SimpleNamespace(material_mutations_enabled=True,
+                        material_registration_enabled=False, material_storage_upload_enabled=False))
     monkeypatch.setattr(job, "MaterialMutations", object)
 
     def execute(_service, library, owner, batch, *, retry, active_states):
@@ -374,3 +421,19 @@ def test_legacy_execution_checks_in_once_and_cannot_steal_a_current_launch():
     assert service.reserve_dispatch(*base, token)[1]
     with pytest.raises(DispatchSuperseded):
         service.adopt_legacy_worker(*base, "old-overrides")
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_late_progress_request_preserves_current_observation(hosted):
+    driver = RegistrationDriver(hosted=hosted)
+    observed = {"state": "verifying", "retryable": False, "observationOnly": True}
+    assert driver.dispatch(object(), REG_LIB, REG_ACTOR, uuid4(), observed) == observed
+
+
+def test_worker_finishing_during_reservation_returns_fresh_evidence():
+    observed = {"state": "verifying", "retryable": False, "observationOnly": True}
+    service = SimpleNamespace(
+        reserve_dispatch=lambda *args: ({"state": "completed"}, False),
+        get=lambda *args: observed,
+    )
+    assert RegistrationDriver(hosted=True).dispatch(service, REG_LIB, REG_ACTOR, uuid4(), {"state": "verifying"}) == observed

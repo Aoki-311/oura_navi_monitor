@@ -13,6 +13,8 @@ async function setup(page, capabilities = features) {
   await page.route("**/api/admin/materials/**", async route => {
     const req = route.request(), url=new URL(req.url()), path=url.pathname;
     const send=(obj,status=200)=>route.fulfill({status,json:obj});
+    if (api.denyOnHistoryRefresh && req.method() === "GET" && path.endsWith("/original-registrations"))
+      api.denied = true;
     if (api.denied) return send({},403);
     if (path.endsWith("/libraries")) return send({libraries:[library],...capabilities});
     const originals = [...files, ...api.extraFiles].map(f => ({...f,generation:api.changed && f===files[0] ? "200":f.generation}));
@@ -63,6 +65,37 @@ async function open(page) {
 }
 const original = (page,name) => page.locator('[data-material-original="'+folder+"/"+name+'"]');
 const submit = (page) => page.locator("[data-material-original-confirm]");
+
+test("history shows the current state only after that request is opened", async ({page}) => {
+  await setup(page);
+  const history = ["first", "older"].map((batchId, i) => ({
+    batchId, library:library.id, bu:library.bu, firstFilename:batchId + ".pdf", fileCount:1,
+    updatedAt:"2026-12-05T00:00:00Z", state:i ? "completed" : "failed",
+  }));
+  const reads = [];
+  await page.route("**/original-registrations?*", route => route.fulfill({json:{receipts:history, nextPageToken:""}}));
+  await page.route("**/registration?*", route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const file = {fileId:id, path:folder + "/" + id + ".pdf", generation:"12", documentId:"doc-" + id,
+      status:id === "first" ? "verified" : "verifying", error:"", retryable:false};
+    reads.push(id);
+    return route.fulfill({json:{batchId:id, kind:"existing_originals", bu:library.bu, library:library.id,
+      state:id === "first" ? "completed" : "verifying", observationOnly:id !== "first", files:[file],
+      error:"", retryable:false}});
+  });
+  await open(page);
+  const menu = page.locator("[data-original-history]");
+  const first = menu.locator('option[value="first"]'), older = menu.locator('option[value="older"]');
+  await expect(first).toContainText("登録完了");
+  await expect(older).toContainText("older.pdf");
+  await expect(older).not.toContainText("登録完了");
+  expect(new Set(reads)).toEqual(new Set(["first"]));
+  await menu.selectOption("older");
+  await expect(older).toContainText("検索への反映待ち");
+  await expect(first).not.toContainText("登録完了");
+  await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-registration-state", "verifying");
+  expect(new Set(reads)).toEqual(new Set(["first", "older"]));
+});
 
 test("a parsing failure updates the folder while a sibling is still being indexed", async ({page}) => {
   const api = await setup(page);
@@ -266,7 +299,13 @@ test("an outdated original asks for new folder confirmation and permission loss 
   await expect(page.locator("[data-original-receipt]")).toHaveCount(1);
   expect(api.post[0].batchId).not.toBe(api.post[1].batchId);
   expect(api.post[1].files).toEqual([{path:folder+"/資料A.pdf",generation:"200"}]);
-  api.denied=true;await page.locator("[data-original-refresh]").click();
+  const refresh = page.locator("[data-original-refresh]");
+  await expect(refresh).toBeEnabled();
+  // Revoke on the history request so an unrelated poll cannot remove the button before the click.
+  api.denyOnHistoryRefresh = true;
+  const refused = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/original-registrations") && r.status() === 403);
+  await refresh.click();
+  await refused;
   await expect(page.locator(".materialBrowser")).not.toContainText("資料A.pdf");
   await expect(page.locator("[data-original-receipt]")).toHaveCount(0);
 });
@@ -424,5 +463,12 @@ test("an uncertain import explains how to verify its existing attempt and shows 
   await expect(file).toContainText("同じファイルは再送しません");
   await expect(file).toContainText("照会番号　"+reference);
   await expect(file.locator(".materialBrowserError")).toHaveCount(0);
+  Object.assign(api.receipt.files[0], {reasonCode:"manual_confirmation_required",
+    recoveryNote:"管理者が検索結果と処理履歴を確認してください。"});
+  await page.locator("[data-original-refresh]").click();
+  await expect(receipt.getByRole("status")).toHaveText("登録結果の確認が必要です");
+  await expect(file).toContainText("要確認");
+  await expect(file).toContainText("管理者が検索結果と処理履歴を確認してください");
+  await expect(receipt.getByRole("button",{name:"登録状況を再確認",exact:true})).toBeEnabled();
   expect(api.retries).toHaveLength(0);
 });

@@ -27,6 +27,7 @@ class SourceObjects(dict):
     def __init__(self):
         super().__init__()
         self.tags = {}
+        self.deletion_versions = {}
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class OriginalIndex(IndexedPaths):
         self.conflicting_paths = set()
         self.unreadable_metadata = False
         self.unlinked_documents = False
+        self.parents_with_children = set()
 
     def observe(self, lib, path, uri, document_id, metadata, citation_keys, *, valid_name, metadata_issue="",
                 parse_failure="", index_time="", content=None):
@@ -153,7 +155,7 @@ class OriginalInventory:
         for path in self.sources.keys() | self.index.keys():
             self.spellings.setdefault(comparison_path(path), set()).add(path)
 
-    def confirms_registration(self, path, generation, row):
+    def confirms_registration(self, path, generation, row, *, parse_failed=False):
         """Match the live directory verdict to the exact approved manifest row."""
         if not self.complete or path not in self.sources:
             return False
@@ -164,7 +166,8 @@ class OriginalInventory:
         if verdict["registrationStatus"] == "eligible":
             return False  # A document GET may precede its appearance in the paged list.
         if verdict["documentId"] == row["id"]:
-            if verdict["registrationStatus"] == "registered":
+            if (verdict["registrationStatus"] == "registered" and not parse_failed
+                    or verdict.get("reasonCode") == "parse_failure" and parse_failed):
                 if self.index.documents[row["id"]].manifest_fingerprint != manifest_fingerprint(row):
                     raise VersionConflict(MANIFEST_MISMATCH)
                 return True
@@ -173,8 +176,10 @@ class OriginalInventory:
                 # bound the source generation to its SHA and deterministic document ID.
                 evidence = self.index.documents[row["id"]]
                 if evidence.checksum == row["structData"]["content_sha256"]:
-                    if evidence.parse_failure:
+                    if evidence.parse_failure and not parse_failed:
                         raise VersionConflict(evidence.parse_failure)
+                    if parse_failed and not evidence.parse_failure:
+                        return False
                     if evidence.manifest_fingerprint == manifest_fingerprint(row):
                         return True
                     raise VersionConflict(MANIFEST_MISMATCH)

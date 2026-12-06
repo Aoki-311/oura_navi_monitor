@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.domain.production_rag.registry import production_registry
+from app.domain.production_rag.registry import edition_registry, production_registry
 from app.domain.rag_versions import LIBRARIES, VersionConflict, checked_citation_link
 from app.main import app
 from app.repositories.material_catalog import CATALOG
@@ -90,6 +90,42 @@ def test_renamed_edition_keeps_verified_folder_and_shows_updated_link(lib):
     assert ("source_ownership" in row["structData"]) == (lib.bu == "lcs")
 
 
+@pytest.mark.parametrize("lib", [LCS, MISW], ids=lambda lib: lib.bu)
+def test_self_parent_is_an_index_identity_only(lib):
+    old, staged = versions(lib)
+    row, _ = replacement_metadata(lib, staged, {**old, "parentDocumentId": old["id"]})
+    assert row["id"] != old["id"] and "parentDocumentId" not in row
+    for changed in ({"parentDocumentId": "another-document"}, {"parentDocumentId": []},
+                    {"aclInfo": {}}, {"schemaId": "another-schema"}):
+        with pytest.raises(VersionConflict):
+            replacement_metadata(lib, staged, {**old, "parentDocumentId": old["id"], **changed})
+
+
+def test_approved_edition_preserves_even_an_owner_outside_the_current_registry():
+    old, staged = versions()
+    env = old["structData"]["source_ownership"]
+    registry = edition_registry()
+    assert "MS-FKP03" not in production_registry().identities
+    identity = registry.identities["MS-FKP03"].model_dump(mode="json")
+    old["structData"]["product_codes"] = [identity["product_code"]]
+    env.update(owner={"identity": identity, "role":"owner", "confidence":1, "basis":"verified predecessor"},
+               resolution_status="resolved", confidence=1, resolution_reason="exact_product_scope",
+               registry_ref=registry.snapshot.model_dump(mode="json"))
+    untouched = deepcopy(old)
+    row, review = replacement_metadata(LCS, staged, old)
+    assert old == untouched
+    new = row["structData"]["source_ownership"]
+    for key in ("owner", "registry_ref", "resolution_status", "resolution_reason", "confidence", "lineage"):
+        assert new[key] == env[key]
+    assert new["provenance"]["doc_id"] == row["id"]
+    assert fields(review, "products")["owner"]["changed"] is False
+    with pytest.raises(VersionConflict):
+        LIBRARIES[LCS.id].validate_document(row, row["id"])
+    env["owner"]["identity"]["official_name"] = "different product"
+    with pytest.raises(VersionConflict):
+        replacement_metadata(LCS, staged, old)
+
+
 def test_old_record_without_ownership_keeps_declared_products_without_certifying_an_owner():
     old, staged = versions()
     del old["structData"]["source_ownership"]
@@ -164,8 +200,10 @@ def test_confirmation_requires_explicit_current_digest_and_uses_the_original_rec
     token = "a" * 64
     calls = []
 
-    def confirm(lib, email, batch, row, received_digest):
+    def confirm(lib, email, batch, row, received_digest, *, before_accept):
         first_confirmation = not calls
+        if first_confirmation:
+            before_accept()
         calls.append(("confirm", lib.id, email, batch, row, received_digest))
         return {"operationId": str(batch)}, first_confirmation
 

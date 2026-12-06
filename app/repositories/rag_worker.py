@@ -8,6 +8,8 @@ from google.auth.transport.requests import AuthorizedSession
 import requests
 
 from app.domain.rag_versions import VersionConflict
+from app.iap_job_contract import REGION
+from app.material_registration_contract import material_web_revision, resolved_monitor_image
 
 PROJECT = "lcs-developer-483404"
 PROJECT_NUMBER = "643644246736"
@@ -17,6 +19,7 @@ JOB = f"{LOCATION}/jobs/{SERVICE}-rag-versions"
 WORKER_ACCOUNT = f"{SERVICE}@{PROJECT}.iam.gserviceaccount.com"
 IMAGE = rf"us-central1-docker\.pkg\.dev/{PROJECT}/cloud-run-source-deploy/{SERVICE}@sha256:[0-9a-f]{{64}}"
 RUN = "https://run.googleapis.com/v2/"
+REVISIONS = f"https://{REGION}-run.googleapis.com/apis/serving.knative.dev/v1/namespaces/{PROJECT_NUMBER}/revisions"
 WAIT_FOR_JOB = "資料管理 Job の準備を確認できません。準備完了後に再試行してください。"
 
 
@@ -26,6 +29,29 @@ class JobAccessDenied(VersionConflict):
 
 def same_resource(actual, expected):
     return actual in (expected, expected.replace(f"projects/{PROJECT}/", f"projects/{PROJECT_NUMBER}/", 1))
+
+
+def web_revision_contract(http, name):
+    """Read this exact Monitor revision, including the image Cloud Run resolved from its tag."""
+    if not isinstance(name, str) or not re.fullmatch(re.escape(SERVICE) + r"-[a-z0-9-]+", name):
+        raise ValueError("Unexpected Monitor revision")
+    reply = http.get(f"{REVISIONS}/{name}", params={
+        "fields": "metadata(name,namespace,labels),spec(serviceAccountName,volumes,containers(image,command,args,workingDir,volumeMounts,env)),status(imageDigest)"
+    }, timeout=5)
+    reply.raise_for_status()
+    rev = reply.json()
+    meta, spec = rev["metadata"], rev["spec"]
+    labels = meta["labels"]
+    if (meta.get("name") != name or meta.get("namespace") != PROJECT_NUMBER
+            or labels.get("cloud.googleapis.com/location") != REGION or labels.get("serving.knative.dev/service") != SERVICE):
+        raise ValueError("Unexpected revision identity")
+    container, image, paused = material_web_revision(spec, rev["status"])
+    return image, container.get("env", []), paused
+
+
+def web_revision_binding(http, name):
+    image, env, _ = web_revision_contract(http, name)
+    return image, env
 
 
 def verified_job(http, revision, *, resource, module, permissions):
@@ -52,8 +78,21 @@ def verified_job(http, revision, *, resource, module, permissions):
     web_response = http.get(RUN + web_resource, params={"fields": "name,containers(image)"}, timeout=6)
     web_response.raise_for_status()
     web = web_response.json()
-    if not same_resource(web.get("name"), web_resource) or web.get("containers") != [{"image": image}]:
-        raise VersionConflict("資料管理 Job とこの画面の版が一致しません。切替後に再読込してください。")
+    mismatch = "資料管理 Job とこの画面の版が一致しません。切替後に再読込してください。"
+    containers = web.get("containers") or []
+    if (not same_resource(web.get("name"), web_resource) or not isinstance(containers, list)
+            or len(containers) != 1 or not isinstance(containers[0], dict)):
+        raise VersionConflict(mismatch)
+    declared = containers[0].get("image")
+    if declared != image:
+        try:
+            # Reject another repository or a conflicting pin before resolving any tag.
+            resolved_monitor_image(declared, image)
+            web_image, _ = web_revision_binding(http, revision)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise VersionConflict(mismatch) from exc
+        if web_image != image:
+            raise VersionConflict(mismatch)
     permission = http.post(RUN + resource + ":testIamPermissions", json={"permissions": permissions}, timeout=6)
     permission.raise_for_status()
     if not set(permissions).issubset(permission.json().get("permissions", [])):
