@@ -30,7 +30,7 @@ body {
   min-height: 100vh;
   margin: 0;
   color: var(--text);
-  font-family: "Noto Sans JP", "Meiryo", "Yu Gothic UI", "BIZ UDPGothic", "Segoe UI", system-ui, sans-serif;
+  font-family: "Yu Gothic UI", "Meiryo", "BIZ UDPGothic", "Noto Sans JP", "Segoe UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   background:

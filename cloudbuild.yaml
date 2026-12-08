@@ -1,5 +1,6 @@
 steps:
   - id: precheck-files
+    waitFor: ['-']
     env:
       - "RELEASE_AUDIENCE=${_MONITOR_IAP_AUDIENCE}"
       - "RELEASE_REGISTRATION_MODE=${_MATERIAL_REGISTRATION_MODE}"
@@ -35,6 +36,7 @@ steps:
         fi
 
   - id: precheck-python-compile
+    waitFor: ['precheck-files']
     name: python:3.12-slim
     entrypoint: bash
     args:
@@ -49,6 +51,7 @@ steps:
         bash -n scripts/*.sh
 
   - id: precheck-frontend-syntax
+    waitFor: ['precheck-files']
     name: node:22-slim
     entrypoint: bash
     args:
@@ -58,6 +61,7 @@ steps:
         find frontend -name '*.js' -print0 | xargs -0 -n1 node --check
 
   - id: docker-build
+    waitFor: ['precheck-files']
     name: gcr.io/cloud-builders/docker
     args:
       - build
@@ -66,6 +70,7 @@ steps:
       - .
 
   - id: candidate-browser-contract
+    waitFor: ['docker-build']
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
     args:
@@ -92,11 +97,15 @@ steps:
           bash -lc "for attempt in \$(seq 1 60); do curl -fsS http://127.0.0.1:8080/api/health >/dev/null && exit 0; sleep 1; done; exit 1"
         docker run --rm --network "container:$${container}" \
           -e MONITOR_E2E_BASE_URL="http://127.0.0.1:8080" \
+          -e MONITOR_E2E_WORKERS=4 \
+          -e MONITOR_E2E_RETRIES=1 \
+          -e MONITOR_E2E_VIDEO=off \
           -v /workspace/e2e:/candidate/e2e -v /workspace/frontend:/candidate/frontend:ro -w /candidate/e2e \
           mcr.microsoft.com/playwright:v1.58.2-noble \
           bash -lc 'test -r ../frontend/index.html && npm ci --no-audit --no-fund && npm test'
 
   - id: docker-push
+    waitFor: ['precheck-python-compile', 'precheck-frontend-syntax', 'candidate-browser-contract']
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
     args:
@@ -111,6 +120,7 @@ steps:
         printf '%s\n' "$${immutable_image}" > /workspace/monitor-image-digest.txt
 
   - id: cloud-run-deploy
+    waitFor: ['docker-push']
     env:
       - "REGISTRATION_BUILD_ID=${BUILD_ID}"
       - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
@@ -196,6 +206,7 @@ steps:
         printf 'candidate_image=%s\n' "$${immutable_image}"
 
   - id: verify-candidate
+    waitFor: ['cloud-run-deploy']
     env:
       - "REGISTRATION_BUILD_ID=${BUILD_ID}"
       - "REGISTRATION_BUILD_ACCOUNT=${SERVICE_ACCOUNT_EMAIL}"
@@ -271,6 +282,7 @@ substitutions:
 timeout: 1800s
 
 options:
+  machineType: E2_HIGHCPU_8
   logging: CLOUD_LOGGING_ONLY
   dynamicSubstitutions: true
 
