@@ -4,17 +4,17 @@ import { dispatchDisplay, validDispatch } from "./materialDispatch.js";
 const active = new Set(["preparing", "importing", "verifying"]);
 const states = new Set(["not_started", ...active, "completed", "failed"]);
 const uploadFileLabels = {
-  pending: "登録準備待ち", queued: "取り込み待ち", prepared: "メタデータ準備済み", importing: "取り込み中",
-  verifying: "検索への反映待ち", verified: "RAG検索で確認済み", failed: "登録失敗", blocked: "今回の登録対象外",
+  pending: "登録待ち", queued: "準備中", prepared: "RAG登録準備済み", importing: "RAGへ登録中…",
+  verifying: "RAG反映を確認中…", verified: "RAG登録済み", failed: "登録エラー", blocked: "対象外",
 };
 const fileStates = new Set(Object.keys(uploadFileLabels));
 const originalFileStates = new Set(["queued", "importing", "verifying", "verified", "failed"]);
 const uploadedFileStates = new Set([...originalFileStates, "blocked"]);
 const statusError = "この受付の登録状況を確認できません。状況を再読み込みしてください。";
 const stages = {
-  preparing: "原本を照合し、登録用のメタデータを準備しています",
-  importing: "メタデータを使って資料を検索用に取り込んでいます",
-  verifying: "各資料がRAG検索の結果に表示されるか確認しています",
+  preparing: "RAG登録の準備をしています…",
+  importing: "RAG検索へ登録しています…",
+  verifying: "RAG検索への反映を確認しています…",
 };
 
 export function checkingFile(file, receipt) {
@@ -239,17 +239,17 @@ export class MaterialRegistration {
         heading = "この受付に登録できる資料はありません";
         detail = "各ファイルの理由を確認してください。";
       } else {
-        heading = excluded ? `アップロードした${total}件のうち、${eligible}件をRAG検索用に登録しますか？`
-          : `アップロードした${total}件をRAG検索用に登録しますか？`;
+        heading = excluded ? `保存した${total}件のうち、${eligible}件をRAG検索に登録しますか？`
+          : `保存した${total}件をRAG検索に登録しますか？`;
         if (excluded) detail = `対象外の${excluded}件は、ファイルごとに理由を表示しています。`;
         control = button("data-material-register", this.sending === "confirm" ? "登録を受け付けています…" : "RAG検索に登録する", true);
       }
     } else if (state === "completed") {
-      heading = `${eligible}件の登録が完了しました`;
+      heading = `${eligible}件のRAG登録が完了しました`;
       const superseded = this.receipt.files.filter(file => file.supersededBy).length;
       detail = superseded ? `このうち${superseded}件は、登録完了後に別の受付で差し替えまたは削除されました。`
-        : `登録した${eligible}件はRAG検索で確認でき、一時JSONLファイルも自動削除されました。`;
-      if (excluded) detail += `対象外の${excluded}件は含まれていません。`;
+        : `RAG検索で利用可能になり、一時JSONLファイルも自動削除しました。`;
+      if (excluded) detail += ` 対象外の${excluded}件は含まれていません。`;
     } else if (state === "failed") {
       heading = failureHeading(r);
       detail = heading === "登録状況の確認待ち" ? "この受付から現在の登録状況を確認できます。" : h(r.error || "登録状況を再読み込みしてください。");

@@ -30,7 +30,9 @@ body {
   min-height: 100vh;
   margin: 0;
   color: var(--text);
-  font-family: "Avenir Next", "BIZ UDPGothic", "Noto Sans JP", system-ui, sans-serif;
+  font-family: "Noto Sans JP", "Meiryo", "Yu Gothic UI", "BIZ UDPGothic", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   background:
     radial-gradient(900px 520px at 8% -12%, rgba(79, 124, 255, .16), transparent 64%),
     radial-gradient(760px 460px at 94% -8%, rgba(36, 184, 174, .09), transparent 68%),

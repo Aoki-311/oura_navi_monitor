@@ -15,7 +15,7 @@ from app.domain.rag_versions import (
 
 GENERATION = re.compile(r"[1-9][0-9]{0,19}")
 DOCUMENT_ID = re.compile(r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,126}[a-zA-Z0-9])?")
-VERSION_MISMATCH = "登録時の原本と現在の原本の版が異なります。差し替えの対象を確認してください。"
+VERSION_MISMATCH = "登録時の原本と現在のGCSバージョンが異なります。差し替えの対象を確認してください。"
 MANIFEST_MISMATCH = "検索に登録された内容が、確認済みのメタデータと一致しません。原本と引用先を確認してください。"
 
 
@@ -163,7 +163,7 @@ class OriginalInventory:
             return False
         source = self.sources[path]
         if not source or source["generation"] != generation or source["uri"] != row["content"]["uri"]:
-            raise VersionConflict("原本の版または保存先が確認時と異なります。登録内容を確認してください。")
+            raise VersionConflict("GCSバージョンまたは保存先が確認時と異なります。登録内容を確認してください。")
         verdict = self.classify(source)
         if verdict["registrationStatus"] == "eligible":
             return False  # A document GET may precede its appearance in the paged list.
@@ -227,10 +227,10 @@ class OriginalInventory:
                 return review("同じ SharePoint リンクを使う別の検索登録があります。引用先を確認してください。")
         if evidence:
             if evidence.generation == "":
-                return {**review("文書IDは見つかりましたが、登録時の原本の版を確認できません。"),
+                return {**review("文書IDは見つかりましたが、登録時のGCSバージョンを確認できません。"),
                         "reasonCode": "unknown_generation"}
             if evidence.generation is None or not GENERATION.fullmatch(evidence.generation):
-                return review("検索登録に記録された原本の版を読み取れません。登録内容を確認してください。")
+                return review("検索登録に記録されたGCSバージョンを読み取れません。登録内容を確認してください。")
             if evidence.generation != str(source["generation"]):
                 return review(VERSION_MISMATCH)
             return {**result, **evidence.registration_state()}

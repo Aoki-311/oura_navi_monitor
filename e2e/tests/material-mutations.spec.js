@@ -119,7 +119,7 @@ test("bulk deletion confirms precisely the displayed IDs, survives missing ackno
   const confirm=page.locator("[data-material-mutation-review]");
   await expect(confirm).toContainText("2件の削除を確認");
   for(const id of ["indexed-a","indexed-b"]) await expect(confirm).toContainText(id);
-  await expect(confirm.getByText("削除する原本の版　123")).toHaveCount(2);
+  await expect(confirm.getByText("削除するGCSバージョン　123")).toHaveCount(2);
   expect(api.posts).toEqual([]);
   await confirm.locator("[data-material-mutation-cancel]").click();
   await page.locator("[data-material-delete-review]").click();
@@ -192,7 +192,7 @@ test("same-name cutover uses the staged replacement, shows consent before dispat
 test("previous registration stays visible and refuses an overlapping cutover",async({page})=>{
   const api=await fixture(page,true);api.legacy="completed";
   await open(page,"replace");
-  await expect(page.locator("[data-material-registration-state]")).toContainText("1件の登録が完了しました");
+  await expect(page.locator("[data-material-registration-state]")).toContainText("1件のRAG登録が完了しました");
   await expect(page.locator("[data-material-replacement-review]")).toHaveCount(0);
   expect(api.posts).toEqual([]);
 });
@@ -255,7 +255,7 @@ test("the upload and replacement confirmation show the server's exact destinatio
   const filename="ガイド.pdf".normalize("NFD"), source=old(filename);
   api.upload={...uploaded, files:[{...uploaded.files[0], relativePath:"ガイド.PDF", targetPath:source.path, old:source}]};
   await open(page,"replace");
-  await expect(page.locator("[data-material-target-path]")).toHaveText("保存先　"+source.path);
+  await expect(page.locator("[data-material-target-path]")).toHaveText(source.path);
   await page.locator("[data-material-replacement-review]").click();
   const proposed=page.locator("[data-material-mutation-review]");
   await expect(proposed).toContainText("新版　"+source.path);

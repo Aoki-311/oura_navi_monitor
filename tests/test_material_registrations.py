@@ -65,7 +65,7 @@ class Store:
         with self.lock:
             if enabled:
                 if self.generations.get(path) != generation or self.holds.get(path, token) != token:
-                    raise VersionConflict("原本の版または保護状態が変わりました。")
+                    raise VersionConflict("GCSバージョンまたは保護状態が変わりました。")
                 self.holds[path] = token
             elif self.holds.get(path) == token:
                 del self.holds[path]

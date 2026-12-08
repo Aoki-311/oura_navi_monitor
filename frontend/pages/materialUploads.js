@@ -89,6 +89,7 @@ export class MaterialUploads {
         || batch.files.some(f => typeof f.targetPath !== "string" || !f.targetPath.startsWith(v.library.folder + "/")
           || f.targetPath.split("/").some(part => !part || part === "." || part === "..")))
       throw new Error("選択中のライブラリと受付内容が一致しません。状況を再読み込みしてください。");
+    if (v.batch?.batchId !== expectedId) v.dismissedBatchId = "";
     if (v.batch?.batchId !== expectedId || !batch.files.some(f => f.fileId === v.confirming && f.status === "failed" && f.canExclude))
       v.confirming = "";
     v.batch = batch;
@@ -143,6 +144,7 @@ export class MaterialUploads {
     await this.withStatus(v, async () => {
       v.historyReady = false;
       if (selectedId && selectedId !== v.batch?.batchId) {
+        v.dismissedBatchId = "";
         v.registration?.close(); v.registration = null; v.batch = null;
         this.render();
       }
@@ -346,42 +348,60 @@ export class MaterialUploads {
     });
   }
 
+  dismissCompleted() {
+    const v = this.view;
+    if (!v?.batch) return;
+    v.dismissedBatchId = v.batch.batchId;
+    this.render();
+  }
+
   markup() {
     const v = this.view;
     if (!v) return "";
     const b = v.batch, disabled = v.busy ? "disabled" : "";
+    const regState = v.registration?.receipt?.state;
+    if (b && v.dismissedBatchId === b.batchId && regState === "completed" && !v.error && !v.preparing && !v.busy) return "";
     const hasContent = Boolean(b || v.error || v.preparing || v.busy || v.history.length > 0 || v.nextPageToken || !v.historyReady);
     if (!hasContent) return "";
     const options = v.history.map(item => `<option value="${h(item.batchId)}" ${item.batchId === b?.batchId ? "selected" : ""}>${h(item.prefix)} · ${item.mode === "replace" ? "差し替え" : "追加"} ${h(item.fileCount)}件 · ${h(historyTime(item))}</option>`).join("");
     const status = v.preparing === "アップロードを受け付けています…" ? v.preparing :
       v.preparing ? "ファイルの内容を確認しています　" + v.preparing : "";
-    return `<section class="materialUploads" aria-label="アップロード状況">
-      <div class="materialUploadHeader"><h4>アップロード・RAG登録状況</h4><div class="materialUploadHeaderTools">
-        ${v.history.length > 1 ? `<label class="materialHistorySelect"><span>最近の受付</span><select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
-        ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前の受付</button>` : ""}
-        <button type="button" class="linkButton" data-material-upload-refresh ${disabled}>状況を再読み込み</button></div></div>
+    const canDismiss = Boolean(b && b.mode === "add" && regState === "completed" && !v.busy);
+    return `<section class="materialUploads${regState === "completed" ? " is-completed" : ""}" aria-label="アップロード・RAG登録状況">
+      <div class="materialUploadHeader">
+        ${b ? this.stepperMarkup(b, b.state === "awaiting_confirmation" && b.files.some(f => f.status === "uploaded"), regState) : `<h4>アップロード・RAG登録状況</h4>`}
+        <div class="materialUploadHeaderTools">
+          ${v.history.length > 1 ? `<label class="materialHistorySelect"><span>履歴</span><select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
+          ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前を表示</button>` : ""}
+          <button type="button" class="linkButton" data-material-upload-refresh ${disabled}>更新</button>
+          ${canDismiss ? `<button type="button" class="materialDetailClose" data-material-upload-dismiss aria-label="完了通知を閉じる">✕</button>` : ""}
+        </div>
+      </div>
       ${v.error ? `<p class="materialBrowserError" role="alert">${h(v.error)}</p>` : ""}
       ${status ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(status)}</p>` : ""}
-      ${b ? this.receiptMarkup(v, b) : `<p class="materialHelp">${v.busy ? "受付状況を確認しています…" : "受付状況を再読み込みしてください。"}</p>`}</section>`;
+      ${b ? this.receiptMarkup(v, b) : `<p class="materialHelp">${v.busy ? "状況を確認しています…" : "状況を再読み込みしてください。"}</p>`}</section>`;
   }
 
   stepperMarkup(b, waiting, regState) {
-    if (b.mode === "replace") return "";
+    if (b.mode === "replace") return `<h4>差し替え状況</h4>`;
     const step1Done = waiting;
-    const step2Active = waiting && regState && regState !== "completed";
+    const step2Failed = waiting && regState === "failed";
+    const step2Active = waiting && regState && regState !== "completed" && !step2Failed;
     const step2Done = regState === "completed";
     const step3Done = regState === "completed";
-    const cls = (done, active) => done ? "done" : active ? "active" : "pending";
+    const cls = (done, active, err = false) => done ? "done" : err ? "error" : active ? "active" : "pending";
     return `<ol class="materialStepper" aria-label="登録ステップ">
       <li class="materialStep ${cls(step1Done, !step1Done)}"><span class="materialStepNum">${step1Done ? "✓" : "1"}</span><span>Cloud Storage保存</span></li>
-      <li class="materialStep ${cls(step2Done, step2Active)}"><span class="materialStepNum">${step2Done ? "✓" : "2"}</span><span>確認・RAG登録</span></li>
-      <li class="materialStep ${cls(step3Done, false)}"><span class="materialStepNum">${step3Done ? "✓" : "3"}</span><span>完了・一時JSONL削除</span></li>
+      <li class="materialStepArrow" aria-hidden="true">›</li>
+      <li class="materialStep ${cls(step2Done, step2Active, step2Failed)}"><span class="materialStepNum">${step2Done ? "✓" : step2Failed ? "!" : "2"}</span><span>確認・RAG登録</span></li>
+      <li class="materialStepArrow" aria-hidden="true">›</li>
+      <li class="materialStep ${cls(step3Done, false)}"><span class="materialStepNum">${step3Done ? "✓" : "3"}</span><span>完了</span></li>
     </ol>`;
   }
 
   receiptMarkup(v, b) {
     if (b.mode === "replace" && !v.limits.mutationEnabled) {
-      return `<article data-material-batch="${h(b.batchId)}"><strong>差し替え用の新版　${h(b.prefix)}/</strong><p>この受付は差し替え用です。現在、差し替えの手続きは休止しています。</p></article>`;
+      return `<article data-material-batch="${h(b.batchId)}"><strong>差し替え用の新版　${h(b.prefix)}/</strong><p>現在、差し替え機能は休止しています。</p></article>`;
     }
     const count = b.files.filter(f => f.status === "uploaded").length;
     const excluded = b.files.filter(f => f.status === "excluded").length;
@@ -390,38 +410,37 @@ export class MaterialUploads {
     const registered = v.registration;
     const cutover = waiting && b.mode === "replace" && v.limits.mutationEnabled;
     const legacy = registered && !(cutover && registered.receipt?.state === "not_started");
-    const regState = legacy ? registered.receipt?.state : "";
+    const regActive = legacy && registered.receipt?.state && registered.receipt.state !== "not_started";
     return `<article class="materialReceiptCard" data-material-batch="${h(b.batchId)}">
-      ${this.stepperMarkup(b, waiting, regState)}
-      <div class="materialReceiptHead"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
-      <p class="materialCount" role="status">${waiting ? `Cloud Storage に${count}件のファイルを保存しました。` : included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p></div>
-      ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
-      <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
+      ${!waiting ? `<div class="materialReceiptHead"><p class="materialCount" role="status">${included ? `${count} / ${included} 件をCloud Storageへ保存中` : "対象 0 件"}${excluded ? `（除外 ${excluded} 件）` : ""}</p>${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}</div>` : ""}
+      <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f, regActive)).join("")}</ul>
       ${waiting ? legacy ? registered.markup(v.busy || !v.historyReady) : cutover ? this.replacementAction(b, v.busy || !v.historyReady) : `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}
       ${b.state === "closed" && !included ? '<p data-material-closed role="status">すべてのファイルを除外したため、この受付を終了しました。</p>' : ""}</article>`;
   }
 
-  itemMarkup(v, f) {
+  itemMarkup(v, f, regActive = false) {
     const sent = f.status === "uploaded", sending = v.activeFile === f.fileId, held = v.sources.has(f.fileId);
     const error = v.errors.get(f.fileId) || f.error;
-    const text = sent ? "アップロード済み" : f.status === "excluded" ? "今回の登録から除外済み" : sending ? "アップロード中…" : error || f.status === "failed" ? "未完了" : "アップロード待ち";
+    const text = sent ? "Cloud Storage保存済み" : f.status === "excluded" ? "今回の対象から除外" : sending ? "アップロード中…" : error || f.status === "failed" ? "未完了" : "待機中";
     const disabled = v.busy || !v.historyReady ? "disabled" : "";
     let action = "";
     if (!terminal(f) && !sending) {
-      action = held ? `<button type="button" class="ghostButton" data-material-upload-retry="${h(f.fileId)}" ${disabled}>このファイルを再送</button>` :
+      action = held ? `<button type="button" class="ghostButton" data-material-upload-retry="${h(f.fileId)}" ${disabled}>再送する</button>` :
         `<label class="materialPickerButton">同じファイルを選んで再開<input type="file" class="srOnly" data-material-reselect="${h(f.fileId)}" ${disabled}></label>`;
     }
     if (f.status === "failed" && f.canExclude === true) {
       if (v.confirming === f.fileId) {
-        action = `<div class="materialExcludeConfirm" role="group" aria-label="除外の確認"><p>このファイルを今回の登録から外しますか？ 原本はそのまま残ります。</p>
+        action = `<div class="materialExcludeConfirm" role="group" aria-label="除外の確認"><p>このファイルを今回の登録から外しますか？ ファイル自体はそのまま残ります。</p>
           <button type="button" class="ghostButton" data-material-exclude-cancel ${disabled}>キャンセル</button>
-          <button type="button" class="primaryButton" data-material-exclude-confirm="${h(f.fileId)}" ${disabled}>今回の登録から外す</button></div>`;
+          <button type="button" class="primaryButton" data-material-exclude-confirm="${h(f.fileId)}" ${disabled}>対象から外す</button></div>`;
       } else {
-        action += `<button type="button" class="linkButton" data-material-exclude="${h(f.fileId)}" ${disabled}>このファイルを今回の登録から外す</button>`;
+        action += `<button type="button" class="linkButton" data-material-exclude="${h(f.fileId)}" ${disabled}>対象から外す</button>`;
       }
     }
+    const regHtml = v.registration?.fileMarkup(f) || "";
+    const showUploadText = !(sent && regActive && regHtml);
     return `<li data-material-batch-item="${h(f.fileId)}" data-upload-status="${h(sent ? "uploaded" : sending ? "sending" : f.status)}">
-      <div><strong>${h(f.relativePath)}</strong><small data-material-target-path>保存先　${h(f.targetPath)}</small>${f.old && f.old.path !== f.targetPath ? `<small>旧資料　${h(f.old.path)}</small>` : ""}
-      <span ${sending ? "data-material-transfer-text" : ""}>${text}</span>${v.registration?.fileMarkup(f) || ""}${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>${action}</li>`;
+      <div class="materialUploadFileMain"><strong>${h(f.relativePath)}</strong><small data-material-target-path>${h(f.targetPath)}</small>${f.old && f.old.path !== f.targetPath ? `<small>旧資料　${h(f.old.path)}</small>` : ""}${error && !sent ? `<small class="materialBrowserError">${h(error)}</small>` : ""}</div>
+      <div class="materialUploadFileState">${showUploadText ? `<span ${sending ? "data-material-transfer-text" : ""}>${text}</span>` : ""}${regHtml}${action}</div></li>`;
   }
 }

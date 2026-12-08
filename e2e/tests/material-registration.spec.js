@@ -99,9 +99,8 @@ test("background registration confirms only eligible files and completes only af
   const api = await registrationApi(page, { background: true });
   await open(page);
   await expect(page.locator("[data-material-mode=replace], [data-material-mode=delete]")).toHaveCount(0);
-  await expect(page.getByText("Cloud Storage に2件のファイルを保存しました。")).toBeVisible();
   const region = page.locator(header);
-  await expect(region).toContainText("アップロードした2件のうち、1件をRAG検索用に登録しますか？");
+  await expect(region).toContainText("保存した2件のうち、1件をRAG検索に登録しますか？");
   await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText(blockedReason);
   for (const width of [320, 390]) {
     await page.setViewportSize({width, height:800});
@@ -127,8 +126,8 @@ test("background registration confirms only eligible files and completes only af
   await expect(region).toContainText("0件を検索結果で確認済み", { timeout: 15000 });
   await expect(region).not.toContainText("登録が完了しました");
   api.state = "completed";
-  await expect(region).toContainText("1件の登録が完了しました", { timeout: 15000 });
-  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG検索で確認済み");
+  await expect(region).toContainText("1件のRAG登録が完了しました", { timeout: 15000 });
+  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG登録済み");
   expect(api.writes).toEqual([{ action: "confirm", body: { confirm: true, fileIds: ["file-0"] } }]);
 });
 
@@ -150,7 +149,7 @@ test("a registration launch failure stays visible on reopening, and resuming the
   await expect(region.locator("[data-material-register-resume]")).toHaveCount(0);
   api.dispatch={state:"running", canResume:false, token:"approved-2", reason:""};
   await expect(region).toHaveAttribute("data-material-dispatch-state","running",{timeout:15000});
-  await expect(region).toContainText("原本を照合し");
+  await expect(region).toContainText("RAG登録の準備をしています");
   api.dispatch={state:"failed",reasonCode:"worker_stopped",canResume:true,token:"approved-2",reason:"保存した進捗から再開できます。"};
   await expect(region).toContainText("処理が途中で止まりました",{timeout:15000});
   await expect(region).not.toContainText("処理を開始できませんでした");
@@ -218,7 +217,7 @@ for (const oldResponse of ["old progress", "old error"]) {
     const panel = page.locator(header);
     await expect(panel).toHaveAttribute("data-material-registration-state", "verifying");
     const row = page.locator(`tr[data-material-path="${upload.files[0].targetPath}"]`);
-    await expect(row).toContainText("検索への反映待ち");
+    await expect(row).toContainText("RAG反映中…");
     let started, release;
     const firstRead = new Promise(resolve => { started = resolve; });
     const gate = new Promise(resolve => { release = resolve; });
@@ -234,7 +233,7 @@ for (const oldResponse of ["old progress", "old error"]) {
     const readsBefore = api.folderReads;
     api.state = "completed";
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await expect(panel).toContainText("1件の登録が完了しました");
+    await expect(panel).toContainText("1件のRAG登録が完了しました");
     await expect(row).toContainText("登録済み");
     expect(api.directoryChecks.length).toBeGreaterThan(0);
     expect(api.folderReads).toBe(readsBefore);
@@ -242,7 +241,7 @@ for (const oldResponse of ["old progress", "old error"]) {
     release();
     await (await delivered).finished();
     await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
-    await expect(panel).toContainText("1件の登録が完了しました");
+    await expect(panel).toContainText("1件のRAG登録が完了しました");
     await expect(row).toContainText("登録済み");
     await expect(panel.locator("[data-material-register-refresh]")).toHaveCount(0);
     expect(api.writes).toEqual([]);
@@ -257,7 +256,7 @@ test("background status polling recovers after a network error without resubmiss
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.locator(header)).toContainText("一時的に接続できません");
   api.state = "completed";
-  await expect(page.locator(header)).toContainText("1件の登録が完了しました", {timeout:15000});
+  await expect(page.locator(header)).toContainText("1件のRAG登録が完了しました", {timeout:15000});
   expect(api.writes).toEqual([]);
 });
 
@@ -269,8 +268,8 @@ test("ordinary per-file registration preserves verified siblings and rejects a m
   api.transform=perFile;
   await open(page);
   const panel=page.locator(header);
-  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG検索で確認済み");
-  await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText("取り込み中");
+  await expect(page.locator('[data-material-registration-file="file-0"]')).toContainText("RAG登録済み");
+  await expect(page.locator('[data-material-registration-file="file-1"]')).toContainText("RAGへ登録中…");
   api.state="failed";
   api.transform=receipt => {
     const data=perFile(receipt);
@@ -312,6 +311,6 @@ test("leaving a library discards its in-flight receipt and reopening loads the s
   expect(api.folderReads).toBe(oldFolderReads);
   await page.locator("[data-material-bu=misw]").click();
   await page.locator('[data-material-library="'+lib.id+'"]').click();
-  await expect(page.locator(header)).toContainText("1件の登録が完了しました");
+  await expect(page.locator(header)).toContainText("1件のRAG登録が完了しました");
   expect(api.writes).toEqual([]);
 });

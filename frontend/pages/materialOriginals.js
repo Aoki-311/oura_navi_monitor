@@ -3,9 +3,25 @@ import { MaterialRegistration, checkingFile, failureHeading, recoveryDetail, reg
 import { dispatchDisplay } from "./materialDispatch.js";
 import { fileStatus, restorationLabels } from "./materialMutations.js";
 
-const statuses = { registered: "登録済み", waiting: "検索への反映待ち", eligible: "登録可能", failed: "登録失敗", review: "要確認" };
-const historyStates = {preparing:"取り込み待ち", importing:"取り込み中", verifying:"検索への反映待ち", completed:"登録完了", failed:"登録失敗"};
-const progressLabels = { queued: "取り込み待ち", importing: "取り込み中", verifying: "検索への反映待ち", verified: "登録完了", failed: "登録失敗" };
+const statuses = { registered: "登録済み", waiting: "RAG反映中…", eligible: "未登録", failed: "未登録", review: "未登録" };
+const historyStates = {preparing:"RAG登録準備中", importing:"RAGへ登録中…", verifying:"RAG反映を確認中…", completed:"登録完了", failed:"要確認"};
+const progressLabels = { queued: "準備中", importing: "RAGへ登録中…", verifying: "RAG反映を確認中…", verified: "登録完了", failed: "登録エラー" };
+
+export function isLegacyRegistered(file) {
+  const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
+  return file.registrationStatus === "review" && file.reasonCode === "unknown_generation" &&
+    Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
+}
+
+export function isRegisteredDisplay(file) {
+  return !file.statusOutdated && !file.mutationAction &&
+    (file.registrationStatus === "registered" || isLegacyRegistered(file));
+}
+
+export function isAttentionFile(file) {
+  return !file.statusOutdated && !file.mutationAction && !isLegacyRegistered(file) &&
+    (file.registrationStatus === "failed" || file.registrationStatus === "review");
+}
 
 function button(attr, text, disabled, primary = false) {
   return `<button type="button" class="${primary ? "primaryButton" : "ghostButton"}" ${attr} ${disabled ? "disabled" : ""}>${h(text)}</button>`;
@@ -180,23 +196,79 @@ export class MaterialOriginals {
     const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
     const restoreLabel = status === "registered" && file.reasonCode === "restoration_verified" ? "旧版に復元済み"
       : status === "waiting" && Object.hasOwn(restorationLabels, file.reasonCode) ? restorationLabels[file.reasonCode] : "";
-    const statusLabel = progress || restoreLabel || statuses[status];
+    const legacy = !file.statusOutdated && !deleting && isLegacyRegistered(file);
+    const attention = isAttentionFile(file);
     const checked = this.selected.has(file.path);
     const disabled = !selectable || !this.eligible(file) || this.busy || this.proposal || (!checked && this.selected.size >= this.limits.maxFiles);
+    let badgeHtml;
+    if (file.statusOutdated) {
+      badgeHtml = `<span class="materialBrowserTag" data-status="waiting">状態を再確認中</span>`;
+    } else if (progress || restoreLabel) {
+      badgeHtml = `<span class="materialBrowserTag" data-status="${status}">${h(progress || restoreLabel)}</span>`;
+    } else if (status === "registered" || legacy) {
+      badgeHtml = `<span class="materialBrowserTag" data-status="registered">登録済み</span>`;
+    } else if (status === "waiting") {
+      badgeHtml = `<span class="materialBrowserTag" data-status="waiting">RAG反映中…</span>`;
+    } else if (attention) {
+      badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span><span class="materialBrowserTag" data-status="attention">要確認</span>`;
+    } else {
+      badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span>`;
+    }
+    const rowAttr = file.statusOutdated ? "review" : legacy ? "registered" : status;
+    return `<tr class="${attention ? "is-attention" : ""}" ${attention ? 'data-attention="true"' : ""} data-material-path="${h(file.path)}" data-material-original-status="${rowAttr}"><td class="materialNameCell">${selectable ? `<label class="originalFile${disabled ? " is-disabled" : ""}" title="${h(file.name)}"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="originalFileName">${h(file.name)}</span></label>` : `<span class="originalFileName" title="${h(file.name)}">${h(file.name)}</span>`}</td>
+      <td class="materialStatusCell"><div class="materialStatusRow">${badgeHtml}</div></td><td class="materialSizeCell">${sizeLabel}</td><td class="materialActionCell"><button type="button" class="materialDetailBtn" data-material-detail-open="${h(file.path)}">詳細</button></td></tr>`;
+  }
+
+  detailModalMarkup(file, folderPath, sizeLabel) {
+    if (!file) return "";
+    const status = Object.hasOwn(statuses, file.registrationStatus) ? file.registrationStatus : "review";
+    const deleting = file.mutationAction === "delete";
+    const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
+    const restoreLabel = status === "registered" && file.reasonCode === "restoration_verified" ? "旧版に復元済み"
+      : status === "waiting" && Object.hasOwn(restorationLabels, file.reasonCode) ? restorationLabels[file.reasonCode] : "";
+    const legacy = !file.statusOutdated && !deleting && isLegacyRegistered(file);
+    const attention = isAttentionFile(file);
     const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
-    const versionUnconfirmed = status === "review" && file.reasonCode === "unknown_generation" &&
-      Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
-    const reason = file.statusOutdated ? "最新の状態を自動で確認しています。" : file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
-    return `<tr data-material-path="${h(file.path)}" data-material-original-status="${file.statusOutdated ? "review" : status}"><td class="materialNameCell">${selectable ? `<label class="originalFile" title="${h(file.name)}"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="originalFileName">${h(file.name)}</span></label>` : `<span class="originalFileName" title="${h(file.name)}">${h(file.name)}</span>`}</td>
-      <td class="materialStatusCell"><div class="materialStatusRow"><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statusLabel}</span>
-      <details class="materialDetailToggle" data-material-detail="${h(file.path)}"><summary>照合情報</summary><div class="materialDetailBox"><small>${file.sourceStatus === "missing" ? "原本は現在このフォルダにありません。" : "現在の原本の版　" + h(file.generation || "未確認")}</small>
-        ${deleting && file.approvedGeneration && (file.sourceStatus === "missing" || file.generation !== file.approvedGeneration) ? `<small>削除を確認した原本の版　${h(file.approvedGeneration)}</small>` : ""}
-        ${deleting && file.approvedDocumentId ? `<small>削除対象の文書ID</small><code class="materialUri">${h(file.approvedDocumentId)}</code>` : ""}
-        ${file.restoreOldDocumentId ? `<small>復元する旧版の文書ID</small><code class="materialUri">${h(file.restoreOldDocumentId)}</code>` : ""}
-        ${file.restoreNewDocumentId ? `<small>取り消す新版の文書ID</small><code class="materialUri">${h(file.restoreNewDocumentId)}</code>` : ""}
-        ${file.previousDocumentId ? `<small>旧版の文書ID</small><code class="materialUri">${h(file.previousDocumentId)}</code>` : ""}
-        ${versionUnconfirmed && file.reason ? `<small>${h(file.reason)}</small>` : ""}
-        ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</div></details></div>${reason && !versionUnconfirmed ? `<small class="materialStatusReason">${h(reason)}</small>` : ""}</td><td class="materialSizeCell">${sizeLabel}</td></tr>`;
+    const reason = file.statusOutdated ? "最新の状態を自動で確認しています。"
+      : file.reason || (status === "failed" ? "RAG登録時にエラーが発生しました。ファイルの内容を確認してください。" : status === "review" && !legacy ? "GCSバージョンとRAG検索登録の対応を確認できません。" : "");
+    let badgeHtml;
+    if (file.statusOutdated) badgeHtml = `<span class="materialBrowserTag" data-status="waiting">状態を再確認中</span>`;
+    else if (progress || restoreLabel) badgeHtml = `<span class="materialBrowserTag" data-status="${status}">${h(progress || restoreLabel)}</span>`;
+    else if (status === "registered" || legacy) badgeHtml = `<span class="materialBrowserTag" data-status="registered">登録済み</span>`;
+    else if (status === "waiting") badgeHtml = `<span class="materialBrowserTag" data-status="waiting">RAG反映中…</span>`;
+    else if (attention) badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span><span class="materialBrowserTag" data-status="attention">要確認</span>`;
+    else badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span>`;
+
+    return `<div class="materialDetailBackdrop" data-material-detail-backdrop>
+      <div class="materialDetailModal" role="dialog" aria-modal="true" aria-label="資料の詳細" data-material-detail-modal="${h(file.path)}">
+        <div class="materialDetailHead">
+          <h4>資料の詳細</h4>
+          <button type="button" class="materialDetailClose" data-material-detail-close aria-label="閉じる">✕</button>
+        </div>
+        <div class="materialDetailBody">
+          <dl class="materialDetailKv">
+            <div class="materialDetailRow"><dt>RAG状態</dt><dd><div class="materialStatusRow">${badgeHtml}</div></dd></div>
+            <div class="materialDetailRow"><dt>ファイル名</dt><dd>${h(file.name)}</dd></div>
+            <div class="materialDetailRow"><dt>保存先</dt><dd>${h(folderPath)}/</dd></div>
+            <div class="materialDetailRow"><dt>サイズ</dt><dd>${h(sizeLabel)}</dd></div>
+            ${reason && !legacy ? `<div class="materialDetailRow"><dt>${status === "failed" ? "エラー詳細" : "確認内容"}</dt><dd><div class="materialDetailAlert">${h(reason)}</div></dd></div>` : ""}
+            ${legacy ? `<div class="materialDetailRow"><dt>備考</dt><dd class="materialDetailNote">システム導入前に取り込まれた資料です（RAG検索は正常に利用できます）</dd></div>` : ""}
+          </dl>
+          <details class="materialTechFold" data-material-detail="${h(file.path)}">
+            <summary>管理情報（開発者向け）</summary>
+            <div class="materialTechFoldBox">
+              <div><strong>GCSバージョン：</strong><code>${file.sourceStatus === "missing" ? "現在このフォルダにありません" : h(file.generation || "未確認")}</code></div>
+              ${deleting && file.approvedGeneration && (file.sourceStatus === "missing" || file.generation !== file.approvedGeneration) ? `<div><strong>削除対象のGCSバージョン：</strong><code>${h(file.approvedGeneration)}</code></div>` : ""}
+              ${deleting && file.approvedDocumentId ? `<div><strong>削除対象のRAG文書ID：</strong><code>${h(file.approvedDocumentId)}</code></div>` : ""}
+              ${file.restoreOldDocumentId ? `<div><strong>復元する旧版の文書ID：</strong><code>${h(file.restoreOldDocumentId)}</code></div>` : ""}
+              ${file.restoreNewDocumentId ? `<div><strong>取り消す新版の文書ID：</strong><code>${h(file.restoreNewDocumentId)}</code></div>` : ""}
+              ${file.previousDocumentId ? `<div><strong>旧版の文書ID：</strong><code>${h(file.previousDocumentId)}</code></div>` : ""}
+              <div><strong>RAG文書ID：</strong>${ids.length ? ids.map(id => `<code>${h(id)}</code>`).join(" ") : "<code>未登録</code>"}</div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>`;
   }
 
   clearSelection() {
@@ -207,13 +279,14 @@ export class MaterialOriginals {
 
   selectionMarkup() {
     if (!this.proposal) {
-      return `<div class="materialActions materialSelectionBar${this.selected.size ? " active" : ""}">
-        <span class="materialCount">${this.selected.size ? `${this.selected.size}件を選択中（既存のCloud Storage原本をRAG登録）` : "未登録のファイルにチェックを入れてRAG検索に登録できます"}</span>
-        <div class="materialSelectionBtns">${this.selected.size ? button("data-material-original-clear", "選択を解除", this.busy) : ""}${button("data-material-original-review", "RAG検索に登録する", this.busy || !this.selected.size, true)}</div></div>`;
+      if (!this.selected.size) return "";
+      return `<div class="materialActions materialSelectionBar active">
+        <strong>${this.selected.size}件の未登録ファイルを選択中</strong>
+        <div class="materialSelectionBtns">${button("data-material-original-clear", "選択を解除", this.busy)}${button("data-material-original-review", "RAG検索に登録する", this.busy, true)}</div></div>`;
     }
     const rows = this.proposal.files;
-    return `<section class="materialMutationConfirm" aria-label="既存原本の登録内容" data-original-preview>
-      <h4>${rows.length}件をRAG検索用に登録しますか？</h4><p>登録先　${h(this.library.bu === "lcs" ? "LCS" : "MisW")} ／ ${h(this.library.folder)}</p>
+    return `<section class="materialMutationConfirm" aria-label="保存済みファイルのRAG登録確認" data-original-preview>
+      <h4>${rows.length}件をRAG検索に登録しますか？</h4><p>登録先：${h(this.library.bu === "lcs" ? "LCS" : "MisW")} ／ ${h(this.library.folder)}</p>
       <small class="materialDatastore">Datastore　${h(this.library.id)}</small>
       <ul>${rows.map(f => `<li>${h(f.path)}</li>`).join("")}</ul>
       <div class="materialActions">${button("data-material-original-cancel","選び直す",this.busy)}${button("data-material-original-confirm",this.busy ? "受け付けています…" : "登録を確定する",this.busy,true)}</div></section>`;

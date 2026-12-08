@@ -14,7 +14,7 @@ def deletion_hierarchy_issue(index, doc_id):
 def deletion_source_issue(source, *, now=None):
     if not isinstance(source, dict) or not all(
             GENERATION.fullmatch(str(source.get(key, ""))) for key in ("generation", "metageneration")):
-        return "原本の版または保護設定を確認できません。再読み込みしてください。"
+        return "GCSバージョンまたは保護設定を確認できません。再読み込みしてください。"
     tags = source.get("metadata", {})
     if not isinstance(tags, dict):
         return "原本の保護設定を確認できません。"
@@ -49,7 +49,7 @@ def deletion_evidence_issue(evidence, uri, doc_id, generation):
     if not evidence.ownership_valid:
         return "製品の帰属情報を確認できません。"
     if evidence.generation != "" and evidence.generation != generation:
-        return "検索登録に記録された原本の版が、選択した版と一致しません。"
+        return "検索登録に記録されたGCSバージョンが、選択した版と一致しません。"
     return ""
 
 

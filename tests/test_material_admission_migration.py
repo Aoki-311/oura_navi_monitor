@@ -140,7 +140,7 @@ def test_unknown_legacy_generation_full_folder_targeted_refresh_and_confirmation
         assert files[clean["path"]]["registrationStatus"] == "eligible"
     rejected = client.post(base + "/original-registrations", params=params,
                            json={"batchId":str(uuid4()), "confirmed":True, "files":[old]})
-    assert rejected.status_code == 409 and "原本の版" in rejected.json()["detail"]
+    assert rejected.status_code == 409 and "GCSバージョン" in rejected.json()["detail"]
     assert len(cloud.storage.receipts) == 1 and not cloud.ops
 
 

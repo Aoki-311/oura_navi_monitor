@@ -45,7 +45,7 @@ def index_deletion(storage, lib, owner, operation, old):
         if not storage.save_receipt(name, identity, "0", identity):
             prior, _ = storage.receipt(name)
             if prior != identity:
-                raise VersionConflict("削除受付と原本の版が一致しません。")
+                raise VersionConflict("削除受付とGCSバージョンが一致しません。")
 
 
 def retire_deletion(storage, lib, owner, operation, old):

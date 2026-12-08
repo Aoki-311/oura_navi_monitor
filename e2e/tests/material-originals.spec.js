@@ -91,7 +91,7 @@ test("history shows the current state only after that request is opened", async 
   await expect(older).not.toContainText("登録完了");
   expect(new Set(reads)).toEqual(new Set(["first"]));
   await menu.selectOption("older");
-  await expect(older).toContainText("検索への反映待ち");
+  await expect(older).toContainText("RAG反映を確認中…");
   await expect(first).not.toContainText("登録完了");
   await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-registration-state", "verifying");
   expect(new Set(reads)).toEqual(new Set(["first", "older"]));
@@ -116,11 +116,15 @@ test("a parsing failure updates the folder while a sibling is still being indexe
   Object.assign(failed, {status: "failed", error: reason, retryable: false});
   sibling.status = "verifying";
   api.receipt.state = "verifying";
-  await expect(receipt.locator("[data-rag-status=failed]")).toContainText("登録失敗");
-  await expect(receipt.locator("[data-rag-status=verifying]")).toContainText("検索への反映待ち");
+  await expect(receipt.locator("[data-rag-status=failed]")).toContainText("登録エラー");
+  await expect(receipt.locator("[data-rag-status=verifying]")).toContainText("RAG反映を確認中…");
   const failedRow = page.locator('[data-material-original-status="failed"]').filter({hasText: pdf.name});
-  await expect(failedRow).toContainText(reason);
+  await expect(failedRow).toHaveClass(/is-attention/);
+  await expect(failedRow).toContainText("要確認");
   await expect(failedRow.getByRole("checkbox")).toBeDisabled();
+  await failedRow.locator("[data-material-detail-open]").click();
+  await expect(page.locator("[data-material-detail-modal]")).toContainText(reason);
+  await page.locator("[data-material-detail-close]").click();
 
   sibling.status = "verified";
   api.receipt.state = "failed";
@@ -136,10 +140,10 @@ test("a listed document awaiting its exact search hit stays unselectable after r
   api.extraFiles.push(pending);
   await open(page);
   const row = page.locator("tr[data-material-original-status]").filter({hasText:pending.name});
-  await expect(row).toContainText("検索への反映待ち");
+  await expect(row).toContainText("RAG反映中…");
   await expect(row.getByRole("checkbox")).toBeDisabled();
   await open(page);
-  await expect(row).toContainText("検索への反映待ち");
+  await expect(row).toContainText("RAG反映中…");
   await expect(row.getByRole("checkbox")).toBeDisabled();
 
   pending.registrationStatus = "registered";
@@ -157,7 +161,7 @@ test("an open shared folder updates a waiting file without dropping its rows or 
   await page.clock.install();
   await open(page);
   const row = page.locator("tr[data-material-original-status]").filter({hasText:pending.name});
-  await expect(row).toContainText("検索への反映待ち");
+  await expect(row).toContainText("RAG反映中…");
   const selected = original(page,"資料A.pdf");
   await selected.check();
   await expect(page.locator("[data-original-receipt]")).toHaveCount(0);
@@ -173,7 +177,7 @@ test("an open shared folder updates a waiting file without dropping its rows or 
   try {
     await page.clock.fastForward(16000);
     await nextRead;
-    await expect(row).toContainText("検索への反映待ち");
+    await expect(row).toContainText("RAG反映中…");
     await expect(selected).toBeChecked();
     pending.registrationStatus = "registered";
   } finally { release(); }
@@ -192,14 +196,14 @@ test("existing originals can be registered and reopened with storage uploads dis
   await open(page);
   await expect(page.getByRole("heading", {name:"保存済みのファイルをRAG検索に登録"})).toBeVisible();
   await expect(page.getByText("パソコンからのアップロードは現在ご利用いただけません。")).toBeVisible();
-  await expect(page.getByText("「登録可能」のファイルにチェックを入れてください。")).toBeVisible();
+  await expect(page.getByText("「未登録」のファイルにチェックを入れて登録できます。")).toBeVisible();
   await expect(original(page,"資料A.pdf")).toBeEnabled();
   await expect(page.locator("[data-select-files], [data-select-dir], [data-material-mode], [data-material-upload-start]")).toHaveCount(0);
   await original(page,"資料A.pdf").check();
   await page.locator("[data-material-original-review]").click();
   expect(api.post).toHaveLength(0);
   await submit(page).click();
-  await expect(page.locator("[data-original-receipt]")).toContainText("取り込み待ち");
+  await expect(page.locator("[data-original-receipt]")).toContainText("準備中");
   await open(page);
   await expect(page.locator("[data-original-receipt]")).toHaveAttribute("data-original-receipt",api.receipt.batchId);
   expect(api.post).toHaveLength(1);
@@ -218,35 +222,41 @@ test("a registration-only folder leads to its files and explains why a registere
   });
   await open(page);
   await expect(page.getByText("フォルダを開いて、登録するファイルを選んでください。")).toBeVisible();
-  await page.getByRole("button", {name:"手順書", exact:true}).click();
-  await expect(page.getByText(/表示中のファイルに登録できるものはありません/)).toBeVisible();
-  await expect(page.getByRole("button", {name:"RAG検索に登録する", exact:true})).toBeDisabled();
+  await page.getByRole("button", {name:/手順書/}).click();
+  await expect(page.getByText(/表示中のファイルに新しく登録できるものはありません/)).toBeVisible();
+  await expect(page.locator("[data-material-original-review]")).toHaveCount(0);
   await expect(page.getByRole("button", {name:"従来のLCS換版手続き"})).toHaveCount(0);
 });
 
-test("only a uniquely matched document without version proof receives the registered but unverified label",async({page})=>{
+test("legacy matched documents display unified registered status while true anomalies show orange border, attention badge, and detail modal",async({page})=>{
   const api=await setup(page);
   const file=(name, fields)=>({name,path:folder+"/"+name,generation:"110",size:81,registrationStatus:"review",...fields});
   api.extraFiles=[
-    file("旧資料.pdf",{documentId:"legacy-doc",docIds:["legacy-doc"],reasonCode:"unknown_generation",reason:"文書IDは見つかりましたが、登録時の原本の版を確認できません。"}),
-    file("版の相違.pdf",{documentId:"changed-doc",docIds:["changed-doc"],reason:"登録時の原本と現在の原本の版が異なります。"}),
+    file("旧資料.pdf",{documentId:"legacy-doc",docIds:["legacy-doc"],reasonCode:"unknown_generation",reason:"文書IDは見つかりましたが、登録時のGCSバージョンを確認できません。"}),
+    file("版の相違.pdf",{documentId:"changed-doc",docIds:["changed-doc"],reason:"登録時の原本と現在のGCSバージョンが異なります。"}),
     file("重複.pdf",{documentId:"",docIds:["duplicate-1","duplicate-2"],reason:"同じ原本に複数の文書IDがあります。"})
   ];
   await page.setViewportSize({width:390,height:844});
   await open(page);
   const row=name=>page.getByRole("row").filter({hasText:name});
-  await expect(row("旧資料.pdf").getByText("登録あり・版は未確認",{exact:true})).toBeVisible();
-  await expect(page.locator('[data-status="version-unconfirmed"]')).toHaveCount(1);
-  await row("旧資料.pdf").getByText("照合情報").click();
-  await expect(row("旧資料.pdf").getByText("現在の原本の版　110")).toBeVisible();
-  await expect(row("旧資料.pdf").getByText("文書IDは見つかりましたが、登録時の原本の版を確認できません。")).toBeVisible();
-  await expect(row("旧資料.pdf").getByText("legacy-doc")).toBeVisible();
-  for (const name of ["版の相違.pdf","重複.pdf"]) {
+  await expect(row("旧資料.pdf").getByText("登録済み",{exact:true})).toBeVisible();
+  await expect(row("旧資料.pdf")).not.toHaveClass(/is-attention/);
+  await row("旧資料.pdf").locator("[data-material-detail-open]").click();
+  const modal = page.locator("[data-material-detail-modal]");
+  await expect(modal).toContainText("システム導入前に取り込まれた資料です");
+  await modal.locator("summary").click();
+  await expect(modal).toContainText("GCSバージョン：110");
+  await expect(modal).toContainText("legacy-doc");
+  await modal.locator("[data-material-detail-close]").click();
+  for (const [name, expectedReason] of [["版の相違.pdf", "GCSバージョンが異なります"], ["重複.pdf", "複数の文書ID"]]) {
+    await expect(row(name)).toHaveClass(/is-attention/);
+    await expect(row(name).getByText("未登録",{exact:true})).toBeVisible();
     await expect(row(name).getByText("要確認",{exact:true})).toBeVisible();
     await expect(original(page,name)).toBeDisabled();
+    await row(name).locator("[data-material-detail-open]").click();
+    await expect(modal).toContainText(expectedReason);
+    await modal.locator("[data-material-detail-close]").click();
   }
-  await expect(row("版の相違.pdf")).toContainText("版が異なります");
-  await expect(row("重複.pdf")).toContainText("複数の文書ID");
   await expect(original(page,"旧資料.pdf")).toBeDisabled();
   await expect(original(page,"登録済み.pdf")).toBeDisabled();
   await expect(original(page,"資料A.pdf")).toBeEnabled();
@@ -260,18 +270,25 @@ test("existing originals require explicit consent and recover the same partially
   await open(page);
   await expect(original(page,"登録済み.pdf")).toBeDisabled();
   const registered = page.locator('[data-material-original-status="registered"]');
-  await registered.getByText("照合情報").click();
-  await expect(registered).toContainText("原本の版　102");
-  await expect(registered).toContainText("previous-id");
+  await registered.locator("[data-material-detail-open]").click();
+  const modal = page.locator("[data-material-detail-modal]");
+  await modal.locator("summary").click();
+  await expect(modal).toContainText("GCSバージョン：102");
+  await expect(modal).toContainText("previous-id");
+  await modal.locator("[data-material-detail-close]").click();
   await expect(original(page,"要確認.pdf")).toBeDisabled();
-  await expect(page.locator('[data-material-original-status=review]')).toContainText("引用先");
+  const reviewRow = page.locator('[data-material-original-status=review]');
+  await expect(reviewRow).toHaveClass(/is-attention/);
+  await reviewRow.locator("[data-material-detail-open]").click();
+  await expect(modal).toContainText("引用先");
+  await modal.locator("[data-material-detail-close]").click();
   await original(page,"資料A.pdf").check();await original(page,"資料B.pdf").check();
   await page.locator("[data-material-original-review]").click();
   const preview=page.locator("[data-original-preview]");
   for(const text of ["2件","MisW",library.id,folder+"/資料A.pdf",folder+"/資料B.pdf"]) await expect(preview).toContainText(text);
   expect(api.post).toEqual([]);
   api.lost=true;await submit(page).click();
-  await expect(page.locator("[data-original-receipt]")).toContainText("取り込み待ち");
+  await expect(page.locator("[data-original-receipt]")).toContainText("準備中");
   releaseHistory();
   expect(api.post).toHaveLength(1);
   expect(api.post[0].files).toEqual([{path:folder+"/資料A.pdf",generation:"100"},{path:folder+"/資料B.pdf",generation:"101"}]);
@@ -281,7 +298,7 @@ test("existing originals require explicit consent and recover the same partially
   await expect(page.locator("[data-original-file][data-rag-status=verified]")).toContainText("資料A.pdf");
   await expect(page.locator("[data-original-file][data-rag-status=failed]")).toContainText("取り込みが中断されました。");
   await page.locator("[data-original-retry]").click();
-  await expect(page.locator("[data-original-file][data-rag-status=verifying]")).toContainText("検索への反映待ち");
+  await expect(page.locator("[data-original-file][data-rag-status=verifying]")).toContainText("RAG反映を確認中…");
   await expect(page.locator("[data-original-receipt]")).not.toContainText("登録が完了しました");
   api.receipt.files[1].status="verified";api.receipt.state="completed";
   await expect(page.locator("[data-original-receipt]")).toContainText("2 / 2 件完了",{timeout:15000});
@@ -294,7 +311,7 @@ test("an outdated original asks for new folder confirmation and permission loss 
   api.reject=true;await submit(page).click();
   await expect(page.getByRole("alert")).toContainText("原本が更新されました");
   await expect(original(page,"資料A.pdf")).not.toBeChecked();
-  await expect(page.locator("[data-material-original-review]")).toBeDisabled();
+  await expect(page.locator("[data-material-original-review]")).toHaveCount(0);
   api.reject=false;await original(page,"資料A.pdf").check();await page.locator("[data-material-original-review]").click();await submit(page).click();
   await expect(page.locator("[data-original-receipt]")).toHaveCount(1);
   expect(api.post[0].batchId).not.toBe(api.post[1].batchId);
@@ -316,7 +333,7 @@ test("a receipt claiming completion for the wrong document cannot mark an origin
   await select.focus();await select.press("Space");await expect(select).toBeChecked();await expect(select).toBeFocused();
   await page.locator("[data-material-original-review]").click();await submit(page).click();
   const progress=page.locator("[data-original-receipt]");
-  await expect(progress).toContainText("取り込み待ち");
+  await expect(progress).toContainText("準備中");
   api.receipt.files[0].status="verified";api.receipt.files[0].documentId="different-id";api.receipt.state="completed";
   await expect(page.locator("[data-original-error]")).toContainText("受付の登録状況",{timeout:15000});
   await expect(progress).not.toContainText("登録が完了しました");
@@ -364,7 +381,9 @@ test("a temporary search or HTTP failure retries just affected files and keeps o
   await open(page);
   await original(page,"資料A.pdf").check();
   const row = page.getByRole("row").filter({hasText:other.name});
-  const details = row.locator("details");
+  await row.locator("[data-material-detail-open]").click();
+  const modal = page.locator("[data-material-detail-modal]");
+  const details = modal.locator("details");
   await details.locator("summary").click();
   let checks = 0;
   await page.route("**/originals/status?*", async route => {
@@ -376,15 +395,15 @@ test("a temporary search or HTTP failure retries just affected files and keeps o
   await page.clock.fastForward(16000);
   await expect(row).toContainText("状態を再確認中");
   await expect(details).toHaveAttribute("open","");
-  await expect(details.locator("summary")).toBeFocused();
   await expect(original(page,"資料A.pdf")).toBeChecked();
   Object.assign(other,{registrationStatus:"review",retryable:true,reason:"検索結果を確認できません。"});
   await page.clock.fastForward(60000);
-  await expect(row).toContainText(other.reason);
+  await expect(modal).toContainText(other.reason);
   Object.assign(other,{registrationStatus:"registered",retryable:false,reason:"",documentId:"exact"});
   await page.clock.fastForward(61000);
   await expect(row).toContainText("登録済み");
   await expect(details).toHaveAttribute("open","");
+  await modal.locator("[data-material-detail-close]").click();
   await expect(original(page,"資料A.pdf")).toBeChecked();
   expect(api.listingReads).toBe(1);
   expect(checks).toBe(3);
@@ -402,7 +421,7 @@ test("reopening a completed receipt observes new conflicts and search recovery w
   const receipt = page.locator("[data-original-receipt]");
   await expect(receipt).toContainText("現在の検索結果を確認しています");
   await expect(receipt.locator("[data-original-retry],[data-original-resume]")).toHaveCount(0);
-  Object.assign(file,{status:"failed", reasonCode:"identity_conflict",error:"原本の版が変わりました。"});
+  Object.assign(file,{status:"failed", reasonCode:"identity_conflict",error:"GCSバージョンが変わりました。"});
   api.receipt.state="failed";
   await expect(receipt.getByRole("status")).toContainText("要確認");
   await expect(receipt.locator("[data-original-file]")).toContainText("要確認");

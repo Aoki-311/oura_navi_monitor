@@ -840,7 +840,7 @@ class MutationCloud(RegistrationCloud):
             if reply.status_code == 404:
                 raise DeletionBlocked("送信直前まで確認できた原本が見つからず、この受付による削除を確認できません。対象の文書IDは保持されています。")
         if reply.status_code == 412:
-            raise OriginalChanged("削除の直前に原本の版または保護設定が変わりました。原本は保持されています。")
+            raise OriginalChanged("削除の直前にGCSバージョンまたは保護設定が変わりました。原本は保持されています。")
         if reply.status_code in {400, 403, 409}:
             raise DeletionBlocked("Cloud Storage で原本を削除できません。保護設定・保持期間・権限をご確認ください。")
         reply.raise_for_status()
@@ -1002,7 +1002,7 @@ class MutationCloud(RegistrationCloud):
 
     def retained_visible(self, old, cursor=None):
         if self.reselect(old) != old:
-            raise VersionConflict("確認中に原本の版が変わりました。最新の原本をご確認ください。")
+            raise VersionConflict("確認中にGCSバージョンが変わりました。最新の原本をご確認ください。")
         document = self._old_document(old)
         if document is None:
             return False

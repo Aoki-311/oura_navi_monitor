@@ -26,7 +26,7 @@ def record_parse_failure(storage, lib, path, generation, row, *, failed_at=None)
             or row["content"].get("uri") != f"gs://{lib.bucket}/{path}"
             or metadata.get("space_id", lib.bu) != lib.bu
             or metadata.get("source_generation", generation) != generation):
-        raise VersionConflict("解析結果と原本の版を照合できません。")
+        raise VersionConflict("解析結果とGCSバージョンを照合できません。")
     key = _key(path, generation)
     identity = {"sourceKey": key, "documentId": doc_id, "sha256": sha}
     marker = {**identity, "failedAt": failed_at if _time(failed_at) else ""}
@@ -35,7 +35,7 @@ def record_parse_failure(storage, lib, path, generation, row, *, failed_at=None)
         current, version = storage.receipt(name)
         if current is not None:
             if not isinstance(current, dict) or any(current.get(k) != v for k, v in identity.items()):
-                raise VersionConflict("保存済みの解析結果と原本の版が一致しません。")
+                raise VersionConflict("保存済みの解析結果とGCSバージョンが一致しません。")
             updated, previous = _time(marker["failedAt"]), _time(current.get("failedAt"))
             if not updated or (previous and previous >= updated):
                 return
@@ -100,7 +100,7 @@ def read_parse_failures(http, lib, rows):
 
 def apply_parse_failure(row, index, failure):
     if failure is None:
-        row.update(registrationStatus="review", reason="保存済みの解析結果と原本の版を照合できません。")
+        row.update(registrationStatus="review", reason="保存済みの解析結果とGCSバージョンを照合できません。")
         return
     doc_id, sha, failed_at = failure
     if row["registrationStatus"] == "registered":

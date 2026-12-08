@@ -263,13 +263,23 @@ test("a mixed release lists folders without offering actions on a shared receipt
   expect(operations.every(path => path.endsWith("/libraries") || path.endsWith("/originals"))).toBeTruthy();
 });
 
-test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, prevents filename overlap, and filters in-folder", async ({ page }) => {
+test("v2 layout uses two-tier BU/library nav, clean folders, unified statuses, orange attention rows, detail modal, 20/page pagination, and drag-and-drop", async ({ page }) => {
   const api = await installUploadApi(page);
   const longName = "260828_HRJ_TypeV切替・C217物量対応_MR説明会資料(配信用)_非常に長いファイル名テスト.pdf";
+  const extraFiles = Array.from({ length: 20 }, (_, i) => ({
+    name: `参考資料_${String(i + 1).padStart(2, "0")}.pdf`,
+    path: libraries.misw.folder + `/参考資料_${String(i + 1).padStart(2, "0")}.pdf`,
+    generation: String(200 + i),
+    size: 300000,
+    registrationStatus: "registered",
+    documentId: "doc-extra-" + i,
+    docIds: ["doc-extra-" + i],
+  }));
   const files = [
-    { name: longName, path: libraries.misw.folder + "/" + longName, generation: "101", size: 1030000, registrationStatus: "review", reasonCode: "unknown_generation", documentId: "doc-1", docIds: ["doc-1"], reason: "文書IDは見つかりましたが、登録時の原本の版を確認できません。" },
+    { name: longName, path: libraries.misw.folder + "/" + longName, generation: "101", size: 1030000, registrationStatus: "review", reasonCode: "unknown_generation", documentId: "doc-1", docIds: ["doc-1"], reason: "文書IDは見つかりましたが、登録時のGCSバージョンを確認できません。" },
     { name: "未登録マニュアル.pdf", path: libraries.misw.folder + "/未登録マニュアル.pdf", generation: "102", size: 204800, registrationStatus: "eligible" },
-    { name: "登録済み仕様書.pdf", path: libraries.misw.folder + "/登録済み仕様書.pdf", generation: "103", size: 512000, registrationStatus: "registered", documentId: "doc-3", docIds: ["doc-3"] },
+    { name: "暗号化エラー資料.pdf", path: libraries.misw.folder + "/暗号化エラー資料.pdf", generation: "103", size: 512000, registrationStatus: "failed", reasonCode: "parse_failure", reason: "PDFを読み取れませんでした。暗号化やパスワード保護の有無を確認してください。" },
+    ...extraFiles,
   ];
   await page.route("**/api/admin/materials/**", async route => {
     const url = new URL(route.request().url());
@@ -278,7 +288,7 @@ test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, pre
       return route.fulfill({ json: { libraries: [lib], uploadEnabled: true, existingRegistrationEnabled: true, directoryStatusEnabled: true, maxFileBytes: 31457280, maxFiles: 100 } });
     }
     if (url.pathname.endsWith("/originals")) {
-      return route.fulfill({ json: { prefix: lib.folder, folders: [], files, nextPageToken: "" } });
+      return route.fulfill({ json: { prefix: lib.folder, folders: [{ name: "01_メディセーフフィット", path: lib.folder + "/01_メディセーフフィット" }], files, nextPageToken: "" } });
     }
     if (url.pathname.endsWith("/original-registrations")) {
       return route.fulfill({ json: { receipts: [], nextPageToken: "" } });
@@ -286,22 +296,44 @@ test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, pre
     return route.fallback();
   });
   await page.goto("/dashboard?page=materials");
-  await selectLibrary(page, "misw");
+  await page.locator('[data-material-bu="misw"]').click();
+  await expect(page.getByRole("heading", { name: libraries.misw.folder, exact: true })).toBeVisible();
 
-  // No left sidebar; exact GCS library name in top bar pill
-  await expect(page.locator(".materialBrowserSide")).toHaveCount(0);
-  await expect(page.locator(".materialTopBar [data-material-library]")).toHaveText(libraries.misw.folder);
+  // Two-tier nav, no left sidebar, no technical info toggle
+  await expect(page.locator(".materialBrowserSide, [data-material-tech]")).toHaveCount(0);
+  await expect(page.locator(".materialNavCard [data-material-library]")).toHaveText(libraries.misw.folder);
+  await expect(page.locator(".materialFolderRow")).toContainText("01_メディセーフフィット");
 
-  // Technical info collapsed by default and opens on click
-  const tech = page.locator("[data-material-tech]");
-  await expect(tech).not.toHaveAttribute("open", "");
-  await tech.locator("summary").click();
-  await expect(tech).toContainText("gs://misw_rag_source/01_Product_base/");
-  await expect(tech).toContainText(libraries.misw.id);
+  // 20 items per page pagination (1 folder + 23 files = 24 total -> page 1 has 20, page 2 has 4)
+  await expect(page.locator("tbody tr")).toHaveCount(20);
+  await expect(page.locator("[data-material-pager]")).toContainText("全 24 件中 1〜20 件を表示");
+  await page.getByRole("button", { name: "2", exact: true }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(4);
+  await expect(page.locator("[data-material-pager]")).toContainText("全 24 件中 21〜24 件を表示");
+  await page.getByRole("button", { name: "1", exact: true }).click();
+
+  // Legacy doc displays unified 登録済み (not attention); true anomaly displays orange border + 未登録 + 要確認
+  const legacyRow = page.locator("tr", { hasText: longName });
+  await expect(legacyRow).toContainText("登録済み");
+  await expect(legacyRow).not.toHaveClass(/is-attention/);
+
+  const errRow = page.locator("tr", { hasText: "暗号化エラー資料.pdf" });
+  await expect(errRow).toHaveClass(/is-attention/);
+  await expect(errRow).toContainText("未登録");
+  await expect(errRow).toContainText("要確認");
+
+  // Detail modal displays error reason and collapsed GCSバージョン
+  await errRow.locator("[data-material-detail-open]").click();
+  const modal = page.locator("[data-material-detail-modal]");
+  await expect(modal).toBeVisible();
+  await expect(modal).toContainText("PDFを読み取れませんでした");
+  await modal.locator("summary").click();
+  await expect(modal).toContainText("GCSバージョン：103");
+  await page.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
 
   // Long filename does NOT overlap the status badge cell
-  const longRow = page.locator("tr", { hasText: longName });
-  const overlap = await longRow.evaluate(tr => {
+  const overlap = await legacyRow.evaluate(tr => {
     const nameEl = tr.querySelector(".originalFileName");
     const statusEl = tr.querySelector(".materialStatusCell");
     const n = nameEl.getBoundingClientRect();
@@ -310,17 +342,16 @@ test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, pre
   });
   expect(overlap).toBe(false);
 
-  // In-folder status filter & search work cleanly
-  await page.locator('[data-material-filter-status="eligible"]').click();
+  // In-folder status filter (すべて / 未登録 / 登録済み) & search
+  await page.locator('[data-material-filter-status="unregistered"]').click();
+  await expect(page.locator("tbody tr")).toHaveCount(2); // only the 2 unregistered files (folders hidden while status-filtered)
+  await page.locator('[data-material-filter-status="all"]').click();
+  await page.locator("[data-material-filter-query]").fill("未登録マニュアル");
   await expect(page.locator("tbody tr")).toHaveCount(1);
   await expect(page.locator("tbody tr")).toContainText("未登録マニュアル.pdf");
-  await page.locator('[data-material-filter-status="all"]').click();
-  await page.locator("[data-material-filter-query]").fill("仕様書");
-  await expect(page.locator("tbody tr")).toHaveCount(1);
-  await expect(page.locator("tbody tr")).toContainText("登録済み仕様書.pdf");
   await page.locator("[data-material-filter-query]").fill("");
 
-  // Drag-and-drop file onto the always-visible drop bar stages and uploads it
+  // Drag-and-drop file onto drop bar & file table + clear all + upload
   await page.locator(".materialDropBar[data-material-dropzone]").evaluate(zone => {
     const dt = new DataTransfer();
     dt.items.add(new File(["%PDF-1.4\ndropped\n%%EOF\n"], "dropped-guide.pdf", { type: "application/pdf" }));
@@ -329,8 +360,6 @@ test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, pre
     zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
   });
   await expect(page.locator("[data-material-draft-file]")).toContainText("dropped-guide.pdf");
-
-  // Dropping a second file onto the file table directly also stages it, and clear-all empties the tray
   await page.locator(".materialDirectory[data-material-dropzone]").evaluate(zone => {
     const dt = new DataTransfer();
     dt.items.add(new File(["%PDF-1.4\nsecond\n%%EOF\n"], "table-dropped.pdf", { type: "application/pdf" }));
@@ -340,13 +369,11 @@ test("proposal 2 layout removes left sidebar, supports drag-and-drop upload, pre
   await page.locator("[data-material-clear-draft]").click();
   await expect(page.locator("[data-material-draft-file]")).toHaveCount(0);
 
-  // Re-drop single file and upload to verify full Cloud Storage -> 3-step stepper flow
   await page.locator(".materialDropBar[data-material-dropzone]").evaluate(zone => {
     const dt = new DataTransfer();
     dt.items.add(new File(["%PDF-1.4\ndropped\n%%EOF\n"], "dropped-guide.pdf", { type: "application/pdf" }));
     zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
   });
-  await expect(page.locator("[data-material-draft-file]")).toContainText("dropped-guide.pdf");
   await page.locator("[data-material-upload-start]").click();
   await expect(page.locator("[data-material-await-rag]")).toContainText("1件のアップロードが完了しました");
   await expect(page.locator(".materialStepper .materialStep")).toHaveCount(3);

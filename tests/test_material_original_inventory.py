@@ -178,7 +178,7 @@ def test_folder_rows_and_confirmation_use_immutable_source_generation_not_a_file
         "過去.pdf":"review", "対象外.gif":"review"}
     assert state["登録.pdf"]["documentId"] == "current"
     assert {name for name, row in state.items() if row.get("reasonCode") == "unknown_generation"} == {"古い.pdf", "過去.pdf"}
-    with pytest.raises(VersionConflict, match="登録時の原本の版を確認できません"):
+    with pytest.raises(VersionConflict, match="登録時のGCSバージョンを確認できません"):
         select(catalog, "古い.pdf")
     assert all(row["reason"] for row in state.values() if row["registrationStatus"] == "review")
     assert tuple(select(catalog,"新規.pdf")) == (ROOT+"/新規.pdf",)
@@ -329,7 +329,7 @@ def test_scoped_old_receipt_proves_generation_without_exposing_the_original_oper
     assert [(r["name"],r["registrationStatus"]) for r in found.values()] == [
         ("early.pdf","registered"),("copied.pdf","review"),("other.pdf","review"),("invalid.pdf","review"),
         ("locked.pdf","failed")]
-    assert "reasonCode" not in found["copied.pdf"] and "版が異なります" in found["copied.pdf"]["reason"]
+    assert "reasonCode" not in found["copied.pdf"] and "GCSバージョンが異なります" in found["copied.pdf"]["reason"]
     assert found["other.pdf"]["reasonCode"] == "unknown_generation"
     assert reads == {(owner,receipt_id):1}
     assert owner not in str(found) and receipt_id not in str(found) and "monitor-owner" not in str(found)

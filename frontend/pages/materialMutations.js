@@ -10,7 +10,7 @@ const stageLabels = {
   queued: "開始待ち", freezing: "旧版と復旧用の原本を確認中", promoting: "新版の原本を保存中",
   submitting: "新版の登録状況を確認中", awaiting_import: "新版を検索に登録中", verifying_new: "検索への反映待ち",
   removing_old_document: "旧版の検索登録を削除中", removing_old_source: "旧版の原本を整理中",
-  deleting_source: "原本の版と保護設定を確認して削除中", deleting_document: "文書IDを照合して検索登録を削除中",
+  deleting_source: "GCSバージョンと保護設定を確認して削除中", deleting_document: "文書IDを照合して検索登録を削除中",
   verifying_absence: "旧版が検索結果から消えたことを確認中", completed: "確認完了",
   reviewing_metadata: "登録内容の確認待ち", ...restorationLabels,
   restored: "旧版の原本と検索登録を確認しました", verifying_retained_original: "更新された原本と検索結果を確認中"
@@ -372,7 +372,7 @@ export class MaterialMutations {
     const p = this.proposal, replace = p.action === "replace";
     return `<section class="materialMutationConfirm" data-material-mutation-review aria-label="${operationNames[p.action]}の確認">
       <h4>${p.items.length}件の${operationNames[p.action]}を確認</h4>
-      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : `<span>削除する原本の版　${h(item.old.generation)}</span>`}</li>`).join("")}</ul>
+      <ul>${p.items.map((item, i) => `<li><strong>${h(item.old.path)}</strong><span>文書ID　<code>${h(item.old.docId)}</code></span>${replace ? `<span>新版　${h(p.newPaths[i])}</span>` : `<span>削除するGCSバージョン　${h(item.old.generation)}</span>`}</li>`).join("")}</ul>
       <p>${replace ? "旧版と新版の登録内容を照合します。分類・製品・リンクを確認してから差し替えに進みます。" : "選択した資料の原本とRAG検索の登録を削除します。この操作は取り消せません。"}</p>
       <div class="materialActions">${control("data-material-mutation-cancel", "戻る", false, this.busy)}
       ${control("data-material-mutation-confirm", this.busy ? "受け付けています…" : replace ? "登録内容を照合する" : "確認して削除する", true, this.busy)}</div></section>`;

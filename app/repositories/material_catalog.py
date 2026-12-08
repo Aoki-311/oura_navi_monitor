@@ -329,7 +329,7 @@ class MaterialCatalog:
                     old = entry["old"]
                     if any(old[k] != locator[k] for k in ("path", "docId", "generation")):
                         states.append((locator, {"stage": "verifying_absence", "status": "failed",
-                                                 "errorKind": "delete_conflict", "error": "削除受付と原本の版が一致しません。"}))
+                                                 "errorKind": "delete_conflict", "error": "削除受付とGCSバージョンが一致しません。"}))
                         continue
                     view = deletion_view(cloud, lib, entry)
                     if view["status"] == "completed":
@@ -354,7 +354,7 @@ class MaterialCatalog:
                             return {"path": path, "deletedSinceListing": True}
                         if str(current["generation"]) != source["generation"]:
                             return {**self._file(lib, current), "registrationStatus": "review", "retryable": True,
-                                    "reason": "表示中に原本の版が変わりました。現在の版を確認しています。",
+                                    "reason": "表示中にGCSバージョンが変わりました。現在の版を確認しています。",
                                     "documentId": None, "docIds": []}
                     return None
                 # A rejected rival request cannot hide another operation that
@@ -495,7 +495,7 @@ class MaterialCatalog:
                 missing.remove(path)
                 unavailable.append(path)
             elif path in listed:
-                listed[path].update(registrationStatus="review", retryable=True, reason="申請した原本の版を照合しています。")
+                listed[path].update(registrationStatus="review", retryable=True, reason="申請したGCSバージョンを照合しています。")
 
     def _receipt_rows(self, lib, rows, tags, *, targeted=False):
         from app.repositories.material_storage import MaterialStorage
@@ -659,7 +659,7 @@ class MaterialCatalog:
                     "reason": "この資料庫の過去の登録申請を確認しています。確認が終わると登録できます。"}
         if any(f.get("unknown_legacy_version") for f in facts):
             return {"registrationStatus": "review", "reasonCode": "unknown_generation",
-                    "reason": "以前の登録申請で原本の版を特定できません。申請内容を確認してください。"}
+                    "reason": "以前の登録申請でGCSバージョンを特定できません。申請内容を確認してください。"}
         changed = next((f["changed_during_import"] for f in facts if "changed_during_import" in f), None)
         if changed:
             if changed in {"awaiting_restore", "restoring_source"}:
@@ -978,7 +978,7 @@ class MaterialCatalog:
                      "indexStatus": index_state,
                      "selectable": bool(source and source_complete and index_complete and len(ids) == 1)}
             if for_delete:
-                issue = "原本の版と対象の文書IDを一つに特定できません。"
+                issue = "GCSバージョンと対象の文書IDを一つに特定できません。"
                 if match["selectable"]:
                     doc_id = ids[0]
                     evidence = indexed.documents.get(doc_id)

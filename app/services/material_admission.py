@@ -162,7 +162,7 @@ def admit(ctx, record, files):
     ], require_complete=True)
     if uncertain:
         path = sorted(uncertain)[0]
-        raise UploadIssue(409, f"{path}：旧受付の原本の版を確認できません。登録内容を確認してください。")
+        raise UploadIssue(409, f"{path}：旧受付のGCSバージョンを確認できません。登録内容を確認してください。")
     if any(owners - {(ctx.owner, ctx.batch_id)} for owners in historical.values()):
         raise _busy()
     binding = digest([ctx.base, ctx.batch_id, record.get("kind"), selection])

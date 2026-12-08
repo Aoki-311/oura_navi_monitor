@@ -54,7 +54,7 @@ def build_registration_row(lib: MaterialLibrary, item: dict, path: str, old_docu
     }
     if source_generation is not None:
         if not re.fullmatch(r"[1-9][0-9]{0,19}", str(source_generation)):
-            raise VersionConflict("原本の版を確認してください。")
+            raise VersionConflict("GCSバージョンを確認してください。")
         metadata["source_generation"] = str(source_generation)
     row = {"id": doc_id, "content": {"uri": uri, "mimeType": mime}, "structData": metadata}
     if lib.bu == "misw":

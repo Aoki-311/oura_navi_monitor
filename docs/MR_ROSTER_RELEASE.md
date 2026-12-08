@@ -186,7 +186,7 @@ python scripts/routine_release.py rag-rollback-check --manifest '<本次软件�
 的既有基线；遇到不同状态先核对原因，不能为了满足计划而启用未知或已暂停资源。
 
 `PY` 指向本次已验证的 Python 环境。本地 GCP 命令使用用户指定的
-`/Users/lee/Downloads/VScode/credentials/lcs-developer-483404-9c869eeb70bd.json`，
+`<APPROVED_CREDENTIAL_PATH>`（仓库外受控服务账号凭证文件），
 通过单条命令参数传入，不改变 Cloud Run、Job、Cloud Build 或 Scheduler 的运行身份。
 目标为项目 `lcs-developer-483404`、区域 `us-central1`、Firestore 数据库
 `lcs-user-data`、BigQuery dataset `oura_navi_monitor`（`US`）。
