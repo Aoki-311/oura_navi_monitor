@@ -280,6 +280,7 @@ def test_bootstrap_and_alerts_read_the_governed_policy() -> None:
     assert '${ROOT_DIR}/.venv/bin/python' not in bootstrap
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 @pytest.mark.parametrize(
     "missing_runtime_routine",
     (None, "dashboard_events_v2", "dashboard_user_list_v2"),
@@ -442,6 +443,7 @@ fi
     assert receipt["scheduler_readback"]["state"] == "PAUSED"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_legacy_dts_pause_defaults_to_a_read_only_plan() -> None:
     result = subprocess.run(
         [
@@ -464,6 +466,7 @@ def test_legacy_dts_pause_defaults_to_a_read_only_plan() -> None:
     assert "pause automatic scheduling only" in result.stdout
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_scheduler_cutover_defaults_to_a_read_only_plan() -> None:
     result = subprocess.run(
         [
@@ -485,6 +488,7 @@ def test_scheduler_cutover_defaults_to_a_read_only_plan() -> None:
     assert "pause the old scheduler before deploying" in result.stdout
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_recent_backfill_defaults_to_a_read_only_plan() -> None:
     result = subprocess.run(
         [
@@ -532,6 +536,8 @@ def test_recent_backfill_runs_only_the_expected_frozen_job(
     reconciliation: list[dict[str, str]],
     expected_success: bool,
 ) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX bash script test (runs on Linux Cloud Build)")
     fake_bin = tmp_path / "backfill-bin"
     fake_bin.mkdir()
     execution_marker = tmp_path / "job-executed"
@@ -817,6 +823,8 @@ def _run_scheduler_cutover_stage(
     stage: str,
     post_pause_gate: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if os.name == "nt":
+        pytest.skip("POSIX bash script test (runs on Linux Cloud Build)")
     run_env = {**env}
     if post_pause_gate is not None:
         run_env["FAKE_POST_PAUSE_GATE_JSON"] = json.dumps([post_pause_gate])
@@ -1227,6 +1235,8 @@ def _run_legacy_pause_apply(
     after_schedule: str | None = None,
     table_last_modified: str = "1788000000000",
 ) -> tuple[subprocess.CompletedProcess[str], Path, dict[str, str]]:
+    if os.name == "nt":
+        pytest.skip("POSIX bash script test (runs on Linux Cloud Build)")
     update_marker = _fake_legacy_pause_tools(tmp_path)
     fake_modules = _install_refresh_lock_firestore(tmp_path)
     credential = tmp_path / "approved-credential.json"

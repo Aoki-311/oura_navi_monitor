@@ -3,6 +3,13 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX bash script test (runs on Linux Cloud Build)",
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 

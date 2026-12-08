@@ -53,6 +53,7 @@ def test_release_shells_share_metadata_preflight_and_never_globally_export() -> 
         assert "monitor_install_google_credential_wrappers" in text, name
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash wrapper test (runs on Linux Cloud Build)")
 def test_google_cli_wrappers_scope_the_credential_to_each_child_process(
     tmp_path: Path,
 ) -> None:
@@ -115,6 +116,7 @@ def test_credential_preflight_accepts_owned_0600_regular_file(
     assert approved_credential_path(path) == path
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 0600 mode and symlink test (runs on Linux Cloud Build)")
 def test_credential_preflight_preserves_explicit_link_to_owned_0600_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -135,6 +137,7 @@ def test_credential_preflight_preserves_explicit_link_to_owned_0600_file(
         approved_credential_path(link)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 0600 mode test (runs on Linux Cloud Build)")
 def test_credential_preflight_rejects_group_readable_or_wrong_mode_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -152,6 +155,7 @@ def test_credential_preflight_rejects_group_readable_or_wrong_mode_file(
             approved_credential_path(target)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink test (runs on Linux Cloud Build)")
 def test_credential_preflight_rejects_link_to_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,3 +209,26 @@ def test_credential_preflight_rejects_relative_or_non_normalized_path(
         approved_credential_path(Path("approved.json"))
     with pytest.raises(ValueError, match="normalized absolute"):
         approved_credential_path(tmp_path / "nested" / ".." / "approved.json")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS ACL preflight test")
+def test_credential_preflight_windows_enforces_private_acl_and_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved = tmp_path / "approved.json"
+    approved.write_text("{}", encoding="utf-8")
+    _configure(monkeypatch, approved)
+    assert approved_credential_path(approved) == approved
+
+    monkeypatch.setenv("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", str(approved).lower())
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(approved).upper())
+    assert approved_credential_path(approved) == approved
+
+    _configure(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="regular file"):
+        approved_credential_path(tmp_path)
+
+    _configure(monkeypatch, approved)
+    subprocess.run(["icacls", str(approved), "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+    with pytest.raises(ValueError, match="Windows ACL"):
+        approved_credential_path(approved)

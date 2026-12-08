@@ -10,18 +10,41 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import contextmanager
 import csv
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timezone, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def _exclusive_process_lock(path: Path):
+    with path.open("a+") as lock:
+        if os.name == "nt":
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield lock
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield lock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -633,7 +656,8 @@ class Cloud:
         return target
 
     def gcloud(self, *args: str, timeout: int = 60) -> Any:
-        return self.command(["gcloud", f"--project={PROJECT}", *args, "--format=json", "--quiet"], timeout=timeout)
+        exe = shutil.which("gcloud") or "gcloud" if os.name == "nt" else "gcloud"
+        return self.command([exe, f"--project={PROJECT}", *args, "--format=json", "--quiet"], timeout=timeout)
 
     def query(self, sql: str) -> list[dict]:
         from google.cloud import bigquery
@@ -1395,8 +1419,7 @@ def main() -> int:
         print(json.dumps({"mode": "plan", "state": str(args.evidence_dir / 'routine-state.json'), "nextStage": "freeze", "requiredConfirmation": confirmation(state, "freeze")}))
         return 0
     path = args.state.resolve()
-    with path.with_suffix(".process-lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _exclusive_process_lock(path.with_suffix(".process-lock")):
         state = load(path)
         if state.get("protocol") != protocol or state["manifest"].get("protocol") != protocol or digest(state["manifest"]) != state.get("manifestSha256"):
             raise ValueError("routine state integrity failed")

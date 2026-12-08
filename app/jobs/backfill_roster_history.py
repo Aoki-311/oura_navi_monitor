@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from collections import defaultdict
@@ -539,7 +540,8 @@ def verify_freeze(path: Path, settings: Any, region: str, credential_file: str) 
         raise ValueError("freeze receipt timestamps are invalid")
     env = {**os.environ, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": credential_file}
     def read(*arguments: str) -> Any:
-        result = subprocess.run(["gcloud", f"--project={settings.monitor_project_id}", *arguments, "--format=json"],
+        exe = shutil.which("gcloud") or "gcloud" if os.name == "nt" else "gcloud"
+        result = subprocess.run([exe, f"--project={settings.monitor_project_id}", *arguments, "--format=json"],
                                 check=True, capture_output=True, text=True, env=env)
         return json.loads(result.stdout)
     expected_uri = f"https://{region}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/{settings.monitor_project_id}/jobs/{REFRESH_POLICY.job_name}:run"

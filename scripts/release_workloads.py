@@ -1,8 +1,10 @@
 """Web configuration and the dedicated production document worker release contract."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -266,7 +268,8 @@ def main():
             parser.error("candidate verification requires the live service and IAM readbacks")
         # Cloud Build runs this entry point with its configured build identity.
         def gcloud(*command):
-            response = subprocess.run(["gcloud", *command, f"--project={PROJECT}", "--format=json", "--quiet"],
+            exe = shutil.which("gcloud") or "gcloud" if os.name == "nt" else "gcloud"
+            response = subprocess.run([exe, *command, f"--project={PROJECT}", "--format=json", "--quiet"],
                                       capture_output=True, text=True, timeout=60, check=True)
             return json.loads(response.stdout)
         service = json.loads(args.service_readback.read_text())

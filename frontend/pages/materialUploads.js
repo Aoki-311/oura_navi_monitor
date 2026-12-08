@@ -350,16 +350,33 @@ export class MaterialUploads {
     const v = this.view;
     if (!v) return "";
     const b = v.batch, disabled = v.busy ? "disabled" : "";
+    const hasContent = Boolean(b || v.error || v.preparing || v.busy || v.history.length > 0 || v.nextPageToken || !v.historyReady);
+    if (!hasContent) return "";
     const options = v.history.map(item => `<option value="${h(item.batchId)}" ${item.batchId === b?.batchId ? "selected" : ""}>${h(item.prefix)} · ${item.mode === "replace" ? "差し替え" : "追加"} ${h(item.fileCount)}件 · ${h(historyTime(item))}</option>`).join("");
     const status = v.preparing === "アップロードを受け付けています…" ? v.preparing :
       v.preparing ? "ファイルの内容を確認しています　" + v.preparing : "";
     return `<section class="materialUploads" aria-label="アップロード状況">
-      <div class="materialUploadHeader"><h4>アップロード状況</h4><button type="button" class="linkButton" data-material-upload-refresh ${disabled}>状況を再読み込み</button></div>
-      ${v.history.length > 1 ? `<label>最近の受付 <select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
-      ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前の受付を表示</button>` : ""}
+      <div class="materialUploadHeader"><h4>アップロード・RAG登録状況</h4><div class="materialUploadHeaderTools">
+        ${v.history.length > 1 ? `<label class="materialHistorySelect"><span>最近の受付</span><select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
+        ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前の受付</button>` : ""}
+        <button type="button" class="linkButton" data-material-upload-refresh ${disabled}>状況を再読み込み</button></div></div>
       ${v.error ? `<p class="materialBrowserError" role="alert">${h(v.error)}</p>` : ""}
       ${status ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(status)}</p>` : ""}
-      ${b ? this.receiptMarkup(v, b) : `<p class="materialHelp">${v.busy ? "受付状況を確認しています…" : v.historyReady ? "このライブラリには、あなたのアップロード履歴がありません。" : "受付状況を再読み込みしてください。"}</p>`}</section>`;
+      ${b ? this.receiptMarkup(v, b) : `<p class="materialHelp">${v.busy ? "受付状況を確認しています…" : "受付状況を再読み込みしてください。"}</p>`}</section>`;
+  }
+
+  stepperMarkup(b, waiting, regState) {
+    if (b.mode === "replace") return "";
+    const step1Done = waiting;
+    const step2Active = waiting && regState && regState !== "completed";
+    const step2Done = regState === "completed";
+    const step3Done = regState === "completed";
+    const cls = (done, active) => done ? "done" : active ? "active" : "pending";
+    return `<ol class="materialStepper" aria-label="登録ステップ">
+      <li class="materialStep ${cls(step1Done, !step1Done)}"><span class="materialStepNum">${step1Done ? "✓" : "1"}</span><span>Cloud Storage保存</span></li>
+      <li class="materialStep ${cls(step2Done, step2Active)}"><span class="materialStepNum">${step2Done ? "✓" : "2"}</span><span>確認・RAG登録</span></li>
+      <li class="materialStep ${cls(step3Done, false)}"><span class="materialStepNum">${step3Done ? "✓" : "3"}</span><span>完了・一時JSONL削除</span></li>
+    </ol>`;
   }
 
   receiptMarkup(v, b) {
@@ -373,8 +390,11 @@ export class MaterialUploads {
     const registered = v.registration;
     const cutover = waiting && b.mode === "replace" && v.limits.mutationEnabled;
     const legacy = registered && !(cutover && registered.receipt?.state === "not_started");
-    return `<article data-material-batch="${h(b.batchId)}"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
-      <p class="materialCount" role="status">${waiting ? `Cloud Storage に${count}件のファイルを保存しました。` : included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p>
+    const regState = legacy ? registered.receipt?.state : "";
+    return `<article class="materialReceiptCard" data-material-batch="${h(b.batchId)}">
+      ${this.stepperMarkup(b, waiting, regState)}
+      <div class="materialReceiptHead"><strong>${b.mode === "replace" ? "差し替え用の新版" : "新規追加"}　${h(b.prefix)}/</strong>
+      <p class="materialCount" role="status">${waiting ? `Cloud Storage に${count}件のファイルを保存しました。` : included ? count + " / " + included + " 件アップロード済み" : "登録対象 0 件"}${excluded ? "（除外 " + excluded + " 件）" : ""}</p></div>
       ${included ? `<progress value="${count}" max="${included}" aria-label="アップロード済みのファイル数"></progress>` : ""}
       <ul class="materialUploadList">${b.files.map(f => this.itemMarkup(v, f)).join("")}</ul>
       ${waiting ? legacy ? registered.markup(v.busy || !v.historyReady) : cutover ? this.replacementAction(b, v.busy || !v.historyReady) : `<div data-material-await-rag role="status"><strong>${count}件のアップロードが完了しました</strong><p>この環境では現在、RAG検索への登録を受け付けていません。</p></div>` : ""}

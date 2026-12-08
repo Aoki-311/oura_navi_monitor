@@ -140,6 +140,7 @@ def test_cloud_build_checks_the_sdk_python_before_deploy_and_reuses_it_for_verif
     assert (root / "scripts/cloud_sdk_python.sh").is_file()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_docker_push_receipt_extracts_one_exact_commit_digest(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     script = root / "scripts" / "extract_docker_push_digest.sh"
@@ -161,6 +162,7 @@ def test_docker_push_receipt_extracts_one_exact_commit_digest(tmp_path: Path) ->
     assert result.stdout.strip() == digest
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_docker_push_receipt_rejects_missing_or_duplicate_digest(
     tmp_path: Path,
 ) -> None:
@@ -289,6 +291,7 @@ def test_unconfigured_news_release_has_no_enabled_expectation(tmp_path):
     assert news_usage_environment(source) == {}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 def test_news_only_install_uses_canonical_sql_without_base_bootstrap(tmp_path):
     root = Path(__file__).resolve().parents[1]
     credential = tmp_path / "approved.json"

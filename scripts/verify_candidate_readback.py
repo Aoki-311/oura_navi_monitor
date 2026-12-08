@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -40,6 +42,8 @@ def _load_json(path: str, *, label: str) -> dict[str, Any]:
 
 
 def _run_json(command: list[str], *, label: str) -> dict[str, Any]:
+    if os.name == "nt" and command and command[0] == "gcloud":
+        command = [shutil.which("gcloud") or "gcloud", *command[1:]]
     result = subprocess.run(
         command,
         check=False,

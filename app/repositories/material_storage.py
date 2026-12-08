@@ -260,3 +260,17 @@ class MaterialStorage:
                 return None
             raise InventoryUnavailable("uploaded object changed before verification")
         return generation
+
+    def delete_manifest(self, path, generation):
+        """Delete a temporary registration manifest.jsonl after verified completion."""
+        if not isinstance(path, str) or not path.endswith("/manifest.jsonl") or not str(generation).isdecimal():
+            raise ValueError("invalid temporary manifest target")
+        response = self.http.delete(
+            self.object_url(path),
+            params={"ifGenerationMatch": str(generation)},
+            timeout=(3, 15),
+        )
+        if response.status_code in (404, 412):
+            return False
+        response.raise_for_status()
+        return True

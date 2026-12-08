@@ -51,6 +51,15 @@ LCS 上游的结构化事件实现位于相邻仓库：
 修改两仓日志合同时，先用实际 YAML、运行环境和 LCS serializer 做一次无云端
 依赖的联合检查：
 
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/verify_lcs_monitor_local_contract.py `
+  --lcs-repo ..\lcs_mrchatbot-main
+```
+
+Linux（Cloud Build / 容器环境）：
+
 ```bash
 .venv/bin/python scripts/verify_lcs_monitor_local_contract.py \
   --lcs-repo ../lcs_mrchatbot-main
@@ -62,6 +71,16 @@ BigQuery Refresh Job、候选 API 或页面验收。
 ## 本地启动
 
 生产模式校验 IAP 签名凭据 `x-goog-iap-jwt-assertion` 和受众，并核对凭据中的邮箱是否在 Monitor 管理员名单中。仅在本机验收时显式启用本地管理员 header。
+
+Windows（PowerShell）：
+
+```powershell
+$env:MONITOR_ALLOW_UNVERIFIED_LOCAL = "true"
+$env:MONITOR_ADMIN_ALLOWLIST = "2401145@tc.terumo.co.jp"
+.\scripts\run_local.ps1
+```
+
+Linux（容器环境）：
 
 ```bash
 MONITOR_ALLOW_UNVERIFIED_LOCAL=true \
@@ -109,6 +128,17 @@ MONITOR_ADMIN_ALLOWLIST=2401145@tc.terumo.co.jp \
 既有名单更新使用 `--sync`，按规范化邮箱匹配原记录，保留 roster ID、已绑定登录
 身份、标签、启停状态和创建时间。已删除身份保留删除状态并跳过同步，旧Excel不能
 将其恢复。未出现在工作簿中的用户保持原状。先读当前名单：
+
+Windows（PowerShell）：
+
+```powershell
+$env:PYTHONPATH = "."
+.\.venv\Scripts\python.exe scripts/import_monitor_users.py "<LATEST_WORKBOOK_XLSX>" `
+  --sync --compare-current `
+  --credential-file "<APPROVED_CREDENTIAL_PATH>"
+```
+
+Linux（Cloud Build / 容器环境）：
 
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/import_monitor_users.py '<LATEST_WORKBOOK_XLSX>' \

@@ -3,6 +3,7 @@
 Start with START_HERE.md, docs/handoff/MAINLINE_HANDOFF.md and docs/handoff/CURRENT_STATE.md.
 
 - Resolve paths relative to this repository. Machine-specific historical paths are archive locators.
+- Windows (PowerShell) is the local development environment; Linux is used for Cloud Build and Cloud Run CI/CD. Never introduce OS-only assumptions that break Windows local development or Linux Cloud Build.
 - Read actual Git HEAD, dirty state and remote before changing code. A GitHub ZIP can restore its Git metadata with docs/handoff/restore_git.py.
 - Record the build, candidate, formal traffic and actual runtime identities separately. Refresh dated snapshots before using them as current facts.
 - Preserve the agreed production scope of lcs-rag-app. Monitor BU authorization remains a later task.

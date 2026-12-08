@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -496,7 +497,8 @@ def main():
     db = firestore.Client(project=PROJECT, database="lcs-user-data", credentials=credentials)
     env = {**os.environ, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": key}
     def gcloud(*parts):
-        data = subprocess.run(["gcloud", f"--project={PROJECT}", *parts, "--format=json", "--quiet"],
+        exe = shutil.which("gcloud") or "gcloud" if os.name == "nt" else "gcloud"
+        data = subprocess.run([exe, f"--project={PROJECT}", *parts, "--format=json", "--quiet"],
                               env=env, capture_output=True, text=True, check=True, timeout=90)
         return json.loads(data.stdout)
     report = collect_material_writers(gcloud, db, candidate_revision=args.candidate_revision, candidate_image=args.candidate_image,

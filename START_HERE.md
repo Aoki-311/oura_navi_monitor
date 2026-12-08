@@ -10,7 +10,18 @@
 
 ## 2. 下载和恢复 Git
 
-GitHub 的 Code → Download ZIP 可以提供完整当前文件。建议使用交接人提供的提交固定 ZIP，解压后在修改文件前执行下面的本地 Git 恢复。
+GitHub 的 Code → Download ZIP 可以提供完整当前文件。建议使用交接人提供的提交固定 ZIP，解压后在修改文件前执行下面的本地 Git 恢复。本地开发使用 **Windows（PowerShell）**，云端构建与运行使用 **Linux（Cloud Build / Cloud Run）**。
+
+Windows（PowerShell）：
+
+```powershell
+Set-Location "<解压后的项目目录>"
+py -3.12 docs/handoff/restore_git.py --initialize
+# 若本机安装的是 Python 3.11，改用 py -3.11
+git status
+```
+
+Linux（Cloud Build / 容器环境）：
 
 ```bash
 cd <解压后的项目目录>
@@ -18,19 +29,27 @@ python3 docs/handoff/restore_git.py --initialize
 git status
 ```
 
-工具读取公开远端，逐文件校验 ZIP 与远端提交的 Git 内容摘要，通过后恢复 main 分支的 Git 元数据。ZIP 与远端 main 变化时会停止，工作文件保留。使用固定提交 ZIP 时，将其完整提交号传入。
+工具读取公开远端，逐文件校验 ZIP 与远端提交的 Git 内容摘要，通过后恢复 main 分支的 Git 元数据。ZIP 与远端 main 变化时会停止，工作文件保留。使用固定提交 ZIP 时，将其完整提交号传入（Windows 用 `py -3.12` 或 `py -3.11`，Linux 用 `python3`）：
 
-```bash
-python3 docs/handoff/restore_git.py --initialize --ref <ZIP对应的40位提交号>
+```powershell
+py -3.12 docs/handoff/restore_git.py --initialize --ref <ZIP对应的40位提交号>
 ```
 
-恢复失败后重试前可重新解压一份干净 ZIP。已用 git clone 的目录直接执行 git status。完成恢复后，可按正常 Git 工作流提交与推送。
+恢复失败后重试前可重新解压一份干净 ZIP。已用 git clone 的目录直接执行 `git status`。完成恢复后，可按正常 Git 工作流提交与推送。
 
-## 3. 本地开发环境
+## 3. 本地开发环境（Windows）
 
-使用 Python 3.12、Git 和 Node.js 22。Node 依赖用于浏览器检查，Cloud SDK 用于明确需要的云端核对，Docker 用于复现 Cloud Build 的容器路径。
+推荐使用 Python 3.11／3.12、Git 和 Node.js 22。Node 依赖用于浏览器检查，Cloud SDK 用于明确需要的云端核对，Docker 用于复现 Cloud Build 的容器路径。
 
-macOS／Linux 示例。
+Windows（PowerShell）：
+
+```powershell
+py -3.12 -m venv .venv   # 若本机为 3.11，改用 py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q -ra
+```
+
+Linux（Cloud Build / 容器环境）：
 
 ```bash
 python3.12 -m venv .venv
@@ -38,24 +57,35 @@ python3.12 -m venv .venv
 .venv/bin/python -m pytest -q -ra
 ```
 
-Windows 可用 py -3.12 创建虚拟环境，再使用 .venv/Scripts/python.exe。依赖文件、浏览器用例和合成测试数据都在仓库中。测试中需要 Firestore 模拟器的用例会明确显示 skip，完整历史验收数字记录的是当时实际启用模拟器的结果。
+依赖文件、浏览器用例和合成测试数据都在仓库中。测试中需要 Firestore 模拟器或 POSIX bash 的用例在未满足条件时会明确显示 skip，完整历史验收数字记录的是当时实际启用模拟器的结果。
 
-浏览器依赖按锁文件安装。
+浏览器依赖按锁文件安装：
 
-```bash
-cd e2e
+```powershell
+Push-Location e2e
 npm ci --no-audit --no-fund
 npx playwright install chromium
-cd ..
+Pop-Location
 ```
 
-本地模拟页面可使用现有的 e2e.local_browser_server。先启动仅监听回环地址的 Firestore 模拟器。
+本地模拟页面可使用现有的 `e2e.local_browser_server`。先启动仅监听回环地址的 Firestore 模拟器：
 
-```bash
+```powershell
 gcloud emulators firestore start --host-port=127.0.0.1:8787 --project=demo-monitor-local
 ```
 
-在另一终端运行本地页面。这里使用合成的员工、统计和会话数据。
+在另一终端运行本地页面（使用合成的员工、统计和会话数据）。
+
+Windows（PowerShell）：
+
+```powershell
+$env:FIRESTORE_EMULATOR_HOST = "127.0.0.1:8787"
+$env:GOOGLE_CLOUD_PROJECT = "demo-monitor-local"
+$env:MONITOR_LOCAL_PORT = "8099"
+.\.venv\Scripts\python.exe -m e2e.local_browser_server
+```
+
+Linux（容器环境）：
 
 ```bash
 FIRESTORE_EMULATOR_HOST=127.0.0.1:8787 \
@@ -64,13 +94,29 @@ MONITOR_LOCAL_PORT=8099 \
 .venv/bin/python -m e2e.local_browser_server
 ```
 
-打开 http://127.0.0.1:8099/dashboard。需要完整浏览器用例时，以 MONITOR_E2E_BASE_URL 指向该地址，在 e2e 中运行 npm test。特定历史回放用例另需其合成事件 fixture，条件见用例的 skip 说明。
+打开 http://127.0.0.1:8099/dashboard。需要完整浏览器用例时，将 `MONITOR_E2E_BASE_URL` 指向该地址，在 `e2e` 目录运行 `npm.cmd test`（Windows 若受公司代理限制无法下载 Playwright 浏览器，可设置 `$env:MONITOR_E2E_EXECUTABLE = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"` 与 `$env:MONITOR_E2E_VIDEO = "off"` 直接调用本机 Chrome）。特定历史回放用例另需其合成事件 fixture，条件见用例的 skip 说明。
 
 生产资料管理链路的既有验收摘要和异常覆盖均在交接文档。云端原文、索引、生产名单与原始问答日志继续保存在既有 GCP 资源内。
 
 ## 4. 新电脑的云端凭据
 
-由用户通过安全渠道在新电脑提供已授权的本地凭据，选择该电脑上的路径。随后用命令级环境覆盖调用，云端网页和 Job 继续使用各自运行身份。
+由用户通过安全渠道在当前电脑提供已授权的本地凭据，选择该电脑上的路径。随后用命令级环境覆盖调用，云端网页和 Job 继续使用各自运行身份。
+
+Windows（PowerShell）：
+
+```powershell
+$MonitorCred = "<本机已授权的credential文件路径>"
+$env:CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE = $MonitorCred
+try {
+  gcloud builds describe 8cc33ad0-03ea-43a1-894f-03257b45eedb `
+    --project=lcs-developer-483404 --region=us-central1 `
+    --format='yaml(id,status,approval,steps.id,steps.status,logUrl)'
+} finally {
+  Remove-Item Env:CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE -ErrorAction SilentlyContinue
+}
+```
+
+Linux（Cloud Build / 容器环境）：
 
 ```bash
 MONITOR_CREDENTIAL_FILE="<本机已授权的credential文件路径>"

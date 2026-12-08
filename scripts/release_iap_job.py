@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -55,7 +56,8 @@ def access_token(opener, credential_file):
     if credential_file is not None:
         env = {**os.environ, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": str(approved_credential_path(credential_file)),
                "CLOUDSDK_CORE_DISABLE_PROMPTS": "1", "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true"}
-        result = subprocess.run(["gcloud", "auth", "print-access-token"], env=env, check=True,
+        exe = shutil.which("gcloud") or "gcloud" if os.name == "nt" else "gcloud"
+        result = subprocess.run([exe, "auth", "print-access-token"], env=env, check=True,
                                 capture_output=True, text=True)
         token = result.stdout.strip()
     else:

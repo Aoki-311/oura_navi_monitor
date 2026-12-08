@@ -187,20 +187,30 @@ export class MaterialOriginals {
     const versionUnconfirmed = status === "review" && file.reasonCode === "unknown_generation" &&
       Boolean(file.documentId) && ids.length === 1 && ids[0] === file.documentId;
     const reason = file.statusOutdated ? "最新の状態を自動で確認しています。" : file.reason || (status === "review" ? "原本の版と検索登録の対応を確認できません。" : "");
-    return `<tr data-material-path="${h(file.path)}" data-material-original-status="${file.statusOutdated ? "review" : status}"><td>${selectable ? `<label class="originalFile"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${h(file.name)}</span></label>` : h(file.name)}</td>
-      <td><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statusLabel}</span>${reason && !versionUnconfirmed ? `<small>${h(reason)}</small>` : ""}
-      <details data-material-detail="${h(file.path)}"><summary>照合情報</summary><small>${file.sourceStatus === "missing" ? "原本は現在このフォルダにありません。" : "現在の原本の版　" + h(file.generation || "未確認")}</small>
+    return `<tr data-material-path="${h(file.path)}" data-material-original-status="${file.statusOutdated ? "review" : status}"><td class="materialNameCell">${selectable ? `<label class="originalFile" title="${h(file.name)}"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="originalFileName">${h(file.name)}</span></label>` : `<span class="originalFileName" title="${h(file.name)}">${h(file.name)}</span>`}</td>
+      <td class="materialStatusCell"><div class="materialStatusRow"><span class="materialBrowserTag" data-status="${file.statusOutdated ? "review" : versionUnconfirmed ? "version-unconfirmed" : status}">${file.statusOutdated ? "状態を再確認中" : versionUnconfirmed ? "登録あり・版は未確認" : statusLabel}</span>
+      <details class="materialDetailToggle" data-material-detail="${h(file.path)}"><summary>照合情報</summary><div class="materialDetailBox"><small>${file.sourceStatus === "missing" ? "原本は現在このフォルダにありません。" : "現在の原本の版　" + h(file.generation || "未確認")}</small>
         ${deleting && file.approvedGeneration && (file.sourceStatus === "missing" || file.generation !== file.approvedGeneration) ? `<small>削除を確認した原本の版　${h(file.approvedGeneration)}</small>` : ""}
         ${deleting && file.approvedDocumentId ? `<small>削除対象の文書ID</small><code class="materialUri">${h(file.approvedDocumentId)}</code>` : ""}
         ${file.restoreOldDocumentId ? `<small>復元する旧版の文書ID</small><code class="materialUri">${h(file.restoreOldDocumentId)}</code>` : ""}
         ${file.restoreNewDocumentId ? `<small>取り消す新版の文書ID</small><code class="materialUri">${h(file.restoreNewDocumentId)}</code>` : ""}
         ${file.previousDocumentId ? `<small>旧版の文書ID</small><code class="materialUri">${h(file.previousDocumentId)}</code>` : ""}
         ${versionUnconfirmed && file.reason ? `<small>${h(file.reason)}</small>` : ""}
-        ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</details></td><td>${sizeLabel}</td></tr>`;
+        ${ids.length ? `<small>文書ID</small>${ids.map(id => `<code class="materialUri">${h(id)}</code>`).join("")}` : ""}</div></details></div>${reason && !versionUnconfirmed ? `<small class="materialStatusReason">${h(reason)}</small>` : ""}</td><td class="materialSizeCell">${sizeLabel}</td></tr>`;
+  }
+
+  clearSelection() {
+    if (this.busy || this.proposal || !this.selected.size) return;
+    this.selected.clear();
+    this.render();
   }
 
   selectionMarkup() {
-    if (!this.proposal) return `<div class="materialActions">${button("data-material-original-review", "RAG検索に登録する", this.busy || !this.selected.size, true)}${this.selected.size ? `<span class="materialCount">${this.selected.size}件選択中</span>` : ""}</div>`;
+    if (!this.proposal) {
+      return `<div class="materialActions materialSelectionBar${this.selected.size ? " active" : ""}">
+        <span class="materialCount">${this.selected.size ? `${this.selected.size}件を選択中（既存のCloud Storage原本をRAG登録）` : "未登録のファイルにチェックを入れてRAG検索に登録できます"}</span>
+        <div class="materialSelectionBtns">${this.selected.size ? button("data-material-original-clear", "選択を解除", this.busy) : ""}${button("data-material-original-review", "RAG検索に登録する", this.busy || !this.selected.size, true)}</div></div>`;
+    }
     const rows = this.proposal.files;
     return `<section class="materialMutationConfirm" aria-label="既存原本の登録内容" data-original-preview>
       <h4>${rows.length}件をRAG検索用に登録しますか？</h4><p>登録先　${h(this.library.bu === "lcs" ? "LCS" : "MisW")} ／ ${h(this.library.folder)}</p>
@@ -211,6 +221,8 @@ export class MaterialOriginals {
 
   historyMarkup() {
     const r = this.progress?.receipt, progress = this.progress, busy = this.busy || this.reading || progress?.busy;
+    const error = this.error || progress?.error;
+    if (!r && !error && !this.reading && !this.history.length && !this.nextPageToken) return "";
     const options = this.history.map(item => {
       const date = new Date(item.updatedAt);
       const time = Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP", {timeZone:"Asia/Tokyo"}) : "";
@@ -225,13 +237,13 @@ export class MaterialOriginals {
       : r?.state === "completed" ? "RAG検索への登録が完了しました" : r?.observationOnly ? "現在の検索結果を確認しています" : "RAG検索への登録";
     const active = r && ["preparing","importing","verifying"].includes(r.state);
     const dispatch = active && !r.observationOnly && this.limits.registrationBackground ? dispatchDisplay(r.dispatch) : null;
-    const error = this.error || progress?.error;
     return `<section class="materialOriginalHistory" aria-label="既存原本の登録状況">
-      <div class="materialUploadHeader"><h4>既存原本の登録状況</h4>${button("data-original-refresh","状況を再読み込み",busy)}</div>
-      ${this.history.length > 1 ? `<label>受付履歴 <select data-original-history ${busy ? "disabled" : ""}>${options}</select></label>` : ""}
-      ${this.nextPageToken ? button("data-original-older","以前の受付を表示",busy) : ""}
+      <div class="materialUploadHeader"><h4>既存原本の登録状況</h4><div class="materialUploadHeaderTools">
+        ${this.history.length > 1 ? `<label class="materialHistorySelect"><span>受付履歴</span><select data-original-history ${busy ? "disabled" : ""}>${options}</select></label>` : ""}
+        ${this.nextPageToken ? button("data-original-older","以前の受付",busy) : ""}
+        ${button("data-original-refresh","状況を再読み込み",busy)}</div></div>
       ${error ? `<p class="materialBrowserError" data-original-error role="alert" tabindex="-1">${h(error)}</p>` : ""}
-      ${r ? `<article tabindex="-1" data-original-receipt="${h(r.batchId)}" data-registration-state="${h(r.state)}">
+      ${r ? `<article class="materialReceiptCard" tabindex="-1" data-original-receipt="${h(r.batchId)}" data-registration-state="${h(r.state)}">
         <strong role="status">${heading}${count ? `　${count} / ${files.length} 件完了` : ""}</strong>
         ${dispatch && dispatch.state !== "running" ? `<p>${h(dispatch.title)}${dispatch.reason ? "　" + h(dispatch.reason) : ""}</p>` : ""}
         <ul class="materialUploadList">${files.map(f => `<li data-original-file="${h(f.path)}" data-rag-status="${h(f.status)}" ${checkingFile(f,r) ? "data-checking" : ""}><div><strong>${h(f.path)}</strong>
@@ -239,6 +251,6 @@ export class MaterialOriginals {
         ${r.error && heading !== "登録状況の確認待ち" && heading !== "要確認" && !files.some(f => f.reasonCode === "manual_confirmation_required") ? `<p class="materialBrowserError">${h(r.error)}</p>` : ""}
         ${r.state === "failed" && r.retryable && !r.observationOnly ? button("data-original-retry",verify ? "登録状況を再確認" : "失敗したファイルだけ再試行",busy || Boolean(progress.error),true) : ""}
         ${active && !r.observationOnly && (!this.limits.registrationBackground || dispatch?.resume) ? button(`data-original-resume data-dispatch-token="${h(r.dispatch?.token || "")}"`, "この受付から再開",busy || Boolean(progress.error),true) : ""}</article>`
-        : !error ? `<p class="materialHelp">${this.reading ? "受付履歴を確認しています…" : "このライブラリには、あなたの既存原本の登録履歴がありません。"}</p>` : ""}</section>`;
+        : !error ? `<p class="materialHelp">${this.reading ? "受付履歴を確認しています…" : ""}</p>` : ""}</section>`;
   }
 }

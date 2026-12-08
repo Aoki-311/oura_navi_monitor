@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -274,10 +275,11 @@ def _credential_environment(explicit_path: str) -> tuple[dict[str, str], Any]:
 def describe_live_service(
     *, project: str, region: str, service: str, env: dict[str, str]
 ) -> dict[str, Any]:
+    gcloud_exe = shutil.which("gcloud", path=env.get("PATH")) or "gcloud" if os.name == "nt" else "gcloud"
     try:
         result = subprocess.run(
             [
-                "gcloud",
+                gcloud_exe,
                 f"--project={project}",
                 "run",
                 "services",

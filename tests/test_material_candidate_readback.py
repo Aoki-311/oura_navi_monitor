@@ -88,6 +88,7 @@ def test_release_steps_use_actual_routed_images_and_the_selected_job(tmp_path, m
     assert any(command[3] == "list" for command in reads) == (expected == "compatible")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bash script test (runs on Linux Cloud Build)")
 @pytest.mark.parametrize("mode", ["existing-only", "upload-and-register"])
 def test_candidate_shell_steps_pass_the_same_mode_without_needing_a_mutation_pin_in_existing_only(tmp_path, mode):
     # Exercise the release YAML's actual shell branches and expansion with a

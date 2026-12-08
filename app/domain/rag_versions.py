@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
 from pathlib import PurePosixPath
 import re
 import unicodedata
@@ -262,6 +263,19 @@ class Replacement(BaseModel):
             if not name.endswith(".jsonl") or "*" in name:
                 raise ValueError("単一文書の .jsonl を指定してください")
         return self
+
+
+def normalize_json_numbers(value):
+    """Canonicalize integer-valued JSON floats (e.g. 0.0 -> 0) to match Protobuf Struct readbacks."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: normalize_json_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [normalize_json_numbers(item) for item in value]
+    return value
 
 
 def digest(obj):

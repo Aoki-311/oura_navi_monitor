@@ -100,6 +100,8 @@ def approved_row(ctx, record, key):
 
 def approved_manifest_version(ctx, record, key):
     entry = record["entries"][key]
+    if entry["status"] == "verified" and (entry.get("manifestCleaned") or record.get("manifestCleaned")):
+        return None
     if entry.get("manifestGeneration"):
         return ctx.manifest(entry)[1], entry["manifestGeneration"]
     if record.get("manifestGeneration"):

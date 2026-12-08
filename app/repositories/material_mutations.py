@@ -16,7 +16,9 @@ from app.domain.material_deletion import (
 from app.domain.material_originals import manifest_fingerprint
 from app.domain.material_paths import check_path_owners, citation_paths, comparison_path, destination
 from app.domain.rag_diagnostics import document_parse_failure, import_guidance, parse_failure_guidance
-from app.domain.rag_versions import SearchObservationPending, VersionConflict, canonical_lcs_document, digest
+from app.domain.rag_versions import (
+    SearchObservationPending, VersionConflict, canonical_lcs_document, digest, normalize_json_numbers,
+)
 from app.repositories.material_catalog import CATALOG, CLOUD_ERRORS, InventoryUnavailable, business_file
 from app.repositories.material_directory_requests import index_existing_consent
 from app.repositories.material_parse_failures import record_parse_failure
@@ -79,7 +81,7 @@ def comparable_digest(document, lib):
     row = canonical_lcs_document(document) if lib.bu == "lcs" else document
     if row.get("id") and row.get("parentDocumentId") in (None, "", row["id"]):
         row = {key: value for key, value in row.items() if key != "parentDocumentId"}
-    return digest(row)
+    return digest(normalize_json_numbers(row))
 
 
 def historical_document_digests(document, lib):

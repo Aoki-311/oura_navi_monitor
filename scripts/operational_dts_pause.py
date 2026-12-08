@@ -8,12 +8,39 @@ News publication and at least 45 minutes of unchanged retired tables.
 from __future__ import annotations
 
 import argparse
-import fcntl
+from contextlib import contextmanager
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def _exclusive_blocking_lock(path: Path):
+    with path.open("a+") as lock:
+        if os.name == "nt":
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield lock
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield lock
 
 from app.refresh_policy import REFRESH_POLICY
 from scripts.credential_preflight import approved_credential_path
@@ -410,8 +437,7 @@ def main():
         proof = json.loads(args.natural_evidence.read_text())
         if args.apply:
             # Concurrent local re-invocations share the durable intent.
-            with Path(str(args.pause_snapshot) + ".lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with _exclusive_blocking_lock(Path(str(args.pause_snapshot) + ".lock")):
                 result = pause(cloud, proof, args.pause_snapshot, True)
         else:
             result = pause(cloud, proof, args.pause_snapshot, False)

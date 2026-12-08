@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
+import logging
 from math import isfinite
 import re
 from threading import Lock
@@ -170,6 +171,9 @@ class RegistrationContext:
                 raise ValueError("invalid lease")
         if phase == "verifying" and not isfinite(record["observeSince"]):
             raise ValueError("invalid observation time")
+        if "manifestCleaned" in record:
+            if type(record["manifestCleaned"]) is not bool or (record["manifestCleaned"] and record["phase"] != "completed"):
+                raise ValueError("invalid manifest cleanup state")
 
     def write(self, record, version):
         if record.get("kind") == PER_FILE:
@@ -762,7 +766,30 @@ class MaterialRegistrations(DispatchReceipts):
                 else:
                     self.fail(record, "登録サービスと通信できませんでした。時間をおいて再開してください。",
                               retryable=True)
-            return ctx.public(save_progress(ctx, record, worker, finish=True))
+            saved = save_progress(ctx, record, worker, finish=True)
+            if ctx.mode == "add" and saved.get("phase") == "completed" and saved.get("manifestCleaned"):
+                self._cleanup_legacy_manifests(ctx, saved)
+            return ctx.public(saved)
+
+    @staticmethod
+    def _cleanup_legacy_manifests(ctx, record):
+        delete = getattr(ctx.storage, "delete_manifest", None)
+        if delete is None:
+            return
+        targets = []
+        if record.get("manifestGeneration"):
+            targets.append((ctx.manifest(record)[0], record["manifestGeneration"]))
+        for entry in record["entries"].values():
+            prior = entry.get("priorManifest")
+            if prior:
+                targets.append((ctx.manifest({**record, "attemptIds": prior["fileIds"]})[0], prior["generation"]))
+        for manifest_path, generation in dict.fromkeys(targets):
+            try:
+                delete(manifest_path, generation)
+            except CLOUD_ERRORS as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not delete temporary manifest %s (%s)", manifest_path, type(exc).__name__
+                )
 
     @staticmethod
     def fail(record, message, *, retryable, resume=None):
@@ -982,6 +1009,8 @@ class MaterialRegistrations(DispatchReceipts):
                 if ctx.mode == "add":
                     for key, entry in entries.items():
                         index_registration_output(ctx, entry, ctx.items[key]["targetPath"], entry["generation"])
+                    if not record.get("holdingSources"):
+                        record["manifestCleaned"] = True
                 record.update(phase="completed", retryable=False)
         elif expired:
             self.fail(record, "検索への反映を待っています。少し時間をおいて再確認してください。",

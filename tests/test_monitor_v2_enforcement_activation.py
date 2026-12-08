@@ -260,15 +260,21 @@ def test_live_gcloud_readback_must_still_be_exact_target_100(
 ) -> None:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    gcloud = fake_bin / "gcloud"
-    gcloud.write_text(
-        "#!/usr/bin/env bash\nprintf '%s\\n' \"${FAKE_SERVICE_JSON}\"\n",
-        encoding="utf-8",
-    )
-    gcloud.chmod(0o755)
+    if os.name == "nt":
+        helper = fake_bin / "fake_gcloud.py"
+        helper.write_text("import os, sys; sys.stdout.write(os.environ['FAKE_SERVICE_JSON'] + '\\n')\n", encoding="utf-8")
+        gcloud = fake_bin / "gcloud.cmd"
+        gcloud.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    else:
+        gcloud = fake_bin / "gcloud"
+        gcloud.write_text(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${FAKE_SERVICE_JSON}\"\n",
+            encoding="utf-8",
+        )
+        gcloud.chmod(0o755)
     env = {
         **os.environ,
-        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         "FAKE_SERVICE_JSON": json.dumps(_live_service()),
     }
 

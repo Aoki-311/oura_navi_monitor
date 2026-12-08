@@ -43,6 +43,15 @@ from app.iap_warm_dispatch import WarmIapDispatcher
 from app.repositories.iap_queue import transitions
 
 
+def _next_revision_timestamp(previous: Any) -> datetime:
+    now = datetime.now(timezone.utc)
+    if isinstance(previous, datetime):
+        prev = previous if previous.tzinfo is not None else previous.replace(tzinfo=timezone.utc)
+        if now <= prev:
+            return prev + timedelta(microseconds=1)
+    return now
+
+
 class UserDirectory(Protocol):
     def list_users(self, *, include_inactive: bool = True, include_deleted: bool = False) -> list[dict[str, Any]]: ...
     def get_user(self, roster_id: str) -> dict[str, Any] | None: ...
@@ -562,7 +571,7 @@ class UserManagementService:
             for key, empty_display in (("team", ""), ("mr_experience", "-"), ("hire_year", None)):
                 if key not in current and updated.get(key) == empty_display:
                     updated.pop(key, None)
-        updated.update({"updated_at": now, "updated_by": normalize_email(actor)})
+        updated.update({"updated_at": _next_revision_timestamp(current.get("updated_at")), "updated_by": normalize_email(actor)})
         stored = self._directory.put_user_and_change(
             updated,
             self._change(
@@ -741,7 +750,7 @@ class UserManagementService:
             **current,
             **changes,
             "usage_count": self._directory.label_usage_count(label_id),
-            "updated_at": datetime.now(timezone.utc),
+            "updated_at": _next_revision_timestamp(current.get("updated_at")),
             "updated_by": normalize_email(actor),
         }
         updated["label_id"] = str(current.get("_document_id") or label_id)

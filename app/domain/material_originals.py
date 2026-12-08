@@ -8,7 +8,9 @@ from pydantic import ValidationError
 
 from app.domain.material_paths import IndexedPaths, comparison_path
 from app.domain.production_rag.wire import SourceOwnership
-from app.domain.rag_versions import LIBRARIES, MIME_TYPES, VersionConflict, canonical_lcs_document, digest
+from app.domain.rag_versions import (
+    LIBRARIES, MIME_TYPES, VersionConflict, canonical_lcs_document, digest, normalize_json_numbers,
+)
 
 
 GENERATION = re.compile(r"[1-9][0-9]{0,19}")
@@ -18,7 +20,7 @@ MANIFEST_MISMATCH = "検索に登録された内容が、確認済みのメタ�
 
 
 def manifest_fingerprint(row):
-    return digest(canonical_lcs_document({k: row.get(k) for k in ("id", "content", "structData")}))
+    return digest(normalize_json_numbers(canonical_lcs_document({k: row.get(k) for k in ("id", "content", "structData")})))
 
 
 class SourceObjects(dict):

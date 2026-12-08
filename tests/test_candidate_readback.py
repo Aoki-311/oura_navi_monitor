@@ -91,9 +91,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _fake_gcloud(tmp_path: Path) -> tuple[Path, Path]:
     counter = tmp_path / "service-describe-count.txt"
-    executable = tmp_path / "gcloud"
-    executable.write_text(
-        """#!/usr/bin/env python3
+    body = """#!/usr/bin/env python3
 import os
 import pathlib
 import sys
@@ -114,10 +112,16 @@ elif args[:3] == ["run", "services", "get-iam-policy"]:
 else:
     raise SystemExit("unexpected fake gcloud command: " + repr(args))
 sys.stdout.write(pathlib.Path(os.environ[key]).read_text())
-""",
-        encoding="utf-8",
-    )
-    executable.chmod(0o755)
+"""
+    if os.name == "nt":
+        helper = tmp_path / "fake_gcloud.py"
+        helper.write_text(body, encoding="utf-8")
+        executable = tmp_path / "gcloud.cmd"
+        executable.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    else:
+        executable = tmp_path / "gcloud"
+        executable.write_text(body, encoding="utf-8")
+        executable.chmod(0o755)
     return executable, counter
 
 

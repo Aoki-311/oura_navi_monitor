@@ -18,7 +18,7 @@ def upload(lib, filename="資料（26年）.pdf", content=b"new"):
 
 @pytest.mark.parametrize("lib", CATALOG.values(), ids=lambda lib: lib.folder)
 def test_library_url_identity_ontology_and_metadata_import(lib):
-    # NFD as used by some Mac folders; # and % are literal GCS object-name characters.
+    # NFD-decomposed Unicode filenames; # and % are literal GCS object-name characters.
     item = upload(lib, "カ\u3099イド #1%+.pdf")
     path = item["targetPath"]
     row = build_registration_row(lib, item, path)
@@ -99,6 +99,25 @@ def test_resolved_owner_must_survive_the_index_roundtrip():
     assert not matches(indexed, row)
     del indexed_envelope["owner"]
     assert not matches(indexed, row)
+
+
+def test_lcs_vertex_struct_integer_readback_matches_float_manifest():
+    lib = CATALOG[next(iter(LIBRARIES))]
+    item = upload(lib)
+    row = build_registration_row(lib, item, item["targetPath"], source_generation="765")
+    assert row["structData"]["source_ownership"]["confidence"] == 0.0
+    assert isinstance(row["structData"]["source_ownership"]["confidence"], float)
+    vertex_readback = deepcopy(row)
+    vertex_readback["structData"]["source_ownership"]["confidence"] = 0
+    assert isinstance(vertex_readback["structData"]["source_ownership"]["confidence"], int)
+    assert matches(vertex_readback, row)
+    assert matches(row, vertex_readback)
+    different = deepcopy(row)
+    different["structData"]["source_ownership"]["confidence"] = 0.5
+    assert not matches(different, row)
+    bool_mismatch = deepcopy(row)
+    bool_mismatch["structData"]["source_ownership"]["confidence"] = False
+    assert not matches(bool_mismatch, row)
 
 
 def test_jsonl_has_one_utf8_document_per_line_and_rejects_empty_or_duplicate_records():

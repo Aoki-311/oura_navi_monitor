@@ -11,6 +11,11 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX bash script test (runs on Linux Cloud Build)",
+)
+
 from app.iap_job_contract import IMAGE_REPOSITORY as IAP_IMAGE_REPOSITORY
 from scripts import promotion_receipt_state
 

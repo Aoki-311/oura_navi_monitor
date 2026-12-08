@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from hashlib import sha256
+import logging
 from math import isfinite
 from pathlib import PurePosixPath
 import re
@@ -255,6 +256,9 @@ class ExistingRegistration:
                 raise ValueError("invalid operation")
             if phase == "verifying" and not isfinite(f["since"]):
                 raise ValueError("invalid observation start")
+            if "manifestCleaned" in f:
+                if type(f["manifestCleaned"]) is not bool or (f["manifestCleaned"] and f["status"] != "verified"):
+                    raise ValueError("invalid manifest cleanup state")
         if "lease" in record or "leaseUntil" in record:
             UUID(record["lease"])
             if not isfinite(record["leaseUntil"]):
@@ -395,9 +399,37 @@ class ExistingRegistration:
                 self.observe(f, unknown=True)
             else:
                 self.fail(f, TRY_LATER, retryable=True, resume=f["status"])
+        cleaned_manifests = []
         if state_of(entries) == "completed":
             self.check_batch(entries, index_wait)
-        return self.public(save_progress(self, record, worker, finish=True))
+            if state_of(entries) == "completed":
+                for entry_key, entry in entries.items():
+                    if entry["status"] == "verified" and not entry.get("holdingSources"):
+                        _, manifest_path, _ = self.manifest(entry)
+                        cleaned_manifests.append((entry_key, manifest_path, entry["manifestGeneration"]))
+                        entry["manifestCleaned"] = True
+        saved = save_progress(self, record, worker, finish=True)
+        if cleaned_manifests and state_of(saved["entries"]) == "completed":
+            confirmed = [
+                (manifest_path, generation)
+                for entry_key, manifest_path, generation in cleaned_manifests
+                if saved["entries"].get(entry_key, {}).get("manifestCleaned") is True
+            ]
+            if confirmed:
+                self._cleanup_manifests(confirmed)
+        return self.public(saved)
+
+    def _cleanup_manifests(self, targets):
+        delete = getattr(self.storage, "delete_manifest", None)
+        if delete is None:
+            return
+        for manifest_path, generation in dict.fromkeys(targets):
+            try:
+                delete(manifest_path, generation)
+            except CLOUD_ERRORS as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not delete temporary manifest %s (%s)", manifest_path, type(exc).__name__
+                )
 
     def check_batch(self, entries, index_wait):
         # A file can change while another file in the same request waits for the index.

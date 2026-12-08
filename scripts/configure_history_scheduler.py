@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -131,6 +132,8 @@ def main():
     env = dict(os.environ, CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=cred, GOOGLE_APPLICATION_CREDENTIALS=cred)
 
     def run(command):
+        if os.name == "nt" and command and command[0] == "gcloud":
+            command = [shutil.which("gcloud") or "gcloud", *command[1:]]
         raw = subprocess.check_output(command, env=env, timeout=60)
         return json.loads(raw) if raw.strip() else None
 

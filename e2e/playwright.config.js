@@ -15,7 +15,9 @@ module.exports = defineConfig({
     headless: true,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
+    video: process.env.MONITOR_E2E_VIDEO || "retain-on-failure",
     viewport: { width: 1440, height: 960 },
+    ...(process.env.MONITOR_E2E_CHROME_CHANNEL ? { channel: process.env.MONITOR_E2E_CHROME_CHANNEL } : {}),
+    ...(process.env.MONITOR_E2E_EXECUTABLE ? { launchOptions: { executablePath: process.env.MONITOR_E2E_EXECUTABLE } } : {}),
   },
 });

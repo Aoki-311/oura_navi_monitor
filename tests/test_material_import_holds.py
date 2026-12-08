@@ -110,9 +110,12 @@ def test_delayed_reader_cannot_index_replaced_bytes_or_a_replaced_manifest(mode)
     else:
         cloud.search_hits.add(name)
     service.advance(LIB, ACTOR, batch)
-    assert service.advance(LIB, ACTOR, batch)["state"] == "completed"
-    assert all(api.overwrite(p) for p in (path, manifest))
+    assert all(not api.info(p).get("temporaryHold") for p in (path, manifest))
     assert all(api.info(p)["metadata"] == {"other": "kept"} for p in (path, manifest))
+    assert service.advance(LIB, ACTOR, batch)["state"] == "completed"
+    assert api.overwrite(path)
+    assert api.info(path)["metadata"] == {"other": "kept"}
+    assert manifest not in cloud.storage.generations
 
 
 def test_pin_racing_generation_or_external_hold_is_not_transferred_or_removed():

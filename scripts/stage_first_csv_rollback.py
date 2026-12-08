@@ -1,5 +1,6 @@
 """Stage the first-upgrade recovery reader without moving public traffic or tags."""
 import json
+from pathlib import Path
 import tempfile
 
 if __package__:
@@ -32,13 +33,13 @@ def stage(gcloud, manifest, image, recovery_build_id):
     env.pop("MONITOR_RAG_COMMAND_FENCE", None)
     existing = gcloud("run", "revisions", "list", f"--service={SERVICE}", f"--filter=metadata.name={name}", f"--region={REGION}")
     if not existing:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as stream:
-            json.dump(env, stream)  # JSON is a valid YAML mapping and preserves all string values.
-            stream.flush()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_file = Path(tmp_dir) / "env.yaml"
+            env_file.write_text(json.dumps(env), encoding="utf-8")  # JSON is a valid YAML mapping and preserves all string values.
             labels = {"git-sha": manifest["gitSha"], "csv-rollback": BASE_SHA[:7], "csv-build-id": recovery_build_id}
             gcloud("run", "deploy", SERVICE, f"--image={image}", f"--region={REGION}", "--platform=managed",
                    f"--service-account={account}", "--no-traffic", f"--revision-suffix={name[len(SERVICE)+1:]}",
-                   f"--env-vars-file={stream.name}", "--remove-secrets=MONITOR_IDENTITY_HMAC_KEY",
+                   f"--env-vars-file={env_file}", "--remove-secrets=MONITOR_IDENTITY_HMAC_KEY",
                    "--update-labels=" + ",".join(f"{key}={value}" for key, value in labels.items()), timeout=660)
     target = version(gcloud, name)
     if (target["metadata"]["labels"].get("csv-build-id") != recovery_build_id

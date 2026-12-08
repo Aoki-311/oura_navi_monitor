@@ -209,9 +209,11 @@ export class MaterialRegistration {
   fileMarkup(file) {
     const item = this.items.get(file.fileId);
     if (!item || (this.receipt.state === "not_started" && item.status === "pending")) return "";
-    const recovering = checkingFile(item,this.receipt);
+    const recovering = checkingFile(item, this.receipt);
     const label = registrationFileLabel(item, this.receipt, uploadFileLabels);
-    return `<small data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}" ${recovering ? "data-checking" : ""}>${label}${item.error && (!item.recoveryNote || item.reasonCode === "identity_conflict") ? " · " + h(item.error) : ""}</small>${recoveryDetail(item)}`;
+    const showInlineError = Boolean(item.error) && (!item.recoveryNote || item.reasonCode === "identity_conflict")
+      && !(this.receipt.state === "failed" && this.files.length === 1 && item.error === this.receipt.error);
+    return `<small class="materialRegFileStatus" data-material-registration-file="${h(file.fileId)}" data-rag-status="${h(item.status)}" ${recovering ? "data-checking" : ""}>${label}${showInlineError ? " · " + h(item.error) : ""}</small>${recoveryDetail(item)}`;
   }
 
   markup(uploadBusy) {
@@ -245,7 +247,8 @@ export class MaterialRegistration {
     } else if (state === "completed") {
       heading = `${eligible}件の登録が完了しました`;
       const superseded = this.receipt.files.filter(file => file.supersededBy).length;
-      detail = superseded ? `このうち${superseded}件は、登録完了後に別の受付で差し替えまたは削除されました。` : `登録した${eligible}件はRAG検索で確認できました。`;
+      detail = superseded ? `このうち${superseded}件は、登録完了後に別の受付で差し替えまたは削除されました。`
+        : `登録した${eligible}件はRAG検索で確認でき、一時JSONLファイルも自動削除されました。`;
       if (excluded) detail += `対象外の${excluded}件は含まれていません。`;
     } else if (state === "failed") {
       heading = failureHeading(r);

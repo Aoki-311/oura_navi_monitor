@@ -108,10 +108,41 @@ def test_durable_completion_is_observed_again_on_repeat_confirmation(flow):
 
 
 @pytest.mark.parametrize("flow", ["existing", "single", "multi", "legacy"])
-@pytest.mark.parametrize("hit", [True, False])
-def test_folder_reopen_and_repeat_confirmation_reject_the_same_changed_manifest(flow, hit, monkeypatch):
+def test_completed_registration_deletes_temporary_manifest_and_stays_registered(flow, monkeypatch):
     svc, cloud, batch, confirm = ready_registration(flow)
+    manifests_before = [p for p in cloud.storage.generations if p.endswith("/manifest.jsonl")]
+    assert manifests_before
     assert run(svc, LIB, ACTOR, batch, terminal)["state"] == "completed"
+    manifests_after = [p for p in cloud.storage.generations if p.endswith("/manifest.jsonl")]
+    assert manifests_after == []
+    monkeypatch.setattr("app.repositories.material_registration.RegistrationCloud", lambda *_: cloud)
+    owner = paths(LIB, ACTOR).rsplit("/", 1)[-1]
+    facts = receipt_files(None, LIB, owner, batch)
+    path = LIB.folder + "/proof.pdf"
+    (name, generation), fact = next(item for item in facts.items() if item[0][0] == path)
+    assert fact["manifest_version"] is None
+    row = {"path": name, "generation": generation, "docIds": [fact["approved_row"]["id"]]}
+    catalog = MaterialCatalog(nullcontext)
+    assert catalog._receipt_state(LIB, row, [fact], inventory=cloud.final_inventory())["registrationStatus"] == "registered"
+    reopened = svc.get(LIB, ACTOR, batch)
+    assert reopened["state"] == "completed"
+    assert confirm() == (reopened, False)
+
+
+@pytest.mark.parametrize("flow", ["existing", "single", "multi", "legacy"])
+@pytest.mark.parametrize("hit", [True, False])
+def test_folder_reopen_and_repeat_confirmation_reject_the_same_changed_manifest_for_historical_receipt(flow, hit, monkeypatch):
+    svc, cloud, batch, confirm = ready_registration(flow)
+    manifests_before = {p: g for p, g in cloud.storage.generations.items() if p.endswith("/manifest.jsonl")}
+    assert run(svc, LIB, ACTOR, batch, terminal)["state"] == "completed"
+    # Simulate a historical receipt created before automatic manifest cleanup.
+    cloud.storage.generations.update(manifests_before)
+    with svc.context(LIB, ACTOR, batch) as ctx:
+        record, version = ctx.read()
+        record.pop("manifestCleaned", None)
+        for entry in record["entries"].values():
+            entry.pop("manifestCleaned", None)
+        assert ctx.write(record, version)
     monkeypatch.setattr("app.repositories.material_registration.RegistrationCloud", lambda *_: cloud)
     owner = paths(LIB, ACTOR).rsplit("/", 1)[-1]
     facts = receipt_files(None, LIB, owner, batch)
@@ -151,14 +182,18 @@ def test_partial_legacy_manifest_never_certifies_a_file_outside_its_row_set(old_
     cloud.op_state = "done"
     cloud.docs[second["id"]] = second
     cloud.search_hits.add(second["id"])
+    manifests_before = {p: g for p, g in cloud.storage.generations.items() if p.endswith("manifest.jsonl")}
     assert run(svc, LIB, ACTOR, batch, terminal)["state"] == "completed"
-    if old_receipt:
-        # A previously released worker did not pin the earlier subset.
-        with svc.context(LIB, ACTOR, batch) as ctx:
-            record, generation = ctx.read()
+    # Simulate a historical receipt created before automatic manifest cleanup.
+    cloud.storage.generations.update(manifests_before)
+    with svc.context(LIB, ACTOR, batch) as ctx:
+        record, generation = ctx.read()
+        record.pop("manifestCleaned", None)
+        if old_receipt:
+            # A previously released worker did not pin the earlier subset.
             del record["entries"][keys[0]]["priorManifest"]
-            assert ctx.write(record, generation)
-    else:
+        assert ctx.write(record, generation)
+    if not old_receipt:
         cloud.storage.generations[prior_path] = "998"
     view = svc.get(LIB, ACTOR, batch)
     assert [f["status"] for f in view["files"]] == ["failed", "verified"]
@@ -172,6 +207,7 @@ def test_legacy_preparing_receipt_cannot_show_a_verified_file_without_its_manife
     with svc.context(LIB, ACTOR, batch) as ctx:
         record, generation = ctx.read()
         record["phase"] = "preparing"
+        record.pop("manifestCleaned", None)
         del record["manifestGeneration"]
         key, sibling = record["entries"]
         record["entries"][sibling]["status"] = "pending"
@@ -270,7 +306,16 @@ def test_only_a_committed_successor_explains_the_absent_approved_source(flow, mo
 @pytest.mark.parametrize("flow", ["existing", "single", "multi", "legacy"])
 def test_changed_manifest_is_reported_even_if_vertex_cannot_be_read(flow, monkeypatch):
     service, cloud, batch, confirm = ready_registration(flow)
+    manifests_before = {p: g for p, g in cloud.storage.generations.items() if p.endswith("/manifest.jsonl")}
     assert run(service, LIB, ACTOR, batch, terminal)["state"] == "completed"
+    # Simulate a historical receipt created before automatic manifest cleanup.
+    cloud.storage.generations.update(manifests_before)
+    with service.context(LIB, ACTOR, batch) as ctx:
+        record, version = ctx.read()
+        record.pop("manifestCleaned", None)
+        for entry in record["entries"].values():
+            entry.pop("manifestCleaned", None)
+        assert ctx.write(record, version)
     monkeypatch.setattr("app.repositories.material_registration.RegistrationCloud", lambda *_: cloud)
     path = LIB.folder + "/proof.pdf"
     owner = paths(LIB, ACTOR).rsplit("/", 1)[-1]
@@ -321,3 +366,28 @@ def test_old_directory_selection_uses_exact_confirmed_generation_without_a_folde
     assert row["approvedDocumentId"] == "old-doc" and row["approvedGeneration"] == "21"
     assert row["sourceStatus"] == ("present" if present else "missing")
     assert row["generation"] == ("37" if present else "21") and not row["documentId"]
+
+
+def test_storage_delete_manifest_uses_generation_precondition_and_rejects_non_manifests():
+    from types import SimpleNamespace
+    from app.repositories.material_storage import MaterialStorage
+
+    calls = []
+
+    class FakeHttp:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        def delete(self, url, *, params, timeout):
+            calls.append((url, params))
+            return SimpleNamespace(status_code=self.status_code, raise_for_status=lambda: None)
+
+    manifest = f"_monitor_uploads/v1/{LIB.bu}/{LIB.id}/owner/registrations/b/h/manifest.jsonl"
+    assert MaterialStorage(FakeHttp(204), LIB).delete_manifest(manifest, "99") is True
+    assert calls[-1][1] == {"ifGenerationMatch": "99"}
+    assert MaterialStorage(FakeHttp(404), LIB).delete_manifest(manifest, "99") is False
+    assert MaterialStorage(FakeHttp(412), LIB).delete_manifest(manifest, "99") is False
+    with pytest.raises(ValueError):
+        MaterialStorage(FakeHttp(204), LIB).delete_manifest(LIB.folder + "/real.pdf", "99")
+    with pytest.raises(ValueError):
+        MaterialStorage(FakeHttp(204), LIB).delete_manifest(manifest, "not-a-gen")

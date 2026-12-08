@@ -386,6 +386,8 @@ service_account.Credentials.from_service_account_file = staticmethod(lambda _pat
 def _run(
     harness: ActivationHarness, **environment: str
 ) -> subprocess.CompletedProcess[str]:
+    if os.name == "nt":
+        pytest.skip("POSIX bash script test (runs on Linux Cloud Build)")
     return subprocess.run(
         harness.arguments,
         cwd=ROOT,

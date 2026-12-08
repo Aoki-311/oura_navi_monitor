@@ -110,6 +110,8 @@ def _validate_integrity(payload: dict[str, Any]) -> None:
 
 
 def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)

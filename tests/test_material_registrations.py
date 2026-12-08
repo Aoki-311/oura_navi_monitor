@@ -73,6 +73,13 @@ class Store:
     def metadata(self, path):
         return {"generation": self.generations[path]} if path in self.generations else None
 
+    def delete_manifest(self, path, generation):
+        with self.lock:
+            if not path.endswith("/manifest.jsonl") or self.generations.get(path) != str(generation):
+                return False
+            del self.generations[path]
+            return True
+
 
 class Cloud:
     def __init__(self):

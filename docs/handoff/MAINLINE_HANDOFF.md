@@ -60,7 +60,7 @@
 | 本轮交接文档 | docs/handoff/MAINLINE_HANDOFF.md |
 | 本轮查询证据 | [验收摘要](EVIDENCE_INDEX.md)及[云端状态](CURRENT_STATE.md) |
 
-从 GitHub ZIP 解压后，以解压目录为项目根。先读根目录 START_HERE.md，通过 restore_git.py 核对文件并恢复 Git 元数据。原电脑采用外置 APFS 工作区，另一台电脑可按自己的已授权目录继续。
+从 GitHub ZIP 解压后，以解压目录为项目根。先读根目录 START_HERE.md，通过 restore_git.py 核对文件并恢复 Git 元数据。本地开发统一使用 **Windows（PowerShell）**，云端 CI/CD 与运行环境为 **Linux（Cloud Build / Cloud Run）**。
 
 ### 2.3 云端组成
 
@@ -408,7 +408,7 @@ MisW 先以五库文档问答验质量与检索时延。产品身份／别名和
 6. 切换后继续读实际路由和必要检查，再执行批准范围内的专用资料验收。
 7. 回补与性能等后续主线按 H07–H10 顺序推进，避免在资料发布中附带更新人员名单。
 
-在新电脑由用户通过安全渠道提供已授权的本地凭据，再通过命令级 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` 或工具的 `--credential-file` 使用，路径由该电脑的用户授权确定，启动方式见 START_HERE.md。凭据内容保持在原处，文档与构建源码不包含密钥。云端进程使用自身运行账号。
+在 Windows 开发机上由用户通过安全渠道提供已授权的本地凭据，再通过命令级 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` 或工具的 `--credential-file` 使用，路径由该电脑的用户授权确定，启动方式见 START_HERE.md。凭据内容保持在原处，文档与构建源码不包含密钥。云端进程使用自身运行账号。
 
 当前已授权的是推送修复、服务级常驻 1 与 0% candidate 构建。正式切流、启用换版／删除、改生产资料、改名单和 IAP 需按用户后续明确指示执行。本轮文档整理只做只读状态核对。
 
