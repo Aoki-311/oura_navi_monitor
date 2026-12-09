@@ -1,11 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="OurA Navi">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="OurA-Navi ユーザーモニター">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1e61db"/>
-      <stop offset="100%" stop-color="#02a678"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#192a43"/>
+      <stop offset="100%" stop-color="#0d1a2d"/>
+    </linearGradient>
+    <linearGradient id="strokeGrad" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3cd7b4"/>
+      <stop offset="55%" stop-color="#29b8d4"/>
+      <stop offset="100%" stop-color="#4f7cff"/>
+    </linearGradient>
+    <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3898ff" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#24b8ae" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0d1a2d" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#g)"/>
-  <path d="M20 38c3-8 8-12 12-12s8 4 12 12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="32" cy="22" r="4" fill="#fff"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#tile)" stroke="#5b789b" stroke-opacity="0.55" stroke-width="1.5"/>
+  <path d="M13 48 C18 33 21 29 25 32 C29 35 31 37 35 30 C39 22 43 17 47 18 L51 22 L51 50 L13 50 Z" fill="url(#areaGrad)"/>
+  <path d="M13 48 C18 33 21 29 25 32 C29 35 31 37 35 30 C39 22 43 17 47 18 L51 22" fill="none" stroke="url(#strokeGrad)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="46" cy="18" r="4.2" fill="#ffffff"/>
 </svg>

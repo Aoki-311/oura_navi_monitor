@@ -575,7 +575,7 @@ async function render({ focusMain = false, focusCohort = false, requestedState =
     renderedUrl = dashboardUrl(state);
   }
   renderDateRange(navigation ? stateFromUrl() : state);
-  document.title = `${pageTitle(state.page)} | OurA Navi User Analytics`;
+  document.title = `${pageTitle(state.page)} | OurA-Navi ユーザーモニター`;
   document.querySelectorAll(".mainNav [data-page]").forEach((button) => {
     const active = button.dataset.page === state.page;
     button.classList.toggle("isActive", active);
