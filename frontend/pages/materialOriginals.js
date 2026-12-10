@@ -99,11 +99,11 @@ export class MaterialOriginals {
     if (prefix !== this.prefix) { this.prefix = prefix; this.selected.clear(); this.proposal = null; }
   }
 
-  reconcile(files) {
+  reconcile(files, { anyFolder = false } = {}) {
     const current = new Map(files.map(f => [f.path, f]));
     for (const [path, generation] of this.selected) {
       const file = current.get(path);
-      if (!file || !this.eligible(file) || generation !== file.generation) {
+      if (!file || !this.eligible(file, { anyFolder }) || generation !== file.generation) {
         this.selected.delete(path);
         this.proposal = null;
       }

@@ -138,6 +138,7 @@ export class MaterialsPage {
     this.updatesDateControl = null;
     this.updatesRequestSeq = 0;
     this.updatesPopoverOpenOnPointerDown = false;
+    this.deferredRenderPending = false;
     this.newFolderModal = null;
     this.searchTimer = null;
     this.searchController = null;
@@ -279,8 +280,12 @@ export class MaterialsPage {
   canEditMode() {
     return !this.registrationReadOnlyReason && Boolean(this.uploadLimits?.mutationEnabled || this.originalLimits?.canRegister);
   }
+  isNavigationLocked() {
+    return Boolean(this.deleteModal?.executing || this.uploads.view?.busy);
+  }
 
   async selectBu(bu) {
+    if (this.isNavigationLocked()) return;
     this.folderChecks?.close();
     clearTimeout(this.listingTimer);
     clearTimeout(this.searchTimer);
@@ -329,6 +334,7 @@ export class MaterialsPage {
   }
 
   selectLibrary(id) {
+    if (this.isNavigationLocked()) return;
     const lib = this.libraries.find(row => row.id === id && row.bu === this.bu);
     if (!lib) return;
     if (this.library?.id === lib.id && this.library?.bu === this.bu) return;
@@ -405,9 +411,14 @@ export class MaterialsPage {
       else if (current.has(path) || file.mutationAction === "delete") current.set(path, file);
     }
     this.listing.files = [...current.values()];
-    this.originals.reconcile(this.listing.files);
-    this.reconcileEditSelection();
     const st = this.state();
+    if (st?.searchScope === "library") {
+      this.originals.reconcile(st.librarySearch?.files || [], { anyFolder: true });
+    } else {
+      this.originals.reconcile(this.listing.files);
+    }
+    this.reconcileEditSelection();
+    if (this.updatesModal) return;
     const countsChanged = previous.some(file => {
       const next = changes.get(file.path);
       return Boolean(next) && isRegisteredDisplay(file) !== isRegisteredDisplay(next);
@@ -514,7 +525,23 @@ export class MaterialsPage {
 
   render() {
     if (this.signal.aborted || !this.host?.isConnected) return;
+    const openCalendarPopup = this.updatesModal && this.host.querySelector("[data-range-popup]:popover-open");
+    if (openCalendarPopup) {
+      // Defer background renders while the user is actively picking dates so the calendar popover stays open.
+      if (!this.deferredRenderPending) {
+        this.deferredRenderPending = true;
+        openCalendarPopup.addEventListener("toggle", () => {
+          if (this.deferredRenderPending && !openCalendarPopup.matches(":popover-open")) {
+            this.deferredRenderPending = false;
+            this.render();
+          }
+        }, { once: true, signal: this.signal });
+      }
+      return;
+    }
+    this.deferredRenderPending = false;
     const l = this.library;
+    const navLocked = this.isNavigationLocked();
     const focused = this.host.contains(document.activeElement) && document.activeElement.matches("[data-material-filter-query], [data-material-new-folder-input]") ? document.activeElement : null;
     const active = this.host.contains(document.activeElement) && document.activeElement;
     const attr = active && active.getAttributeNames().find(name => name.startsWith("data-material-original") || name.startsWith("data-original-") || name.startsWith("data-material-edit-"));
@@ -524,7 +551,7 @@ export class MaterialsPage {
     const cursor = focused && { id: focused.id, start: focused.selectionStart, end: focused.selectionEnd };
     const nav = this.bu && this.libraries.length
       ? `<div class="materialLibTabs" role="group" aria-label="ライブラリ">${this.libraries.map(row =>
-          button('data-material-library="' + h(row.id) + '" aria-pressed="' + (l?.id === row.id) + '"', row.folder, "materialLibTab")).join("")}</div>`
+          button('data-material-library="' + h(row.id) + '" aria-pressed="' + (l?.id === row.id) + '"', row.folder, "materialLibTab", navLocked && l?.id !== row.id)).join("")}</div>`
       : "";
     const activeState = this.state();
     const detailFile = this.detailPath && this.originals
@@ -542,7 +569,7 @@ export class MaterialsPage {
         <div class="materialBuRow">
           <div class="materialBuLeft">
             <span class="materialBuLabel">BU</span>
-            <div class="materialBuSeg" role="group" aria-label="BU選択">${["lcs", "misw"].map(id => button('data-material-bu="' + id + '" aria-pressed="' + (id === this.bu) + '"', id === "lcs" ? "LCS" : "MisW", "materialBuBtn")).join("")}</div>
+            <div class="materialBuSeg" role="group" aria-label="BU選択">${["lcs", "misw"].map(id => button('data-material-bu="' + id + '" aria-pressed="' + (id === this.bu) + '"', id === "lcs" ? "LCS" : "MisW", "materialBuBtn", navLocked && id !== this.bu)).join("")}</div>
           </div>
           ${updatesBtn}
         </div>
@@ -959,6 +986,7 @@ export class MaterialsPage {
         complete: data.complete !== false,
         seq,
       };
+      this.originals?.reconcile(state.librarySearch.files, { anyFolder: true });
       this.reconcileEditSelection();
       this.render();
     } catch (e) {

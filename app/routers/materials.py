@@ -175,24 +175,21 @@ def _in_date_range(value: str | None, start_dt: datetime | None, end_dt: datetim
 
 
 def _collect_summaries(list_page, list_key: str, *, max_items: int, max_pages: int,
-                       start_dt: datetime | None, end_dt: datetime | None, early_stop_grace_days: int = 0):
+                       start_dt: datetime | None, end_dt: datetime | None):
     """Collect reverse-chronological receipt summaries, skipping out-of-range dates without reading bodies."""
     matched = []
     cursor = ""
     seen_cursors = set()
-    stop_before = (start_dt - timedelta(days=early_stop_grace_days)) if start_dt is not None else None
     for _ in range(max_pages):
         page = list_page(cursor)
         rows = page.get(list_key, [])
         stop = False
         for row in rows:
             dt = _parse_iso_utc(row.get("updatedAt"))
-            if stop_before is not None and dt is not None and dt < stop_before:
+            if start_dt is not None and dt is not None and dt < start_dt:
                 stop = True
                 break
             if end_dt is not None and dt is not None and dt >= end_dt:
-                continue
-            if start_dt is not None and dt is not None and dt < start_dt and early_stop_grace_days == 0:
                 continue
             matched.append(row)
             if len(matched) >= max_items:
@@ -245,7 +242,7 @@ def recent_updates(bu: BU,
                     batches = _collect_summaries(
                         lambda c: uploads.list(lib, owner, c), "batches",
                         max_items=per_source_limit, max_pages=max_pages,
-                        start_dt=start_dt, end_dt=end_dt, early_stop_grace_days=2 if date_filtered else 0,
+                        start_dt=start_dt, end_dt=end_dt,
                     )
                     for summary in batches:
                         bid = summary.get("batchId")

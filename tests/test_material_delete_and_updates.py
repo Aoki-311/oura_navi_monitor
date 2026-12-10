@@ -503,13 +503,63 @@ def test_recent_updates_filters_by_jst_date_range_and_skips_out_of_range_bodies(
     assert resp.status_code == 200
     entries = resp.json()["entries"]
     assert [e["id"] for e in entries] == [f"upload:{bid_dec10}"]
-    assert bid_dec01 not in fetched_batches  # Stopped early without reading old receipt body
+    assert bid_dec09 not in fetched_batches  # Stopped immediately at out-of-range JST boundary
+    assert bid_dec01 not in fetched_batches
 
     bad = client.get(
         "/api/admin/materials/recent-updates",
         params={"bu": "lcs", "start_date": "2026-12-10", "end_date": "2026-12-09"},
     )
     assert bad.status_code == 400
+
+
+def test_list_gcs_deletes_paginates_all_pages_and_uses_start_offset():
+    prefix = f"_monitor_uploads/v1/{LIB.bu}/{LIB.id}/gcs-deletes/"
+    n1 = f"{prefix}2026-12-01T01-00-00.000000Z_old.json"
+    n2 = f"{prefix}2026-12-10T02-00-00.000000Z_new.json"
+    list_calls = []
+
+    class PagedHttp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None, timeout=None):
+            if params and params.get("alt") == "media":
+                name = unquote(url.rsplit("/o/", 1)[1])
+                rec = {
+                    "id": "new" if name == n2 else "old",
+                    "libraryId": LIB.id,
+                    "updatedAt": "2026-12-10T02:00:00Z" if name == n2 else "2026-12-01T01:00:00Z",
+                    "files": [],
+                }
+                return SimpleNamespace(status_code=200, json=lambda r=rec: r)
+            list_calls.append(dict(params or {}))
+            if not (params or {}).get("pageToken"):
+                return SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                    json=lambda: {"items": [{"name": n1}], "nextPageToken": "page-2"},
+                )
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"items": [{"name": n2}], "nextPageToken": ""},
+            )
+
+    catalog = MaterialCatalog(sessions=PagedHttp)
+    all_rows = catalog.list_gcs_deletes(LIB, limit=1)
+    assert [r["id"] for r in all_rows] == ["new"]
+    assert len(list_calls) == 2
+
+    list_calls.clear()
+    start_dt = datetime(2026, 12, 9, 15, 0, 0, tzinfo=timezone.utc)
+    end_dt = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    filtered = catalog.list_gcs_deletes(LIB, limit=10, start_dt=start_dt, end_dt=end_dt)
+    assert [r["id"] for r in filtered] == ["new"]
+    assert list_calls[0].get("startOffset") == f"{prefix}2026-12-09T15-00-00"
 
 
 def test_inflight_waiting_file_blocked_and_empty_folder_placeholder_cleaned():

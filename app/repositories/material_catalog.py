@@ -1402,11 +1402,31 @@ class MaterialCatalog:
 
         try:
             with self.sessions() as http:
-                page = self._objects(http, lib, prefix, "")
-                names = [
-                    item["name"] for item in page.get("items", [])
-                    if item["name"].endswith(".json") and name_in_bounds(item["name"])
-                ]
+                names = []
+                page_token = ""
+                seen_tokens = set()
+                start_offset = f"{prefix}{start_dt.strftime('%Y-%m-%dT%H-%M-%S')}" if start_dt is not None else ""
+                while True:
+                    params = {"prefix": prefix, "fields": "items(name),nextPageToken", "maxResults": 1000}
+                    if page_token:
+                        params["pageToken"] = page_token
+                    elif start_offset:
+                        params["startOffset"] = start_offset
+                    list_resp = http.get(
+                        f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o",
+                        params=params,
+                        timeout=(3, 8),
+                    )
+                    list_resp.raise_for_status()
+                    page = list_resp.json()
+                    for item in page.get("items", []):
+                        name = item.get("name", "")
+                        if name.endswith(".json") and name_in_bounds(name):
+                            names.append(name)
+                    page_token = page.get("nextPageToken") or ""
+                    if not page_token or page_token in seen_tokens:
+                        break
+                    seen_tokens.add(page_token)
                 names.sort(reverse=True)
                 for name in names[:limit]:
                     resp = http.get(
