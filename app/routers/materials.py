@@ -1,6 +1,7 @@
 """Administrator endpoints for the Monitor materials tab."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -124,13 +125,102 @@ def _build_actor_directory(settings: Settings, current_email: str, directory=Non
     return resolve
 
 
+JST = timezone(timedelta(hours=9))
+
+
+def _parse_jst_date_bounds(start_date: str | None, end_date: str | None) -> tuple[datetime | None, datetime | None]:
+    start_dt = None
+    end_dt = None
+    if start_date:
+        try:
+            y, m, d = (int(part) for part in start_date.split("-"))
+            start_dt = datetime(y, m, d, 0, 0, 0, tzinfo=JST).astimezone(timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(400, "開始日の形式を確認してください。") from exc
+    if end_date:
+        try:
+            y, m, d = (int(part) for part in end_date.split("-"))
+            end_dt = (datetime(y, m, d, 0, 0, 0, tzinfo=JST) + timedelta(days=1)).astimezone(timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(400, "終了日の形式を確認してください。") from exc
+    if start_dt and end_dt and start_dt >= end_dt:
+        raise HTTPException(400, "開始日は終了日以前の日付を指定してください。")
+    return start_dt, end_dt
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _in_date_range(value: str | None, start_dt: datetime | None, end_dt: datetime | None) -> bool:
+    if start_dt is None and end_dt is None:
+        return True
+    dt = _parse_iso_utc(value)
+    if dt is None:
+        return False
+    if start_dt is not None and dt < start_dt:
+        return False
+    if end_dt is not None and dt >= end_dt:
+        return False
+    return True
+
+
+def _collect_summaries(list_page, list_key: str, *, max_items: int, max_pages: int,
+                       start_dt: datetime | None, end_dt: datetime | None, early_stop_grace_days: int = 0):
+    """Collect reverse-chronological receipt summaries, skipping out-of-range dates without reading bodies."""
+    matched = []
+    cursor = ""
+    seen_cursors = set()
+    stop_before = (start_dt - timedelta(days=early_stop_grace_days)) if start_dt is not None else None
+    for _ in range(max_pages):
+        page = list_page(cursor)
+        rows = page.get(list_key, [])
+        stop = False
+        for row in rows:
+            dt = _parse_iso_utc(row.get("updatedAt"))
+            if stop_before is not None and dt is not None and dt < stop_before:
+                stop = True
+                break
+            if end_dt is not None and dt is not None and dt >= end_dt:
+                continue
+            if start_dt is not None and dt is not None and dt < start_dt and early_stop_grace_days == 0:
+                continue
+            matched.append(row)
+            if len(matched) >= max_items:
+                stop = True
+                break
+        if stop:
+            break
+        cursor = page.get("nextPageToken") or ""
+        if not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+    return matched
+
+
 @router.get("/recent-updates")
-def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Depends(require_admin),
+def recent_updates(bu: BU,
+                   start_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+                   end_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+                   settings: Settings = Depends(get_settings), admin=Depends(require_admin),
                    catalog=Depends(material_catalog), uploads=Depends(material_uploads),
                    registrations=Depends(material_registrations), mutations=Depends(material_mutations),
                    directory=Depends(optional_user_directory)):
     """Aggregate recent upload, registration and deletion history across all admins and libraries in one BU."""
     log = logging.getLogger(__name__)
+    start_dt, end_dt = _parse_jst_date_bounds(start_date, end_date)
+    date_filtered = start_dt is not None or end_dt is not None
+    per_source_limit = 40 if date_filtered else 8
+    max_pages = 5 if date_filtered else 1
     libs = [lib for lib in CATALOG.values() if lib.bu == bu]
     actor = admin.email
     current_digest = sha256(actor.strip().lower().encode()).hexdigest()
@@ -152,7 +242,11 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
             actor_name, actor_email = resolve_actor(owner)
             if settings.material_storage_upload_enabled:
                 try:
-                    batches = uploads.list(lib, owner, "").get("batches", [])[:8]
+                    batches = _collect_summaries(
+                        lambda c: uploads.list(lib, owner, c), "batches",
+                        max_items=per_source_limit, max_pages=max_pages,
+                        start_dt=start_dt, end_dt=end_dt, early_stop_grace_days=2 if date_filtered else 0,
+                    )
                     for summary in batches:
                         bid = summary.get("batchId")
                         if not bid:
@@ -168,6 +262,9 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                                        else registrations.get(lib, owner, UUID(bid), read_only=True))
                             except Exception:
                                 reg = None
+                        updated_at = (reg or {}).get("updatedAt") or batch.get("updatedAt") or summary.get("updatedAt") or ""
+                        if date_filtered and not _in_date_range(updated_at, start_dt, end_dt):
+                            continue
                         reg_by_id = {f.get("fileId"): f for f in (reg or {}).get("files", [])}
                         files_out = []
                         for f in batch.get("files", []):
@@ -191,7 +288,7 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                             overall = "running"
                         items.append({
                             "id": f"upload:{bid}",
-                            "updatedAt": (reg or {}).get("updatedAt") or batch.get("updatedAt") or "",
+                            "updatedAt": updated_at,
                             "libraryId": lib.id,
                             "libraryFolder": lib.folder,
                             "action": "add",
@@ -205,7 +302,11 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                     log.warning("recent-updates upload scan failed for %s (%s)", lib.id, type(exc).__name__)
             if settings.material_registration_enabled:
                 try:
-                    receipts = registrations.list_existing(lib, owner, "").get("receipts", [])[:8]
+                    receipts = _collect_summaries(
+                        lambda c: registrations.list_existing(lib, owner, c), "receipts",
+                        max_items=per_source_limit, max_pages=max_pages,
+                        start_dt=start_dt, end_dt=end_dt,
+                    )
                     for summary in receipts:
                         bid = summary.get("batchId")
                         if not bid:
@@ -214,6 +315,9 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                             rec = (read_reg(lib, owner, UUID(bid), existing_only=True) if callable(read_reg)
                                    else registrations.get(lib, owner, UUID(bid), existing_only=True, read_only=True))
                         except Exception:
+                            continue
+                        updated_at = rec.get("updatedAt") or summary.get("updatedAt") or ""
+                        if date_filtered and not _in_date_range(updated_at, start_dt, end_dt):
                             continue
                         files_out = [
                             {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
@@ -224,7 +328,7 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                         overall = "completed" if st == "completed" else "failed" if st == "failed" else "running"
                         items.append({
                             "id": f"existing:{bid}",
-                            "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                            "updatedAt": updated_at,
                             "libraryId": lib.id,
                             "libraryFolder": lib.folder,
                             "action": "register",
@@ -238,7 +342,11 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                     log.warning("recent-updates existing scan failed for %s (%s)", lib.id, type(exc).__name__)
             if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
                 try:
-                    ops = mutations.list(lib, owner, "").get("operations", [])[:8]
+                    ops = _collect_summaries(
+                        lambda c: mutations.list(lib, owner, c), "operations",
+                        max_items=per_source_limit, max_pages=max_pages,
+                        start_dt=start_dt, end_dt=end_dt,
+                    )
                     for summary in ops:
                         oid = summary.get("operationId")
                         if not oid:
@@ -246,6 +354,9 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                         try:
                             rec = read_mut(lib, owner, UUID(oid)) if callable(read_mut) else mutations.get(lib, owner, UUID(oid))
                         except Exception:
+                            continue
+                        updated_at = rec.get("updatedAt") or summary.get("updatedAt") or ""
+                        if date_filtered and not _in_date_range(updated_at, start_dt, end_dt):
                             continue
                         files_out = [
                             {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
@@ -257,7 +368,7 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                         overall = "completed" if st in {"completed", "restored"} else "failed" if st == "failed" else "running"
                         items.append({
                             "id": f"mutation:{oid}",
-                            "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                            "updatedAt": updated_at,
                             "libraryId": lib.id,
                             "libraryFolder": lib.folder,
                             "action": rec.get("action", "delete"),
@@ -270,11 +381,22 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                 except Exception as exc:
                     log.warning("recent-updates mutation scan failed for %s (%s)", lib.id, type(exc).__name__)
         if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
-            for rec in catalog.list_gcs_deletes(lib, limit=15):
+            gcs_limit = 40 if date_filtered else 15
+            try:
+                gcs_rows = (
+                    catalog.list_gcs_deletes(lib, limit=gcs_limit, start_dt=start_dt, end_dt=end_dt)
+                    if date_filtered else catalog.list_gcs_deletes(lib, limit=gcs_limit)
+                )
+            except TypeError:
+                gcs_rows = catalog.list_gcs_deletes(lib, limit=gcs_limit)
+            for rec in gcs_rows:
+                updated_at = rec.get("updatedAt", "")
+                if date_filtered and not _in_date_range(updated_at, start_dt, end_dt):
+                    continue
                 del_name, del_email = resolve_actor(rec.get("actor") or "")
                 items.append({
                     "id": f"gcs-delete:{rec.get('id', '')}",
-                    "updatedAt": rec.get("updatedAt", ""),
+                    "updatedAt": updated_at,
                     "libraryId": lib.id,
                     "libraryFolder": lib.folder,
                     "action": "delete",
@@ -292,7 +414,8 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
             for chunk in pool.map(collect_library, libs):
                 entries.extend(chunk)
     entries.sort(key=lambda row: row.get("updatedAt") or "", reverse=True)
-    return {"bu": bu, "entries": entries[:80]}
+    max_entries = 200 if date_filtered else 80
+    return {"bu": bu, "entries": entries[:max_entries]}
 
 
 @router.get("/{library}/folders")

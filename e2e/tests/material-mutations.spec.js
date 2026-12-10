@@ -55,6 +55,12 @@ async function setupMutationApi(page, options = {}) {
       });
     }
     if (parts[0] === "recent-updates") {
+      api.recentUpdatesQueries = api.recentUpdatesQueries || [];
+      api.recentUpdatesQueries.push({
+        bu: url.searchParams.get("bu"),
+        start_date: url.searchParams.get("start_date") || "",
+        end_date: url.searchParams.get("end_date") || "",
+      });
       return send({ bu: "lcs", entries: api.recentUpdates });
     }
     expect(parts[0]).toBe(lib.id);
@@ -89,6 +95,7 @@ async function setupMutationApi(page, options = {}) {
       return send({ receipts: [], nextPageToken: "" });
     }
     if (parts[1] === "uploads") {
+      if (typeof api.onUploads === "function") return api.onUploads(req, url, parts, send);
       return send({ batches: [], nextPageToken: "" });
     }
     if (parts[1] === "delete-preview") {
@@ -462,4 +469,144 @@ test("cross-folder library search, detail preview/download links, and new folder
   await expect(page.getByRole("heading", { name: "09_テスト資料", exact: true })).toBeVisible();
   await expect(page.locator(".materialFlashNotice")).toContainText("フォルダ「09_テスト資料」を作成しました。");
   expect(api.createdFolders).toEqual([{ parent: `${lib.folder}/01_製品フォルダ/sub`, name: "09_テスト資料" }]);
+});
+
+test("silent initial upload history never flashes completed receipts, updates modal has zero horizontal overflow with calendar filter, and cross-folder search supports RAG registration", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const oldBatchId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const oldFileId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const longPath = "product_knowledge/01_血糖計/06_メディセーフフィットプロIII/01_カタログ/メディセーフフィットプロIII_総合カタログ_2026年改訂版_営業配布用_非常に長いファイル名テスト.pdf";
+  const api = await setupMutationApi(page, {
+    searchResults: [
+      {
+        name: "未登録サブ資料.pdf",
+        path: `${lib.folder}/01_製品フォルダ/sub/未登録サブ資料.pdf`,
+        folder: `${lib.folder}/01_製品フォルダ/sub`,
+        generation: "901",
+        size: 4096,
+        registrationStatus: "eligible",
+      },
+    ],
+    recentUpdates: [
+      {
+        id: "entry-long",
+        updatedAt: "2026-12-10T01:23:00Z",
+        libraryId: lib2.id,
+        libraryFolder: lib2.folder,
+        action: "add",
+        state: "completed",
+        actorName: "青木 太郎",
+        actorEmail: "aoki@tc.terumo.co.jp",
+        fileCount: 2,
+        files: [
+          { path: longPath, name: longPath.split("/").pop(), status: "verified", error: "" },
+          { path: "product_knowledge/07_HRジョイント関連/04_パルスオキシメーター/01_カタログ/26T264_パルスオキシメーター総合案内.pdf", name: "26T264_パルスオキシメーター総合案内.pdf", status: "verified", error: "" },
+        ],
+      },
+    ],
+    onUploads: async (_req, _url, parts, send) => {
+      if (!parts[2]) {
+        return send({
+          batches: [{
+            batchId: oldBatchId, library: lib.id, bu: lib.bu, mode: "add", prefix: lib.folder,
+            state: "awaiting_confirmation", updatedAt: "2026-12-09T01:00:00Z", fileCount: 1, uploadedCount: 1,
+          }],
+          nextPageToken: "",
+        });
+      }
+      if (!parts[3]) {
+        return send({
+          batchId: oldBatchId, library: lib.id, bu: lib.bu, mode: "add", prefix: lib.folder,
+          state: "awaiting_confirmation", updatedAt: "2026-12-09T01:00:00Z",
+          files: [{ fileId: oldFileId, relativePath: "old.pdf", targetPath: `${lib.folder}/old.pdf`, status: "uploaded", generation: "111", size: 100 }],
+        });
+      }
+      if (parts[3] === "registration") {
+        // Simulate real network latency between batch read and registration read.
+        await new Promise(r => setTimeout(r, 150));
+        return send({
+          batchId: oldBatchId, library: lib.id, bu: lib.bu, state: "completed",
+          files: [{ fileId: oldFileId, path: `${lib.folder}/old.pdf`, status: "verified", generation: "111", documentId: "doc-old-1" }],
+          error: "", retryable: false,
+        });
+      }
+      return send({ batches: [], nextPageToken: "" });
+    },
+  });
+
+  await page.goto("/dashboard?page=materials");
+  // Attach MutationObserver BEFORE selecting BU so even a 1-frame flash of .materialUploads is caught.
+  await page.evaluate(() => {
+    window.__sawMaterialUploads = false;
+    const obs = new MutationObserver(() => {
+      if (document.querySelector(".materialUploads")) window.__sawMaterialUploads = true;
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+  });
+  await page.locator('[data-material-bu="lcs"]').click();
+  await expect(page.getByRole("heading", { name: lib.folder, exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.__sawMaterialUploads)).toBe(false);
+  await expect(page.locator(".materialUploads")).toHaveCount(0);
+
+  // Open 更新履歴 modal on 1920px wide monitor: responsive width, ZERO horizontal scrollbar, right metadata visible
+  await page.locator("[data-material-updates-open]").click();
+  const modal = page.locator("[data-material-updates-modal]");
+  await expect(modal).toBeVisible();
+  const desktopMetrics = await modal.evaluate(el => {
+    const scroll = el.querySelector(".materialModalScroll");
+    const actor = el.querySelector("[data-update-actor]");
+    const state = el.querySelector(".materialUpdateFileState");
+    const modalRect = el.getBoundingClientRect();
+    const actorRect = actor.getBoundingClientRect();
+    const stateRect = state.getBoundingClientRect();
+    return {
+      modalWidth: modalRect.width,
+      overflowX: scroll.scrollWidth > scroll.clientWidth + 1,
+      actorVisibleInside: actorRect.right <= modalRect.right + 1 && actorRect.width > 0,
+      stateVisibleInside: stateRect.right <= modalRect.right + 1 && stateRect.width > 0,
+    };
+  });
+  expect(desktopMetrics.modalWidth).toBeGreaterThanOrEqual(1000);
+  expect(desktopMetrics.overflowX).toBe(false);
+  expect(desktopMetrics.actorVisibleInside).toBe(true);
+  expect(desktopMetrics.stateVisibleInside).toBe(true);
+
+  // Calendar date picker: open popover, press Escape -> closes ONLY popover (modal stays open!)
+  await modal.locator("[data-range-trigger]").click();
+  const popup = modal.locator("[data-range-popup]");
+  await expect(popup).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(popup).not.toBeVisible();
+  await expect(modal).toBeVisible();
+
+  // Select a single day on the calendar and apply -> requests start_date & end_date
+  await modal.locator("[data-range-trigger]").click();
+  const firstEnabledDay = popup.locator("[data-date]:not(:disabled)").first();
+  const pickedDate = await firstEnabledDay.getAttribute("data-date");
+  await firstEnabledDay.click();
+  await popup.locator("[data-range-apply]").click();
+  await expect.poll(() => api.recentUpdatesQueries.at(-1)).toEqual({
+    bu: "lcs",
+    start_date: pickedDate,
+    end_date: pickedDate,
+  });
+  await expect(modal.locator("[data-range-trigger-label]")).toContainText(pickedDate.replaceAll("-", "/"));
+
+  // Reset back to 全期間
+  await modal.locator("[data-range-trigger]").click();
+  await popup.locator('[data-range-preset="all"]').click();
+  await popup.locator("[data-range-apply]").click();
+  await expect.poll(() => api.recentUpdatesQueries.at(-1)).toEqual({ bu: "lcs", start_date: "", end_date: "" });
+
+  await modal.locator("[data-material-updates-close]").click();
+  await expect(modal).toHaveCount(0);
+
+  // Cross-folder library search + Edit Mode exposes RAG registration button for subfolder eligible files
+  await page.locator('[data-material-search-scope="library"]').click();
+  await page.locator("#material-dir-search").fill("未登録サブ");
+  await expect(page.locator(".materialDirectory tbody tr")).toHaveCount(1);
+  await page.locator("[data-material-edit-toggle]").click();
+  await page.locator(`[data-material-edit-file="${lib.folder}/01_製品フォルダ/sub/未登録サブ資料.pdf"]`).check();
+  await expect(page.locator("[data-material-edit-register]")).toBeVisible();
 });

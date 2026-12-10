@@ -60,23 +60,30 @@ export function periodLabel(range) {
 }
 
 function rangeButtonText(value, shortCustom) {
+  if (value.preset === "all") return "全期間";
   if (shortCustom && value.preset === "custom") return "期間を変更";
   return PRESETS[value.preset]?.[0] || periodLabel(value);
 }
 
-export function renderDateRangeControl(id, range, { compact = false, label = "集計期間", refresh = true, shortCustom = false } = {}) {
+export function renderDateRangeControl(id, range, { compact = false, inline = false, allowAll = false, label = "集計期間", refresh = true, shortCustom = false } = {}) {
   const value = normalizeDateRange(range);
   const calendarIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 2v6m10-6v6M3 11h18"/></svg>';
   const popupId = `${id}-popup`;
-  return `<form id="${escapeHtml(id)}" class="dateRangeControl ${compact ? "isCompact" : ""}" data-date-range${shortCustom ? " data-short-custom" : ""}>
-    <div class="dateRangeApplied"><small>${escapeHtml(label)}</small><strong data-applied-range>${escapeHtml(periodLabel(value))}</strong></div>
-    <div class="dateRangeEditor"><button type="button" class="dateRangeTrigger" data-range-trigger popovertarget="${escapeHtml(popupId)}" aria-controls="${escapeHtml(popupId)}" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}を選択">${calendarIcon}<span data-range-trigger-label>${escapeHtml(rangeButtonText(value, shortCustom))}</span><span class="dateRangeChevron" aria-hidden="true">⌄</span></button>${refresh ? `<button type="button" class="iconButton dateRangeRefresh" data-range-refresh aria-label="再読込" title="表示中の期間を再読込">${refreshIcon}</button>` : ""}</div>
+  const presetButtons = [
+    ...(allowAll ? [["all", "全期間"]] : []),
+    ...Object.entries(PRESETS).map(([key, [text]]) => [key, text]),
+  ].map(([key, text]) => `<button type="button" data-range-preset="${key}" aria-pressed="${value.preset === key}">${text}</button>`).join("");
+  const inlineText = value.preset === "all" ? "全期間" : (PRESETS[value.preset]?.[0] || periodLabel(value));
+  const isFiltered = allowAll && value.preset !== "all";
+  return `<form id="${escapeHtml(id)}" class="dateRangeControl ${compact ? "isCompact" : ""} ${inline ? "isInline" : ""}" data-date-range${shortCustom ? " data-short-custom" : ""}${allowAll ? " data-allow-all" : ""}>
+    ${inline ? "" : `<div class="dateRangeApplied"><small>${escapeHtml(label)}</small><strong data-applied-range>${escapeHtml(periodLabel(value))}</strong></div>`}
+    <div class="dateRangeEditor"><button type="button" class="dateRangeTrigger${isFiltered ? " isFiltered" : ""}" data-range-trigger popovertarget="${escapeHtml(popupId)}" aria-controls="${escapeHtml(popupId)}" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}を選択">${calendarIcon}<span data-range-trigger-label>${escapeHtml(inline ? inlineText : rangeButtonText(value, shortCustom))}</span><span class="dateRangeChevron" aria-hidden="true">⌄</span></button>${refresh ? `<button type="button" class="iconButton dateRangeRefresh" data-range-refresh aria-label="再読込" title="表示中の期間を再読込">${refreshIcon}</button>` : ""}</div>
     <input type="hidden" name="start" value="${escapeHtml(value.start)}"><input type="hidden" name="end" value="${escapeHtml(value.end)}">
     <div id="${escapeHtml(popupId)}" class="dateRangePopup" data-range-popup popover="auto" role="dialog" aria-label="${escapeHtml(label)}を選択">
-      <div class="dateRangePopupHead"><span>${escapeHtml(label)}を選択</span><div class="dateRangePresets" role="group" aria-label="期間の候補">${Object.entries(PRESETS).map(([key, [text]]) => `<button type="button" data-range-preset="${key}" aria-pressed="${value.preset === key}">${text}</button>`).join("")}</div></div>
+      <div class="dateRangePopupHead"><span>${escapeHtml(label)}を選択</span><div class="dateRangePresets" role="group" aria-label="期間の候補">${presetButtons}</div></div>
       <div class="rangeCalendar"><div class="rangeCalendarHeading"><button type="button" data-calendar-prev aria-label="前の月">‹</button><strong data-calendar-month aria-live="polite"></strong><button type="button" data-calendar-next aria-label="次の月">›</button></div><div data-calendar-grid role="grid" aria-label="日付の選択"></div></div>
       <div class="dateRangeSelection" data-range-selection></div><p class="dateRangeFeedback" role="status" data-range-feedback hidden></p>
-      <div class="dateRangePopupFoot"><button type="button" class="dateRangeClear" data-range-clear>クリア</button><div><button type="button" class="ghostButton" data-range-cancel>キャンセル</button><button type="submit" class="primaryButton" data-range-apply>反映</button></div></div>
+      <div class="dateRangePopupFoot"><button type="button" class="dateRangeClear" data-range-clear>${allowAll ? "全期間に戻す" : "クリア"}</button><div><button type="button" class="ghostButton" data-range-cancel>キャンセル</button><button type="submit" class="primaryButton" data-range-apply>反映</button></div></div>
     </div>
   </form>`;
 }
@@ -84,6 +91,7 @@ export function renderDateRangeControl(id, range, { compact = false, label = "�
 export function bindDateRangeControl(root, { range, onApply, onRefresh, signal } = {}) {
   const form = root?.matches?.("[data-date-range]") ? root : root?.querySelector?.("[data-date-range]");
   if (!form) return null;
+  const allowAll = form.hasAttribute("data-allow-all");
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
@@ -150,10 +158,21 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
   const updateDraft = () => {
     const start = form.elements.start.value;
     const end = form.elements.end.value;
-    const complete = validDate(start) && validDate(end) && start <= end && end <= jstDate();
-    const changed = start !== applied.start || end !== applied.end;
+    const isAll = allowAll && selectedPreset === "all" && !start && !end;
+    const singleDay = allowAll && validDate(start) && !end && start <= jstDate();
+    const effectiveEnd = singleDay ? start : end;
+    const complete = isAll || (validDate(start) && validDate(effectiveEnd) && start <= effectiveEnd && effectiveEnd <= jstDate());
+    const changed = isAll
+      ? applied.preset !== "all"
+      : (start !== applied.start || effectiveEnd !== applied.end || selectedPreset !== applied.preset);
     form.querySelector("[data-range-apply]").disabled = !complete;
-    form.querySelector("[data-range-selection]").textContent = start ? `${short(start)} 〜 ${end ? short(end) : "終了日を選択"}` : "開始日と終了日を選択";
+    form.querySelector("[data-range-selection]").textContent = isAll
+      ? "全期間（直近の履歴を表示）"
+      : singleDay
+        ? `${short(start)}（1日のみ・もう1日選ぶと期間指定）`
+        : start
+          ? `${short(start)} 〜 ${end ? short(end) : "終了日を選択"}`
+          : "開始日と終了日を選択";
     feedback.textContent = complete && changed ? "「反映」で表示を更新します。" : "";
     feedback.hidden = !feedback.textContent;
     form.querySelectorAll("[data-range-preset]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.rangePreset === selectedPreset)));
@@ -195,8 +214,8 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
     const next = normalizeDateRange({ preset: selectedPreset });
     form.elements.start.value = next.start;
     form.elements.end.value = next.end;
-    focusedDate = next.end;
-    month = next.end.slice(0, 7);
+    focusedDate = next.end || jstDate();
+    month = focusedDate.slice(0, 7);
     previewDate = "";
     renderMonth();
     updateDraft();
@@ -262,7 +281,7 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
   grid.addEventListener("focusin", preview, { signal: controller.signal });
   grid.addEventListener("pointerleave", () => { previewDate = ""; paintRange(); }, { signal: controller.signal });
   form.querySelector("[data-range-clear]").addEventListener("click", () => {
-    selectedPreset = "custom";
+    selectedPreset = allowAll ? "all" : "custom";
     form.elements.start.value = "";
     form.elements.end.value = "";
     previewDate = "";
@@ -275,7 +294,13 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const start = form.elements.start.value;
-    const end = form.elements.end.value;
+    const rawEnd = form.elements.end.value;
+    if (allowAll && selectedPreset === "all" && !start && !rawEnd) {
+      popup.hidePopover();
+      onApply?.({ preset: "all", start: "", end: "" });
+      return;
+    }
+    const end = allowAll && validDate(start) && !rawEnd ? start : rawEnd;
     if (!validDate(start) || !validDate(end) || start > end || end > jstDate()) {
       feedback.textContent = "開始日と終了日を確認してください。今日以前の日付を指定してください。";
       feedback.hidden = false;
@@ -294,7 +319,9 @@ export function bindDateRangeControl(root, { range, onApply, onRefresh, signal }
       const next = normalizeDateRange(range);
       if (next.preset === applied.preset && next.start === applied.start && next.end === applied.end) return;
       applied = next;
-      form.querySelector("[data-applied-range]").textContent = periodLabel(applied);
+      const appliedEl = form.querySelector("[data-applied-range]");
+      if (appliedEl) appliedEl.textContent = periodLabel(applied);
+      trigger.classList.toggle("isFiltered", allowAll && applied.preset !== "all");
       trigger.querySelector("[data-range-trigger-label]").textContent = rangeButtonText(applied, form.hasAttribute("data-short-custom"));
       if (popup.matches(":popover-open")) updateDraft();
       else reset();

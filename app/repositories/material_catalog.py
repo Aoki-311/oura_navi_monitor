@@ -1374,15 +1374,41 @@ class MaterialCatalog:
             log.warning("Could not list material owners for %s (%s)", lib.id, type(exc).__name__)
         return owners
 
-    def list_gcs_deletes(self, lib, *, limit=15):
+    def list_gcs_deletes(self, lib, *, limit=15, start_dt=None, end_dt=None):
         """Read recent GCS-only unregistered deletion receipts for the update history popup."""
         prefix = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/gcs-deletes/"
         results = []
+
+        def name_in_bounds(obj_name: str) -> bool:
+            if start_dt is None and end_dt is None:
+                return True
+            tail = obj_name.rsplit("/", 1)[-1]
+            stamp_part = tail.split("_", 1)[0]
+            match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(?:\.(\d+))?Z", stamp_part)
+            if not match:
+                return True
+            iso = f"{match.group(1)}T{match.group(2)}:{match.group(3)}:{match.group(4)}"
+            if match.group(5):
+                iso += f".{match.group(5)}"
+            try:
+                dt = datetime.fromisoformat(iso).replace(tzinfo=timezone.utc)
+            except ValueError:
+                return True
+            if start_dt is not None and dt < start_dt:
+                return False
+            if end_dt is not None and dt >= end_dt:
+                return False
+            return True
+
         try:
             with self.sessions() as http:
                 page = self._objects(http, lib, prefix, "")
-                names = sorted((item["name"] for item in page.get("items", []) if item["name"].endswith(".json")), reverse=True)[:limit]
-                for name in names:
+                names = [
+                    item["name"] for item in page.get("items", [])
+                    if item["name"].endswith(".json") and name_in_bounds(item["name"])
+                ]
+                names.sort(reverse=True)
+                for name in names[:limit]:
                     resp = http.get(
                         f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(name, safe='')}",
                         params={"alt": "media"},

@@ -213,3 +213,56 @@ def test_preview_supports_shift_jis_csv():
     assert body["counts"] == {"total": 1, "create": 1, "update": 0, "skip": 0, "error": 0}
     assert body["rows"][0]["name"] == "佐藤 一郎"
     assert body["rows"][0]["department"] == "MR(HCS)"
+
+
+def test_template_sample_rows_are_auto_skipped_in_preview_and_apply():
+    client, directory = _make_app()
+    wb = load_workbook(BytesIO(build_import_template_xlsx()))
+    ws = wb["ユーザー一括登録"]
+    ws.append(["関東", "東京支店", "実在 社員", "real.employee@tc.terumo.co.jp", "社員MR", "3年", "MR(DM)", "DM1", 2022])
+    buf = BytesIO()
+    wb.save(buf)
+
+    preview = client.post(
+        "/api/admin/users/import-preview",
+        params={"filename": "oura_navi_users_template.xlsx", "update_existing": "false"},
+        content=buf.getvalue(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert preview.status_code == 200
+    body = preview.json()
+    assert body["counts"] == {"total": 3, "create": 1, "update": 0, "skip": 2, "error": 0}
+    by_email = {r["email"]: r for r in body["rows"]}
+    assert by_email["yamada.taro@tc.terumo.co.jp"]["action"] == "skip"
+    assert "記入例" in by_email["yamada.taro@tc.terumo.co.jp"]["reason"]
+    assert by_email["suzuki.hanako@tc.terumo.co.jp"]["action"] == "skip"
+    assert by_email["real.employee@tc.terumo.co.jp"]["action"] == "create"
+
+    # Defense-in-depth: even direct apply with a template sample row skips it safely
+    applied = client.post(
+        "/api/admin/users/import-apply",
+        json={
+            "confirmed": True,
+            "updateExisting": False,
+            "expectedScopePolicyVersion": SCOPE_POLICY_VERSION,
+            "rows": [{
+                "rowNumber": 2,
+                "action": "create",
+                "name": "山田 太郎",
+                "email": "yamada.taro@tc.terumo.co.jp",
+                "area": "関東",
+                "workplace": "東京",
+                "role": "社員MR",
+                "department": "MR(DM)",
+                "mrExperience": "5年",
+                "team": "DM1",
+                "hireYear": 2021,
+                "expectedUpdatedAt": "",
+            }],
+        },
+    )
+    assert applied.status_code == 200
+    res = applied.json()
+    assert res["created"] == 0
+    assert res["skipped"] == 1
+    assert directory.find_user_by_email("yamada.taro@tc.terumo.co.jp") is None

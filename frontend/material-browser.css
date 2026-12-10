@@ -375,14 +375,14 @@
 
 /* Delete Confirmation Modal & BU-wide Update History Modal */
 .materialDeleteModal {
-  width: min(640px, 100%); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden;
+  width: min(820px, 92vw); max-height: 88dvh; display: flex; flex-direction: column; overflow: hidden;
 }
 .materialUpdatesModal {
-  width: min(740px, 100%); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden;
+  width: min(1160px, 92vw); height: min(86dvh, 880px); max-height: 90dvh; display: flex; flex-direction: column; overflow: hidden;
 }
-.materialModalScroll { flex: 1 1 auto; overflow-y: auto; min-height: 0; }
+.materialModalScroll { flex: 1 1 auto; overflow-x: hidden; overflow-y: auto; min-height: 0; min-width: 0; }
 .materialModalCenter { padding: 36px 20px; display: flex; justify-content: center; }
-.materialModalPad { padding: 16px 20px; display: grid; gap: 12px; }
+.materialModalPad { padding: 16px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
 .materialModalFooter {
   display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px;
   padding: 13px 20px; border-top: 1px solid var(--line); background: rgba(7, 16, 29, .38);
@@ -403,31 +403,31 @@
   padding: 9px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
   color: #fecdd3; background: rgba(244, 63, 94, .1); border: 1px solid rgba(244, 63, 94, .32);
 }
-.materialDeleteList { display: grid; margin: 0; padding: 0; list-style: none; }
+.materialDeleteList { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; min-width: 0; }
 .materialDeleteItem {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 14px;
-  padding: 7px 0; border-bottom: 1px solid var(--line);
+  padding: 8px 0; border-bottom: 1px solid var(--line); min-width: 0;
 }
 .materialDeleteItem:last-child { border-bottom: 0; }
 .materialDeleteItem.is-blocked { opacity: .82; }
-.materialDeleteItemMain { display: grid; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.materialDeleteItemMain { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; flex: 1 1 auto; }
 .materialDeleteItemTitle { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .materialDeleteItemTitle strong {
-  font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .materialDeleteItemSize { font-size: 11.5px; color: var(--muted); white-space: nowrap; flex: none; }
 .materialDeleteItemPath {
-  font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: block; min-width: 0; font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .materialDeleteItemBadge { flex: none; padding-top: 1px; }
 .materialDeleteBlocking {
-  padding: 28px 22px; display: grid; gap: 12px; justify-items: start;
+  padding: 28px 22px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; justify-items: start;
 }
 .materialDeleteSpinnerRow {
   display: flex; align-items: center; gap: 10px; font-size: 14.5px; color: var(--text);
 }
 .materialDeleteWaitHint { font-size: 12px; color: var(--muted); }
-.materialNewFolderModal { width: min(460px, 100%); }
+.materialNewFolderModal { width: min(480px, 92vw); }
 .materialNewFolderParent {
   display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap;
 }
@@ -440,20 +440,35 @@
 
 .materialUpdatesToolbar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
-  padding: 10px 20px; border-bottom: 1px solid var(--line); background: rgba(255, 255, 255, .015);
+  padding: 10px 20px; border-bottom: 1px solid var(--line); background: rgba(255, 255, 255, .015); flex: none;
+}
+.materialUpdatesToolbarRight {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: 100%;
+}
+.materialUpdatesToolbar .dateRangeControl.isInline {
+  display: inline-flex; padding: 0; margin: 0; border: 0; background: transparent; gap: 0;
+}
+.materialUpdatesToolbar .dateRangeControl.isInline .dateRangeTrigger {
+  min-height: 32px; min-width: 132px; max-width: 260px; padding: 4px 10px;
+  border-radius: 8px; font-size: 12.5px; gap: 7px;
+  border: 1px solid var(--line-strong); background: rgba(7, 16, 29, .55);
+}
+.materialUpdatesToolbar .dateRangeControl.isInline .dateRangeTrigger svg { width: 15px; height: 15px; }
+.materialUpdatesToolbar .dateRangeControl.isInline .dateRangeTrigger.isFiltered {
+  border-color: var(--cyan); background: rgba(36, 184, 174, .16); color: #bff6f0;
 }
 .materialUpdatesLibSelect {
   min-height: 32px; padding: 4px 10px; border-radius: 8px; font-size: 12.5px; max-width: 100%;
 }
-.materialUpdatesList { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.materialUpdatesList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 0; padding: 0; list-style: none; min-width: 0; }
 .materialUpdateCard {
-  display: grid; gap: 8px; padding: 11px 14px; border-radius: 10px;
-  background: rgba(255, 255, 255, .025); border: 1px solid var(--line);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px 16px; border-radius: 10px;
+  background: rgba(255, 255, 255, .025); border: 1px solid var(--line); min-width: 0;
 }
 .materialUpdateCardHead {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; min-width: 0;
 }
-.materialUpdateBadges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.materialUpdateBadges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .materialUpdateAction {
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 5px;
   font-size: 11.5px; font-weight: 700;
@@ -475,15 +490,16 @@
 .materialUpdateState.is-waiting { color: #fcd34d; background: rgba(245, 158, 11, .14); border-color: rgba(245, 158, 11, .38); }
 .materialUpdateState.is-closed { color: var(--muted); background: rgba(148, 163, 184, .12); border-color: rgba(148, 163, 184, .3); }
 .materialUpdateState.is-failed { color: #ffd7c5; background: rgba(255, 110, 90, .14); border-color: rgba(255, 130, 110, .4); }
-.materialUpdateMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; justify-content: flex-end; }
-.materialUpdateActor { font-size: 12px; color: var(--text-soft); font-weight: 500; }
+.materialUpdateMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end; min-width: 0; max-width: 100%; }
+.materialUpdateActor { font-size: 12px; color: var(--text-soft); font-weight: 500; overflow-wrap: anywhere; }
 .materialUpdateTime { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.materialUpdateFiles { display: grid; gap: 5px; margin: 0; padding: 6px 0 0; list-style: none; border-top: 1px solid var(--line); }
+.materialUpdateFiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 7px 0 0; list-style: none; border-top: 1px solid var(--line); min-width: 0; }
 .materialUpdateFiles li {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: 12.5px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 12px; font-size: 12.5px; min-width: 0;
 }
-.materialUpdateFileMain { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 220px; }
-.materialUpdateFilePath { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-soft); }
+.materialUpdateFiles li > .materialBrowserError { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.materialUpdateFileMain { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.materialUpdateFilePath { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-soft); }
 .materialUpdateFileState { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 .materialUpdateFileState.is-ok { color: #8fe8c7; font-weight: 500; }
 .materialUpdateFileState.is-err { color: #ffd7c5; font-weight: 500; }
@@ -500,10 +516,13 @@
   display: grid; place-items: center; padding: 20px;
 }
 .materialDetailModal {
-  width: min(520px, 100%); max-height: 85vh; overflow-y: auto;
+  width: min(560px, 92vw); max-height: 86dvh; overflow-y: auto;
   background: #0f1c30; border: 1px solid var(--line-strong);
   border-radius: 14px; box-shadow: 0 24px 60px rgba(0, 0, 0, .65);
 }
+.materialDetailModal.materialDeleteModal { width: min(820px, 92vw); max-height: 88dvh; overflow: hidden; }
+.materialDetailModal.materialUpdatesModal { width: min(1160px, 92vw); height: min(86dvh, 880px); max-height: 90dvh; overflow: hidden; }
+.materialDetailModal.materialNewFolderModal { width: min(480px, 92vw); }
 .materialDetailHead {
   display: flex; align-items: center; justify-content: space-between;
   padding: 15px 20px; border-bottom: 1px solid var(--line);
@@ -613,6 +632,20 @@
   .materialMetadataReview tbody th { border-bottom: none; padding-block: 8px 2px; }
   .materialMetadataReview tbody td { padding-block: 4px 8px; }
   .materialMetadataReview tbody td::before { content: attr(data-edition); display: block; color: var(--muted); font-weight: 600; }
+}
+@media (max-width: 680px) {
+  .materialDetailBackdrop { padding: 8px; }
+  .materialDetailModal,
+  .materialDetailModal.materialDeleteModal,
+  .materialDetailModal.materialUpdatesModal,
+  .materialDetailModal.materialNewFolderModal { width: 100%; }
+  .materialDetailModal.materialUpdatesModal { height: min(92dvh, 820px); max-height: 94dvh; }
+  .materialUpdatesToolbarRight { width: 100%; }
+  .materialUpdatesToolbar .dateRangeControl.isInline,
+  .materialUpdatesToolbar .dateRangeControl.isInline .dateRangeEditor { flex: 1 1 150px; }
+  .materialUpdatesToolbar .dateRangeControl.isInline .dateRangeTrigger { width: 100%; max-width: none; }
+  .materialUpdatesLibSelect { flex: 1 1 150px; }
+  .materialUpdateMeta { justify-content: flex-start; }
 }
 @media (max-width: 480px) {
   .materialBrowser .pageHeading { align-items: flex-start; flex-wrap: wrap; gap: 6px; }

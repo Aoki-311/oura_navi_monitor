@@ -1,4 +1,5 @@
 import { escapeHtml as h } from "../components/dom.js";
+import { bindDateRangeControl, renderDateRangeControl } from "../components/dateRangeControl.js";
 import { MaterialMutations, materialPathKey as targetKey } from "./materialMutations.js";
 import { MaterialDirectoryStatus } from "./materialDirectoryStatus.js";
 import { MaterialOriginals, fileTypeBadge, isRegisteredDisplay } from "./materialOriginals.js";
@@ -118,9 +119,10 @@ const UPDATE_FILE_STATUS = {
 };
 
 export class MaterialsPage {
-  constructor(root, { signal }) {
+  constructor(root, { signal, setLeaveGuard } = {}) {
     this.root = root;
     this.signal = signal;
+    this.setLeaveGuard = setLeaveGuard;
     this.bu = "";
     this.library = null;
     this.libraries = [];
@@ -133,6 +135,9 @@ export class MaterialsPage {
     this.detailPath = "";
     this.deleteModal = null;
     this.updatesModal = null;
+    this.updatesDateControl = null;
+    this.updatesRequestSeq = 0;
+    this.updatesPopoverOpenOnPointerDown = false;
     this.newFolderModal = null;
     this.searchTimer = null;
     this.searchController = null;
@@ -175,7 +180,29 @@ export class MaterialsPage {
       clearTimeout(this.listingTimer);
       clearTimeout(this.searchTimer);
       this.searchController?.abort();
+      this.updatesDateControl?.destroy();
+      this.updatesDateControl = null;
     }, { once: true });
+    this.setLeaveGuard?.(() => {
+      if (this.deleteModal?.executing) {
+        return {
+          dirty: true,
+          phase: "deleting",
+          message: "資料の削除を実行・確認中です。完了するまでこの画面を離れられません。",
+        };
+      }
+      if (this.uploads.view?.busy) {
+        return {
+          dirty: true,
+          phase: "saving",
+          message: "資料をアップロード中です。完了するまでこの画面を離れられません。",
+        };
+      }
+      return { dirty: false, phase: "idle" };
+    });
+    document.addEventListener("pointerdown", () => {
+      this.updatesPopoverOpenOnPointerDown = Boolean(this.host?.querySelector("[data-range-popup]:popover-open"));
+    }, { signal: this.signal, capture: true });
     document.addEventListener("visibilitychange", () => this.scheduleListingRetry(), { signal: this.signal });
     document.addEventListener("keydown", e => {
       if (e.key !== "Escape") return;
@@ -184,6 +211,7 @@ export class MaterialsPage {
       } else if (this.newFolderModal && !this.newFolderModal.busy) {
         e.preventDefault(); this.closeNewFolderModal();
       } else if (this.updatesModal) {
+        if (this.host?.querySelector("[data-range-popup]:popover-open")) return;
         e.preventDefault(); this.closeUpdatesModal();
       } else if (this.detailPath) {
         e.preventDefault(); this.closeDetailModal();
@@ -201,8 +229,10 @@ export class MaterialsPage {
     this.navigationController?.abort();
     this.navigation++;
     this.uploads.close(); this.originals?.close(); this.originals = null; this.mutations?.close(); this.mutations = null;
+    this.updatesDateControl?.destroy(); this.updatesDateControl = null;
     this.uploadLimits = null; this.originalLimits = null; this.states.clear();
     this.libraries = []; this.library = null; this.listing = null; this.detailPath = "";
+    this.updatesDateControl?.destroy(); this.updatesDateControl = null;
     this.deleteModal = null; this.updatesModal = null; this.newFolderModal = null; this.flashNotice = "";
     this.navigationBusy = false;
     this.navigationError = "ログイン状態と資料管理の権限を確認してください。";
@@ -259,6 +289,7 @@ export class MaterialsPage {
     const signal = this.navigationRequest();
     const seq = ++this.navigation;
     this.uploads.close(); this.originals?.close(); this.originals = null; this.mutations?.close(); this.mutations = null;
+    this.updatesDateControl?.destroy(); this.updatesDateControl = null;
     this.uploadLimits = null; this.originalLimits = null;
     Object.assign(this, {
       bu, library: null, libraries: [], listing: null, detailPath: "", deleteModal: null, updatesModal: null,
@@ -504,6 +535,8 @@ export class MaterialsPage {
     const updatesBtn = this.bu && this.libraries.length
       ? `<button type="button" class="ghostButton materialUpdatesOpenBtn" data-material-updates-open>更新履歴</button>`
       : "";
+    this.updatesDateControl?.destroy();
+    this.updatesDateControl = null;
     this.host.innerHTML = `<div class="pageHeading"><h2>資料管理</h2></div>
       <section class="panel materialNavCard">
         <div class="materialBuRow">
@@ -522,6 +555,16 @@ export class MaterialsPage {
       ${this.updatesModal ? this.updatesModalMarkup() : ""}`;
     this.dragDepth = 0;
     this.bindFilePickers();
+    if (this.updatesModal) {
+      const dateHost = this.host.querySelector("#materialUpdatesDateRange");
+      if (dateHost) {
+        this.updatesDateControl = bindDateRangeControl(dateHost, {
+          range: this.updatesModal.dateRange,
+          signal: this.signal,
+          onApply: range => { void this.openUpdatesModal(range); },
+        });
+      }
+    }
     for (const path of openDetails) {
       const detail = this.host.querySelector(`details[data-material-detail="${CSS.escape(path)}"]`);
       if (detail) detail.open = true;
@@ -717,7 +760,7 @@ export class MaterialsPage {
       ? pageItems.filter(entry => {
           if (entry.kind === "folder") return canMutate;
           if (canMutate) return entry.item.mutationAction !== "delete";
-          return Boolean(originals?.eligible(entry.item));
+          return Boolean(originals?.eligible(entry.item, { anyFolder: isLibrarySearch }));
         })
       : [];
     const allPageSelected = selectableOnPage.length > 0 && selectableOnPage.every(entry => {
@@ -743,7 +786,7 @@ export class MaterialsPage {
         ? `<button type="button" class="materialSearchFolderLink" data-material-jump-folder="${h(folderOfFile)}" title="このフォルダを開く">📁 ${h(relFolder)}</button>`
         : "";
       if (originals) {
-        return originals.row(f, byteLabel(f.size), editMode, state.editFiles.has(f.path), canMutate, folderChipHtml);
+        return originals.row(f, byteLabel(f.size), editMode, state.editFiles.has(f.path), canMutate, folderChipHtml, { anyFolder: isLibrarySearch });
       }
       const fileChecked = editMode && canMutate && state.editFiles.has(f.path);
       const nameHtml = editMode && canMutate
@@ -757,7 +800,7 @@ export class MaterialsPage {
       if (canMutate) {
         guidance = "削除またはRAG登録するファイル・フォルダにチェックを入れて操作してください。";
       } else if (canRegister && originals) {
-        if (activeFiles.some(file => originals.eligible(file))) guidance = "「未登録」のファイルにチェックを入れて登録できます。";
+        if (activeFiles.some(file => originals.eligible(file, { anyFolder: isLibrarySearch }))) guidance = "「未登録」のファイルにチェックを入れて登録できます。";
         else if (activeFiles.length) guidance = "表示中のファイルに新しく登録できるものはありません。";
         else if (folders.length) guidance = "フォルダを開いて、登録するファイルを選んでください。";
       }
@@ -830,8 +873,9 @@ export class MaterialsPage {
     if (folderCount) parts.push(`フォルダ ${folderCount}件`);
     if (fileCount) parts.push(`ファイル ${fileCount}件`);
     const summary = parts.join("・") + "を選択中";
+    const anyFolder = state.searchScope === "library";
     const eligibleFiles = this.originalLimits?.canRegister && this.originals && folderCount === 0
-      ? [...state.editFiles.values()].filter(f => this.originals.eligible(f))
+      ? [...state.editFiles.values()].filter(f => this.originals.eligible(f, { anyFolder }))
       : [];
     const registerBtn = eligibleFiles.length > 0
       ? button("data-material-edit-register",
@@ -1299,28 +1343,40 @@ export class MaterialsPage {
     </div>`;
   }
 
-  async openUpdatesModal() {
+  async openUpdatesModal(nextDateRange = null) {
     if (!this.bu) return;
     const bu = this.bu;
     const prev = this.updatesModal;
+    const dateRange = nextDateRange
+      || (prev?.bu === bu && prev.dateRange ? prev.dateRange : { preset: "all", start: "", end: "" });
+    const seq = ++this.updatesRequestSeq;
+    const sameQuery = prev?.bu === bu
+      && prev.dateRange?.start === dateRange.start
+      && prev.dateRange?.end === dateRange.end;
     this.updatesModal = {
       bu, loading: true, error: "",
-      entries: prev?.bu === bu ? prev.entries : [],
+      entries: sameQuery ? prev.entries : [],
       actionFilter: prev?.bu === bu ? prev.actionFilter : "all",
       libraryFilter: prev?.bu === bu ? prev.libraryFilter : "all",
+      dateRange,
       page: 1,
       expandedIds: new Set(),
     };
     this.render();
-    this.host.querySelector("[data-material-updates-close]")?.focus({ preventScroll: true });
+    if (!nextDateRange) this.host.querySelector("[data-material-updates-close]")?.focus({ preventScroll: true });
     try {
-      const data = await this.get("/recent-updates", { bu }, { preferDetail: true });
-      if (!this.updatesModal || this.updatesModal.bu !== bu) return;
+      const params = { bu };
+      if (dateRange.start && dateRange.end) {
+        params.start_date = dateRange.start;
+        params.end_date = dateRange.end;
+      }
+      const data = await this.get("/recent-updates", params, { preferDetail: true });
+      if (!this.updatesModal || this.updatesModal.bu !== bu || this.updatesRequestSeq !== seq) return;
       this.updatesModal.loading = false;
       this.updatesModal.entries = Array.isArray(data.entries) ? data.entries : [];
       this.render();
     } catch (e) {
-      if (!this.updatesModal || this.signal.aborted) return;
+      if (!this.updatesModal || this.signal.aborted || this.updatesRequestSeq !== seq) return;
       this.updatesModal.loading = false;
       this.updatesModal.error = e.message || "更新履歴を取得できませんでした。";
       this.render();
@@ -1329,6 +1385,8 @@ export class MaterialsPage {
 
   closeUpdatesModal() {
     if (!this.updatesModal) return;
+    this.updatesDateControl?.destroy();
+    this.updatesDateControl = null;
     this.updatesModal = null;
     this.render();
     this.host.querySelector("[data-material-updates-open]")?.focus({ preventScroll: true });
@@ -1354,13 +1412,19 @@ export class MaterialsPage {
       `<option value="all" ${m.libraryFilter === "all" ? "selected" : ""}>すべてのライブラリ</option>`,
       ...this.libraries.map(lib => `<option value="${h(lib.id)}" ${m.libraryFilter === lib.id ? "selected" : ""}>${h(lib.folder)}</option>`),
     ].join("");
+    const dateControl = renderDateRangeControl("materialUpdatesDateRange", m.dateRange, {
+      inline: true, allowAll: true, refresh: false, label: "更新日",
+    });
 
     const toolbar = `<div class="materialUpdatesToolbar">
       <div class="materialFilterTabs" role="group" aria-label="操作で絞り込み">
         ${[["all", "すべて"], ["add", "追加・登録"], ["delete", "削除"]].map(([k, label]) =>
           `<button type="button" class="materialFilterTab" data-updates-action="${k}" aria-pressed="${m.actionFilter === k}">${label}</button>`).join("")}
       </div>
-      <select class="materialUpdatesLibSelect" data-updates-library aria-label="ライブラリで絞り込み">${libraryOptions}</select>
+      <div class="materialUpdatesToolbarRight">
+        ${dateControl}
+        <select class="materialUpdatesLibSelect" data-updates-library aria-label="ライブラリで絞り込み">${libraryOptions}</select>
+      </div>
     </div>`;
 
     let body = "";
@@ -1369,7 +1433,8 @@ export class MaterialsPage {
     } else if (m.error) {
       body = `<div class="materialModalPad">${warning(m.error)}${button("data-material-updates-refresh", "再読み込み")}</div>`;
     } else if (!pageRows.length) {
-      body = `<div class="materialModalPad"><p class="materialHelp">該当する更新履歴はまだありません。</p></div>`;
+      const hasDate = Boolean(m.dateRange?.start && m.dateRange?.end);
+      body = `<div class="materialModalPad"><p class="materialHelp">${hasDate ? "指定した日付・条件に一致する更新履歴はありません。" : "該当する更新履歴はまだありません。"}</p></div>`;
     } else {
       const listHtml = `<ul class="materialUpdatesList">${pageRows.map(entry => {
         const files = Array.isArray(entry.files) ? entry.files : [];
@@ -1439,7 +1504,14 @@ export class MaterialsPage {
     if (event.target.matches("[data-material-detail-backdrop]")) { this.closeDetailModal(); return; }
     if (event.target.matches("[data-material-delete-backdrop]")) { this.closeDeleteModal(); return; }
     if (event.target.matches("[data-material-new-folder-backdrop]")) { this.closeNewFolderModal(); return; }
-    if (event.target.matches("[data-material-updates-backdrop]")) { this.closeUpdatesModal(); return; }
+    if (event.target.matches("[data-material-updates-backdrop]")) {
+      if (this.updatesPopoverOpenOnPointerDown) {
+        this.updatesPopoverOpenOnPointerDown = false;
+        return;
+      }
+      this.closeUpdatesModal();
+      return;
+    }
     const b = event.target.closest("button");
     if (!b || !this.host.contains(b)) return;
     const d = b.dataset;
@@ -1505,7 +1577,8 @@ export class MaterialsPage {
     }
     if ("materialEditDelete" in d) { void this.openDeletePreview(); return; }
     if ("materialEditRegister" in d && this.originals && this.originalLimits?.canRegister) {
-      const eligible = [...state.editFiles.values()].filter(f => this.originals.eligible(f)).slice(0, this.originalLimits.maxFiles);
+      const anyFolder = state.searchScope === "library";
+      const eligible = [...state.editFiles.values()].filter(f => this.originals.eligible(f, { anyFolder })).slice(0, this.originalLimits.maxFiles);
       if (!eligible.length) return;
       this.originals.selected.clear();
       for (const f of eligible) this.originals.selected.set(f.path, f.generation);
@@ -1546,7 +1619,11 @@ export class MaterialsPage {
           state.editFiles.clear();
           state.editFolders.clear();
           state.editMode = false;
-          this.render();
+          if (state.searchScope === "library" && state.filterQuery.trim()) {
+            void this.runLibrarySearch(state.filterQuery);
+          } else {
+            this.render();
+          }
         }
         this.host.querySelector(originals.error ? "[data-original-error]" : "[data-original-receipt]")?.focus();
       }
@@ -1654,6 +1731,7 @@ export class MaterialsPage {
     if (!state) return;
     if (el.matches("[data-material-edit-select-all]") && this.listing) {
       const canMutate = Boolean(this.uploadLimits?.mutationEnabled);
+      const anyFolder = state.searchScope === "library";
       const { combined } = this.filteredEntries();
       const start = ((state.page || 1) - 1) * PAGE_SIZE;
       const pageItems = combined.slice(start, start + PAGE_SIZE);
@@ -1667,7 +1745,7 @@ export class MaterialsPage {
             if (entry.item.mutationAction === "delete") continue;
             if (el.checked) state.editFiles.set(entry.item.path, entry.item);
             else state.editFiles.delete(entry.item.path);
-          } else if (this.originals?.eligible(entry.item)) {
+          } else if (this.originals?.eligible(entry.item, { anyFolder })) {
             if (el.checked && this.originals.selected.size < this.originalLimits.maxFiles)
               this.originals.selected.set(entry.item.path, entry.item.generation);
             else if (!el.checked)
@@ -1694,7 +1772,9 @@ export class MaterialsPage {
       return;
     }
     if (el.matches("[data-material-original]")) {
-      this.originals?.toggle(this.listing?.files.find(f => f.path === el.dataset.materialOriginal), el.checked);
+      const anyFolder = state.searchScope === "library";
+      const pool = anyFolder ? (state.librarySearch?.files || []) : (this.listing?.files || []);
+      this.originals?.toggle(pool.find(f => f.path === el.dataset.materialOriginal), el.checked, { anyFolder });
       return;
     }
     if (el.matches("[data-original-history]")) { void this.originals?.loadHistory(el.value); return; }

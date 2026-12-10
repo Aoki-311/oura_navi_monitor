@@ -328,16 +328,18 @@ function canLeaveCurrentPage() {
   if (!state) return true;
   if (state.phase === "saving" || state.phase === "deleting" || state.phase === "committed_unverified") {
     toast(
-      state.phase === "committed_unverified"
-        ? "変更は受付済みです。保存結果を確認中です。確認が完了するまでこの画面を離れられません。"
-        : state.phase === "deleting"
-        ? "削除結果を確認中です。完了するまでこの画面を離れられません。"
-        : "保存結果を確認中です。完了するまでこの画面を離れられません。",
+      state.message || (
+        state.phase === "committed_unverified"
+          ? "変更は受付済みです。保存結果を確認中です。確認が完了するまでこの画面を離れられません。"
+          : state.phase === "deleting"
+          ? "削除結果を確認中です。完了するまでこの画面を離れられません。"
+          : "保存結果を確認中です。完了するまでこの画面を離れられません。"
+      ),
       "error",
     );
     return false;
   }
-  return window.confirm("保存していない変更を破棄しますか？");
+  return window.confirm(state.confirmMessage || "保存していない変更を破棄しますか？");
 }
 
 function registerLeaveGuard(ownerSignal, getState) {

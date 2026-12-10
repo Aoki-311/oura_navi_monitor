@@ -52,10 +52,10 @@ export class MaterialUploads {
     if (!memory.seenActive) memory.seenActive = new Set();
     const controller = new AbortController();
     const view = { library, limits, controller, signal: AbortSignal.any([controller.signal, this.pageSignal]),
-      history: [], batch: null, sources: memory.sources, errors: new Map(), error: "", busy: false,
+      history: [], batch: null, sources: memory.sources, errors: new Map(), error: "", busy: false, initializing: true,
       historyReady: false, nextPageToken: "", activeFile: "", preparing: "", memory, storedIn: "", confirming: "" };
     this.view = view;
-    void this.history(view);
+    void this.history(view, "", { silent: true });
   }
 
   async request(v, path = "", options = {}, params = {}, unavailable = networkMessage) {
@@ -111,6 +111,7 @@ export class MaterialUploads {
     v.history = [summary, ...v.history.filter(b => b.batchId !== batch.batchId)];
     const canRegister = v.limits.registrationEnabled && (batch.mode === "add" || v.limits.mutationEnabled) && batch.state === "awaiting_confirmation"
       && uploadedCount > 0 && batch.files.every(terminal);
+    let registrationRefresh = null;
     if (!canRegister || v.registration?.batch.batchId !== expectedId) {
       v.registration?.close();
       v.registration = null;
@@ -119,17 +120,19 @@ export class MaterialUploads {
           this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), () => {
             const st = v.registration?.receipt?.state;
             if (st && st !== "completed") v.memory.seenActive.add(batch.batchId);
-            this.render();
+            if (!v.initializing) this.render();
           }, receipt => {
             if (batch.mode === "add" && this.view === v && v.batch?.batchId === receipt.batchId) this.onSettled(v.library, receipt.files);
           });
-        void v.registration.refresh();
+        registrationRefresh = v.registration.refresh();
       }
-    } else if (refreshRegistration) void v.registration.refresh();
+    } else if (refreshRegistration) registrationRefresh = v.registration.refresh();
+    return registrationRefresh;
   }
 
-  async readBatch(v, id, refreshRegistration = false) {
-    this.acceptBatch(v, await this.request(v, "/" + encodeURIComponent(id)), id, refreshRegistration);
+  async readBatch(v, id, refreshRegistration = false, { awaitRegistration = false } = {}) {
+    const refresh = this.acceptBatch(v, await this.request(v, "/" + encodeURIComponent(id)), id, refreshRegistration);
+    if (awaitRegistration && refresh) await refresh;
   }
 
   async withStatus(v, fn) {
@@ -148,13 +151,14 @@ export class MaterialUploads {
     }
   }
 
-  async history(v = this.view, selectedId = "") {
-    await this.withStatus(v, async () => {
+  async history(v = this.view, selectedId = "", { silent = false } = {}) {
+    if (!v || v.signal.aborted) return;
+    const run = async () => {
       v.historyReady = false;
       if (selectedId && selectedId !== v.batch?.batchId) {
         v.dismissedBatchId = "";
         v.registration?.close(); v.registration = null; v.batch = null;
-        this.render();
+        if (!silent) this.render();
       }
       if (!selectedId) {
         const page = await this.request(v);
@@ -162,10 +166,22 @@ export class MaterialUploads {
         v.nextPageToken = page.nextPageToken || "";
       }
       const id = selectedId || v.batch?.batchId || v.history[0]?.batchId;
-      if (id) await this.readBatch(v, id, true);
+      if (id) await this.readBatch(v, id, true, { awaitRegistration: silent });
       else { v.registration?.close(); v.registration = null; v.batch = null; }
       v.historyReady = true;
-    });
+    };
+    if (!silent) {
+      await this.withStatus(v, run);
+      return;
+    }
+    v.initializing = true;
+    v.error = "";
+    try { await run(); }
+    catch (e) { if (!v.signal.aborted) v.error = e.message; }
+    finally {
+      v.initializing = false;
+      if (!v.signal.aborted) this.render();
+    }
   }
 
   async older() {
@@ -360,16 +376,18 @@ export class MaterialUploads {
     const v = this.view;
     if (!v?.batch) return;
     v.dismissedBatchId = v.batch.batchId;
+    v.memory.seenActive.delete(v.batch.batchId);
     this.render();
   }
 
   markup() {
     const v = this.view;
-    if (!v) return "";
+    if (!v || v.initializing) return "";
     const b = v.batch, disabled = v.busy ? "disabled" : "";
     const regState = v.registration?.receipt?.state;
     const isCompleted = Boolean(b && regState === "completed");
-    if (isCompleted && !v.error && !v.preparing && !v.busy && (v.dismissedBatchId === b.batchId || !v.memory.seenActive.has(b.batchId))) return "";
+    const isClosed = Boolean(b && b.state === "closed");
+    if ((isCompleted || isClosed) && !v.error && !v.preparing && !v.busy && (v.dismissedBatchId === b.batchId || !v.memory.seenActive.has(b.batchId))) return "";
     if (!b && !v.error && !v.preparing && !v.busy) return "";
     const hasContent = Boolean(b || v.error || v.preparing || v.busy);
     if (!hasContent) return "";

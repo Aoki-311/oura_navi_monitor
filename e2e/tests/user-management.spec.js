@@ -702,6 +702,13 @@ test("edit drawer explains 停用 vs 削除 and bulk import dialog paginates pre
   const dialog = page.locator("#bulkImportDialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.locator("[data-bulk-template-download]")).toHaveAttribute("href", "/api/admin/users/import-template");
+  // Primary "Excel / CSV を選択" button sits to the left of the template download button
+  const pickerBeforeTemplate = await dialog.evaluate((el) => {
+    const picker = el.querySelector(".bulkImportPicker").getBoundingClientRect();
+    const tpl = el.querySelector("[data-bulk-template-download]").getBoundingClientRect();
+    return picker.left < tpl.left;
+  });
+  expect(pickerBeforeTemplate).toBe(true);
   await expect(dialog.locator("#bulkImportUpdateExisting")).not.toBeChecked();
 
   await dialog.locator("#bulkImportFile").setInputFiles({

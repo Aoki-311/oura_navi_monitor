@@ -90,9 +90,9 @@ export class MaterialOriginals {
       path.split("/").every(part => part && part !== "." && part !== "..");
   }
 
-  eligible(file) {
+  eligible(file, { anyFolder = false } = {}) {
     return this.limits.canRegister !== false && !file.statusOutdated && !file.mutationAction && file.registrationStatus === "eligible" && this.validPath(file.path) &&
-      file.path.slice(0, file.path.lastIndexOf("/")) === this.prefix && typeof file.generation === "string" && /^\d+$/.test(file.generation);
+      (anyFolder || file.path.slice(0, file.path.lastIndexOf("/")) === this.prefix) && typeof file.generation === "string" && /^\d+$/.test(file.generation);
   }
 
   folder(prefix) {
@@ -110,8 +110,8 @@ export class MaterialOriginals {
     }
   }
 
-  toggle(file, checked) {
-    if (this.busy || this.proposal || !file || !this.eligible(file)) return;
+  toggle(file, checked, { anyFolder = false } = {}) {
+    if (this.busy || this.proposal || !file || !this.eligible(file, { anyFolder })) return;
     if (checked && this.selected.size < this.limits.maxFiles) this.selected.set(file.path, file.generation);
     else this.selected.delete(file.path);
     this.render();
@@ -211,7 +211,7 @@ export class MaterialOriginals {
     finally { if (!this.signal.aborted && this.historyEpoch === epoch) { this.reading = false; this.render(); } }
   }
 
-  row(file, sizeLabel, editMode = false, editChecked = false, canMutate = false, folderChipHtml = "") {
+  row(file, sizeLabel, editMode = false, editChecked = false, canMutate = false, folderChipHtml = "", { anyFolder = false } = {}) {
     const status = Object.hasOwn(statuses, file.registrationStatus) ? file.registrationStatus : "review";
     const deleting = file.mutationAction === "delete";
     const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
@@ -219,7 +219,7 @@ export class MaterialOriginals {
       : status === "waiting" && Object.hasOwn(restorationLabels, file.reasonCode) ? restorationLabels[file.reasonCode] : "";
     const legacy = !file.statusOutdated && !deleting && isLegacyRegistered(file);
     const attention = isAttentionFile(file);
-    const eligible = this.eligible(file);
+    const eligible = this.eligible(file, { anyFolder });
     const checked = editMode ? (canMutate ? editChecked : this.selected.has(file.path)) : false;
     const disabled = !editMode || this.busy || this.proposal || (!canMutate && (!eligible || (!checked && this.selected.size >= this.limits.maxFiles))) || (canMutate && Boolean(deleting));
     let badgeHtml;

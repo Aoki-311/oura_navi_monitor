@@ -264,11 +264,11 @@ export function showBulkImportDialog(root, { signal, iapEnabled = false, onImpor
 
     bodyEl.innerHTML = `<div class="bulkImportSetup">
         <div class="bulkImportStepRow">
-          <a class="ghostButton bulkImportTemplateLink" href="/api/admin/users/import-template" download="oura_navi_users_template.xlsx" data-bulk-template-download>Excelテンプレートをダウンロード（.xlsx）</a>
           <label class="primaryButton bulkImportPicker">
             <span>${state.file ? "ファイルを変更" : "Excel / CSV を選択"}</span>
             <input id="bulkImportFile" type="file" accept=".xlsx,.csv" hidden ${state.loading || state.applying ? "disabled" : ""}>
           </label>
+          <a class="ghostButton bulkImportTemplateLink" href="/api/admin/users/import-template" download="oura_navi_users_template.xlsx" data-bulk-template-download>Excelテンプレートをダウンロード（.xlsx）</a>
           ${state.file ? `<span class="bulkImportFilename" title="${h(state.file.name)}">${h(state.file.name)}</span>` : ""}
         </div>
         <label class="bulkImportToggle">

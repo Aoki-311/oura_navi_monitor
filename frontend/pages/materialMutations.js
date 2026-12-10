@@ -450,6 +450,9 @@ export class MaterialMutations {
     clearTimeout(this.timer);
     const current = this.receipt;
     if (!current || this.busy || this.proposal || this.signal.aborted || document.hidden || this.error) return;
+    const visible = !finished(current.state)
+      || (this.sessionOperations.has(current.operationId) && this.dismissedOperationId !== current.operationId);
+    if (!visible) return;
     const watchingWorker = current.state === "running" && (this.background || current.observationOnly);
     const checkingOld = current.observationOnly && current.files.some(f => f.errorKind === "retired_document_visible");
     const completedReplacement = current.action === "replace" && current.files.some(f => finished(f.stage) && !f.archivedOriginal);

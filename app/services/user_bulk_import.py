@@ -81,6 +81,16 @@ FIELD_LABELS: dict[str, str] = {
     "hire_year": "入社年度",
 }
 
+TEMPLATE_SAMPLE_IDENTITIES: frozenset[tuple[str, str]] = frozenset({
+    ("yamada.taro@tc.terumo.co.jp", "山田太郎"),
+    ("suzuki.hanako@tc.terumo.co.jp", "鈴木花子"),
+})
+
+
+def _is_template_sample_row(email: str, name: str) -> bool:
+    compact_name = "".join(normalize_roster_text(str(name or "")).split())
+    return (email, compact_name) in TEMPLATE_SAMPLE_IDENTITIES
+
 
 def _canonical_remark(value: Any) -> str:
     return normalize_roster_text(str(value or "")).replace("（", "(").replace("）", ")")
@@ -169,7 +179,7 @@ def build_import_template_xlsx() -> bytes:
         ["テルモMR経歴", "任意", "現場MRのみ入力（例：5年）。本部メンバーは自動で「-」になります。"],
         ["チーム名", "任意", "現場MRのみ入力（任意）。本部メンバーは空欄になります。"],
         ["入社年度", "任意", "4桁の西暦（例：2021）。空欄可。"],
-        ["サンプル行について", "注意", "「ユーザー一括登録」シートの2〜3行目は記入例です。アップロード前に削除または上書きしてください。"],
+        ["サンプル行について", "注意", "「ユーザー一括登録」シートの2〜3行目は記入例です。そのまま残してアップロードした場合でも自動でスキップされます。"],
     ]
     for row in guide_rows:
         guide.append(row)
@@ -463,6 +473,15 @@ def preview_bulk_import(
             "expectedUpdatedAt": "",
         }
 
+        if _is_template_sample_row(email, clean["name"]):
+            counts["skip"] += 1
+            rows_out.append({
+                **base_entry,
+                "action": "skip",
+                "reason": "テンプレート記入例のため自動スキップ",
+            })
+            continue
+
         if email in seen_emails:
             counts["error"] += 1
             rows_out.append({
@@ -556,6 +575,9 @@ def apply_bulk_import(
             continue
         try:
             email = normalize_email(raw_email)
+            if _is_template_sample_row(email, name):
+                skipped += 1
+                continue
             existing = existing_map.get(email)
             if action == "create":
                 if existing is not None:

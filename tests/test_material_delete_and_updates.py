@@ -422,6 +422,96 @@ def test_recent_updates_aggregates_across_admins_with_unmasked_names():
     assert entries[2]["actorName"] == "青木 太郎" and entries[2]["actorEmail"] == admin_a and entries[2]["state"] == "closed"
 
 
+def test_recent_updates_filters_by_jst_date_range_and_skips_out_of_range_bodies():
+    app = FastAPI()
+    app.include_router(router)
+    admin_a = "aoki@tc.terumo.co.jp"
+    bid_dec10 = "11111111-1111-4111-8111-111111111111"
+    bid_dec09 = "22222222-2222-4222-8222-222222222222"
+    bid_dec01 = "33333333-3333-4333-8333-333333333333"
+    lcs_libs = [lib for lib in CATALOG.values() if lib.bu == "lcs"]
+    pb_id = next(lib.id for lib in lcs_libs if lib.folder == "product_base")
+
+    app.dependency_overrides[require_admin] = lambda: SimpleNamespace(email=admin_a)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        material_storage_upload_enabled=True,
+        material_registration_enabled=True,
+        material_mutations_enabled=True,
+    )
+
+    fetched_batches = []
+
+    class StubUploads:
+        def list(self, lib, actor, token):
+            if lib.id != pb_id or token:
+                return {"batches": [], "nextPageToken": ""}
+            return {
+                "batches": [
+                    # 2026-12-09T15:30:00Z == 2026-12-10 00:30 JST (inside 2026-12-10 JST)
+                    {"batchId": bid_dec10, "updatedAt": "2026-12-09T15:30:00Z"},
+                    # 2026-12-09T14:30:00Z == 2026-12-09 23:30 JST (outside 2026-12-10 JST)
+                    {"batchId": bid_dec09, "updatedAt": "2026-12-09T14:30:00Z"},
+                    # 2026-12-01T01:00:00Z == 2026-12-01 10:00 JST (well before grace window)
+                    {"batchId": bid_dec01, "updatedAt": "2026-12-01T01:00:00Z"},
+                ],
+                "nextPageToken": "",
+            }
+
+        def get(self, lib, actor, batch_id):
+            bid = str(batch_id)
+            fetched_batches.append(bid)
+            stamps = {
+                bid_dec10: "2026-12-09T15:30:00Z",
+                bid_dec09: "2026-12-09T14:30:00Z",
+                bid_dec01: "2026-12-01T01:00:00Z",
+            }
+            return {
+                "batchId": bid, "mode": "add", "state": "awaiting_confirmation",
+                "updatedAt": stamps[bid],
+                "files": [{"fileId": "f1", "targetPath": f"product_base/{bid}.pdf", "status": "uploaded"}],
+            }
+
+    class StubRegs:
+        def get_stored(self, lib, actor, batch_id, existing_only=False):
+            return {"batchId": str(batch_id), "state": "completed", "files": [{"fileId": "f1", "status": "verified"}]}
+
+        def list_existing(self, lib, actor, token):
+            return {"receipts": [], "nextPageToken": ""}
+
+    class StubMuts:
+        def list(self, lib, actor, token):
+            return {"operations": [], "nextPageToken": ""}
+
+    class StubCat:
+        def list_owners(self, lib):
+            return []
+
+        def list_gcs_deletes(self, lib, *, limit=15, start_dt=None, end_dt=None):
+            return []
+
+    app.dependency_overrides[material_catalog] = StubCat
+    app.dependency_overrides[material_uploads] = StubUploads
+    app.dependency_overrides[material_registrations] = StubRegs
+    app.dependency_overrides[material_mutations] = StubMuts
+    app.dependency_overrides[optional_user_directory] = lambda: None
+
+    client = TestClient(app)
+    resp = client.get(
+        "/api/admin/materials/recent-updates",
+        params={"bu": "lcs", "start_date": "2026-12-10", "end_date": "2026-12-10"},
+    )
+    assert resp.status_code == 200
+    entries = resp.json()["entries"]
+    assert [e["id"] for e in entries] == [f"upload:{bid_dec10}"]
+    assert bid_dec01 not in fetched_batches  # Stopped early without reading old receipt body
+
+    bad = client.get(
+        "/api/admin/materials/recent-updates",
+        params={"bu": "lcs", "start_date": "2026-12-10", "end_date": "2026-12-09"},
+    )
+    assert bad.status_code == 400
+
+
 def test_inflight_waiting_file_blocked_and_empty_folder_placeholder_cleaned():
     http = FakeHttp(delete_status=204)
     objects = [
