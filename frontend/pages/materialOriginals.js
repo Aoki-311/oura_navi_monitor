@@ -211,7 +211,7 @@ export class MaterialOriginals {
     finally { if (!this.signal.aborted && this.historyEpoch === epoch) { this.reading = false; this.render(); } }
   }
 
-  row(file, sizeLabel, editMode = false, editChecked = false, canMutate = false) {
+  row(file, sizeLabel, editMode = false, editChecked = false, canMutate = false, folderChipHtml = "") {
     const status = Object.hasOwn(statuses, file.registrationStatus) ? file.registrationStatus : "review";
     const deleting = file.mutationAction === "delete";
     const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
@@ -241,7 +241,7 @@ export class MaterialOriginals {
     const nameContent = editMode
       ? `<label class="originalFile${disabled ? " is-disabled" : ""}" title="${h(file.name)}"><input type="checkbox" ${checkboxAttr} ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>${fileTypeBadge(file.name)}<span class="originalFileName">${h(file.name)}</span></label>`
       : `<div class="materialFileLabel" title="${h(file.name)}">${fileTypeBadge(file.name)}<span class="originalFileName">${h(file.name)}</span></div>`;
-    return `<tr class="${attention ? "is-attention" : ""}${checked ? " is-selected" : ""}" ${attention ? 'data-attention="true"' : ""} data-material-path="${h(file.path)}" data-material-original-status="${rowAttr}"><td class="materialNameCell">${nameContent}</td>
+    return `<tr class="${attention ? "is-attention" : ""}${checked ? " is-selected" : ""}" ${attention ? 'data-attention="true"' : ""} data-material-path="${h(file.path)}" data-material-original-status="${rowAttr}"><td class="materialNameCell">${nameContent}${folderChipHtml}</td>
       <td class="materialStatusCell"><div class="materialStatusRow">${badgeHtml}</div></td><td class="materialSizeCell">${sizeLabel}</td><td class="materialActionCell"><button type="button" class="materialDetailBtn" data-material-detail-open="${h(file.path)}">詳細</button></td></tr>`;
   }
 
@@ -265,6 +265,18 @@ export class MaterialOriginals {
     else if (attention) badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span><span class="materialBrowserTag" data-status="attention">要確認</span>`;
     else badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span>`;
 
+    const canOpenContent = file.sourceStatus !== "missing" && this.validPath(file.path);
+    const canPreviewInline = /\.(pdf|txt)$/i.test(file.name || "");
+    const contentBase = canOpenContent
+      ? "/api/admin/materials/" + encodeURIComponent(this.library.id) + "/content?" + new URLSearchParams({ bu: this.library.bu, path: file.path }).toString()
+      : "";
+    const contentActions = canOpenContent
+      ? `<div class="materialContentActions">
+          ${canPreviewInline ? `<a class="primaryButton materialContentLink" href="${h(contentBase + "&download=false")}" target="_blank" rel="noopener noreferrer" data-material-preview-link>プレビュー</a>` : ""}
+          <a class="${canPreviewInline ? "ghostButton" : "primaryButton"} materialContentLink" href="${h(contentBase + "&download=true")}" data-material-download-link>ダウンロード</a>
+        </div>`
+      : "";
+
     return `<div class="materialDetailBackdrop" data-material-detail-backdrop>
       <div class="materialDetailModal" role="dialog" aria-modal="true" aria-label="資料の詳細" data-material-detail-modal="${h(file.path)}">
         <div class="materialDetailHead">
@@ -280,6 +292,7 @@ export class MaterialOriginals {
             ${reason && !legacy ? `<div class="materialDetailRow"><dt>${status === "failed" ? "エラー詳細" : "確認内容"}</dt><dd><div class="materialDetailAlert">${h(reason)}</div></dd></div>` : ""}
             ${legacy ? `<div class="materialDetailRow"><dt>備考</dt><dd class="materialDetailNote">システム導入前に取り込まれた資料です（RAG検索は正常に利用できます）</dd></div>` : ""}
           </dl>
+          ${contentActions}
           <details class="materialTechFold" data-material-detail="${h(file.path)}">
             <summary>管理情報（開発者向け）</summary>
             <div class="materialTechFoldBox">

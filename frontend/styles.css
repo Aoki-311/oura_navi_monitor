@@ -1144,6 +1144,98 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .iapFeedbackDialog summary { cursor: pointer; }
 .iapFeedbackDialog details ul { padding-inline-start: 1.4em; overflow-wrap: anywhere; }
 .iapDialogActions { justify-content: flex-end; margin-top: 16px; }
+.userStatusCompareNote {
+  grid-column: 1 / -1; display: grid; gap: 4px;
+  padding: 10px 12px; border-radius: 9px; font-size: 12px; line-height: 1.55;
+  color: var(--text-soft); background: rgba(7, 16, 29, .45); border: 1px solid var(--line);
+}
+.userStatusCompareNote strong { font-size: 12.5px; color: var(--text); }
+.userStatusCompareNote b { color: var(--text); font-weight: 600; }
+
+/* Bulk User Import Modal */
+.bulkImportDialog {
+  width: min(860px, calc(100% - 28px)); max-height: 88dvh;
+  border: 1px solid var(--line-strong); border-radius: 16px;
+  background: #0f1c30; color: var(--text); box-shadow: 0 24px 64px rgba(0, 0, 0, .65);
+  padding: 0; overflow: hidden;
+}
+.bulkImportDialog[open] { display: flex; flex-direction: column; animation: iapEnter .16s ease-out; }
+.bulkImportDialog::backdrop { background: rgba(3, 9, 19, .74); }
+.bulkImportDialog .panelHead {
+  padding: 16px 22px; margin: 0; border-bottom: 1px solid var(--line); flex: none;
+}
+.bulkImportDialog .panelHead h3 { margin: 0; font-size: 1.12rem; }
+.bulkImportSubtitle { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+.bulkImportBody { flex: 1 1 auto; overflow-y: auto; padding: 16px 22px; display: grid; gap: 14px; min-height: 0; }
+.bulkImportFooter {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px;
+  padding: 13px 22px; border-top: 1px solid var(--line); background: rgba(7, 16, 29, .38); flex: none;
+}
+.bulkImportSetup {
+  display: grid; gap: 10px; padding: 13px 15px; border-radius: 10px;
+  background: rgba(255, 255, 255, .025); border: 1px solid var(--line);
+}
+.bulkImportStepRow { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.bulkImportTemplateLink, .bulkImportPicker {
+  display: inline-flex; align-items: center; justify-content: center; text-decoration: none;
+  min-height: 36px; padding: 6px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+.bulkImportTemplateLink {
+  color: var(--text); border: 1px solid var(--line-strong); background: rgba(255, 255, 255, .04);
+}
+.bulkImportTemplateLink:hover { border-color: var(--cyan); background: rgba(36, 184, 174, .1); }
+.bulkImportPicker { color: #fff; }
+.bulkImportFilename {
+  font-size: 12.5px; color: var(--cyan); font-weight: 500;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+}
+.bulkImportToggle {
+  display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-soft); cursor: pointer;
+}
+.bulkImportToggle input { margin: 0; width: 15px; height: 15px; accent-color: var(--blue); flex: none; }
+.bulkImportHint, .bulkImportNote { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
+.bulkImportLoading { display: flex; align-items: center; gap: 10px; padding: 24px 8px; font-size: 13.5px; color: var(--text-soft); }
+.bulkImportPreview, .bulkImportResult { display: grid; gap: 11px; }
+.bulkImportSummaryRow { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.bulkImportStat { font-size: 13px; font-weight: 600; color: var(--text); margin-right: 4px; }
+.bulkImportPill {
+  display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; white-space: nowrap; border: 1px solid transparent;
+}
+.bulkImportPill.is-create { color: #8fe8c7; background: rgba(45, 183, 124, .14); border-color: rgba(45, 183, 124, .35); }
+.bulkImportPill.is-update { color: #a7c5ff; background: rgba(79, 124, 255, .15); border-color: rgba(79, 124, 255, .38); }
+.bulkImportPill.is-skip { color: var(--muted); background: rgba(148, 163, 184, .12); border-color: rgba(148, 163, 184, .28); }
+.bulkImportPill.is-error { color: #ffd7c5; background: rgba(244, 63, 94, .15); border-color: rgba(244, 63, 94, .38); }
+.bulkImportWarn {
+  margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 12.5px;
+  color: #ffe2b3; background: rgba(245, 158, 11, .12); border: 1px solid rgba(245, 158, 11, .38);
+}
+.bulkImportIapNote {
+  margin: 0; padding: 9px 12px; border-radius: 8px; font-size: 12.5px;
+  color: #b5f0ea; background: rgba(36, 184, 174, .12); border: 1px solid rgba(36, 184, 174, .35);
+}
+.bulkImportTableWrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+.bulkImportTable { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 620px; }
+.bulkImportTable th, .bulkImportTable td {
+  padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top;
+}
+.bulkImportTable th { font-size: 11.5px; color: var(--muted); background: rgba(7, 16, 29, .45); font-weight: 600; white-space: nowrap; }
+.bulkImportTable tbody tr:last-child td { border-bottom: 0; }
+.bulkImportTable td strong { display: block; font-size: 12.5px; color: var(--text); }
+.bulkImportTable td small { display: block; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.bulkImportRowNum { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.bulkImportErrText { color: #fda4af; font-size: 12px; }
+.bulkImportDiffList { display: grid; gap: 2px; font-size: 11.5px; color: var(--text-soft); }
+.bulkImportDiffList b { color: #9ec5fe; }
+.bulkImportFailedBox {
+  padding: 10px 14px; border-radius: 9px; background: rgba(244, 63, 94, .1); border: 1px solid rgba(244, 63, 94, .35);
+  font-size: 12.5px;
+}
+.bulkImportFailedBox ul { margin: 6px 0 0; padding-inline-start: 1.3em; display: grid; gap: 4px; }
+@media (max-width: 680px) {
+  .bulkImportDialog { width: calc(100% - 16px); }
+  .bulkImportDialog .panelHead, .bulkImportBody, .bulkImportFooter { padding-inline: 14px; }
+}
 @keyframes iapEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @keyframes iapSpin { to { transform: rotate(360deg); } }
 @keyframes iapWaitRing { 0%, 100% { transform: scale(.88); } 50% { transform: scale(1.02); } }

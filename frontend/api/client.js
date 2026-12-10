@@ -49,6 +49,7 @@ function localizedError(status, detail) {
   if (status === 401 || status === 403) return new ApiError("アクセス権限を確認できませんでした。", { status, code: "unauthorized" });
   if (status === 404) return new ApiError("対象データが見つかりません。", { status, code: "not_found" });
   if (status === 409) return new ApiError(parsed.message || "他の更新と競合しました。再読込してください。", { status, code: parsed.code || "conflict" });
+  if (status === 413) return new ApiError(parsed.message || "ファイルサイズが上限を超えています。", { status, code: parsed.code || "file_too_large" });
   if (status === 422) return new ApiError(parsed.message || "入力内容を確認してください。", { status, code: parsed.code || "invalid_input" });
   if (["content_snapshot_incomplete", "snapshot_unavailable", "publication_snapshot_conflict",
     "export_receipt_unavailable", "export_receipt_configuration"].includes(parsed.code) && parsed.message) {
@@ -199,3 +200,34 @@ export const createManagedUser = (body, options = {}) => requestJson("POST", "/a
 export const updateManagedUser = (managementRef, body, options = {}) => requestJson("PATCH", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
 export const resolveManagedIdentity = (managementRef, body, options = {}) => requestJson("POST", `/api/admin/users/${encodeURIComponent(managementRef)}/resolve-identity`, { body, ...options });
 export const deleteManagedUser = (managementRef, body, options = {}) => requestJson("DELETE", `/api/admin/users/${encodeURIComponent(managementRef)}`, { body, ...options });
+export const applyBulkImportUsers = (body, options = {}) => requestJson("POST", "/api/admin/users/import-apply", {
+  body, timeoutMs: LONG_REPORT_TIMEOUT_MS, ...options,
+});
+export async function previewBulkImportUsers(file, { updateExisting = false, signal } = {}) {
+  const url = new URL("/api/admin/users/import-preview", window.location.origin);
+  url.searchParams.set("filename", file?.name || "import.xlsx");
+  url.searchParams.set("update_existing", updateExisting ? "true" : "false");
+  const request = requestSignal(signal, LONG_REPORT_TIMEOUT_MS);
+  try {
+    const response = await fetch(url.toString(), {
+      method: "POST",
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: request.signal,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/octet-stream",
+      },
+      body: file,
+    });
+    if (!response.ok) throw localizedError(response.status, await responseDetail(response));
+    return await response.json();
+  } catch (error) {
+    if (error?.name === "AbortError" && request.timedOut()) {
+      throw new ApiError("通信がタイムアウトしました。", { status: 408, code: "timeout" });
+    }
+    throw error;
+  } finally {
+    request.cleanup();
+  }
+}

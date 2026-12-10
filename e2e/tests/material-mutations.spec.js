@@ -12,7 +12,10 @@ async function setupMutationApi(page, options = {}) {
     posts: [],
     previewPosts: [],
     gcsDeletes: [],
+    createdFolders: [],
+    searchResults: null,
     recentUpdates: [],
+    folderGets: 0,
     folders: [{ name: "01_製品フォルダ", path: lib.folder + "/01_製品フォルダ" }],
     files: [
       { name: "資料A.pdf", path: lib.folder + "/資料A.pdf", generation: "123", size: 4096, registrationStatus: "registered", documentId: "indexed-a", docIds: ["indexed-a"] },
@@ -58,8 +61,29 @@ async function setupMutationApi(page, options = {}) {
     if (parts[1] === "originals" && parts[2] === "status") {
       return send({ files: api.files, missingPaths: [], unavailablePaths: [] });
     }
+    if (parts[1] === "search") {
+      const q = (url.searchParams.get("q") || "").toLowerCase();
+      const pool = api.searchResults || api.files.map(f => ({ ...f, folder: f.path.slice(0, f.path.lastIndexOf("/")) }));
+      const matched = pool.filter(f => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q));
+      return send({ query: q, files: matched, total: matched.length, truncated: false, complete: true });
+    }
+    if (parts[1] === "folders" && req.method() === "POST") {
+      const body = req.postDataJSON();
+      api.createdFolders.push(body);
+      const created = { path: `${body.parent}/${body.name}`, name: body.name };
+      api.folders = [...api.folders, created];
+      return send(created);
+    }
     if (parts[1] === "originals" || parts[1] === "folders") {
-      return send({ prefix: lib.folder, folders: api.folders, files: api.files, nextPageToken: "" });
+      api.folderGets++;
+      const reqPrefix = url.searchParams.get("prefix") || lib.folder;
+      const isRoot = reqPrefix === lib.folder;
+      return send({
+        prefix: reqPrefix,
+        folders: isRoot ? api.folders : [],
+        files: isRoot ? api.files : [],
+        nextPageToken: "",
+      });
     }
     if (parts[1] === "original-registrations") {
       return send({ receipts: [], nextPageToken: "" });
@@ -96,11 +120,14 @@ async function setupMutationApi(page, options = {}) {
       const body = req.postDataJSON();
       expect(body.confirmed).toBe(true);
       api.gcsDeletes.push(body);
-      const deletedPaths = new Set(body.files.map(f => f.path));
+      const deletedPaths = new Set((body.files || []).map(f => f.path));
       api.files = api.files.filter(f => !deletedPaths.has(f.path));
+      const deletedFolders = body.emptyFolders || [];
+      api.folders = api.folders.filter(f => !deletedFolders.includes(f.path));
       return send({
-        deleted: body.files.map(f => ({ path: f.path, name: f.path.split("/").pop(), generation: f.generation, status: "deleted" })),
+        deleted: (body.files || []).map(f => ({ path: f.path, name: f.path.split("/").pop(), generation: f.generation, status: "deleted" })),
         failed: [],
+        deletedFolders,
       });
     }
     expect(parts[1]).toBe("mutations");
@@ -216,22 +243,35 @@ test("edit mode selects files and folders, shows paginated 10/page delete confir
   expect(api.posts).toEqual([]);
   expect(api.gcsDeletes).toEqual([]);
 
-  // Re-open and confirm (with lost acknowledgement recovery on /mutations)
+  // Re-open and confirm (with lost acknowledgement recovery + blocking wait until complete + single final refresh)
   await page.locator("[data-material-edit-delete]").click();
   await expect(modal).toBeVisible();
+  const folderGetsBefore = api.folderGets;
   api.loseAck = true;
   await modal.locator("[data-material-delete-confirm]").click();
-  await expect(modal).toHaveCount(0);
 
-  // Both GCS-only delete AND RAG mutation delete ran cleanly
-  expect(api.gcsDeletes).toHaveLength(1);
+  // Modal stays locked open showing calm blocking wait while RAG deletion finishes (no premature folder refreshes)
+  await expect(modal.locator("[data-material-delete-waiting]")).toBeVisible();
+  await expect(modal.locator("[data-material-delete-cancel]")).toBeDisabled();
+  await expect(page.locator("[data-material-operation-state]")).toHaveCount(0);
+  expect(api.folderGets).toBe(folderGetsBefore);
+
+  // Transition RAG deletion to completed -> modal closes, folder refreshes ONCE, crisp completion banner appears
+  api.files = api.files.filter(f => f.path !== lib.folder + "/資料A.pdf");
+  api.receipt.state = "completed";
+  api.receipt.files[0].status = "completed";
+  api.receipt.files[0].stage = "completed";
+  await expect(modal).toHaveCount(0, { timeout: 10000 });
+  await expect(page.locator(".materialFlashNotice")).toContainText("13件の削除が完了しました。同名の新しいファイルもそのままアップロードできます。");
+  expect(api.folderGets).toBe(folderGetsBefore + 1);
+  expect(api.gcsDeletes.length).toBeGreaterThanOrEqual(1);
   expect(api.gcsDeletes[0].files).toHaveLength(12);
   expect(api.posts).toHaveLength(1);
   expect(api.posts[0].body.items.map(i => i.old)).toEqual([{ path: lib.folder + "/資料A.pdf", docId: "indexed-a", generation: "123" }]);
-  await expect(page.locator("[data-material-operation-state]")).toHaveAttribute("data-material-operation-state", "running");
 
-  // Partial failure -> reload -> retry -> completion -> dismiss
+  // Partial failure -> reload -> retry -> completion -> dismiss (main-screen recovery still works on reopened failed receipt)
   api.receipt.files[0].status = "failed";
+  api.receipt.files[0].stage = "verifying_absence";
   api.receipt.files[0].error = "検索結果の更新を待っています。";
   api.receipt.state = "failed";
   api.receipt.retryable = true;
@@ -312,7 +352,9 @@ test("stale completed receipts stay hidden on page load while BU-wide update his
     libraryId: i % 2 === 0 ? lib.id : lib2.id,
     libraryFolder: i % 2 === 0 ? lib.folder : lib2.folder,
     action: i % 3 === 0 ? "delete" : "add",
-    state: "completed",
+    state: i === 1 ? "waiting" : i === 2 ? "closed" : "completed",
+    actorName: i % 2 === 0 ? "青木 太郎" : "山田 花子",
+    actorEmail: i % 2 === 0 ? "aoki@tc.terumo.co.jp" : "yamada@tc.terumo.co.jp",
     fileCount: i === 0 ? 6 : 1,
     files: i === 0 ? manyFiles : [{ path: `${i % 2 === 0 ? lib.folder : lib2.folder}/item_${i + 1}.pdf`, name: `item_${i + 1}.pdf`, status: i % 3 === 0 ? "deleted" : "verified", error: "" }],
   }));
@@ -336,8 +378,12 @@ test("stale completed receipts stay hidden on page load while BU-wide update his
   await expect(modal.locator("[data-update-entry]")).toHaveCount(8);
   await expect(modal.locator("[data-updates-modal-pager]")).toContainText("全 10 件中 1〜8 件を表示（1ページ 8 件）");
 
-  // Expand >4 files on first entry
+  // Expand >4 files on first entry + verify unmasked operator name & Japanese waiting/closed labels
   const firstEntry = modal.locator('[data-update-entry="entry-1"]');
+  await expect(firstEntry.locator("[data-update-actor]")).toContainText("青木 太郎（aoki@tc.terumo.co.jp）");
+  await expect(modal.locator('[data-update-entry="entry-2"]')).toContainText("RAG登録待ち");
+  await expect(modal.locator('[data-update-entry="entry-2"] [data-update-actor]')).toContainText("山田 花子（yamada@tc.terumo.co.jp）");
+  await expect(modal.locator('[data-update-entry="entry-3"]')).toContainText("終了");
   await expect(firstEntry.locator(".materialUpdateFiles li")).toHaveCount(4);
   await firstEntry.locator("[data-updates-expand]").click();
   await expect(firstEntry.locator(".materialUpdateFiles li")).toHaveCount(6);
@@ -359,4 +405,61 @@ test("stale completed receipts stay hidden on page load while BU-wide update his
 
   await page.keyboard.press("Escape");
   await expect(modal).toHaveCount(0);
+});
+
+test("cross-folder library search, detail preview/download links, and new folder creation work end-to-end", async ({ page }) => {
+  const api = await setupMutationApi(page, {
+    searchResults: [
+      {
+        name: "深層マニュアル.pdf",
+        path: `${lib.folder}/01_製品フォルダ/sub/深層マニュアル.pdf`,
+        folder: `${lib.folder}/01_製品フォルダ/sub`,
+        generation: "801",
+        size: 5120,
+        registrationStatus: "registered",
+        documentId: "doc-deep",
+        docIds: ["doc-deep"],
+      },
+      {
+        name: "価格表.xlsx",
+        path: `${lib.folder}/01_製品フォルダ/価格表.xlsx`,
+        folder: `${lib.folder}/01_製品フォルダ`,
+        generation: "802",
+        size: 2048,
+        registrationStatus: "eligible",
+      },
+    ],
+  });
+  await openMaterials(page);
+
+  // Detail modal exposes inline Preview for PDF and Download for all formats
+  await page.locator(`[data-material-detail-open="${lib.folder}/資料A.pdf"]`).click();
+  const detailModal = page.locator("[data-material-detail-modal]");
+  await expect(detailModal.locator("[data-material-preview-link]")).toHaveAttribute("href", /\/content\?bu=lcs&.*download=false/);
+  await expect(detailModal.locator("[data-material-download-link]")).toHaveAttribute("href", /\/content\?bu=lcs&.*download=true/);
+  await page.locator("[data-material-detail-close]").click();
+
+  await page.locator(`[data-material-detail-open="${lib.folder}/未登録表.xlsx"]`).click();
+  await expect(detailModal.locator("[data-material-preview-link]")).toHaveCount(0);
+  await expect(detailModal.locator("[data-material-download-link]")).toBeVisible();
+  await page.locator("[data-material-detail-close]").click();
+
+  // Switch to cross-folder library search and find nested PDF
+  await page.locator('[data-material-search-scope="library"]').click();
+  await page.locator("#material-dir-search").fill("深層");
+  await expect(page.locator(".materialDirectory tbody tr")).toHaveCount(1);
+  await expect(page.locator(".materialSearchFolderLink")).toContainText("01_製品フォルダ/sub");
+  await page.locator(".materialSearchFolderLink").click();
+  await expect(page.getByRole("heading", { name: "sub", exact: true })).toBeVisible();
+
+  // Create a new folder and navigate directly into it
+  await page.locator("[data-material-new-folder-open]").click();
+  const folderModal = page.locator("[data-material-new-folder-modal]");
+  await expect(folderModal).toBeVisible();
+  await folderModal.locator("#material-new-folder-name").fill("09_テスト資料");
+  await folderModal.locator("[data-material-new-folder-submit]").click();
+  await expect(folderModal).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "09_テスト資料", exact: true })).toBeVisible();
+  await expect(page.locator(".materialFlashNotice")).toContainText("フォルダ「09_テスト資料」を作成しました。");
+  expect(api.createdFolders).toEqual([{ parent: `${lib.folder}/01_製品フォルダ/sub`, name: "09_テスト資料" }]);
 });

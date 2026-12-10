@@ -1,6 +1,7 @@
 """Tests for paginated delete preview, GCS-only unregistered delete, BU-wide recent updates, IAP updatedAt, and favicon."""
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from types import SimpleNamespace
 from urllib.parse import unquote
@@ -14,9 +15,10 @@ from app.main import app as main_app
 from app.repositories.iap_queue import public as iap_public
 from app.repositories.material_catalog import CATALOG, MaterialCatalog
 from app.routers.materials import (
-    material_catalog, material_mutations, material_registrations, material_uploads, router,
+    material_catalog, material_mutations, material_registrations, material_uploads, optional_user_directory, router,
 )
 from app.security.auth import require_admin
+from app.services.material_upload_batches import StoredOwner
 from app.settings import Settings, get_settings
 
 
@@ -49,10 +51,14 @@ def doc(name, doc_id, generation="101"):
 
 
 class FakeHttp:
-    def __init__(self, delete_status=204):
+    def __init__(self, delete_status=204, stream_body=b"%PDF-1.4 sample", get_status=200):
         self.delete_status = delete_status
+        self.stream_body = stream_body
+        self.get_status = get_status
         self.deleted_calls = []
         self.posted_audit = []
+        self.posted_folders = []
+        self.closed = False
 
     def __enter__(self):
         return self
@@ -60,29 +66,66 @@ class FakeHttp:
     def __exit__(self, *args):
         return False
 
+    def close(self):
+        self.closed = True
+
+    def get(self, url, params=None, stream=False, timeout=None):
+        if params and params.get("alt") == "media":
+            status = self.get_status
+            body = self.stream_body
+
+            class _Resp:
+                status_code = status
+                headers = {"Content-Length": str(len(body))}
+
+                def raise_for_status(self):
+                    if self.status_code >= 400:
+                        raise RuntimeError(f"HTTP {self.status_code}")
+
+                def iter_content(self, chunk_size=65536):
+                    yield body
+
+                def close(self):
+                    pass
+
+            return _Resp()
+        if params and "prefix" in params:
+            return SimpleNamespace(status_code=200, json=lambda: {"items": []}, raise_for_status=lambda: None)
+        return SimpleNamespace(status_code=404, json=lambda: {}, raise_for_status=lambda: None)
+
     def delete(self, url, params=None, timeout=None):
         self.deleted_calls.append((url, params))
         return SimpleNamespace(status_code=self.delete_status)
 
     def post(self, url, params=None, data=None, headers=None, timeout=None):
+        if headers and headers.get("Content-Type") == "application/x-directory":
+            self.posted_folders.append((params["name"], params.get("ifGenerationMatch")))
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
         self.posted_audit.append((params["name"], json.loads(data.decode("utf-8"))))
         return SimpleNamespace(status_code=200)
 
 
 class StubCatalog(MaterialCatalog):
-    def __init__(self, objects, documents, http=None):
+    def __init__(self, objects, documents, http=None, receipt_facts=None):
         self.http = http or FakeHttp()
         super().__init__(sessions=lambda: self.http, clock=lambda: 0)
         self._obj_list = objects
         self._doc_list = documents
+        self._receipt_facts = receipt_facts or {}
 
     def _objects(self, http, library, prefix, token, *, directory=False):
         if prefix.startswith("_monitor_uploads/"):
             return {"items": []}
-        return {"items": self._obj_list}
+        if directory:
+            matched = [it for it in self._obj_list if it["name"].startswith(prefix)]
+            return {"items": matched, "prefixes": []}
+        return {"items": [it for it in self._obj_list if it["name"].startswith(prefix)]}
 
     def _documents(self, http, library, token):
         return {"documents": self._doc_list}
+
+    def _receipt_rows(self, lib, rows, tags, *, targeted=False):
+        return {r["path"]: self._receipt_facts.get(r["path"], []) for r in rows}
 
 
 def test_delete_preview_expands_folders_without_20_file_cap_and_classifies_items():
@@ -268,6 +311,7 @@ def test_recent_updates_aggregates_all_libraries_in_bu_sorted_newest_first():
     app.dependency_overrides[material_uploads] = StubUploads
     app.dependency_overrides[material_registrations] = StubRegs
     app.dependency_overrides[material_mutations] = StubMuts
+    app.dependency_overrides[optional_user_directory] = lambda: None
 
     client = TestClient(app)
     resp = client.get("/api/admin/materials/recent-updates", params={"bu": "lcs"})
@@ -277,6 +321,179 @@ def test_recent_updates_aggregates_all_libraries_in_bu_sorted_newest_first():
     assert entries[0]["action"] == "delete" and entries[0]["libraryFolder"] == "product_base"
     assert entries[1]["action"] == "delete" and entries[1]["libraryFolder"] == "product_knowledge"
     assert entries[2]["action"] == "add" and entries[2]["files"][0]["status"] == "verified"
+
+
+def test_recent_updates_aggregates_across_admins_with_unmasked_names():
+    app = FastAPI()
+    app.include_router(router)
+    admin_a = "aoki@tc.terumo.co.jp"
+    admin_b = "yamada@tc.terumo.co.jp"
+    digest_a = sha256(admin_a.encode()).hexdigest()
+    digest_b = sha256(admin_b.encode()).hexdigest()
+    bid_a = "11111111-1111-4111-8111-111111111111"
+    bid_b = "33333333-3333-4333-8333-333333333333"
+    lcs_libs = [lib for lib in CATALOG.values() if lib.bu == "lcs"]
+    pb_id = next(lib.id for lib in lcs_libs if lib.folder == "product_base")
+
+    app.dependency_overrides[require_admin] = lambda: SimpleNamespace(email=admin_a)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        material_storage_upload_enabled=True,
+        material_registration_enabled=True,
+        material_mutations_enabled=True,
+        monitor_admin_allowlist=f"{admin_a},{admin_b}",
+    )
+
+    class StubDir:
+        def list_users(self, *, include_inactive=True, include_deleted=True):
+            return [
+                {"email": admin_a, "name": "青木 太郎"},
+                {"email": admin_b, "name": "山田 花子"},
+            ]
+
+    class StubUploads:
+        def list(self, lib, actor, token):
+            if lib.id != pb_id:
+                return {"batches": []}
+            if isinstance(actor, StoredOwner) and actor.digest == digest_b:
+                return {"batches": [{"batchId": bid_b, "updatedAt": "2026-12-10T04:00:00Z"}]}
+            if actor == admin_a:
+                return {"batches": [{"batchId": bid_a, "updatedAt": "2026-12-10T03:00:00Z"}]}
+            return {"batches": []}
+
+        def get(self, lib, actor, batch_id):
+            if str(batch_id) == bid_b:
+                return {
+                    "batchId": bid_b, "mode": "add", "state": "awaiting_confirmation",
+                    "updatedAt": "2026-12-10T04:00:00Z",
+                    "files": [{"fileId": "f2", "targetPath": "product_base/b.pdf", "status": "uploaded"}],
+                }
+            return {
+                "batchId": bid_a, "mode": "add", "state": "closed",
+                "updatedAt": "2026-12-10T03:00:00Z",
+                "files": [{"fileId": "f1", "targetPath": "product_base/a.pdf", "status": "excluded"}],
+            }
+
+    class StubRegs:
+        def get(self, lib, actor, batch_id, read_only=True):
+            return {"batchId": str(batch_id), "state": "not_started", "files": []}
+
+        def list_existing(self, lib, actor, token):
+            return {"receipts": []}
+
+    class StubMuts:
+        def list(self, lib, actor, token):
+            return {"operations": []}
+
+    class StubCat:
+        def list_owners(self, lib):
+            return [digest_a, digest_b] if lib.id == pb_id else []
+
+        def list_gcs_deletes(self, lib, *, limit=15):
+            if lib.id == pb_id:
+                return [{
+                    "id": "g2", "updatedAt": "2026-12-10T05:00:00Z", "state": "completed",
+                    "actor": admin_b,
+                    "files": [{"path": "product_base/del.xlsx", "name": "del.xlsx", "status": "deleted", "error": ""}],
+                }]
+            return []
+
+    app.dependency_overrides[material_catalog] = StubCat
+    app.dependency_overrides[material_uploads] = StubUploads
+    app.dependency_overrides[material_registrations] = StubRegs
+    app.dependency_overrides[material_mutations] = StubMuts
+    app.dependency_overrides[optional_user_directory] = StubDir
+
+    client = TestClient(app)
+    resp = client.get("/api/admin/materials/recent-updates", params={"bu": "lcs"})
+    assert resp.status_code == 200
+    entries = resp.json()["entries"]
+    assert [e["id"] for e in entries] == ["gcs-delete:g2", f"upload:{bid_b}", f"upload:{bid_a}"]
+    assert entries[0]["actorName"] == "山田 花子" and entries[0]["actorEmail"] == admin_b
+    assert entries[1]["actorName"] == "山田 花子" and entries[1]["actorEmail"] == admin_b and entries[1]["state"] == "waiting"
+    assert entries[2]["actorName"] == "青木 太郎" and entries[2]["actorEmail"] == admin_a and entries[2]["state"] == "closed"
+
+
+def test_inflight_waiting_file_blocked_and_empty_folder_placeholder_cleaned():
+    http = FakeHttp(delete_status=204)
+    objects = [
+        obj("inflight.pdf", generation="601"),
+        {"name": f"{ROOT}/empty_dir/", "generation": "602", "metageneration": "1", "size": "0"},
+    ]
+    receipt_facts = {f"{ROOT}/inflight.pdf": [{"active": True, "status": "importing", "approved_row": None}]}
+    catalog = StubCatalog(objects, [], http=http, receipt_facts=receipt_facts)
+
+    preview = catalog.delete_preview(LIB, paths=[f"{ROOT}/inflight.pdf"], folders=[f"{ROOT}/empty_dir"])
+    assert preview["files"][0]["kind"] == "blocked"
+    assert "RAG反映中" in preview["files"][0]["reason"]
+    assert preview["emptyFolders"] == [f"{ROOT}/empty_dir"]
+
+    res = catalog.delete_unregistered(
+        LIB, "admin@tc.terumo.co.jp",
+        [{"path": f"{ROOT}/inflight.pdf", "generation": "601"}],
+        empty_folders=[f"{ROOT}/empty_dir"],
+    )
+    assert res["deleted"] == []
+    assert "RAG反映中" in res["failed"][0]["error"]
+    assert res["deletedFolders"] == [f"{ROOT}/empty_dir"]
+    assert any(unquote(url).endswith(f"/{ROOT}/empty_dir/") for url, _ in http.deleted_calls)
+
+
+def test_create_folder_search_files_and_content_preview_download_routes():
+    http = FakeHttp(stream_body=b"%PDF-1.7 test")
+    objects = [
+        obj("01_ガイド/添付文書_製品A.pdf", generation="701"),
+        obj("02_表/料金表.xlsx", generation="702"),
+    ]
+    documents = [doc("01_ガイド/添付文書_製品A.pdf", "doc-701", generation="701")]
+    catalog = StubCatalog(objects, documents, http=http)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: SimpleNamespace(email="admin@tc.terumo.co.jp")
+    app.dependency_overrides[material_catalog] = lambda: catalog
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        material_storage_upload_enabled=True,
+        material_registration_enabled=True,
+        material_mutations_enabled=True,
+    )
+    client = TestClient(app)
+
+    # Create folder
+    created = client.post(
+        f"/api/admin/materials/{LIB.id}/folders",
+        params={"bu": LIB.bu},
+        json={"parent": ROOT, "name": "03_新フォルダ"},
+    )
+    assert created.status_code == 200
+    assert created.json() == {"path": f"{ROOT}/03_新フォルダ", "name": "03_新フォルダ"}
+    assert http.posted_folders == [(f"{ROOT}/03_新フォルダ/", "0")]
+
+    # Cross-folder search
+    found = client.get(f"/api/admin/materials/{LIB.id}/search", params={"bu": LIB.bu, "q": "ガイド"})
+    assert found.status_code == 200
+    body = found.json()
+    assert body["total"] == 1
+    assert body["files"][0]["path"] == f"{ROOT}/01_ガイド/添付文書_製品A.pdf"
+    assert body["files"][0]["folder"] == f"{ROOT}/01_ガイド"
+
+    # Inline PDF preview
+    pdf_inline = client.get(
+        f"/api/admin/materials/{LIB.id}/content",
+        params={"bu": LIB.bu, "path": f"{ROOT}/01_ガイド/添付文書_製品A.pdf", "download": "false"},
+    )
+    assert pdf_inline.status_code == 200
+    assert pdf_inline.headers["content-type"].startswith("application/pdf")
+    assert pdf_inline.headers["content-disposition"].startswith("inline;")
+    assert "UTF-8''" in pdf_inline.headers["content-disposition"]
+    assert pdf_inline.content == b"%PDF-1.7 test"
+
+    # XLSX forces attachment even when download=false
+    xlsx_dl = client.get(
+        f"/api/admin/materials/{LIB.id}/content",
+        params={"bu": LIB.bu, "path": f"{ROOT}/02_表/料金表.xlsx", "download": "false"},
+    )
+    assert xlsx_dl.status_code == 200
+    assert xlsx_dl.headers["content-disposition"].startswith("attachment;")
 
 
 def test_iap_public_includes_updated_at_and_favicon_redirects_with_version():

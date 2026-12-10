@@ -270,6 +270,8 @@ steps:
         bash scripts/cloud_sdk_python.sh scripts/iap_web_release.py --cloud-build --worker-image "$${worker_image}" \
           --project="${PROJECT_ID}" --project-number="${PROJECT_NUMBER}" --region="${_REGION}" \
           --service="${_SERVICE_NAME}" --service-account="${_RUNTIME_SERVICE_ACCOUNT}"
+        bash scripts/cloud_sdk_python.sh scripts/cleanup_old_material_jobs.py \
+          --cloud-build --apply --min-age-minutes 15 --best-effort
 
 substitutions:
   _MATERIAL_REGISTRATION_MODE: upload-and-register

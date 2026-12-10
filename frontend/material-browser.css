@@ -187,15 +187,37 @@
 .materialUploadList [data-rag-status=blocked], .materialUploadList [data-rag-status=failed]:not([data-checking]) { color: #ffd7c5; }
 
 /* Directory Toolbar + Search + Filter Pills */
+.materialHeaderActions { display: flex; align-items: center; gap: 8px; flex: none; }
+.materialNewFolderBtn { min-height: 32px; padding: 5px 12px; font-size: 12.5px; white-space: nowrap; }
 .materialDirectory { display: grid; gap: 12px; min-width: 0; }
 .materialDirToolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
-.materialDirHeading { display: flex; align-items: baseline; gap: 8px; }
+.materialDirHeading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
 .materialDirCount { font-size: 12.5px; color: var(--muted); }
+.materialMoreInlineBtn { font-size: 12px; padding: 0 2px; min-height: auto; }
 .materialDirControls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: 100%; }
+.materialSearchInputWrap { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.materialSearchScopeSeg {
+  display: inline-flex; padding: 2px; border-radius: 8px;
+  background: rgba(7, 16, 29, .55); border: 1px solid var(--line);
+}
+.materialSearchScopeBtn {
+  min-height: 28px; padding: 3px 9px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.materialSearchScopeBtn:hover { color: var(--text); }
+.materialSearchScopeBtn[aria-pressed="true"] { background: rgba(79, 124, 255, .24); color: #dce8ff; font-weight: 600; }
 .materialDirSearch {
-  width: 225px; max-width: 100%; min-width: 140px; min-height: 34px; padding: 5px 11px;
+  width: 240px; max-width: 100%; min-width: 150px; min-height: 34px; padding: 5px 11px;
   font-size: 13px; border-radius: 8px;
 }
+.materialSearchLoading { padding: 18px 0; }
+.materialSearchFolderLink {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; max-width: 100%;
+  min-height: auto; padding: 2px 7px; border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(255, 255, 255, .03); color: var(--muted); font-size: 11.5px; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.materialSearchFolderLink:hover { color: #7cece4; border-color: rgba(36, 184, 174, .45); background: rgba(36, 184, 174, .09); }
 .materialFilterTabs { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .materialFilterTab {
   display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 4px 11px; font-size: 12.5px; font-weight: 500;
@@ -399,6 +421,23 @@
   font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .materialDeleteItemBadge { flex: none; padding-top: 1px; }
+.materialDeleteBlocking {
+  padding: 28px 22px; display: grid; gap: 12px; justify-items: start;
+}
+.materialDeleteSpinnerRow {
+  display: flex; align-items: center; gap: 10px; font-size: 14.5px; color: var(--text);
+}
+.materialDeleteWaitHint { font-size: 12px; color: var(--muted); }
+.materialNewFolderModal { width: min(460px, 100%); }
+.materialNewFolderParent {
+  display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap;
+}
+.materialNewFolderParent code {
+  color: var(--text-soft); background: rgba(7, 16, 29, .55); padding: 2px 7px; border-radius: 5px;
+  font-family: Consolas, monospace; font-size: 12px; word-break: break-all;
+}
+.materialNewFolderField { display: grid; gap: 6px; font-size: 13px; color: var(--text-soft); }
+.materialNewFolderField input { min-height: 38px; padding: 7px 12px; border-radius: 8px; font-size: 13.5px; }
 
 .materialUpdatesToolbar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
@@ -434,7 +473,11 @@
 }
 .materialUpdateState.is-completed { color: #8fe8c7; background: rgba(45, 183, 124, .14); border-color: rgba(45, 183, 124, .35); }
 .materialUpdateState.is-running { color: #a7c5ff; background: rgba(79, 124, 255, .14); border-color: rgba(79, 124, 255, .38); }
+.materialUpdateState.is-waiting { color: #fcd34d; background: rgba(245, 158, 11, .14); border-color: rgba(245, 158, 11, .38); }
+.materialUpdateState.is-closed { color: var(--muted); background: rgba(148, 163, 184, .12); border-color: rgba(148, 163, 184, .3); }
 .materialUpdateState.is-failed { color: #ffd7c5; background: rgba(255, 110, 90, .14); border-color: rgba(255, 130, 110, .4); }
+.materialUpdateMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; justify-content: flex-end; }
+.materialUpdateActor { font-size: 12px; color: var(--text-soft); font-weight: 500; }
 .materialUpdateTime { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .materialUpdateFiles { display: grid; gap: 5px; margin: 0; padding: 6px 0 0; list-style: none; border-top: 1px solid var(--line); }
 .materialUpdateFiles li {
@@ -482,6 +525,14 @@
   padding: 9px 12px; border-radius: 8px; font-weight: 400; line-height: 1.55;
   color: #ffe2b3; background: rgba(245, 158, 11, .12); border: 1px solid rgba(245, 158, 11, .4);
 }
+.materialContentActions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-top: 2px; }
+.materialContentLink {
+  display: inline-flex; align-items: center; justify-content: center; text-decoration: none;
+  min-height: 36px; padding: 6px 16px; border-radius: 8px; font-size: 13px; font-weight: 600;
+}
+.materialContentLink.primaryButton { color: #fff; }
+.materialContentLink.ghostButton { color: var(--text); border: 1px solid var(--line-strong); background: rgba(255, 255, 255, .04); }
+.materialContentLink.ghostButton:hover { border-color: var(--cyan); background: rgba(36, 184, 174, .1); }
 .materialTechFold { border-top: 1px solid var(--line); padding-top: 12px; }
 .materialTechFold summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; list-style: none; }
 .materialTechFold summary::-webkit-details-marker { display: none; }

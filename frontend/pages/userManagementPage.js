@@ -15,6 +15,7 @@ import {
   managementUsersModel,
 } from "../adapters/managementAdapter.js";
 import { compareJapaneseNames, escapeHtml, installDialogLifecycle, moduleMessage, setBusy } from "../components/dom.js";
+import { showBulkImportDialog } from "../components/managementBulkImportDialog.js";
 import { showIapDialog } from "../components/managementIapDialog.js";
 import { bindPagination, bindResponsiveCollection, compareNullable, paginate, paginationMarkup } from "../components/collection.js";
 import { canonicalDepartment, displayDepartment, isFieldDepartment } from "../contracts/analysisScopes.js";
@@ -346,7 +347,7 @@ export class UserManagementPage {
       return;
     }
     panel.innerHTML = `
-      <div class="panelHead"><div><h3>登録ユーザー</h3></div><div class="iapManagementActions">${this.metadata?.iapRosterSyncEnabled ? '<button id="openIapActivity" type="button" class="ghostButton">IAP 連携履歴</button>' : ""}<button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div></div>
+      <div class="panelHead"><div><h3>登録ユーザー</h3></div><div class="iapManagementActions">${this.metadata?.iapRosterSyncEnabled ? '<button id="openIapActivity" type="button" class="ghostButton">IAP 連携履歴</button>' : ""}<button id="openBulkImport" type="button" class="ghostButton" ${this.metadata ? "" : "disabled"}>一括インポート</button><button id="newUser" class="primaryButton" ${this.metadata ? "" : "disabled"}>ユーザーを追加</button></div></div>
       ${this.errors.metadata ? moduleMessage(`編集用の選択肢を読み込めません: ${this.errors.metadata}`, "error") : ""}
       ${this.users.some((row) => row.rosterIssues.length) ? moduleMessage(`${this.users.filter((row) => row.rosterIssues.length).length}件の名簿行に修正が必要です。行は削除せず表示しています。`, "error") : ""}
       <div class="managementFilters collectionToolbar"><label>ユーザー検索<input id="userSearch" type="search" value="${escapeHtml(this.userSearch)}" placeholder="氏名・メール・地域"></label><label>状態<select id="userStatus"><option value="all">すべて</option><option value="active" ${this.userStatus === "active" ? "selected" : ""}>有効</option><option value="inactive" ${this.userStatus === "inactive" ? "selected" : ""}>停用</option></select></label><label>役割<select id="userRole"><option value="">すべて</option>${(this.metadata?.roles || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userRole === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select></label><label>部門<select id="userDepartment"><option value="">すべて</option>${(this.metadata?.departments || []).map((value) => `<option value="${escapeHtml(value)}" ${this.userDepartment === value ? "selected" : ""}>${escapeHtml(displayDepartment(value))}</option>`).join("")}</select></label><label>並び順<select id="userSort"><option value="name_asc" ${this.userSort === "name_asc" ? "selected" : ""}>社員名順</option><option value="updated_desc" ${this.userSort === "updated_desc" ? "selected" : ""}>更新が新しい順</option><option value="area_asc" ${this.userSort === "area_asc" ? "selected" : ""}>地域順</option></select></label></div>
@@ -355,6 +356,11 @@ export class UserManagementPage {
         <div id="personDataResult" role="status"></div></details>
       <div id="managementUserResults"></div>`;
     panel.querySelector("#openIapActivity")?.addEventListener("click", () => showIapDialog(this.root, { signal:this.signal }));
+    panel.querySelector("#openBulkImport")?.addEventListener("click", () => showBulkImportDialog(this.root, {
+      signal: this.signal,
+      iapEnabled: Boolean(this.metadata?.iapRosterSyncEnabled),
+      onImported: () => { void this.load(); },
+    }));
     panel.querySelector("#loadPersonDataStatus").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       const target = panel.querySelector("#personDataResult");
@@ -512,6 +518,11 @@ export class UserManagementPage {
         <section aria-labelledby="scopeSettingTitle"><h4 id="scopeSettingTitle">Monitor の集計対象（自動判定）</h4>
           <p id="scopeImpact" role="status"></p>
         </section>
+        ${!isNew ? `<div class="userStatusCompareNote" data-status-compare-note>
+          <strong>停用と削除の違い</strong>
+          <span><b>停用</b>（上のチェックを外す）：利用を一時停止します。名簿と分析履歴は残り、後から再開できます。</span>
+          <span><b>削除</b>（左下の削除ボタン）：名簿から除外し利用権限を解除します。過去のログは保持されますが再有効化できません。</span>
+        </div>` : ""}
       </div>
       <p class="formError" id="userFormError" role="alert" hidden></p>
       <div class="formActions">${!isNew ? `<button type="button" class="dangerButton deleteUserEntry" id="deleteUser" ${user.managementRef && user.updatedAt ? "" : "disabled"}>ユーザーを削除</button>` : ""}<button type="button" class="ghostButton" id="cancelUser">キャンセル</button><button type="submit" class="primaryButton" disabled>保存</button></div>

@@ -105,7 +105,7 @@ class MaterialCatalog:
         if not directory:
             fields += ",metageneration,temporaryHold,eventBasedHold,retentionExpirationTime,retention"
         params = {"prefix": prefix, "fields": f"items({fields}),prefixes,nextPageToken",
-                  "maxResults": 24 if directory else 1000}
+                  "maxResults": 200 if directory else 1000}
         if directory:
             params["delimiter"] = "/"
         if token:
@@ -1008,6 +1008,60 @@ class MaterialCatalog:
         return {"matches": matches[:_RESULT_LIMIT], "complete": complete,
                 "truncated": len(matches) > _RESULT_LIMIT}
 
+    def _active_inflight_reasons(self, lib, rows, tags):
+        """Return {path: reason} for files currently in-flight for registration, deletion or restoration."""
+        if not rows:
+            return {}
+        facts_map = self._receipt_rows(lib, rows, tags, targeted=True)
+        blocked = {}
+        for row in rows:
+            path = row["path"]
+            facts = facts_map.get(path)
+            if facts is None:
+                blocked[path] = "受付状況を確認できないため削除できません。少し待ってから再試行してください。"
+                continue
+            if not facts:
+                continue
+            if any("deletion" in f for f in facts):
+                blocked[path] = "削除処理が進行中のため選択できません。"
+            elif any("restore_progress" in f for f in facts):
+                blocked[path] = "復元処理が進行中のため削除できません。"
+            elif any(f.get("active") or f.get("unconfirmed_claim") == "preparing" for f in facts):
+                blocked[path] = "RAG反映中のため削除できません。完了後に再試行してください。"
+        return blocked
+
+    def _delete_folder_placeholders(self, http, lib, folders):
+        """Delete 0-byte GCS folder placeholder objects once no business files remain underneath."""
+        removed = []
+        for raw in folders:
+            folder = raw.rstrip("/")
+            if not safe_path(lib, folder) or folder == lib.folder:
+                continue
+            prefix = folder + "/"
+            try:
+                page = self._objects(http, lib, prefix, "")
+            except CLOUD_ERRORS:
+                continue
+            items = page.get("items", [])
+            if any(business_file(lib, item["name"]) for item in items):
+                continue
+            placeholders = [
+                item for item in items
+                if item["name"].endswith("/") and int(item.get("size") or 0) == 0
+                and GENERATION.fullmatch(str(item.get("generation", "")))
+            ]
+            # Delete deeper child placeholders before the parent folder placeholder.
+            placeholders.sort(key=lambda it: it["name"].count("/"), reverse=True)
+            folder_removed = False
+            for item in placeholders:
+                url = f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(item['name'], safe='')}"
+                resp = http.delete(url, params={"ifGenerationMatch": str(item["generation"])}, timeout=(5, 15))
+                if resp.status_code in (200, 204, 404):
+                    folder_removed = True
+            if folder_removed:
+                removed.append(folder)
+        return removed
+
     def delete_preview(self, lib, paths, folders):
         """Expand selected file paths and recursive folders into deletable targets."""
         clean_paths = set()
@@ -1018,7 +1072,7 @@ class MaterialCatalog:
         clean_folders = []
         for raw in folders:
             folder = raw.rstrip("/")
-            if not safe_path(lib, folder):
+            if not safe_path(lib, folder) or folder == lib.folder:
                 raise ValueError("選択したライブラリ内のフォルダを指定してください。")
             clean_folders.append(folder)
         sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib, fresh=True)
@@ -1036,11 +1090,18 @@ class MaterialCatalog:
                 matched.update(found)
             else:
                 empty_folders.append(folder)
+        matched_rows = [sources[p] for p in sorted(matched)]
+        tags = getattr(sources, "tags", {})
+        inflight = self._active_inflight_reasons(lib, matched_rows, tags)
         items = []
         for path in sorted(matched):
             source = sources[path]
             name = path.rsplit("/", 1)[-1]
             uri = f"gs://{lib.bucket}/{path}"
+            if path in inflight:
+                items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                              "kind": "blocked", "deletable": False, "reason": inflight[path]})
+                continue
             doc_ids = indexed.get(path, set())
             ids = sorted(doc_ids or ())
             metageneration, source_issue = sources.deletion_versions[path]
@@ -1075,45 +1136,70 @@ class MaterialCatalog:
                           else "検索登録との対応を確認できません。少し待ってから再試行してください。")
                 items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
                               "kind": "blocked", "deletable": False, "reason": reason})
-        return {"files": items, "emptyFolders": empty_folders}
+        return {"files": items, "emptyFolders": empty_folders, "selectedFolders": clean_folders}
 
-    def delete_unregistered(self, lib, actor, files):
-        """Safely delete GCS-only unregistered files pinned to exact GCS generations."""
-        if not files:
-            raise ValueError("削除するファイルを選択してください。")
+    def delete_unregistered(self, lib, actor, files, empty_folders=None):
+        """Safely delete GCS-only unregistered files (concurrently) and clean up empty folder placeholders."""
+        clean_folders = [f.rstrip("/") for f in (empty_folders or [])]
+        if not files and not clean_folders:
+            raise ValueError("削除するファイルまたはフォルダを選択してください。")
         for entry in files:
             if not business_file(lib, entry["path"]) or not GENERATION.fullmatch(str(entry["generation"])):
                 raise ValueError("削除対象のファイルとGCSバージョンを確認してください。")
+        for folder in clean_folders:
+            if not safe_path(lib, folder) or folder == lib.folder:
+                raise ValueError("選択したライブラリ内のフォルダを指定してください。")
         sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib, fresh=True)
         if not (source_complete and index_complete) or unlinked:
             raise InventoryUnavailable("原本と検索登録の照合が完了していません。少し待ってから再試行してください。")
+        candidates = [sources[e["path"]] for e in files if e["path"] in sources and sources[e["path"]]]
+        inflight = self._active_inflight_reasons(lib, candidates, getattr(sources, "tags", {})) if candidates else {}
         deleted = []
         failed = []
-        with self.sessions() as http:
-            for entry in files:
-                path = entry["path"]
-                gen = str(entry["generation"])
-                source = sources.get(path)
-                if not source or source.get("generation") != gen:
-                    failed.append({"path": path, "error": "GCSバージョンが変更されたか、既に削除されています。"})
-                    continue
-                if indexed.get(path):
-                    failed.append({"path": path, "error": "このファイルは既にRAG検索に登録されています。画面を更新してから削除してください。"})
-                    continue
-                _, source_issue = sources.deletion_versions.get(path, ("", "原本の保護状態を確認できません。"))
-                if source_issue:
-                    failed.append({"path": path, "error": source_issue})
-                    continue
-                url = f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(path, safe='')}"
+        ready_to_delete = []
+        for entry in files:
+            path = entry["path"]
+            gen = str(entry["generation"])
+            source = sources.get(path)
+            if not source or source.get("generation") != gen:
+                failed.append({"path": path, "error": "GCSバージョンが変更されたか、既に削除されています。"})
+                continue
+            if path in inflight:
+                failed.append({"path": path, "error": inflight[path]})
+                continue
+            if indexed.get(path):
+                failed.append({"path": path, "error": "このファイルは既にRAG検索に登録されています。画面を更新してから削除してください。"})
+                continue
+            _, source_issue = sources.deletion_versions.get(path, ("", "原本の保護状態を確認できません。"))
+            if source_issue:
+                failed.append({"path": path, "error": source_issue})
+                continue
+            ready_to_delete.append((path, gen))
+
+        def remove_one(item):
+            path, gen = item
+            url = f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(path, safe='')}"
+            with self.sessions() as http:
                 resp = http.delete(url, params={"ifGenerationMatch": gen}, timeout=(5, 20))
-                if resp.status_code in (200, 204):
-                    deleted.append({"path": path, "name": path.rsplit("/", 1)[-1], "generation": gen, "status": "deleted"})
-                elif resp.status_code == 412:
-                    failed.append({"path": path, "error": "削除直前にGCSバージョンが変更されました。"})
-                elif resp.status_code == 404:
-                    deleted.append({"path": path, "name": path.rsplit("/", 1)[-1], "generation": gen, "status": "deleted"})
-                else:
-                    failed.append({"path": path, "error": f"削除に失敗しました（HTTP {resp.status_code}）。"})
+            if resp.status_code in (200, 204, 404):
+                return ("ok", {"path": path, "name": path.rsplit("/", 1)[-1], "generation": gen, "status": "deleted"})
+            if resp.status_code == 412:
+                return ("err", {"path": path, "error": "削除直前にGCSバージョンが変更されました。"})
+            return ("err", {"path": path, "error": f"削除に失敗しました（HTTP {resp.status_code}）。"})
+
+        if ready_to_delete:
+            if len(ready_to_delete) == 1:
+                kind, payload = remove_one(ready_to_delete[0])
+                (deleted if kind == "ok" else failed).append(payload)
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(ready_to_delete))) as pool:
+                    for kind, payload in pool.map(remove_one, ready_to_delete):
+                        (deleted if kind == "ok" else failed).append(payload)
+
+        deleted_folders = []
+        with self.sessions() as http:
+            if clean_folders:
+                deleted_folders = self._delete_folder_placeholders(http, lib, clean_folders)
             if deleted:
                 now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 receipt = {
@@ -1147,7 +1233,136 @@ class MaterialCatalog:
                     log.warning("Could not write GCS-only delete audit log for %s (%s)", lib.id, type(exc).__name__)
         with self._locks[lib.id]:
             self._cache.pop(lib.id, None)
-        return {"deleted": deleted, "failed": failed}
+        return {"deleted": deleted, "failed": failed, "deletedFolders": deleted_folders}
+
+    def create_folder(self, lib, parent, name):
+        """Create an empty folder placeholder object under parent inside the selected library."""
+        parent_clean = str(parent or "").rstrip("/")
+        if not safe_path(lib, parent_clean):
+            raise ValueError("選択したライブラリ内のフォルダを指定してください。")
+        folder_name = str(name or "").strip()
+        if (not folder_name or folder_name != name or folder_name.startswith(".") or folder_name in {".", ".."}
+                or "/" in folder_name or "\\" in folder_name
+                or any(c in ':*?"<>|' or ord(c) < 32 or ord(c) == 127 for c in folder_name)
+                or len(folder_name.encode("utf-8")) > 255):
+            raise ValueError("フォルダ名に使用できない文字が含まれているか、長すぎます。")
+        target = f"{parent_clean}/{folder_name}"
+        if not safe_path(lib, target) or len(target.encode("utf-8")) > 900:
+            raise ValueError("フォルダのパスが長すぎます。短い名前を指定してください。")
+        placeholder = target + "/"
+        with self.sessions() as http:
+            existing = self._objects(http, lib, placeholder, "", directory=True)
+            if existing.get("items") or existing.get("prefixes"):
+                raise ValueError("同名のフォルダが既に存在します。")
+            file_check = http.get(
+                f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(target, safe='')}",
+                timeout=(3, 8),
+            )
+            if file_check.status_code == 200:
+                raise ValueError("同名のファイルが既に存在します。")
+            resp = http.post(
+                f"https://storage.googleapis.com/upload/storage/v1/b/{lib.bucket}/o",
+                params={"uploadType": "media", "name": placeholder, "ifGenerationMatch": "0"},
+                data=b"",
+                headers={"Content-Type": "application/x-directory"},
+                timeout=(5, 15),
+            )
+            if resp.status_code == 412:
+                raise ValueError("同名のフォルダが既に存在します。")
+            resp.raise_for_status()
+        with self._locks[lib.id]:
+            self._cache.pop(lib.id, None)
+        return {"path": target, "name": folder_name}
+
+    def search_files(self, lib, query, *, limit=100):
+        """Search files across all folders of the selected library with authoritative RAG status."""
+        term = normalize("NFC", str(query or "").strip()).casefold()
+        if not term:
+            return {"query": "", "files": [], "total": 0, "truncated": False, "complete": True}
+        snapshot = self._snapshot(lib)
+        inventory = OriginalInventory(snapshot)
+        sources = inventory.sources
+        matched = []
+        lib_prefix = lib.folder + "/"
+        for path in sorted(sources):
+            src = sources[path]
+            if not src:
+                continue
+            rel = path[len(lib_prefix):] if path.startswith(lib_prefix) else path
+            name = src["name"]
+            if term in normalize("NFC", name).casefold() or term in normalize("NFC", rel).casefold():
+                matched.append(src)
+        total = len(matched)
+        rows = [dict(src, folder=src["path"].rpartition("/")[0]) for src in matched[:limit]]
+        if rows:
+            tags = getattr(sources, "tags", {})
+            for row in rows:
+                row.update(inventory.classify(row))
+            self._match_legacy_receipts(lib, inventory, rows, tags)
+            self._apply_parse_failures(lib, inventory, rows)
+            self._apply_search_state(lib, inventory, rows, tags)
+            by_folder = {}
+            for row in rows:
+                by_folder.setdefault(row["folder"], []).append(row)
+            for folder, members in by_folder.items():
+                self._apply_deletions(lib, folder, members, selected=[r["path"] for r in members])
+        return {"query": str(query).strip(), "files": rows, "total": total, "truncated": total > limit, "complete": inventory.complete}
+
+    def read_content(self, lib, path):
+        """Open a streaming read of a business file in GCS for authenticated admin preview/download."""
+        if not business_file(lib, path):
+            raise ValueError("選択したライブラリ内のファイルを指定してください。")
+        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        mime_map = {
+            "pdf": "application/pdf",
+            "txt": "text/plain; charset=utf-8",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xls": "application/vnd.ms-excel",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "ppt": "application/vnd.ms-powerpoint",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "doc": "application/msword",
+        }
+        content_type = mime_map.get(ext, "application/octet-stream")
+        http = self.sessions()
+        url = f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(path, safe='')}"
+        try:
+            resp = http.get(url, params={"alt": "media"}, stream=True, timeout=(5, 60))
+            if resp.status_code == 404:
+                resp.close()
+                http.close()
+                raise FileNotFoundError("指定したファイルが見つかりません。")
+            resp.raise_for_status()
+        except Exception:
+            http.close()
+            raise
+        content_length = resp.headers.get("Content-Length")
+
+        def chunks():
+            try:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                resp.close()
+                http.close()
+
+        return content_type, content_length, chunks()
+
+    def list_owners(self, lib):
+        """List all 64-hex admin owner digests with receipts in this library."""
+        prefix = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/"
+        owners = []
+        try:
+            with self.sessions() as http:
+                page = self._objects(http, lib, prefix, "", directory=True)
+                for sub in page.get("prefixes", []):
+                    seg = sub[len(prefix):].rstrip("/") if sub.startswith(prefix) else ""
+                    if re.fullmatch(r"[0-9a-f]{64}", seg):
+                        owners.append(seg)
+        except CLOUD_ERRORS as exc:
+            log.warning("Could not list material owners for %s (%s)", lib.id, type(exc).__name__)
+        return owners
 
     def list_gcs_deletes(self, lib, *, limit=15):
         """Read recent GCS-only unregistered deletion receipts for the update history popup."""

@@ -647,3 +647,91 @@ test("zero-count inactive and issue pills stay hidden and HQ/admin departments d
   await expect(page.locator("#managementUserResults")).not.toContainText("管理のみ");
   await expect(page.locator("#managementUserResults")).toContainText("ユーザー分析のみ");
 });
+
+test("edit drawer explains 停用 vs 削除 and bulk import dialog paginates preview and applies Option A cleanly", async ({ page }) => {
+  await installApiMocks(page);
+  const previewCalls = [];
+  const applyCalls = [];
+
+  await page.route("**/api/admin/users/import-preview**", async (route) => {
+    const url = new URL(route.request().url());
+    const updateExisting = url.searchParams.get("update_existing") === "true";
+    previewCalls.push({ filename: url.searchParams.get("filename"), updateExisting });
+    const rows = Array.from({ length: 12 }, (_, idx) => {
+      if (idx === 10) {
+        return updateExisting
+          ? { rowNumber: 12, action: "update", name: "既存 太郎", email: "existing@tc.terumo.co.jp", area: "関西", workplace: "大阪", role: "社員MR", department: "MR(DM)", mrExperience: "5年", team: "関西1", hireYear: 2020, changes: [{ field: "area", label: "エリア", before: "関東", after: "関西" }], reason: "エリア を更新", error: "", expectedUpdatedAt: "2026-12-01T00:00:00Z" }
+          : { rowNumber: 12, action: "skip", name: "既存 太郎", email: "existing@tc.terumo.co.jp", area: "関西", workplace: "大阪", role: "社員MR", department: "MR(DM)", mrExperience: "5年", team: "関西1", hireYear: 2020, changes: [], reason: "登録済みのためスキップ（現在：有効）", error: "", expectedUpdatedAt: "" };
+      }
+      if (idx === 11) {
+        return { rowNumber: 13, action: "error", name: "不正 太郎", email: "bad-email", area: "関東", workplace: "東京", role: "社員MR", department: "MR(DM)", mrExperience: "-", team: "", hireYear: null, changes: [], reason: "", error: "メールアドレスの形式が正しくありません", expectedUpdatedAt: "" };
+      }
+      return {
+        rowNumber: idx + 2, action: "create", name: `新規社員 ${idx + 1}`, email: `new${idx + 1}@tc.terumo.co.jp`,
+        area: "関東", workplace: "東京", role: "社員MR", department: "MR(DM)", mrExperience: "2年", team: "DM1", hireYear: 2024,
+        changes: [], reason: "新規追加＋IAP権限付与", error: "", expectedUpdatedAt: "",
+      };
+    });
+    await route.fulfill({
+      json: {
+        filename: "new_users.csv",
+        scopePolicyVersion: "summary_department_v4",
+        updateExisting,
+        counts: { total: 12, create: 10, update: updateExisting ? 1 : 0, skip: updateExisting ? 0 : 1, error: 1 },
+        rows,
+      },
+    });
+  });
+
+  await page.route("**/api/admin/users/import-apply", async (route) => {
+    const body = route.request().postDataJSON();
+    applyCalls.push(body);
+    await route.fulfill({
+      json: { created: 10, updated: body.updateExisting ? 1 : 0, skipped: 0, failed: [], iapQueued: 10 },
+    });
+  });
+
+  await page.goto("/dashboard?page=management");
+  await page.locator('[data-edit-user="manage_test_1"]:visible').click();
+  await expect(page.locator("[data-status-compare-note]")).toContainText("停用と削除の違い");
+  await expect(page.locator("[data-status-compare-note]")).toContainText("一時停止");
+  await expect(page.locator("[data-status-compare-note]")).toContainText("再有効化できません");
+  await page.locator("#closeDrawer").click();
+
+  await page.locator("#openBulkImport").click();
+  const dialog = page.locator("#bulkImportDialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator("[data-bulk-template-download]")).toHaveAttribute("href", "/api/admin/users/import-template");
+  await expect(dialog.locator("#bulkImportUpdateExisting")).not.toBeChecked();
+
+  await dialog.locator("#bulkImportFile").setInputFiles({
+    name: "new_users.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("エリア,勤務地,社員名,社員メールアドレス,役割,テルモMR経歴,備考\n関東,東京,新規社員 1,new1@tc.terumo.co.jp,社員MR,2年,MR(DM)\n"),
+  });
+
+  await expect(dialog.locator("[data-bulk-import-preview]")).toBeVisible();
+  await expect(dialog.locator("[data-bulk-row]")).toHaveCount(10);
+  await expect(dialog.locator("[data-bulk-import-pager]")).toContainText("全 12 件中 1〜10 件を表示（1ページ 10 件）");
+  await expect(dialog.locator("#bulkImportApply")).toContainText("10名をインポート実行");
+
+  // Page 2 shows skip + error rows
+  await dialog.locator('[data-bulk-page="2"]').click();
+  await expect(dialog.locator("[data-bulk-row]")).toHaveCount(2);
+  await expect(dialog).toContainText("登録済みのためスキップ");
+
+  // Opt-in toggle re-previews and flips existing row to update
+  await dialog.locator("#bulkImportUpdateExisting").check();
+  await expect(dialog.locator("#bulkImportApply")).toContainText("11名をインポート実行");
+  expect(previewCalls.map((c) => c.updateExisting)).toEqual([false, true]);
+
+  // Execute confirmed bulk import
+  await dialog.locator("#bulkImportApply").click();
+  await expect(dialog.locator("[data-bulk-import-result]")).toContainText("新規追加 10名");
+  await expect(dialog.locator("[data-bulk-import-result]")).toContainText("情報更新 1名");
+  expect(applyCalls).toHaveLength(1);
+  expect(applyCalls[0].confirmed).toBe(true);
+  expect(applyCalls[0].rows).toHaveLength(11);
+  await dialog.locator("#bulkImportFinish").click();
+  await expect(dialog).toHaveCount(0);
+});

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from io import BytesIO
+from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from starlette.concurrency import run_in_threadpool
 
 from app.contracts.admin import (
     LABEL_COLORS,
@@ -42,6 +45,13 @@ from app.domain.roster_records import (
     CanonicalRosterRecord,
     read_canonical_roster,
     read_canonical_roster_collection,
+)
+from app.services.user_bulk_import import (
+    MAX_IMPORT_BYTES,
+    MAX_IMPORT_ROWS,
+    apply_bulk_import,
+    build_import_template_xlsx,
+    preview_bulk_import,
 )
 from app.services.user_management import UserManagementService
 
@@ -246,6 +256,104 @@ def list_users(
     operations = service.latest_iap(operation_ids) if operation_ids else {}
     return {"users": [{**_user_payload(record, refs), "iapSync": operations.get(record.value.get("iap_operation"))}
                       for record in records]}
+
+
+class BulkImportApplyRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rowNumber: int = Field(ge=1)
+    action: Literal["create", "update"]
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    area: str = Field(min_length=1, max_length=80)
+    workplace: str = Field(min_length=1, max_length=80)
+    role: str = Field(min_length=1, max_length=80)
+    department: str = Field(min_length=1, max_length=80)
+    mrExperience: str = Field(default="-", max_length=80)
+    team: str = Field(default="", max_length=120)
+    hireYear: int | None = Field(default=None, strict=True, ge=1000, le=9999)
+    expectedUpdatedAt: str = Field(default="", max_length=80)
+
+
+class BulkImportApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmed: StrictBool
+    updateExisting: StrictBool = False
+    expectedScopePolicyVersion: str = Field(min_length=1, max_length=80)
+    rows: list[BulkImportApplyRow] = Field(min_length=1, max_length=MAX_IMPORT_ROWS)
+
+
+@router.get("/users/import-template")
+def download_user_import_template(_admin: AdminIdentity = Depends(require_admin)) -> Response:
+    payload = build_import_template_xlsx()
+    return Response(
+        content=payload,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="oura_navi_users_template.xlsx"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/users/import-preview")
+async def preview_user_bulk_import(
+    request: Request,
+    filename: str = Query(min_length=1, max_length=255),
+    update_existing: bool = Query(default=False),
+    _admin: AdminIdentity = Depends(require_admin),
+    service: UserManagementService = Depends(get_user_management_service),
+) -> dict[str, Any]:
+    length = request.headers.get("content-length")
+    if length and (len(length) > 12 or not length.isdecimal() or int(length) > MAX_IMPORT_BYTES):
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "file_too_large", "message": "ファイルサイズは 5 MB 以下にしてください。"},
+        )
+    with BytesIO() as buf:
+        async for chunk in request.stream():
+            if buf.tell() + len(chunk) > MAX_IMPORT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail={"code": "file_too_large", "message": "ファイルサイズは 5 MB 以下にしてください。"},
+                )
+            buf.write(chunk)
+        data = buf.getvalue()
+    try:
+        return await run_in_threadpool(
+            preview_bulk_import,
+            service,
+            filename=filename,
+            data=data,
+            update_existing=update_existing,
+        )
+    except (ValueError, ManagementError) as exc:
+        raise _translated(exc) from exc
+
+
+@router.post("/users/import-apply")
+def apply_user_bulk_import(
+    body: BulkImportApplyRequest,
+    admin: AdminIdentity = Depends(require_admin),
+    service: UserManagementService = Depends(get_user_management_service),
+) -> dict[str, Any]:
+    if not body.confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "confirmation_required", "message": "インポート内容を確認してから実行してください。"},
+        )
+    try:
+        return apply_bulk_import(
+            service,
+            actor=admin.email,
+            rows=[row.model_dump() for row in body.rows],
+            update_existing=body.updateExisting,
+            expected_scope_policy_version=body.expectedScopePolicyVersion,
+        )
+    except (KeyError, ValueError, ManagementError) as exc:
+        raise _translated(exc) from exc
 
 
 _REPLAY_DISPLAY_FIELDS = (

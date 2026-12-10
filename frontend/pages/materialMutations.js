@@ -107,6 +107,7 @@ export class MaterialMutations {
     this.interval = 1000;
     this.sessionOperations = new Set();
     this.dismissedOperationId = "";
+    this.modalManaged = false;
   }
 
   close() { this.controller.abort(); }
@@ -157,8 +158,8 @@ export class MaterialMutations {
       const old = prior.get(f.fileId);
       return !old || old.stage !== f.stage || old.status !== f.status || old.error !== f.error;
     });
-    if (changedFiles.length) this.onFilesChanged?.(changedFiles);
-    if (finished(receipt.state) && previous?.operationId === id && previous.state !== receipt.state)
+    if (!this.modalManaged && changedFiles.length) this.onFilesChanged?.(changedFiles);
+    if (!this.modalManaged && finished(receipt.state) && previous?.operationId === id && previous.state !== receipt.state)
       this.onComplete(receipt);
   }
 
@@ -219,15 +220,31 @@ export class MaterialMutations {
     this.render();
   }
 
-  async submitDeletes(items, maxFiles = 100) {
-    if (!items.length || this.signal.aborted) return;
+  async waitDelay(ms) {
+    await new Promise(resolve => {
+      const end = () => { clearTimeout(timer); this.signal.removeEventListener("abort", end); resolve(); };
+      const timer = setTimeout(end, ms);
+      this.signal.addEventListener("abort", end, { once: true });
+    });
+    this.signal.throwIfAborted();
+  }
+
+  async submitDeletesAndWait(items, maxFiles = 100, { onProgress, pollMs = 2000, timeoutMs = 360000 } = {}) {
+    const completed = [];
+    const failed = [];
+    const operationIds = [];
+    if (!items.length || this.signal.aborted) {
+      return { completed, failed, operationIds, dispatchInterrupted: false, timedOut: false };
+    }
     const limit = Number.isSafeInteger(maxFiles) && maxFiles > 0 ? maxFiles : 100;
     this.epoch++;
     clearTimeout(this.timer);
     this.busy = true;
+    this.modalManaged = true;
     this.error = "";
-    this.progress = "削除処理を受け付けています…";
-    this.render();
+    this.progress = "削除処理を実行しています…";
+    let dispatchInterrupted = false;
+    let timedOut = false;
     try {
       for (let i = 0; i < items.length; i += limit) {
         const chunk = items.slice(i, i + limit);
@@ -241,19 +258,69 @@ export class MaterialMutations {
           try { this.useReceipt(await this.request("/" + operationId), operationId, plan); }
           catch { throw error; }
         }
+        operationIds.push(operationId);
         this.sessionOperations.add(operationId);
         this.dismissedOperationId = "";
-        this.render();
-        await this.advanceLoop();
+
+        if (!this.background) {
+          await this.advanceLoop();
+        } else {
+          const deadline = Date.now() + timeoutMs;
+          let transientErrors = 0;
+          while (this.receipt?.state === "running" && !this.signal.aborted) {
+            const dState = this.receipt.dispatch?.state;
+            if (dState === "failed" || dState === "uncertain") {
+              dispatchInterrupted = true;
+              break;
+            }
+            if (Date.now() >= deadline) {
+              timedOut = true;
+              break;
+            }
+            const chunkDone = this.receipt.files.filter(f => f.status === "completed").length;
+            onProgress?.({ done: completed.length + chunkDone, total: items.length, receipt: this.receipt });
+            await this.waitDelay(transientErrors ? Math.min(pollMs * 2, 5000) : pollMs);
+            try {
+              const latest = await this.request("/" + operationId);
+              this.useReceipt(latest, operationId);
+              transientErrors = 0;
+            } catch (err) {
+              this.signal.throwIfAborted();
+              if (err instanceof MutationConnectionError && transientErrors < 8) {
+                transientErrors++;
+                continue;
+              }
+              throw err;
+            }
+          }
+        }
+        if (dispatchInterrupted || timedOut) break;
+        for (const f of this.receipt?.files || []) {
+          if (f.status === "completed") {
+            completed.push({ path: f.path, name: f.path.split("/").pop() });
+          } else {
+            failed.push({ path: f.path, error: f.error || fileStatus(f, "delete") || "削除が完了しませんでした。" });
+          }
+        }
+        onProgress?.({ done: completed.length, total: items.length, receipt: this.receipt });
       }
+      if (!dispatchInterrupted && !timedOut && failed.length === 0 && this.receipt) {
+        this.dismissedOperationId = this.receipt.operationId;
+      }
+      return { completed, failed, operationIds, dispatchInterrupted, timedOut };
     } catch (err) {
       if (!this.signal.aborted) this.error = err.message;
       throw err;
     } finally {
       this.busy = false;
+      this.modalManaged = false;
       this.progress = "";
       if (!this.signal.aborted) { this.render(); this.watch(); }
     }
+  }
+
+  async submitDeletes(items, maxFiles = 100) {
+    return this.submitDeletesAndWait(items, maxFiles);
   }
 
   async advanceLoop() {
@@ -428,6 +495,7 @@ export class MaterialMutations {
   }
 
   markup() {
+    if (this.modalManaged) return "";
     const r = this.receipt, locked = this.busy || Boolean(this.proposal);
     const showReceipt = Boolean(r && (!finished(r.state) || (this.sessionOperations.has(r.operationId) && this.dismissedOperationId !== r.operationId)));
     if (!showReceipt && !this.proposal && !this.error && !this.reconnecting && !this.progress) return "";

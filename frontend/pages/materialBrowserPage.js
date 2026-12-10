@@ -18,6 +18,8 @@ const newLibrary = () => ({
   prefix: "",
   filterQuery: "",
   filterStatus: "all",
+  searchScope: "folder",
+  librarySearch: { query: "", loading: false, error: "", files: [], total: 0, truncated: false, complete: true, seq: 0 },
   page: 1,
   editMode: false,
   editFiles: new Map(),
@@ -108,7 +110,7 @@ function pagerButtons(currentPage, totalPages, attrName) {
     <button type="button" class="materialPageBtn" ${attrName}="${currentPage + 1}" ${currentPage >= totalPages ? "disabled" : ""}>次へ ›</button></div>`;
 }
 const UPDATE_ACTION_LABEL = { add: "新規追加", register: "既存登録", delete: "削除", replace: "差し替え" };
-const UPDATE_STATE_LABEL = { completed: "完了", running: "処理中", failed: "要確認" };
+const UPDATE_STATE_LABEL = { completed: "完了", running: "処理中", waiting: "RAG登録待ち", closed: "終了", failed: "要確認" };
 const UPDATE_FILE_STATUS = {
   verified: "RAG登録済み", uploaded: "保存済み", deleted: "削除済み",
   completed: "完了", excluded: "除外", failed: "エラー", blocked: "対象外",
@@ -131,6 +133,9 @@ export class MaterialsPage {
     this.detailPath = "";
     this.deleteModal = null;
     this.updatesModal = null;
+    this.newFolderModal = null;
+    this.searchTimer = null;
+    this.searchController = null;
     this.flashNotice = "";
     this.uploadLimits = null;
     this.originalLimits = null;
@@ -159,17 +164,24 @@ export class MaterialsPage {
     this.host.addEventListener("input", e => this.input(e), { signal: this.signal });
     this.host.addEventListener("compositionend", e => this.input(e), { signal: this.signal });
     this.host.addEventListener("change", e => this.change(e), { signal: this.signal });
+    this.host.addEventListener("submit", e => this.submit(e), { signal: this.signal });
     this.dragDepth = 0;
     this.host.addEventListener("dragenter", e => this.onDragEnter(e), { signal: this.signal });
     this.host.addEventListener("dragover", e => this.onDragOver(e), { signal: this.signal });
     this.host.addEventListener("dragleave", e => this.onDragLeave(e), { signal: this.signal });
     this.host.addEventListener("drop", e => void this.onDrop(e), { signal: this.signal });
-    this.signal.addEventListener("abort", () => clearTimeout(this.listingTimer), { once: true });
+    this.signal.addEventListener("abort", () => {
+      clearTimeout(this.listingTimer);
+      clearTimeout(this.searchTimer);
+      this.searchController?.abort();
+    }, { once: true });
     document.addEventListener("visibilitychange", () => this.scheduleListingRetry(), { signal: this.signal });
     document.addEventListener("keydown", e => {
       if (e.key !== "Escape") return;
       if (this.deleteModal && !this.deleteModal.executing) {
         e.preventDefault(); this.closeDeleteModal();
+      } else if (this.newFolderModal && !this.newFolderModal.busy) {
+        e.preventDefault(); this.closeNewFolderModal();
       } else if (this.updatesModal) {
         e.preventDefault(); this.closeUpdatesModal();
       } else if (this.detailPath) {
@@ -182,13 +194,15 @@ export class MaterialsPage {
   clearAccess() {
     this.folderChecks?.close();
     clearTimeout(this.listingTimer);
+    clearTimeout(this.searchTimer);
+    this.searchController?.abort();
     this.listingRetry = null;
     this.navigationController?.abort();
     this.navigation++;
     this.uploads.close(); this.originals?.close(); this.originals = null; this.mutations?.close(); this.mutations = null;
     this.uploadLimits = null; this.originalLimits = null; this.states.clear();
     this.libraries = []; this.library = null; this.listing = null; this.detailPath = "";
-    this.deleteModal = null; this.updatesModal = null; this.flashNotice = "";
+    this.deleteModal = null; this.updatesModal = null; this.newFolderModal = null; this.flashNotice = "";
     this.navigationBusy = false;
     this.navigationError = "ログイン状態と資料管理の権限を確認してください。";
     this.render();
@@ -238,6 +252,8 @@ export class MaterialsPage {
   async selectBu(bu) {
     this.folderChecks?.close();
     clearTimeout(this.listingTimer);
+    clearTimeout(this.searchTimer);
+    this.searchController?.abort();
     this.listingRetry = null;
     const signal = this.navigationRequest();
     const seq = ++this.navigation;
@@ -245,7 +261,7 @@ export class MaterialsPage {
     this.uploadLimits = null; this.originalLimits = null;
     Object.assign(this, {
       bu, library: null, libraries: [], listing: null, detailPath: "", deleteModal: null, updatesModal: null,
-      flashNotice: "", navigationBusy: true, navigationError: "", registrationReadOnlyReason: "",
+      newFolderModal: null, flashNotice: "", navigationBusy: true, navigationError: "", registrationReadOnlyReason: "",
     });
     this.render();
     try {
@@ -286,6 +302,9 @@ export class MaterialsPage {
     if (this.library?.id === lib.id && this.library?.bu === this.bu) return;
     this.detailPath = "";
     this.deleteModal = null;
+    this.newFolderModal = null;
+    clearTimeout(this.searchTimer);
+    this.searchController?.abort();
     this.flashNotice = "";
     this.mutations?.close(); this.mutations = null;
     this.library = lib;
@@ -319,7 +338,18 @@ export class MaterialsPage {
 
   reconcileEditSelection() {
     const state = this.state();
-    if (!state || !this.listing) return;
+    if (!state) return;
+    if (state.searchScope === "library") {
+      const fileMap = new Map((state.librarySearch?.files || []).map(f => [f.path, f]));
+      for (const path of [...state.editFiles.keys()]) {
+        const current = fileMap.get(path);
+        if (!current || current.mutationAction === "delete") state.editFiles.delete(path);
+        else state.editFiles.set(path, current);
+      }
+      state.editFolders.clear();
+      return;
+    }
+    if (!this.listing) return;
     const fileMap = new Map(this.listing.files.map(f => [f.path, f]));
     const folderSet = new Set(this.listing.folders.map(f => f.path));
     for (const path of [...state.editFiles.keys()]) {
@@ -453,7 +483,7 @@ export class MaterialsPage {
   render() {
     if (this.signal.aborted || !this.host?.isConnected) return;
     const l = this.library;
-    const focused = this.host.contains(document.activeElement) && document.activeElement.matches("[data-material-filter-query]") ? document.activeElement : null;
+    const focused = this.host.contains(document.activeElement) && document.activeElement.matches("[data-material-filter-query], [data-material-new-folder-input]") ? document.activeElement : null;
     const active = this.host.contains(document.activeElement) && document.activeElement;
     const attr = active && active.getAttributeNames().find(name => name.startsWith("data-material-original") || name.startsWith("data-original-") || name.startsWith("data-material-edit-"));
     const originalFocus = attr ? `[${attr}="${CSS.escape(active.getAttribute(attr))}"]` : null;
@@ -464,7 +494,11 @@ export class MaterialsPage {
       ? `<div class="materialLibTabs" role="group" aria-label="ライブラリ">${this.libraries.map(row =>
           button('data-material-library="' + h(row.id) + '" aria-pressed="' + (l?.id === row.id) + '"', row.folder, "materialLibTab")).join("")}</div>`
       : "";
-    const detailFile = this.detailPath && this.originals ? this.listing?.files.find(f => f.path === this.detailPath) : null;
+    const activeState = this.state();
+    const detailFile = this.detailPath && this.originals
+      ? (this.listing?.files.find(f => f.path === this.detailPath)
+        || activeState?.librarySearch?.files.find(f => f.path === this.detailPath))
+      : null;
     if (this.detailPath && this.listing && !detailFile) this.detailPath = "";
     const updatesBtn = this.bu && this.libraries.length
       ? `<button type="button" class="ghostButton materialUpdatesOpenBtn" data-material-updates-open>更新履歴</button>`
@@ -483,6 +517,7 @@ export class MaterialsPage {
       ${this.bu ? this.libraryLayout(l) : '<section class="panel materialBrowserBlank">資料を確認するBU（LCS または MisW）を選択してください。</section>'}
       ${detailFile ? this.originals.detailModalMarkup(detailFile, parentPath(detailFile.path), byteLabel(detailFile.size)) : ""}
       ${this.deleteModal ? this.deleteModalMarkup() : ""}
+      ${this.newFolderModal ? this.newFolderModalMarkup() : ""}
       ${this.updatesModal ? this.updatesModalMarkup() : ""}`;
     this.dragDepth = 0;
     this.bindFilePickers();
@@ -599,13 +634,17 @@ export class MaterialsPage {
       const crumb = parts.map((v, i) => i === parts.length - 1
         ? `<h3 class="materialCrumbCurrent">${h(v)}</h3>`
         : button('data-material-folder="' + h(parts.slice(0, i + 1).join("/")) + '"', v, "materialCrumbBtn")).join('<span class="materialCrumbSep" aria-hidden="true">／</span>');
+      const newFolderBtn = this.uploadLimits && !this.registrationReadOnlyReason && this.listing
+        ? `<button type="button" class="ghostButton materialNewFolderBtn" data-material-new-folder-open>＋ 新規フォルダ</button>`
+        : "";
       const editToggle = this.canEditMode() && this.listing
         ? `<button type="button" class="ghostButton materialEditToggle${state.editMode ? " is-active" : ""}" data-material-edit-toggle aria-pressed="${state.editMode}">${state.editMode ? "編集を終了" : "編集"}</button>`
         : "";
+      const headerActions = newFolderBtn || editToggle ? `<div class="materialHeaderActions">${newFolderBtn}${editToggle}</div>` : "";
       const flash = this.flashNotice
         ? `<div class="materialFlashNotice" role="status"><span>${h(this.flashNotice)}</span><button type="button" class="materialDetailClose" data-material-flash-dismiss aria-label="通知を閉じる">✕</button></div>`
         : "";
-      body = `<header class="materialFolderHeader"><nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav>${editToggle}</header>
+      body = `<header class="materialFolderHeader"><nav class="materialCrumb" aria-label="現在のフォルダ">${crumb}</nav>${headerActions}</header>
         ${flash}
         ${this.registrationReadOnlyReason
           ? `<p class="materialHelp" role="status" data-material-read-only>${h(this.registrationReadOnlyReason)}</p>`
@@ -624,16 +663,24 @@ export class MaterialsPage {
   }
 
   filteredEntries() {
-    const { folders, files } = this.listing;
     const state = this.state();
     const originals = this.originals;
-    const query = (state.filterQuery || "").trim().toLowerCase();
     const statusFilter = originals ? (state.filterStatus || "all") : "all";
     const matchesStatus = file => {
       if (statusFilter === "all") return true;
       if (statusFilter === "registered") return isRegisteredDisplay(file);
       return !isRegisteredDisplay(file);
     };
+    if (state.searchScope === "library") {
+      const files = state.librarySearch?.files || [];
+      const visibleFiles = files.filter(matchesStatus);
+      return {
+        statusFilter,
+        combined: visibleFiles.map(f => ({ kind: "file", item: f })),
+      };
+    }
+    const { folders, files } = this.listing;
+    const query = (state.filterQuery || "").trim().toLowerCase();
     const visibleFolders = statusFilter === "all"
       ? (query ? folders.filter(f => f.name.toLowerCase().includes(query)) : folders)
       : [];
@@ -651,6 +698,9 @@ export class MaterialsPage {
     const { folders, files, nextPageToken } = this.listing;
     const state = this.state();
     const originals = this.originals;
+    const isLibrarySearch = state.searchScope === "library";
+    const libSearch = state.librarySearch || { query: "", loading: false, error: "", files: [], total: 0, truncated: false, complete: true };
+    const activeFiles = isLibrarySearch ? libSearch.files : files;
     const editMode = Boolean(state.editMode && this.canEditMode());
     const canMutate = Boolean(this.uploadLimits?.mutationEnabled);
     const canRegister = Boolean(this.originalLimits?.canRegister);
@@ -660,6 +710,7 @@ export class MaterialsPage {
     state.page = currentPage;
     const start = (currentPage - 1) * PAGE_SIZE;
     const pageItems = combined.slice(start, start + PAGE_SIZE);
+    const libRootPrefix = this.library ? this.library.folder + "/" : "";
 
     const selectableOnPage = editMode
       ? pageItems.filter(entry => {
@@ -683,14 +734,21 @@ export class MaterialsPage {
         return `<tr class="${folderChecked ? "is-selected" : ""}" data-material-folder-row="${h(f.path)}"><td class="materialNameCell">${nameCell}</td><td class="materialStatusCell"><span class="materialFolderBadge">フォルダ</span></td><td class="materialSizeCell">—</td>${originals ? '<td class="materialActionCell"></td>' : ""}</tr>`;
       }
       const f = entry.item;
+      const folderOfFile = f.folder || parentPath(f.path);
+      const relFolder = folderOfFile === this.library?.folder
+        ? this.library.folder
+        : (libRootPrefix && folderOfFile.startsWith(libRootPrefix) ? folderOfFile.slice(libRootPrefix.length) : folderOfFile);
+      const folderChipHtml = isLibrarySearch
+        ? `<button type="button" class="materialSearchFolderLink" data-material-jump-folder="${h(folderOfFile)}" title="このフォルダを開く">📁 ${h(relFolder)}</button>`
+        : "";
       if (originals) {
-        return originals.row(f, byteLabel(f.size), editMode, state.editFiles.has(f.path), canMutate);
+        return originals.row(f, byteLabel(f.size), editMode, state.editFiles.has(f.path), canMutate, folderChipHtml);
       }
       const fileChecked = editMode && canMutate && state.editFiles.has(f.path);
       const nameHtml = editMode && canMutate
         ? `<label class="originalFile" title="${h(f.name)}"><input type="checkbox" data-material-edit-file="${h(f.path)}" ${fileChecked ? "checked" : ""}>${fileTypeBadge(f.name)}<span class="originalFileName">${h(f.name)}</span></label>`
         : `<div class="materialFileLabel" title="${h(f.name)}">${fileTypeBadge(f.name)}<span class="originalFileName">${h(f.name)}</span></div>`;
-      return `<tr class="${fileChecked ? "is-selected" : ""}" data-material-path="${h(f.path)}"><td class="materialNameCell">${nameHtml}</td><td class="materialStatusCell">ファイル</td><td class="materialSizeCell">${byteLabel(f.size)}</td></tr>`;
+      return `<tr class="${fileChecked ? "is-selected" : ""}" data-material-path="${h(f.path)}"><td class="materialNameCell">${nameHtml}${folderChipHtml}</td><td class="materialStatusCell">ファイル</td><td class="materialSizeCell">${byteLabel(f.size)}</td></tr>`;
     });
 
     let guidance = "";
@@ -698,43 +756,67 @@ export class MaterialsPage {
       if (canMutate) {
         guidance = "削除またはRAG登録するファイル・フォルダにチェックを入れて操作してください。";
       } else if (canRegister && originals) {
-        if (files.some(file => originals.eligible(file))) guidance = "「未登録」のファイルにチェックを入れて登録できます。";
-        else if (files.length) guidance = "表示中のファイルに新しく登録できるものはありません。";
+        if (activeFiles.some(file => originals.eligible(file))) guidance = "「未登録」のファイルにチェックを入れて登録できます。";
+        else if (activeFiles.length) guidance = "表示中のファイルに新しく登録できるものはありません。";
         else if (folders.length) guidance = "フォルダを開いて、登録するファイルを選んでください。";
       }
     }
 
-    const registeredCount = originals ? files.filter(f => isRegisteredDisplay(f)).length : 0;
-    const unregisteredCount = originals ? files.length - registeredCount : 0;
-    const filters = originals && files.length ? `<div class="materialFilterTabs" role="group" aria-label="状態で絞り込み">
-      ${[["all", "すべて", files.length], ["unregistered", "未登録", unregisteredCount], ["registered", "登録済み", registeredCount]].map(([k, label, cnt]) =>
+    const registeredCount = originals ? activeFiles.filter(f => isRegisteredDisplay(f)).length : 0;
+    const unregisteredCount = originals ? activeFiles.length - registeredCount : 0;
+    const filters = originals && activeFiles.length ? `<div class="materialFilterTabs" role="group" aria-label="状態で絞り込み">
+      ${[["all", "すべて", activeFiles.length], ["unregistered", "未登録", unregisteredCount], ["registered", "登録済み", registeredCount]].map(([k, label, cnt]) =>
         `<button type="button" class="materialFilterTab" data-material-filter-status="${k}" aria-pressed="${statusFilter === k}">${label}<span>${cnt}</span></button>`).join("")}</div>` : "";
-    const toolbar = `<div class="materialDirToolbar"><div class="materialDirHeading"><h4>フォルダ内の資料</h4><span class="materialDirCount">${folders.length ? folders.length + "フォルダ・" : ""}${files.length}ファイル</span></div>
-      ${files.length || folders.length ? `<div class="materialDirControls"><input id="material-dir-search" class="materialDirSearch" type="search" data-material-filter-query value="${h(state.filterQuery || "")}" placeholder="このフォルダ内を検索…" autocomplete="off">${filters}</div>` : ""}</div>`;
-    const dropAttr = this.canDropUpload() ? "data-material-dropzone" : "";
-    const emptyMsg = files.length || folders.length
-      ? '<p class="materialHelp">条件に一致する資料はありません。</p>'
-      : '<p class="materialHelp">このフォルダは空です。上のエリアまたは一覧にファイル・フォルダをドロップして追加できます。</p>';
+    const scopeToggle = `<div class="materialSearchScopeSeg" role="group" aria-label="検索範囲">
+      <button type="button" class="materialSearchScopeBtn" data-material-search-scope="folder" aria-pressed="${!isLibrarySearch}">このフォルダ</button>
+      <button type="button" class="materialSearchScopeBtn" data-material-search-scope="library" aria-pressed="${isLibrarySearch}">ライブラリ全体</button>
+    </div>`;
+    const headingTitle = isLibrarySearch ? "ライブラリ全体から検索" : "フォルダ内の資料";
+    const countText = isLibrarySearch
+      ? (state.filterQuery.trim() ? (libSearch.truncated ? `${libSearch.total}件中 ${libSearch.files.length}件表示` : `${libSearch.files.length}件一致`) : "全サブフォルダ横断")
+      : `${folders.length ? folders.length + "フォルダ・" : ""}${files.length}ファイル`;
+    const moreInline = !isLibrarySearch && nextPageToken
+      ? `<button type="button" class="linkButton materialMoreInlineBtn" data-material-more-inline ${this.navigationBusy ? "disabled" : ""}>さらに読み込む…</button>`
+      : "";
+    const toolbar = `<div class="materialDirToolbar"><div class="materialDirHeading"><h4>${headingTitle}</h4><span class="materialDirCount">${h(countText)}</span>${moreInline}</div>
+      <div class="materialDirControls"><div class="materialSearchInputWrap">${scopeToggle}<input id="material-dir-search" class="materialDirSearch" type="search" data-material-filter-query value="${h(state.filterQuery || "")}" placeholder="${isLibrarySearch ? "ライブラリ全体からファイル名・パスを検索…" : "このフォルダ内を検索…"}" autocomplete="off"></div>${filters}</div></div>`;
+    const dropAttr = !isLibrarySearch && this.canDropUpload() ? "data-material-dropzone" : "";
+    let bodyContent = "";
+    if (isLibrarySearch && !state.filterQuery.trim()) {
+      bodyContent = '<p class="materialHelp">キーワードを入力すると、サブフォルダを含むライブラリ全体から資料を検索します。</p>';
+    } else if (isLibrarySearch && libSearch.loading) {
+      bodyContent = `<div class="materialSearchLoading">${busy("ライブラリ全体を検索しています…")}</div>`;
+    } else if (isLibrarySearch && libSearch.error) {
+      bodyContent = warning(libSearch.error);
+    } else if (rows.length) {
+      const nameHeader = editMode && selectableOnPage.length > 0
+        ? `<label class="materialSelectAllLabel"><input type="checkbox" data-material-edit-select-all aria-label="このページをすべて選択" ${allPageSelected ? "checked" : ""}><span>名前</span></label>`
+        : "名前";
+      bodyContent = `${isLibrarySearch && libSearch.truncated ? `<p class="materialHelp">一致した ${libSearch.total} 件のうち上位 ${libSearch.files.length} 件を表示しています。キーワードを絞り込んでください。</p>` : ""}<table><thead><tr><th>${nameHeader}</th><th>${originals ? "RAG状態" : "種類"}</th><th>サイズ</th>${originals ? '<th class="materialActionCol"></th>' : ""}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+    } else {
+      bodyContent = isLibrarySearch
+        ? '<p class="materialHelp">一致する資料が見つかりませんでした。</p>'
+        : (files.length || folders.length
+            ? '<p class="materialHelp">条件に一致する資料はありません。</p>'
+            : '<p class="materialHelp">このフォルダは空です。上のエリアまたは一覧にファイル・フォルダをドロップして追加できます。</p>');
+    }
     const end = Math.min(start + PAGE_SIZE, combined.length);
-    const pager = combined.length
+    const pager = combined.length && !(isLibrarySearch && libSearch.loading)
       ? `<div class="materialPager" data-material-pager><span>全 ${combined.length} 件中 ${start + 1}〜${end} 件を表示（1ページ ${PAGE_SIZE} 件）</span>${pagerButtons(currentPage, totalPages, "data-material-page")}</div>`
       : "";
-    const nameHeader = editMode && selectableOnPage.length > 0
-      ? `<label class="materialSelectAllLabel"><input type="checkbox" data-material-edit-select-all aria-label="このページをすべて選択" ${allPageSelected ? "checked" : ""}><span>名前</span></label>`
-      : "名前";
 
     let selectionBar = "";
     if (originals?.proposal) {
       selectionBar = originals.selectionMarkup();
     } else if (editMode && canMutate) {
       selectionBar = this.editSelectionBarMarkup();
-    } else if (editMode && canRegister && originals && files.length) {
+    } else if (editMode && canRegister && originals && activeFiles.length) {
       selectionBar = originals.selectionMarkup();
     }
 
-    return `<section class="materialDirectory${originals ? " materialDirectoryOriginals" : ""}${editMode ? " is-edit-mode" : ""}" ${dropAttr}>${toolbar}${guidance ? `<p class="materialHelp">${h(guidance)}</p>` : ""}${rows.length ? `<table><thead><tr><th>${nameHeader}</th><th>${originals ? "RAG状態" : "種類"}</th><th>サイズ</th>${originals ? '<th class="materialActionCol"></th>' : ""}</tr></thead><tbody>${rows.join("")}</tbody></table>` : emptyMsg}
+    return `<section class="materialDirectory${originals ? " materialDirectoryOriginals" : ""}${editMode ? " is-edit-mode" : ""}" ${dropAttr}>${toolbar}${guidance ? `<p class="materialHelp">${h(guidance)}</p>` : ""}${bodyContent}
       ${pager}
-      ${nextPageToken && currentPage === totalPages ? button("data-material-more", "続きを読み込む", "ghostButton", this.navigationBusy) : ""}
+      ${!isLibrarySearch && nextPageToken && currentPage === totalPages ? button("data-material-more", "続きを読み込む", "ghostButton", this.navigationBusy) : ""}
       ${selectionBar}</section>`;
   }
 
@@ -804,6 +886,113 @@ export class MaterialsPage {
     });
   }
 
+  async runLibrarySearch(rawQuery) {
+    const lib = this.library, state = this.state();
+    if (!lib || !state) return;
+    const query = String(rawQuery || "").trim();
+    clearTimeout(this.searchTimer);
+    this.searchController?.abort();
+    const seq = ++state.librarySearch.seq;
+    if (!query) {
+      state.librarySearch = { query: "", loading: false, error: "", files: [], total: 0, truncated: false, complete: true, seq };
+      this.render();
+      return;
+    }
+    this.searchController = new AbortController();
+    const signal = this.searchController.signal;
+    state.librarySearch = { ...state.librarySearch, query, loading: true, error: "", seq };
+    state.page = 1;
+    this.render();
+    try {
+      const data = await this.get("/" + encodeURIComponent(lib.id) + "/search", { bu: lib.bu, q: query }, { signal, preferDetail: true });
+      if (this.signal.aborted || this.library !== lib || state.librarySearch.seq !== seq) return;
+      state.librarySearch = {
+        query, loading: false, error: "",
+        files: Array.isArray(data.files) ? data.files : [],
+        total: Number(data.total || 0),
+        truncated: Boolean(data.truncated),
+        complete: data.complete !== false,
+        seq,
+      };
+      this.reconcileEditSelection();
+      this.render();
+    } catch (e) {
+      if (signal.aborted || this.signal.aborted || this.library !== lib || state.librarySearch.seq !== seq) return;
+      state.librarySearch = { ...state.librarySearch, loading: false, error: e.message || "ライブラリ検索に失敗しました。", files: [], total: 0, truncated: false };
+      this.render();
+    }
+  }
+
+  openNewFolderModal() {
+    const lib = this.library, state = this.state();
+    if (!lib || !state || !this.uploadLimits || this.registrationReadOnlyReason) return;
+    this.newFolderModal = { libraryId: lib.id, bu: lib.bu, parent: state.prefix, name: "", busy: false, error: "" };
+    this.render();
+    this.host.querySelector("#material-new-folder-name")?.focus({ preventScroll: true });
+  }
+
+  closeNewFolderModal() {
+    if (!this.newFolderModal || this.newFolderModal.busy) return;
+    this.newFolderModal = null;
+    this.render();
+    this.host.querySelector("[data-material-new-folder-open]")?.focus({ preventScroll: true });
+  }
+
+  async submitNewFolder() {
+    const modal = this.newFolderModal, lib = this.library;
+    if (!modal || modal.busy || !lib || modal.libraryId !== lib.id) return;
+    const name = modal.name.trim();
+    if (!name) {
+      modal.error = "フォルダ名を入力してください。";
+      this.render();
+      this.host.querySelector("#material-new-folder-name")?.focus({ preventScroll: true });
+      return;
+    }
+    modal.busy = true;
+    modal.error = "";
+    this.render();
+    try {
+      const created = await this.get("/" + encodeURIComponent(lib.id) + "/folders", { bu: lib.bu }, {
+        body: { parent: modal.parent, name }, preferDetail: true,
+      });
+      if (this.signal.aborted || this.library !== lib) return;
+      if (!created?.path || !created?.name) throw new Error("フォルダの作成結果を確認できませんでした。");
+      this.newFolderModal = null;
+      this.flashNotice = `フォルダ「${created.name}」を作成しました。`;
+      await this.openFolder(created.path);
+    } catch (e) {
+      if (!this.newFolderModal || this.signal.aborted) return;
+      modal.busy = false;
+      modal.error = e.message || "フォルダを作成できませんでした。";
+      this.render();
+      this.host.querySelector("#material-new-folder-name")?.focus({ preventScroll: true });
+    }
+  }
+
+  newFolderModalMarkup() {
+    const m = this.newFolderModal;
+    return `<div class="materialDetailBackdrop" data-material-new-folder-backdrop>
+      <form class="materialDetailModal materialNewFolderModal" role="dialog" aria-modal="true" aria-label="新規フォルダを作成" data-material-new-folder-modal>
+        <div class="materialDetailHead">
+          <h4>新規フォルダを作成</h4>
+          <button type="button" class="materialDetailClose" data-material-new-folder-close aria-label="閉じる" ${m.busy ? "disabled" : ""}>✕</button>
+        </div>
+        <div class="materialModalPad">
+          <div class="materialNewFolderParent"><span>作成先</span><code>${h(m.parent)}/</code></div>
+          <label class="materialNewFolderField" for="material-new-folder-name">
+            <span>フォルダ名</span>
+            <input id="material-new-folder-name" type="text" data-material-new-folder-input value="${h(m.name)}" placeholder="例：05_新製品資料" autocomplete="off" ${m.busy ? "disabled" : ""}>
+          </label>
+          ${m.error ? warning(m.error) : ""}
+        </div>
+        <div class="materialModalFooter">
+          ${button("data-material-new-folder-close", "キャンセル", "ghostButton", m.busy)}
+          <button type="submit" class="primaryButton" data-material-new-folder-submit ${m.busy ? "disabled" : ""}>${m.busy ? "作成しています…" : "作成する"}</button>
+        </div>
+      </form>
+    </div>`;
+  }
+
   async openDeletePreview() {
     const lib = this.library, state = this.state();
     if (!lib || !state || !this.uploadLimits?.mutationEnabled) return;
@@ -812,7 +1001,8 @@ export class MaterialsPage {
     if (!paths.length && !folders.length) return;
     this.deleteModal = {
       libraryId: lib.id, bu: lib.bu, loading: true, error: "",
-      files: [], emptyFolders: [], page: 1, executing: false,
+      files: [], emptyFolders: [], selectedFolders: folders, page: 1,
+      executing: false, phase: "confirm", statusText: "", failedItems: [], completedCount: 0,
     };
     this.render();
     try {
@@ -823,6 +1013,7 @@ export class MaterialsPage {
       this.deleteModal.loading = false;
       this.deleteModal.files = Array.isArray(data.files) ? data.files : [];
       this.deleteModal.emptyFolders = Array.isArray(data.emptyFolders) ? data.emptyFolders : [];
+      this.deleteModal.selectedFolders = Array.isArray(data.selectedFolders) ? data.selectedFolders : folders;
       this.deleteModal.page = 1;
       this.render();
       this.host.querySelector("[data-material-delete-cancel]")?.focus({ preventScroll: true });
@@ -846,56 +1037,121 @@ export class MaterialsPage {
     if (!modal || modal.loading || modal.executing || !lib || modal.libraryId !== lib.id) return;
     const gcsOnly = modal.files.filter(f => f.kind === "gcs_only" && f.deletable);
     const registered = modal.files.filter(f => f.kind === "registered" && f.deletable);
-    if (!gcsOnly.length && !registered.length) return;
+    const emptyFolders = Array.isArray(modal.emptyFolders) ? modal.emptyFolders : [];
+    const selectedFolders = Array.isArray(modal.selectedFolders) ? modal.selectedFolders : [];
+    if (!gcsOnly.length && !registered.length && !emptyFolders.length) return;
+
     modal.executing = true;
+    modal.phase = "deleting";
     modal.error = "";
+    modal.failedItems = [];
+    modal.completedCount = 0;
+    const totalFiles = gcsOnly.length + registered.length;
+    modal.statusText = registered.length
+      ? `${totalFiles}件の原本とRAG検索登録を削除・確認しています…`
+      : totalFiles
+        ? `${totalFiles}件の原本を削除しています…`
+        : `${emptyFolders.length}件の空フォルダを削除しています…`;
     this.render();
-    let gcsDeleted = 0;
-    const gcsFailed = [];
+
+    let totalDeleted = 0;
+    let deletedFolders = 0;
+    const allFailed = [];
     try {
-      if (gcsOnly.length) {
-        for (let i = 0; i < gcsOnly.length; i += 500) {
-          const chunk = gcsOnly.slice(i, i + 500).map(f => ({ path: f.path, generation: f.generation }));
+      if (gcsOnly.length || (emptyFolders.length && !registered.length)) {
+        const folderCleanup = registered.length ? [] : [...new Set([...emptyFolders, ...selectedFolders])];
+        if (gcsOnly.length) {
+          for (let i = 0; i < gcsOnly.length; i += 500) {
+            const chunk = gcsOnly.slice(i, i + 500).map(f => ({ path: f.path, generation: f.generation }));
+            const isLast = i + 500 >= gcsOnly.length;
+            const res = await this.get("/" + encodeURIComponent(lib.id) + "/delete-unregistered", { bu: lib.bu }, {
+              body: { confirmed: true, files: chunk, ...(isLast && folderCleanup.length ? { emptyFolders: folderCleanup } : {}) },
+              preferDetail: true,
+            });
+            totalDeleted += Array.isArray(res.deleted) ? res.deleted.length : 0;
+            deletedFolders += Array.isArray(res.deletedFolders) ? res.deletedFolders.length : 0;
+            if (Array.isArray(res.failed)) allFailed.push(...res.failed);
+          }
+        } else if (folderCleanup.length) {
           const res = await this.get("/" + encodeURIComponent(lib.id) + "/delete-unregistered", { bu: lib.bu }, {
-            body: { confirmed: true, files: chunk }, preferDetail: true,
+            body: { confirmed: true, files: [], emptyFolders: folderCleanup },
+            preferDetail: true,
           });
-          gcsDeleted += Array.isArray(res.deleted) ? res.deleted.length : 0;
-          if (Array.isArray(res.failed)) gcsFailed.push(...res.failed);
+          deletedFolders += Array.isArray(res.deletedFolders) ? res.deletedFolders.length : 0;
         }
       }
+
       if (registered.length) {
         const items = registered.map(f => ({
           fileId: crypto.randomUUID(),
           deleteSelection: f.deleteSelection,
           old: { path: f.path, docId: f.docId, generation: f.generation },
         }));
-        await this.mutations.submitDeletes(items, this.uploadLimits?.maxFiles || 100);
+        const ragRes = await this.mutations.submitDeletesAndWait(items, this.uploadLimits?.maxFiles || 100);
+        if (this.signal.aborted || this.library !== lib) return;
+        if (ragRes.dispatchInterrupted) {
+          // Hand off cleanly to the main-screen dispatch recovery panel.
+          this.deleteModal = null;
+          state.editMode = false;
+          state.editFiles.clear();
+          state.editFolders.clear();
+          this.render();
+          return;
+        }
+        totalDeleted += ragRes.completed.length;
+        allFailed.push(...ragRes.failed);
+        if (ragRes.timedOut) {
+          allFailed.push({ path: "", error: "削除完了の確認に時間がかかっています。数分後に「更新履歴」または画面の再読み込みで結果を確認してください。" });
+        } else if (selectedFolders.length && ragRes.failed.length === 0) {
+          try {
+            const mop = await this.get("/" + encodeURIComponent(lib.id) + "/delete-unregistered", { bu: lib.bu }, {
+              body: { confirmed: true, files: [], emptyFolders: selectedFolders }, preferDetail: true,
+            });
+            deletedFolders += Array.isArray(mop.deletedFolders) ? mop.deletedFolders.length : 0;
+          } catch {
+            // Non-fatal: business files are already deleted.
+          }
+        }
       }
+
       if (this.signal.aborted || this.library !== lib) return;
-      if (gcsFailed.length && !registered.length) {
+      const savedLibraryQuery = state.searchScope === "library" ? state.filterQuery.trim() : "";
+      // Single unified refresh at the very end once all deletions are completely settled.
+      await this.openFolder(state.prefix, false, this.folderPages || 1);
+      if (this.signal.aborted || this.library !== lib) return;
+      if (savedLibraryQuery) {
+        state.filterQuery = savedLibraryQuery;
+        await this.runLibrarySearch(savedLibraryQuery);
+        if (this.signal.aborted || this.library !== lib) return;
+      }
+
+      if (allFailed.length) {
         modal.executing = false;
-        modal.error = `${gcsFailed.length}件の削除に失敗しました：${gcsFailed[0].error || ""}`;
+        modal.phase = "error";
+        modal.completedCount = totalDeleted;
+        modal.failedItems = allFailed;
+        state.editFiles.clear();
+        state.editFolders.clear();
         this.render();
-        void this.openFolder(state.prefix, false, this.folderPages || 1);
         return;
       }
+
       this.deleteModal = null;
       state.editMode = false;
       state.editFiles.clear();
       state.editFolders.clear();
-      if (gcsDeleted > 0 && !registered.length) {
-        this.flashNotice = `${gcsDeleted}件の未登録ファイルを削除しました。`;
-      } else if (gcsDeleted > 0 && registered.length > 0) {
-        this.flashNotice = `未登録 ${gcsDeleted}件を削除し、RAG登録済み ${registered.length}件の削除を受け付けました。`;
-      } else if (gcsFailed.length) {
-        this.flashNotice = `一部の未登録ファイル（${gcsFailed.length}件）は削除できませんでした。`;
+      if (totalDeleted > 0) {
+        this.flashNotice = `${totalDeleted}件の削除が完了しました。同名の新しいファイルもそのままアップロードできます。`;
+      } else if (deletedFolders > 0 || emptyFolders.length > 0) {
+        this.flashNotice = `${deletedFolders || emptyFolders.length}件の空フォルダを削除しました。`;
       }
       this.render();
-      void this.openFolder(state.prefix, false, this.folderPages || 1);
     } catch (e) {
       if (!this.deleteModal || this.signal.aborted) return;
       modal.executing = false;
-      modal.error = e.message || "削除の実行に失敗しました。";
+      modal.phase = "error";
+      modal.completedCount = totalDeleted;
+      modal.failedItems = [{ path: "", error: e.message || "削除の実行に失敗しました。" }];
       this.render();
     }
   }
@@ -903,10 +1159,12 @@ export class MaterialsPage {
   deleteModalMarkup() {
     const m = this.deleteModal;
     const files = m.files || [];
+    const emptyFolders = m.emptyFolders || [];
     const registeredCount = files.filter(f => f.kind === "registered" && f.deletable).length;
     const gcsOnlyCount = files.filter(f => f.kind === "gcs_only" && f.deletable).length;
     const blockedCount = files.filter(f => !f.deletable).length;
     const deletableCount = registeredCount + gcsOnlyCount;
+    const canDeleteFoldersOnly = deletableCount === 0 && emptyFolders.length > 0;
     const totalPages = Math.max(1, Math.ceil(files.length / DELETE_PAGE_SIZE));
     const currentPage = Math.min(Math.max(1, m.page || 1), totalPages);
     m.page = currentPage;
@@ -916,15 +1174,51 @@ export class MaterialsPage {
     const libFolderPrefix = this.library ? this.library.folder + "/" : "";
 
     let body = "";
-    if (m.loading) {
+    let footer = "";
+    let pagerBar = "";
+
+    if (m.phase === "deleting") {
+      const waitNote = registeredCount > 0
+        ? "通常 15〜45 秒ほどかかります。完了するまで画面を閉じずにお待ちください。"
+        : "まもなく完了します。画面を閉じずにお待ちください。";
+      body = `<div class="materialDeleteBlocking" data-material-delete-waiting>
+        <div class="materialDeleteSpinnerRow"><i class="loadingSpinner" aria-hidden="true"></i><strong>${h(m.statusText || "削除を実行しています…")}</strong></div>
+        <p class="materialHelp">${h(waitNote)}</p>
+        <div class="materialDeleteSummary">
+          ${registeredCount ? `<span class="materialDeletePill is-registered">原本＋RAG削除 ${registeredCount}件</span>` : ""}
+          ${gcsOnlyCount ? `<span class="materialDeletePill is-gcs">原本のみ削除 ${gcsOnlyCount}件</span>` : ""}
+          ${canDeleteFoldersOnly ? `<span class="materialDeletePill is-gcs">空フォルダ削除 ${emptyFolders.length}件</span>` : ""}
+        </div>
+      </div>`;
+      footer = `<div class="materialModalFooter"><span class="materialDeleteWaitHint">すべての削除が完了した後に一覧を一括更新します</span></div>`;
+    } else if (m.phase === "error") {
+      const failedList = (m.failedItems || []).map(item => `<li class="materialDeleteItem is-blocked">
+        <div class="materialDeleteItemMain">
+          ${item.path ? `<div class="materialDeleteItemTitle">${fileTypeBadge(item.path.split("/").pop())}<strong>${h(item.path.split("/").pop())}</strong></div><small class="materialDeleteItemPath">${h(item.path)}</small>` : ""}
+          <small class="materialBrowserError">${h(item.error || "削除できませんでした。")}</small>
+        </div>
+      </li>`).join("");
+      body = `<div class="materialModalPad" data-material-delete-error>
+        <div class="materialDeleteSummary">
+          ${m.completedCount ? `<span class="materialDeletePill is-gcs">削除完了 ${m.completedCount}件</span>` : ""}
+          <span class="materialDeletePill is-blocked">未完了・エラー ${m.failedItems.length}件</span>
+        </div>
+        <p class="materialDeleteWarn">一部のファイルは削除を完了できませんでした。詳細を確認してください。</p>
+        <ul class="materialDeleteList">${failedList}</ul>
+      </div>`;
+      footer = `<div class="materialModalFooter">${button("data-material-delete-cancel", "閉じる", "primaryButton")}</div>`;
+    } else if (m.loading) {
       body = `<div class="materialModalCenter">${busy("削除対象のファイルを確認しています…")}</div>`;
-    } else if (m.error && !files.length) {
+      footer = `<div class="materialModalFooter">${button("data-material-delete-cancel", "キャンセル", "ghostButton")}${button("data-material-delete-confirm", "削除する", "dangerButton", true)}</div>`;
+    } else if (m.error && !files.length && !emptyFolders.length) {
       body = `<div class="materialModalPad">${warning(m.error)}</div>`;
+      footer = `<div class="materialModalFooter">${button("data-material-delete-cancel", "閉じる", "ghostButton")}</div>`;
     } else {
       const counts = `<div class="materialDeleteSummary">
-        <span class="materialDeleteStat">削除対象 <strong>${deletableCount}件</strong></span>
+        <span class="materialDeleteStat">削除対象 <strong>${deletableCount || emptyFolders.length}件</strong></span>
         ${registeredCount ? `<span class="materialDeletePill is-registered">原本＋RAG削除 ${registeredCount}件</span>` : ""}
         ${gcsOnlyCount ? `<span class="materialDeletePill is-gcs">原本のみ削除 ${gcsOnlyCount}件</span>` : ""}
+        ${canDeleteFoldersOnly ? `<span class="materialDeletePill is-gcs">空フォルダ削除 ${emptyFolders.length}件</span>` : ""}
         ${blockedCount ? `<span class="materialDeletePill is-blocked">削除不可 ${blockedCount}件</span>` : ""}
       </div>`;
       const listHtml = pageRows.length
@@ -944,34 +1238,41 @@ export class MaterialsPage {
               <div class="materialDeleteItemBadge">${badge}</div>
             </li>`;
           }).join("")}</ul>`
-        : `<p class="materialHelp">削除できるファイルが見つかりませんでした。</p>`;
-      const emptyNote = m.emptyFolders.length
-        ? `<p class="materialHelp">選択したフォルダのうち ${m.emptyFolders.length}件には削除対象のファイルがありません。</p>`
+        : canDeleteFoldersOnly
+          ? `<ul class="materialDeleteList">${emptyFolders.map(folder => {
+              const rel = libFolderPrefix && folder.startsWith(libFolderPrefix) ? folder.slice(libFolderPrefix.length) : folder;
+              return `<li class="materialDeleteItem" data-delete-item="${h(folder)}"><div class="materialDeleteItemMain"><div class="materialDeleteItemTitle"><span aria-hidden="true">📁</span><strong>${h(rel)}</strong></div></div><div class="materialDeleteItemBadge"><span class="materialDeletePill is-gcs">空フォルダ</span></div></li>`;
+            }).join("")}</ul>`
+          : `<p class="materialHelp">削除できるファイルが見つかりませんでした。</p>`;
+      const emptyNote = !canDeleteFoldersOnly && emptyFolders.length
+        ? `<p class="materialHelp">選択したフォルダのうち ${emptyFolders.length}件は空フォルダのため、あわせて整理されます。</p>`
         : "";
       body = `<div class="materialModalPad">
         ${m.error ? warning(m.error) : ""}
         ${counts}
-        ${deletableCount ? `<p class="materialDeleteWarn">削除した原本とRAG検索の登録は元に戻せません。対象ファイルを確認してから実行してください。</p>` : ""}
+        ${deletableCount || canDeleteFoldersOnly ? `<p class="materialDeleteWarn">削除した原本とRAG検索の登録は元に戻せません。対象を確認してから実行してください。</p>` : ""}
         ${emptyNote}
         ${listHtml}
       </div>`;
+      pagerBar = files.length
+        ? `<div class="materialPager materialModalPagerBar" data-delete-modal-pager><span>全 ${files.length} 件中 ${start + 1}〜${end} 件を表示（1ページ ${DELETE_PAGE_SIZE} 件）</span>${pagerButtons(currentPage, totalPages, "data-delete-modal-page")}</div>`
+        : "";
+      const confirmLabel = canDeleteFoldersOnly ? `空フォルダ ${emptyFolders.length}件を削除する` : `${deletableCount}件を削除する`;
+      footer = `<div class="materialModalFooter">
+        ${button("data-material-delete-cancel", "キャンセル", "ghostButton")}
+        ${button("data-material-delete-confirm", confirmLabel, "dangerButton", deletableCount === 0 && !canDeleteFoldersOnly)}
+      </div>`;
     }
-    const pagerBar = !m.loading && files.length
-      ? `<div class="materialPager materialModalPagerBar" data-delete-modal-pager><span>全 ${files.length} 件中 ${start + 1}〜${end} 件を表示（1ページ ${DELETE_PAGE_SIZE} 件）</span>${pagerButtons(currentPage, totalPages, "data-delete-modal-page")}</div>`
-      : "";
 
     return `<div class="materialDetailBackdrop" data-material-delete-backdrop>
       <div class="materialDetailModal materialDeleteModal" role="dialog" aria-modal="true" aria-label="削除の確認" data-material-delete-modal>
         <div class="materialDetailHead">
-          <h4>削除の確認</h4>
+          <h4>${m.phase === "deleting" ? "削除を実行中" : m.phase === "error" ? "削除の結果" : "削除の確認"}</h4>
           <button type="button" class="materialDetailClose" data-material-delete-cancel aria-label="閉じる" ${m.executing ? "disabled" : ""}>✕</button>
         </div>
         <div class="materialModalScroll">${body}</div>
         ${pagerBar}
-        <div class="materialModalFooter">
-          ${button("data-material-delete-cancel", "キャンセル", "ghostButton", m.executing)}
-          ${button("data-material-delete-confirm", m.executing ? "削除を実行しています…" : `${deletableCount}件を削除する`, "dangerButton", m.loading || m.executing || deletableCount === 0)}
-        </div>
+        ${footer}
       </div>
     </div>`;
   }
@@ -1054,7 +1355,13 @@ export class MaterialsPage {
         const shownFiles = expanded ? files : files.slice(0, 4);
         const hiddenCount = files.length - shownFiles.length;
         const actionCls = entry.action === "delete" ? "is-delete" : entry.action === "replace" ? "is-replace" : "is-add";
-        const stateCls = entry.state === "completed" ? "is-completed" : entry.state === "failed" ? "is-failed" : "is-running";
+        const stateCls = entry.state === "completed" ? "is-completed"
+          : entry.state === "failed" ? "is-failed"
+          : entry.state === "waiting" ? "is-waiting"
+          : entry.state === "closed" ? "is-closed" : "is-running";
+        const actorDisplay = entry.actorName && entry.actorEmail
+          ? `${entry.actorName}（${entry.actorEmail}）`
+          : entry.actorName || entry.actorEmail || "";
         return `<li class="materialUpdateCard" data-update-entry="${h(entry.id)}">
           <div class="materialUpdateCardHead">
             <div class="materialUpdateBadges">
@@ -1063,7 +1370,10 @@ export class MaterialsPage {
               <span class="materialUpdateCount">${h(entry.fileCount ?? files.length)}件</span>
               <span class="materialUpdateState ${stateCls}">${h(UPDATE_STATE_LABEL[entry.state] || entry.state)}</span>
             </div>
-            <time class="materialUpdateTime">${h(formatJstTime(entry.updatedAt))}</time>
+            <div class="materialUpdateMeta">
+              ${actorDisplay ? `<span class="materialUpdateActor" data-update-actor>操作者：${h(actorDisplay)}</span>` : ""}
+              <time class="materialUpdateTime">${h(formatJstTime(entry.updatedAt))}</time>
+            </div>
           </div>
           ${shownFiles.length ? `<ul class="materialUpdateFiles">${shownFiles.map(f => {
             const stText = UPDATE_FILE_STATUS[f.status] || f.status || "";
@@ -1106,10 +1416,13 @@ export class MaterialsPage {
   async click(event) {
     if (event.target.matches("[data-material-detail-backdrop]")) { this.closeDetailModal(); return; }
     if (event.target.matches("[data-material-delete-backdrop]")) { this.closeDeleteModal(); return; }
+    if (event.target.matches("[data-material-new-folder-backdrop]")) { this.closeNewFolderModal(); return; }
     if (event.target.matches("[data-material-updates-backdrop]")) { this.closeUpdatesModal(); return; }
     const b = event.target.closest("button");
     if (!b || !this.host.contains(b)) return;
     const d = b.dataset;
+    if ("materialNewFolderOpen" in d) { this.openNewFolderModal(); return; }
+    if ("materialNewFolderClose" in d) { this.closeNewFolderModal(); return; }
     if ("materialUpdatesOpen" in d || "materialUpdatesRefresh" in d) { void this.openUpdatesModal(); return; }
     if ("materialUpdatesClose" in d) { this.closeUpdatesModal(); return; }
     if (d.updatesAction && this.updatesModal) {
@@ -1180,6 +1493,26 @@ export class MaterialsPage {
     }
     if ("materialOriginalReview" in d) { this.originals?.review(); this.host.querySelector("[data-material-original-confirm]")?.focus(); return; }
     if ("materialOriginalClear" in d) { this.originals?.clearSelection(); return; }
+    if (d.materialSearchScope) {
+      const next = d.materialSearchScope === "library" ? "library" : "folder";
+      if (state.searchScope !== next) {
+        state.searchScope = next;
+        state.page = 1;
+        state.editFolders.clear();
+        state.editFiles.clear();
+        if (next === "library" && state.filterQuery.trim()) {
+          void this.runLibrarySearch(state.filterQuery);
+        } else {
+          this.render();
+        }
+      }
+      return;
+    }
+    if (d.materialJumpFolder) {
+      state.searchScope = "folder";
+      state.filterQuery = "";
+      return this.openFolder(d.materialJumpFolder);
+    }
     if (d.materialFilterStatus) { state.filterStatus = d.materialFilterStatus; state.page = 1; this.render(); return; }
     if (d.materialPage) { state.page = Number(d.materialPage); this.render(); return; }
     if ("materialOriginalCancel" in d && this.originals && !this.originals.busy) { this.originals.proposal = null; this.render(); return; }
@@ -1227,8 +1560,8 @@ export class MaterialsPage {
     if (d.materialExclude) return this.uploads.confirmExclusion(d.materialExclude);
     if (d.materialExcludeConfirm) return this.uploads.exclude(d.materialExcludeConfirm);
     if (d.materialUploadRetry) return this.uploads.resume(d.materialUploadRetry);
-    if (d.materialFolder) return this.openFolder(d.materialFolder);
-    if ("materialMore" in d) return this.openFolder(state.prefix, true);
+    if (d.materialFolder) { state.searchScope = "folder"; return this.openFolder(d.materialFolder); }
+    if ("materialMore" in d || "materialMoreInline" in d) return this.openFolder(state.prefix, true);
     if ("selectFiles" in d || "selectDir" in d) {
       this.host.querySelector("selectDir" in d ? "[data-material-directory]" : "[data-material-files]").click();
       return;
@@ -1241,14 +1574,39 @@ export class MaterialsPage {
     }
   }
 
+  submit(event) {
+    if (event.target.matches("[data-material-new-folder-modal]")) {
+      event.preventDefault();
+      void this.submitNewFolder();
+    }
+  }
+
   input(event) {
     if (event.isComposing) return;
     const el = event.target;
+    if (el.matches("[data-material-new-folder-input]") && this.newFolderModal) {
+      this.newFolderModal.name = el.value;
+      if (this.newFolderModal.error) {
+        this.newFolderModal.error = "";
+        this.render();
+      }
+      return;
+    }
     if (el.matches("[data-material-filter-query]")) {
       const state = this.state();
       if (!state) return;
       state.filterQuery = el.value;
       state.page = 1;
+      if (state.searchScope === "library") {
+        clearTimeout(this.searchTimer);
+        const q = el.value.trim();
+        if (!q) {
+          void this.runLibrarySearch("");
+        } else {
+          this.searchTimer = setTimeout(() => void this.runLibrarySearch(q), 260);
+        }
+        return;
+      }
       this.render();
     }
   }
@@ -1306,7 +1664,8 @@ export class MaterialsPage {
       return;
     }
     if (el.matches("[data-material-edit-file]")) {
-      const file = this.listing?.files.find(f => f.path === el.dataset.materialEditFile);
+      const pool = state.searchScope === "library" ? (state.librarySearch?.files || []) : (this.listing?.files || []);
+      const file = pool.find(f => f.path === el.dataset.materialEditFile);
       if (el.checked && file && file.mutationAction !== "delete") state.editFiles.set(file.path, file);
       else state.editFiles.delete(el.dataset.materialEditFile);
       this.render();

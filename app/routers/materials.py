@@ -2,16 +2,20 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import lru_cache
+from hashlib import sha256
 from io import BytesIO
 import logging
 from threading import BoundedSemaphore
+from urllib.parse import quote
 from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.dependencies import get_user_directory_repository
 from app.domain.material_paths import comparison_path
 from app.domain.rag_versions import VersionConflict
 
@@ -23,7 +27,7 @@ from app.services.material_registration_ingress import registration_access_reaso
 from app.repositories.rag_worker import JobAccessDenied
 from app.services.material_registration_driver import JobServiceUnavailable, mutation_driver, registration_driver
 from app.services.material_mutations import MaterialMutations, MutationPlan
-from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, UploadIssue, UploadPlan
+from app.services.material_upload_batches import MAX_FILES, MaterialUploadBatches, StoredOwner, UploadIssue, UploadPlan
 from app.services.rag_uploads import MAX_UPLOAD_BYTES
 from app.settings import Settings, get_settings
 
@@ -74,129 +78,195 @@ def material_mutations():
     return MaterialMutations()
 
 
+def optional_user_directory():
+    try:
+        return get_user_directory_repository()
+    except Exception:
+        return None
+
+
+def _build_actor_directory(settings: Settings, current_email: str, directory=None):
+    """Map owner SHA-256 digests and emails to real unmasked operator names and emails."""
+    hash_to_actor: dict[str, tuple[str, str]] = {}
+    email_to_name: dict[str, str] = {}
+
+    def register(email: str, name: str = ""):
+        norm = str(email or "").strip().lower()
+        if not norm:
+            return
+        clean_name = str(name or "").strip()
+        if clean_name or norm not in email_to_name:
+            email_to_name[norm] = clean_name or email_to_name.get(norm, "")
+        digest_hex = sha256(norm.encode()).hexdigest()
+        existing_name = hash_to_actor.get(digest_hex, ("", norm))[0]
+        hash_to_actor[digest_hex] = (clean_name or existing_name, norm)
+
+    if directory is not None:
+        try:
+            for user in directory.list_users(include_inactive=True, include_deleted=True):
+                register(user.get("email") or "", user.get("name") or "")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("recent-updates actor directory lookup skipped (%s)", type(exc).__name__)
+    for email in settings.admin_allowlist:
+        register(email)
+    register(current_email)
+
+    def resolve(owner_or_email):
+        if isinstance(owner_or_email, StoredOwner):
+            return hash_to_actor.get(owner_or_email.digest, ("", ""))
+        norm = str(owner_or_email or "").strip().lower()
+        if not norm:
+            return ("", "")
+        if len(norm) == 64 and all(c in "0123456789abcdef" for c in norm) and "@" not in norm:
+            return hash_to_actor.get(norm, ("", ""))
+        return (email_to_name.get(norm, ""), norm)
+
+    return resolve
+
+
 @router.get("/recent-updates")
 def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Depends(require_admin),
                    catalog=Depends(material_catalog), uploads=Depends(material_uploads),
-                   registrations=Depends(material_registrations), mutations=Depends(material_mutations)):
-    """Aggregate recent upload, registration and deletion history across all libraries in one BU."""
+                   registrations=Depends(material_registrations), mutations=Depends(material_mutations),
+                   directory=Depends(optional_user_directory)):
+    """Aggregate recent upload, registration and deletion history across all admins and libraries in one BU."""
     log = logging.getLogger(__name__)
     libs = [lib for lib in CATALOG.values() if lib.bu == bu]
     actor = admin.email
+    current_digest = sha256(actor.strip().lower().encode()).hexdigest()
+    resolve_actor = _build_actor_directory(settings, actor, directory)
 
     def collect_library(lib):
         items = []
-        if settings.material_storage_upload_enabled:
-            try:
-                batches = uploads.list(lib, actor, "").get("batches", [])[:12]
-                for summary in batches:
-                    bid = summary.get("batchId")
-                    if not bid:
-                        continue
-                    try:
-                        batch = uploads.get(lib, actor, UUID(bid))
-                    except Exception:
-                        continue
-                    reg = None
-                    if settings.material_registration_enabled and batch.get("state") == "awaiting_confirmation":
+        list_owners = getattr(catalog, "list_owners", None)
+        discovered = list(list_owners(lib)) if callable(list_owners) else []
+        if discovered:
+            owners = [actor] + [StoredOwner(d) for d in dict.fromkeys(discovered) if d != current_digest]
+        else:
+            owners = [actor]
+
+        for owner in owners:
+            actor_name, actor_email = resolve_actor(owner)
+            if settings.material_storage_upload_enabled:
+                try:
+                    batches = uploads.list(lib, owner, "").get("batches", [])[:10]
+                    for summary in batches:
+                        bid = summary.get("batchId")
+                        if not bid:
+                            continue
                         try:
-                            reg = registrations.get(lib, actor, UUID(bid), read_only=True)
+                            batch = uploads.get(lib, owner, UUID(bid))
                         except Exception:
-                            reg = None
-                    reg_by_id = {f.get("fileId"): f for f in (reg or {}).get("files", [])}
-                    files_out = []
-                    for f in batch.get("files", []):
-                        rf = reg_by_id.get(f.get("fileId"))
-                        st = rf.get("status") if rf and reg.get("state") != "not_started" else f.get("status", "pending")
-                        err = (rf.get("error") if rf else "") or f.get("error") or ""
-                        p = f.get("targetPath") or ""
-                        files_out.append({"path": p, "name": p.rsplit("/", 1)[-1], "status": st, "error": err})
-                    reg_state = (reg or {}).get("state")
-                    if reg_state == "completed":
-                        overall = "completed"
-                    elif reg_state in {"preparing", "importing", "verifying"}:
-                        overall = "running"
-                    elif reg_state == "failed":
-                        overall = "failed"
-                    elif batch.get("state") == "awaiting_confirmation":
-                        overall = "waiting"
-                    elif batch.get("state") == "closed":
-                        overall = "closed"
-                    else:
-                        overall = "running"
-                    items.append({
-                        "id": f"upload:{bid}",
-                        "updatedAt": (reg or {}).get("updatedAt") or batch.get("updatedAt") or "",
-                        "libraryId": lib.id,
-                        "libraryFolder": lib.folder,
-                        "action": "add",
-                        "state": overall,
-                        "fileCount": len(files_out),
-                        "files": files_out,
-                    })
-            except Exception as exc:
-                log.warning("recent-updates upload scan failed for %s (%s)", lib.id, type(exc).__name__)
-        if settings.material_registration_enabled:
-            try:
-                receipts = registrations.list_existing(lib, actor, "").get("receipts", [])[:12]
-                for summary in receipts:
-                    bid = summary.get("batchId")
-                    if not bid:
-                        continue
-                    try:
-                        rec = registrations.get(lib, actor, UUID(bid), existing_only=True, read_only=True)
-                    except Exception:
-                        continue
-                    files_out = [
-                        {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
-                         "status": f.get("status", "queued"), "error": f.get("error") or ""}
-                        for f in rec.get("files", [])
-                    ]
-                    st = rec.get("state", "preparing")
-                    overall = "completed" if st == "completed" else "failed" if st == "failed" else "running"
-                    items.append({
-                        "id": f"existing:{bid}",
-                        "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
-                        "libraryId": lib.id,
-                        "libraryFolder": lib.folder,
-                        "action": "register",
-                        "state": overall,
-                        "fileCount": len(files_out),
-                        "files": files_out,
-                    })
-            except Exception as exc:
-                log.warning("recent-updates existing scan failed for %s (%s)", lib.id, type(exc).__name__)
+                            continue
+                        reg = None
+                        if settings.material_registration_enabled and batch.get("state") == "awaiting_confirmation":
+                            try:
+                                reg = registrations.get(lib, owner, UUID(bid), read_only=True)
+                            except Exception:
+                                reg = None
+                        reg_by_id = {f.get("fileId"): f for f in (reg or {}).get("files", [])}
+                        files_out = []
+                        for f in batch.get("files", []):
+                            rf = reg_by_id.get(f.get("fileId"))
+                            st = rf.get("status") if rf and reg.get("state") != "not_started" else f.get("status", "pending")
+                            err = (rf.get("error") if rf else "") or f.get("error") or ""
+                            p = f.get("targetPath") or ""
+                            files_out.append({"path": p, "name": p.rsplit("/", 1)[-1], "status": st, "error": err})
+                        reg_state = (reg or {}).get("state")
+                        if reg_state == "completed":
+                            overall = "completed"
+                        elif reg_state in {"preparing", "importing", "verifying"}:
+                            overall = "running"
+                        elif reg_state == "failed":
+                            overall = "failed"
+                        elif batch.get("state") == "awaiting_confirmation":
+                            overall = "waiting"
+                        elif batch.get("state") == "closed":
+                            overall = "closed"
+                        else:
+                            overall = "running"
+                        items.append({
+                            "id": f"upload:{bid}",
+                            "updatedAt": (reg or {}).get("updatedAt") or batch.get("updatedAt") or "",
+                            "libraryId": lib.id,
+                            "libraryFolder": lib.folder,
+                            "action": "add",
+                            "state": overall,
+                            "actorName": actor_name,
+                            "actorEmail": actor_email,
+                            "fileCount": len(files_out),
+                            "files": files_out,
+                        })
+                except Exception as exc:
+                    log.warning("recent-updates upload scan failed for %s (%s)", lib.id, type(exc).__name__)
+            if settings.material_registration_enabled:
+                try:
+                    receipts = registrations.list_existing(lib, owner, "").get("receipts", [])[:10]
+                    for summary in receipts:
+                        bid = summary.get("batchId")
+                        if not bid:
+                            continue
+                        try:
+                            rec = registrations.get(lib, owner, UUID(bid), existing_only=True, read_only=True)
+                        except Exception:
+                            continue
+                        files_out = [
+                            {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
+                             "status": f.get("status", "queued"), "error": f.get("error") or ""}
+                            for f in rec.get("files", [])
+                        ]
+                        st = rec.get("state", "preparing")
+                        overall = "completed" if st == "completed" else "failed" if st == "failed" else "running"
+                        items.append({
+                            "id": f"existing:{bid}",
+                            "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                            "libraryId": lib.id,
+                            "libraryFolder": lib.folder,
+                            "action": "register",
+                            "state": overall,
+                            "actorName": actor_name,
+                            "actorEmail": actor_email,
+                            "fileCount": len(files_out),
+                            "files": files_out,
+                        })
+                except Exception as exc:
+                    log.warning("recent-updates existing scan failed for %s (%s)", lib.id, type(exc).__name__)
+            if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
+                try:
+                    ops = mutations.list(lib, owner, "").get("operations", [])[:10]
+                    for summary in ops:
+                        oid = summary.get("operationId")
+                        if not oid:
+                            continue
+                        try:
+                            rec = mutations.get(lib, owner, UUID(oid))
+                        except Exception:
+                            continue
+                        files_out = [
+                            {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
+                             "status": "deleted" if rec.get("action") == "delete" and f.get("status") == "completed" else f.get("status", "running"),
+                             "error": f.get("error") or ""}
+                            for f in rec.get("files", [])
+                        ]
+                        st = rec.get("state", "running")
+                        overall = "completed" if st in {"completed", "restored"} else "failed" if st == "failed" else "running"
+                        items.append({
+                            "id": f"mutation:{oid}",
+                            "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                            "libraryId": lib.id,
+                            "libraryFolder": lib.folder,
+                            "action": rec.get("action", "delete"),
+                            "state": overall,
+                            "actorName": actor_name,
+                            "actorEmail": actor_email,
+                            "fileCount": len(files_out),
+                            "files": files_out,
+                        })
+                except Exception as exc:
+                    log.warning("recent-updates mutation scan failed for %s (%s)", lib.id, type(exc).__name__)
         if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
-            try:
-                ops = mutations.list(lib, actor, "").get("operations", [])[:12]
-                for summary in ops:
-                    oid = summary.get("operationId")
-                    if not oid:
-                        continue
-                    try:
-                        rec = mutations.get(lib, actor, UUID(oid))
-                    except Exception:
-                        continue
-                    files_out = [
-                        {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
-                         "status": "deleted" if rec.get("action") == "delete" and f.get("status") == "completed" else f.get("status", "running"),
-                         "error": f.get("error") or ""}
-                        for f in rec.get("files", [])
-                    ]
-                    st = rec.get("state", "running")
-                    overall = "completed" if st in {"completed", "restored"} else "failed" if st == "failed" else "running"
-                    items.append({
-                        "id": f"mutation:{oid}",
-                        "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
-                        "libraryId": lib.id,
-                        "libraryFolder": lib.folder,
-                        "action": rec.get("action", "delete"),
-                        "state": overall,
-                        "fileCount": len(files_out),
-                        "files": files_out,
-                    })
-            except Exception as exc:
-                log.warning("recent-updates mutation scan failed for %s (%s)", lib.id, type(exc).__name__)
-            for rec in catalog.list_gcs_deletes(lib, limit=12):
+            for rec in catalog.list_gcs_deletes(lib, limit=15):
+                del_name, del_email = resolve_actor(rec.get("actor") or "")
                 items.append({
                     "id": f"gcs-delete:{rec.get('id', '')}",
                     "updatedAt": rec.get("updatedAt", ""),
@@ -204,6 +274,8 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                     "libraryFolder": lib.folder,
                     "action": "delete",
                     "state": rec.get("state", "completed"),
+                    "actorName": del_name,
+                    "actorEmail": del_email,
                     "fileCount": len(rec.get("files", [])),
                     "files": rec.get("files", []),
                 })
@@ -215,7 +287,7 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
             for chunk in pool.map(collect_library, libs):
                 entries.extend(chunk)
     entries.sort(key=lambda row: row.get("updatedAt") or "", reverse=True)
-    return {"bu": bu, "entries": entries[:50]}
+    return {"bu": bu, "entries": entries[:80]}
 
 
 @router.get("/{library}/folders")
@@ -227,6 +299,42 @@ def folders(prefix: str = Query(default="", max_length=1024), page_token: str = 
         raise HTTPException(400, "対象ライブラリのフォルダを指定してください。") from exc
     except CLOUD_ERRORS as exc:
         raise HTTPException(503, "Cloud Storage のフォルダを読み込めません。再試行してください。") from exc
+
+
+@router.get("/{library}/search")
+def search_library_files(q: str = Query(min_length=1, max_length=256),
+                         lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    if not q.strip():
+        raise HTTPException(400, "検索キーワードを入力してください。")
+    try:
+        return catalog.search_files(lib, q)
+    except CLOUD_ERRORS as exc:
+        raise HTTPException(503, "ライブラリ内の資料を検索できません。再試行してください。") from exc
+
+
+@router.get("/{library}/content")
+def file_content(path: str = Query(min_length=1, max_length=1024), download: bool = False,
+                 lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    try:
+        content_type, content_length, chunks = catalog.read_content(lib, path)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except CLOUD_ERRORS as exc:
+        raise HTTPException(503, "Cloud Storage から原本を読み込めません。再試行してください。") from exc
+    basename = path.rsplit("/", 1)[-1]
+    ext = basename.rsplit(".", 1)[-1].lower() if "." in basename else ""
+    disposition = "inline" if (not download and ext in {"pdf", "txt"}) else "attachment"
+    fallback = f"download.{ext}" if ext and ext.isascii() and ext.isalnum() else "download"
+    headers = {
+        "Content-Disposition": f'{disposition}; filename="{fallback}"; filename*=UTF-8\'\'{quote(basename, safe="")}',
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+    }
+    if content_length and str(content_length).isdecimal():
+        headers["Content-Length"] = str(content_length)
+    return StreamingResponse(chunks, media_type=content_type, headers=headers)
 
 
 @router.get("/{library}/lookup")
@@ -561,6 +669,20 @@ def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEdi
     return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)
 
 
+class CreateFolderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    parent: str = Field(default="", max_length=1024)
+    name: str = Field(min_length=1, max_length=255)
+
+
+@router.post("/{library}/folders", dependencies=[Depends(storage_enabled)])
+def create_folder_route(body: CreateFolderRequest, lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    try:
+        return storage_result(catalog.create_folder, lib, body.parent or lib.folder, body.name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 class DeletePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     paths: list[str] = Field(default_factory=list, max_length=500)
@@ -570,7 +692,8 @@ class DeletePreviewRequest(BaseModel):
 class DeleteUnregisteredRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed: StrictBool
-    files: list[OriginalVersion] = Field(min_length=1, max_length=500)
+    files: list[OriginalVersion] = Field(default_factory=list, max_length=500)
+    emptyFolders: list[str] = Field(default_factory=list, max_length=100)
 
 
 @router.post("/{library}/delete-preview", dependencies=[Depends(mutations_enabled)])
@@ -588,8 +711,14 @@ def delete_unregistered_files(body: DeleteUnregisteredRequest, lib=Depends(selec
                               admin=Depends(require_admin), catalog=Depends(material_catalog)):
     if not body.confirmed:
         raise HTTPException(400, "削除するファイルを確認してください。")
+    if not body.files and not body.emptyFolders:
+        raise HTTPException(400, "削除するファイルまたはフォルダを選択してください。")
     try:
-        return storage_result(catalog.delete_unregistered, lib, admin.email, [f.model_dump() for f in body.files])
+        return storage_result(
+            catalog.delete_unregistered, lib, admin.email,
+            [f.model_dump() for f in body.files],
+            empty_folders=body.emptyFolders,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
