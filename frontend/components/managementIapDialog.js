@@ -2,9 +2,28 @@ import { getIapOperation, getIapOperations, retryIapOperation, isCancellation } 
 import { escapeHtml } from "./dom.js";
 
 const stateLabels = {
+  pending: "処理待ち", running: "確認中", done: "完了",
+  failed: "エラー", superseded: "引き継ぎ済み",
+};
+const detailStateLabels = {
   pending: "処理の開始を待っています", running: "利用権限を確認しています", done: "完了",
   failed: "利用権限を確認できませんでした", superseded: "新しい操作に引き継ぎました",
 };
+const IAP_PAGE_SIZE = 10;
+const jstShort = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+});
+function formatIapTime(iso) {
+  if (!iso) return "";
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? jstShort.format(t) : "";
+}
+function actionKindBadge(actions) {
+  const hasGrant = actions.some(a => a.grant);
+  const hasRevoke = actions.some(a => !a.grant);
+  if (hasGrant && hasRevoke) return { cls: "change", label: "権限変更" };
+  return hasGrant ? { cls: "grant", label: "権限追加" } : { cls: "revoke", label: "権限解除" };
+}
 const outcomeLabels = {
   granted: "IAP の利用者一覧に追加しました",
   already_granted: "利用権限を確認しました（変更なし）",
@@ -31,7 +50,7 @@ function checkedOperation(operation, expectedId) {
 }
 
 function actionMessage(action, dispatchUnconfirmed) {
-  let message = stateLabels[action.state];
+  let message = detailStateLabels[action.state];
   if (action.state === "done") message = outcomeLabels[action.outcome];
   else if (action.state === "pending" && dispatchUnconfirmed) message = "処理が始まったか確認できませんでした";
   else if (!action.grant && action.state === "pending") message = "利用停止の処理を待っています";
@@ -115,6 +134,10 @@ export function showIapDialog(root, { signal, operation, rosterMessage = "", not
   let timer, busy = false;
   let retryAfterRead = false;
   let historyView = !operation;
+  let historyEntries = [];
+  let historyQuery = "";
+  let historyFilter = "all";
+  let historyPage = 1;
   let receiptId, actionKeys;
   function close() {
     dialog.close();
@@ -176,6 +199,90 @@ export function showIapDialog(root, { signal, operation, rosterMessage = "", not
     status.textContent = error.message || "IAP の状況を取得できません。";
     buttons({refresh:true});
   }
+  function renderHistoryList() {
+    if (!historyEntries.length) {
+      status.innerHTML = "<p>Monitor で受け付けた操作はまだありません。</p>";
+      return;
+    }
+    const q = historyQuery.trim().toLowerCase();
+    const matchesFilter = (item) => {
+      if (historyFilter === "active") return active(item.state);
+      if (historyFilter === "done") return item.state === "done";
+      if (historyFilter === "failed") return item.state === "failed";
+      return true;
+    };
+    const filtered = historyEntries.filter((item) =>
+      matchesFilter(item) && (!q || item.actions.some((a) => a.email.toLowerCase().includes(q)))
+    );
+    const totalPages = Math.max(1, Math.ceil(filtered.length / IAP_PAGE_SIZE));
+    historyPage = Math.min(Math.max(1, historyPage), totalPages);
+    const start = (historyPage - 1) * IAP_PAGE_SIZE;
+    const slice = filtered.slice(start, start + IAP_PAGE_SIZE);
+    const activeCount = historyEntries.filter((i) => active(i.state)).length;
+    const doneCount = historyEntries.filter((i) => i.state === "done").length;
+    const failedCount = historyEntries.filter((i) => i.state === "failed").length;
+    const tabs = [
+      ["all", "すべて", historyEntries.length],
+      ...(activeCount ? [["active", "進行中", activeCount]] : []),
+      ["done", "完了", doneCount],
+      ...(failedCount ? [["failed", "エラー", failedCount]] : []),
+    ];
+    const rowsHtml = slice.length
+      ? `<ul class="iapHistory">${slice.map((item) => {
+          const origIdx = historyEntries.indexOf(item);
+          const kind = actionKindBadge(item.actions);
+          const emails = item.actions.map((a) => escapeHtml(a.email)).join("、");
+          const ts = formatIapTime(item.updatedAt);
+          return `<li><button type="button" class="iapHistoryRow" data-history-index="${origIdx}">
+            <span class="iapHistoryKind" data-kind="${kind.cls}">${kind.label}</span>
+            <strong class="iapHistoryEmail" title="${emails}">${emails}</strong>
+            <span class="iapHistoryBadge" data-state="${item.state}">${escapeHtml(stateLabels[item.state])}</span>
+            ${ts ? `<time class="iapHistoryTime">${escapeHtml(ts)}</time>` : ""}
+          </button></li>`;
+        }).join("")}</ul>`
+      : '<p class="iapEmptyFilter">条件に一致する履歴はありません。</p>';
+    const pagerHtml = totalPages > 1
+      ? `<div class="iapHistoryPager">
+          <span>全 ${filtered.length} 件中 ${start + 1}〜${Math.min(start + IAP_PAGE_SIZE, filtered.length)} 件</span>
+          <div class="iapHistoryPagerBtns">
+            <button type="button" class="ghostButton" data-iap-page="${historyPage - 1}" ${historyPage <= 1 ? "disabled" : ""}>‹ 前へ</button>
+            <span class="iapPageNum">${historyPage} / ${totalPages}</span>
+            <button type="button" class="ghostButton" data-iap-page="${historyPage + 1}" ${historyPage >= totalPages ? "disabled" : ""}>次へ ›</button>
+          </div></div>`
+      : filtered.length ? `<div class="iapHistoryPager"><span>全 ${filtered.length} 件</span></div>` : "";
+    const hadFocus = document.activeElement?.id === "iapHistorySearch";
+    const selStart = hadFocus ? document.activeElement.selectionStart : null;
+    const selEnd = hadFocus ? document.activeElement.selectionEnd : null;
+    status.innerHTML = `<div class="iapHistoryToolbar">
+        <input id="iapHistorySearch" type="search" class="iapHistorySearch" value="${escapeHtml(historyQuery)}" placeholder="メールで絞り込み…" autocomplete="off">
+        <div class="iapHistoryTabs" role="group" aria-label="状態で絞り込み">${tabs.map(([k, label, cnt]) =>
+          `<button type="button" class="iapHistoryTab" data-iap-filter="${k}" aria-pressed="${historyFilter === k}">${label}<span>${cnt}</span></button>`).join("")}</div>
+      </div>${rowsHtml}${pagerHtml}`;
+    const searchEl = status.querySelector("#iapHistorySearch");
+    if (searchEl) {
+      let composing = false;
+      searchEl.addEventListener("compositionstart", () => { composing = true; });
+      searchEl.addEventListener("compositionend", () => { composing = false; historyQuery = searchEl.value; historyPage = 1; renderHistoryList(); });
+      searchEl.addEventListener("input", () => { if (composing) return; historyQuery = searchEl.value; historyPage = 1; renderHistoryList(); });
+      if (hadFocus) { searchEl.focus(); if (selStart != null) searchEl.setSelectionRange(selStart, selEnd); }
+    }
+    status.querySelectorAll("[data-iap-filter]").forEach((btn) => {
+      btn.onclick = () => { historyFilter = btn.dataset.iapFilter; historyPage = 1; renderHistoryList(); };
+    });
+    status.querySelectorAll("[data-iap-page]").forEach((btn) => {
+      btn.onclick = () => { historyPage = Number(btn.dataset.iapPage); renderHistoryList(); };
+    });
+    status.querySelectorAll("[data-history-index]").forEach((button) => {
+      button.onclick = () => {
+        const item = historyEntries[Number(button.dataset.historyIndex)];
+        currentId = item.id;
+        byId("iapSyncTitle").textContent = "利用権限の処理状況";
+        display(item);
+        byId("iapSyncClose").focus();
+        void read();
+      };
+    });
+  }
   async function read(retry = false) {
     if (ctrl.signal.aborted) return;
     if (busy) {
@@ -194,23 +301,11 @@ export function showIapDialog(root, { signal, operation, rosterMessage = "", not
         const response = await getIapOperations(options);
         if (!dialog.open) return;
         if (!Array.isArray(response?.operations)) throw new Error("IAP 連携履歴を取得できません。");
-        const entries = response.operations.map(item => checkedOperation(item));
+        historyEntries = response.operations.map(item => checkedOperation(item));
         clearExtras();
         dialog.dataset.state = "history";
         byId("iapSyncTitle").textContent = "IAP 連携履歴";
-        status.innerHTML = entries.length ? `<ul class="iapHistory">${entries.map((item, index) =>
-          `<li><button type="button" class="ghostButton" data-history-index="${index}"><strong>${item.actions.map(a => escapeHtml(a.email)).join("、")}</strong><span>${escapeHtml(stateLabels[item.state])}</span></button></li>`).join("")}</ul>` :
-          "<p>Monitor で受け付けた操作はまだありません。</p>";
-        status.querySelectorAll("[data-history-index]").forEach(button => {
-          button.onclick = () => {
-            const item = entries[Number(button.dataset.historyIndex)];
-            currentId = item.id;
-            byId("iapSyncTitle").textContent = "利用権限の処理状況";
-            display(item);
-            byId("iapSyncClose").focus();
-            void read();
-          };
-        });
+        renderHistoryList();
         buttons({refresh:true});
       } else {
         const updated = retry ? await retryIapOperation(currentId, options) : await getIapOperation(currentId, options);

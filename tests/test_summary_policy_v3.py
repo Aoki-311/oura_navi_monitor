@@ -120,11 +120,12 @@ def test_chat_global_is_the_disjoint_union_and_misw_has_no_personal_statistics()
     assert delivery["value"] == 4 / 7  # DM 1/1 + HCS 0/2 + block 3/4.
     assert delivery["value"] != sum(group["kpis"]["completeDelivery"]["value"] for group in groups)
     mapped = {user["rosterId"] for user in service.users(window=window)["users"]}
-    eligible = {key for key, _, active, _ in POPULATION if active} - {"misw", "admin"}
+    eligible = {key for key, _, active, _ in POPULATION if active}
     assert mapped == {person_number(key) for key in eligible}
     assert mapped.isdisjoint(key for key, _, _, _ in POPULATION)
+    assert service.user_detail(person_number("misw"), window=window)["profile"]["rosterId"] == person_number("misw")
     with pytest.raises(KeyError):
-        service.user_detail(person_number("misw"), window=window)
+        service.user_detail(person_number("block_inactive"), window=window)
 
 
 @pytest.mark.parametrize("cohort,population,active,actions", [
@@ -142,13 +143,29 @@ def test_news_v3_uses_the_same_population_and_weighted_rate(cohort, population, 
 
 
 def test_news_misw_is_excluded_from_personal_reports_and_sales_hq_remains_available():
+    misw_personal = _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("misw"))
+    assert misw_personal["scope"] == AnalysisScope.USER_MAP.value
+    assert misw_personal["totals"]["contentClicks"] == 6
     with pytest.raises(KeyError):
-        _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("misw"))
+        _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("block_inactive"))
     with pytest.raises(KeyError):
         _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id="sales")
     personal = _service(news_repository()).dashboard(window=news_window(), now=NOW, roster_id=person_number("sales"))
     assert personal["scope"] == AnalysisScope.USER_MAP.value
     assert personal["totals"]["contentClicks"] == 7
+
+
+def test_v3_publication_keeps_its_frozen_membership_contract():
+    rows = v2_rows()
+    for row in rows:
+        if row["department"] == "管理者":
+            row["user_map_scope_enabled"] = False
+    validated = validated_published_roster(rows, policy_version="summary_department_v3")
+    assert len(validated) == len(rows)
+    altered = [dict(r) for r in rows]
+    altered[3]["user_map_scope_enabled"] = True  # v3 kept 管理者 out of USER_MAP.
+    with pytest.raises(ValueError, match="scope flags"):
+        validated_published_roster(altered, policy_version="summary_department_v3")
 
 
 def v2_rows():

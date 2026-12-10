@@ -320,8 +320,10 @@ export class UserManagementPage {
   render() {
     const body = this.root.querySelector("#managementBody");
     if (!body) return;
+    const inactiveCount = this.users.filter((row) => !row.isActive).length;
+    const issueCount = this.users.filter((row) => row.rosterIssues.length).length;
     body.innerHTML = `
-      <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span><span>停用 ${this.users.filter((row) => !row.isActive).length}名</span><span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span><span>要修正 ${this.users.filter((row) => row.rosterIssues.length).length}名</span>${this.users.some((row) => row.identityReview) ? `<span>本人確認待ち ${this.users.filter((row) => row.identityReview).length}名</span>` : ""}</div>
+      <div class="managementScopeSummary" aria-label="名簿の分析範囲"><span>名簿 ${this.users.length}名</span><span>有効 ${this.users.filter((row) => row.isActive).length}名</span>${inactiveCount ? `<span>停用 ${inactiveCount}名</span>` : ""}<span>全体サマリー ${this.users.filter((row) => row.scopePolicyVerified && row.globalScopeEnabled).length}名</span><span>ユーザー分析 ${this.users.filter((row) => row.scopePolicyVerified && row.userMapScopeEnabled).length}名</span>${issueCount ? `<span>要修正 ${issueCount}名</span>` : ""}${this.users.some((row) => row.identityReview) ? `<span>本人確認待ち ${this.users.filter((row) => row.identityReview).length}名</span>` : ""}</div>
       <section class="panel" id="managementPanel"></section>`;
     this.renderUsers();
   }
@@ -420,7 +422,7 @@ export class UserManagementPage {
       this.userPage = page.page;
       this.navigate("management", { managementPage: page.page }, { replace: true, render: false });
     }
-    const scopeText = (row) => !row.scopePolicyVerified ? "対象判定未確認" : row.globalScopeEnabled ? "全体サマリー・ユーザー分析" : row.userMapScopeEnabled ? "ユーザー分析のみ" : "管理のみ";
+    const scopeText = (row) => !row.scopePolicyVerified ? "対象判定未確認" : row.globalScopeEnabled ? "全体サマリー・ユーザー分析" : row.userMapScopeEnabled ? "ユーザー分析のみ" : "停用中（分析対象外）";
     const issueText = (row) => row.rosterIssues.length ? `<small class="rowIssue">要修正: ${escapeHtml(row.rosterIssues.join(", "))}</small>` : "";
     const tableRows = page.items.map((row) => `<tr class="${row.isActive ? "" : "isInactive"}"><td><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</td><td>${escapeHtml(row.area)}<small>${escapeHtml(row.workplace)}</small></td><td>${escapeHtml(row.role || "未設定")}<small>${escapeHtml(displayDepartment(row.department) || "未設定")}</small>${isFieldDepartment(row.department) ? `<small>チーム: ${escapeHtml(row.team || "未設定")}</small>` : ""}</td><td><span class="scopeBadge">${scopeText(row)}</span></td><td><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></td><td>${displayDateTime(row.updatedAt)}</td><td><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></td></tr>`).join("");
     const cards = page.items.map((row) => `<article class="userCard managementCard"><header><div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.email)}</small>${issueText(row)}</div><span class="statusBadge ${row.isActive ? "active" : "inactive"}">${row.isActive ? "有効" : "停用"}</span></header><dl><div><dt>地域</dt><dd>${escapeHtml(row.area)}・${escapeHtml(row.workplace)}</dd></div><div><dt>役割・部門</dt><dd>${escapeHtml(row.role || "未設定")}・${escapeHtml(displayDepartment(row.department) || "未設定")}</dd></div>${isFieldDepartment(row.department) ? `<div><dt>チーム</dt><dd>${escapeHtml(row.team || "未設定")}</dd></div>` : ""}<div><dt>分析範囲</dt><dd>${scopeText(row)}</dd></div></dl><button class="linkButton" data-edit-user="${escapeHtml(row.managementRef)}" ${row.managementRef && this.metadata ? "" : "disabled"}>編集</button></article>`).join("");

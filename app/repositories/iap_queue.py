@@ -71,8 +71,10 @@ def public(row, operation_id):
         # History may offer recovery after two full lease periods without an
         # update. Elapsed time alone is not evidence that the operation failed.
         retry_reason = "no_recent_progress"
+    ts = last_update if isinstance(last_update, datetime) else row.get("createdAt")
     return {"id": operation_id, "state": row["state"], "actions": row["actions"], "retryReason": retry_reason,
             "dispatchGeneration": row.get("dispatchGeneration", 1),
+            "updatedAt": ts.isoformat() if isinstance(ts, datetime) else None,
             "message": next((a.get("message") for a in row["actions"] if a.get("message")), row.get("message"))}
 
 

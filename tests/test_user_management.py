@@ -564,17 +564,21 @@ def test_department_change_recomputes_scope_and_tag_cannot_grant_access() -> Non
         ),
         actor="admin@example.com",
     )
-    assert not membership_for(
+    initial_scope = membership_for(
         role=user["role"], department=user["department"], is_active=user["is_active"]
-    ).includes(AnalysisScope.USER_MAP)
+    )
+    assert not initial_scope.includes(AnalysisScope.GLOBAL)
+    assert initial_scope.includes(AnalysisScope.USER_MAP)
     updated = manager.update_user(
         user["roster_id"],
-        patch_for(user, department="DM本社"),
+        patch_for(user, area="関西", workplace="大阪", role="社員MR", department="MR(DM)"),
         actor="admin@example.com",
     )
-    assert membership_for(
+    updated_scope = membership_for(
         role=updated["role"], department=updated["department"], is_active=updated["is_active"]
-    ).includes(AnalysisScope.USER_MAP)
+    )
+    assert updated_scope.includes(AnalysisScope.GLOBAL)
+    assert updated_scope.includes(AnalysisScope.USER_MAP)
     assert "iap" not in " ".join(updated.keys()).lower()
 
 

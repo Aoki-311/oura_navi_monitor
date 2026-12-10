@@ -258,7 +258,7 @@ def test_frozen_v1_publication_serves_every_summary_panel_with_current_membershi
         {personnel_number("dm"), personnel_number("employee")} if population else set()
     )
     assert {row["rosterId"] for row in service.users(window=window)["users"]} == {
-        personnel_number(key) for key in ("dm", "employee", "hq")
+        personnel_number(key) for key in ("dm", "employee", "hq", "admin")
     }
     # The verified raw publication remains immutable, including legacy flags.
     assert service._analytics.published_roster_rows == legacy_rows()

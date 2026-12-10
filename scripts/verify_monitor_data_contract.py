@@ -11,7 +11,7 @@ from typing import Any
 from google.cloud import bigquery
 from google.oauth2 import service_account
 
-from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
+from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION, V3_SCOPE_POLICY_VERSION
 from app.repositories.news_usage_repository import NewsUsageRepository
 from app.services.news_usage_service import NewsUsageService
 from app.settings import Settings
@@ -381,7 +381,7 @@ def verify_data_contract(
     expected_news_environment: dict[str, str] | None = None,
     expected_scope_policy: str = SCOPE_POLICY_VERSION,
 ) -> dict[str, Any]:
-    if expected_scope_policy not in (PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
+    if expected_scope_policy not in (PREVIOUS_SCOPE_POLICY_VERSION, V3_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
         raise ValueError("unsupported release scope policy")
     dataset_ref = f"{project}.{dataset}"
     dataset_object = client.get_dataset(dataset_ref)

@@ -624,3 +624,26 @@ test("an existing retired department remains selected when editing an unrelated 
   await page.locator('[data-edit-user="manage_test_1"]:visible').click();
   await expect(select).toHaveValue(old);
 });
+
+test("zero-count inactive and issue pills stay hidden and HQ/admin departments display ユーザー分析のみ", async ({ page }) => {
+  await installApiMocks(page, {
+    managedUsersOverride: {
+      users: [
+        { ...managedUsers.users[0], managementRef: "m1", name: "現場MR担当", department: "MR(DM)", role: "社員MR", isActive: true, globalScopeEnabled: true, userMapScopeEnabled: true, rosterIssues: [] },
+        { ...managedUsers.users[0], managementRef: "m2", name: "HCS本部", email: "hcs@tc.terumo.co.jp", department: "HCS本社", role: "本部メンバー", isActive: true, globalScopeEnabled: false, userMapScopeEnabled: true, rosterIssues: [] },
+        { ...managedUsers.users[0], managementRef: "m3", name: "MisW本部", email: "misw@tc.terumo.co.jp", department: "MisW本社", role: "本部メンバー", isActive: true, globalScopeEnabled: false, userMapScopeEnabled: true, rosterIssues: [] },
+        { ...managedUsers.users[0], managementRef: "m4", name: "管理者担当", email: "admin2@tc.terumo.co.jp", department: "管理者", role: "本部メンバー", isActive: true, globalScopeEnabled: false, userMapScopeEnabled: true, rosterIssues: [] },
+      ],
+    },
+  });
+  await page.goto("/dashboard?page=management");
+  const summary = page.locator(".managementScopeSummary");
+  await expect(summary).toContainText("名簿 4名");
+  await expect(summary).toContainText("有効 4名");
+  await expect(summary).toContainText("全体サマリー 1名");
+  await expect(summary).toContainText("ユーザー分析 4名");
+  await expect(summary).not.toContainText("停用");
+  await expect(summary).not.toContainText("要修正");
+  await expect(page.locator("#managementUserResults")).not.toContainText("管理のみ");
+  await expect(page.locator("#managementUserResults")).toContainText("ユーザー分析のみ");
+});

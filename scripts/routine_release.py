@@ -50,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION
+from app.domain.analysis_scopes import PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION, V3_SCOPE_POLICY_VERSION
 from app.domain.user_log_columns import USER_LOG_COLUMNS
 from scripts.credential_preflight import approved_credential_path
 from scripts.monitor_legacy_dts import LEGACY_QUERY_SHA256, TRANSFER, transfer_state
@@ -1149,10 +1149,10 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         if cloud.roster_summary() != m["expectedRoster"]:
             raise ValueError("roster changed after sync")
         state["dataReceipt"] = cloud.validate_data()
-        if live["pipeline"]["published"].get("scope_policy_version") != "summary_department_v3":
-            raise ValueError("Chat v3 publication is missing")
-        if live["pipeline"]["news_usage"].get("scope_policy_version") != "summary_department_v3":
-            raise ValueError("News v3 publication is missing")
+        if live["pipeline"]["published"].get("scope_policy_version") != SCOPE_POLICY_VERSION:
+            raise ValueError("Chat current publication is missing")
+        if live["pipeline"]["news_usage"].get("scope_policy_version") != SCOPE_POLICY_VERSION:
+            raise ValueError("News current publication is missing")
         if live["pipeline"]["news_usage"].get("roster_snapshot_run_id") != live["pipeline"]["published"].get("published_run_id"):
             raise ValueError("News is not bound to the current Chat v3 roster")
     elif stage == "restore-schedulers":
@@ -1244,8 +1244,8 @@ def validate_publication_proof(proof: dict, manifest: dict, inventory: dict, *, 
     if _container(execution).get("args") != ["-m", "app.jobs.refresh_analytics", "--apply", "--trigger-source", trigger]:
         raise ValueError("execution arguments do not match the bounded refresh stage")
     chat, news = inventory["pipeline"]["published"], inventory["pipeline"]["news_usage"]
-    if any(row.get("status") != "succeeded" or row.get("scope_policy_version") != "summary_department_v3" for row in (chat, news)):
-        raise ValueError("both current publications must be successful v3 snapshots")
+    if any(row.get("status") != "succeeded" or row.get("scope_policy_version") != SCOPE_POLICY_VERSION for row in (chat, news)):
+        raise ValueError("both current publications must be successful current-policy snapshots")
     if news.get("roster_snapshot_run_id") != chat.get("published_run_id"):
         raise ValueError("News publication is not bound to the current Chat roster")
     for source, pointer in (("published", chat), ("news_usage", news)):
@@ -1292,7 +1292,7 @@ def release_refresh_proof(receipt: dict, pipeline: dict, *, image: str, invoker:
     )
     current = receipt["latestPublication"]
     policy = SCOPE_POLICY_VERSION if execution else current["published"].get("scope_policy_version")
-    if policy not in (PREVIOUS_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
+    if policy not in (PREVIOUS_SCOPE_POLICY_VERSION, V3_SCOPE_POLICY_VERSION, SCOPE_POLICY_VERSION):
         raise ValueError("unsupported production publication policy")
     if publication_pair(pipeline, policy) != publication_pair(current, policy):
         raise ValueError("publication changed between release inventory and natural proof")

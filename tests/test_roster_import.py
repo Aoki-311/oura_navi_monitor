@@ -35,7 +35,7 @@ def roster_workbook(tmp_path: Path) -> Path:
 def test_roster_import_plan_derives_summary_from_exact_roles_and_user_map_from_departments(roster_workbook: Path) -> None:
     plan = load_roster_plan(roster_workbook)
     assert len(plan.users) == 4
-    assert plan.scope_counts == {"global": 1, "user_map": 3, "management": 4}
+    assert plan.scope_counts == {"global": 1, "user_map": 4, "management": 4}
     assert plan.department_counts == {
         "MR(DM)": 1,
         "ヘルスケア本社": 1,
@@ -255,7 +255,7 @@ def test_current_multisheet_roster_uses_existing_fields_and_ignores_extra_role(
     plan = load_roster_plan(current_multisheet_workbook)
     assert plan.source_rows == 162
     assert plan.resolved_duplicate_rows == []
-    assert plan.scope_counts == {"global": 138, "user_map": 159, "management": 162}
+    assert plan.scope_counts == {"global": 138, "user_map": 162, "management": 162}
     assert plan.department_counts == {
         "MR(DM)": 64, "MR(HCS)": 74, "DM本社": 13, "ヘルスケア本社": 8, "管理者": 3,
     }
@@ -302,7 +302,7 @@ def test_new_departments_keep_block_as_mr_and_misw_outside_analytics(roster_work
     workbook.save(roster_workbook)
     workbook.close()
     plan = load_roster_plan(roster_workbook)
-    assert plan.scope_counts == {"global": 2, "user_map": 5, "management": 7}
+    assert plan.scope_counts == {"global": 2, "user_map": 7, "management": 7}
     by_email = {row["email"]: row for row in plan.users}
     assert by_email["block@example.com"]["mr_experience"] == "6~10年"
     assert by_email["misw@example.com"]["department"] == "MisW本社"

@@ -33,7 +33,7 @@ def test_summary_scope_is_owned_by_exact_canonical_role() -> None:
         assert not result.includes(AnalysisScope.GLOBAL)
         assert result.includes(AnalysisScope.USER_MAP)
 
-    assert SCOPE_POLICY_VERSION == "summary_department_v3"
+    assert SCOPE_POLICY_VERSION == "summary_department_v4"
 
 
 def test_headquarters_and_admin_never_join_field_summary() -> None:
@@ -43,7 +43,7 @@ def test_headquarters_and_admin_never_join_field_summary() -> None:
 
     admin = membership("本社MR", Department.ADMIN)
     assert not admin.includes(AnalysisScope.GLOBAL)
-    assert not admin.includes(AnalysisScope.USER_MAP)
+    assert admin.includes(AnalysisScope.USER_MAP)
 
 
 @pytest.mark.parametrize("department", ["DM専任", "MR(DM)", " ＭＲ（ＤＭ） "])
@@ -88,7 +88,10 @@ def test_block_is_an_independent_field_cohort(role: str) -> None:
 def test_new_headquarters_follow_their_distinct_statistics_boundaries() -> None:
     misw = membership("社員MR", Department.MISW_HQ)
     assert not misw.global_enabled
-    assert not misw.user_map_enabled
+    assert misw.user_map_enabled
+    hcs_hq = membership("本部メンバー", Department.HCS_HQ)
+    assert not hcs_hq.global_enabled
+    assert hcs_hq.user_map_enabled
     sales = membership("本部メンバー", Department.SALES_MARKETING_HQ)
     assert not sales.global_enabled
     assert sales.user_map_enabled
@@ -116,7 +119,7 @@ def test_initial_roster_shape_produces_61_80_83_without_count_constants() -> Non
     )
     memberships = [membership(role, department) for role, department in rows]
     assert sum(item.includes(AnalysisScope.GLOBAL) for item in memberships) == 61
-    assert sum(item.includes(AnalysisScope.USER_MAP) for item in memberships) == 80
+    assert sum(item.includes(AnalysisScope.USER_MAP) for item in memberships) == 83
     assert len(memberships) == 83
 
 

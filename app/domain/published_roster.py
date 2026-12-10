@@ -8,6 +8,7 @@ from app.domain.analysis_scopes import (
     LEGACY_SCOPE_POLICY_VERSION,
     PREVIOUS_SCOPE_POLICY_VERSION,
     READABLE_SCOPE_POLICY_VERSIONS,
+    V3_SCOPE_POLICY_VERSION,
     membership_for,
     normalize_role,
 )
@@ -52,6 +53,19 @@ def validated_published_roster(
             user_map_enabled = department is not Department.ADMIN
             global_enabled = department in {
                 Department.DM_FIELD, Department.HCS_FIELD,
+            } and normalize_role(raw.get("role")) in {
+                "社員MR", "本社MR", "コントラクトMR",
+            }
+        elif policy_version == V3_SCOPE_POLICY_VERSION:
+            # Freeze v3's department/role contract where HCS_HQ, MISW_HQ and ADMIN
+            # were management-only (not included in USER_MAP).
+            department = Department(raw.get("department", ""))
+            user_map_enabled = department in {
+                Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD,
+                Department.HEALTHCARE_HQ, Department.DM_HQ, Department.SALES_MARKETING_HQ,
+            }
+            global_enabled = department in {
+                Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD,
             } and normalize_role(raw.get("role")) in {
                 "社員MR", "本社MR", "コントラクトMR",
             }

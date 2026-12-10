@@ -40,28 +40,41 @@ function file(name) {
   return { name, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\nlocal selection\n%%EOF\n") };
 }
 
-test("each old document keeps its own replacement when adding another row or switching BU", async ({ page }) => {
-  const methods = await openBrowser(page);
-  await page.locator("[data-material-mode=replace]").click();
-  const rows = page.locator("[data-material-pair]");
-  for (const [index, name] of ["A", "B"].entries()) {
-    if (index) await page.locator("[data-material-plus]").click();
-    const row = rows.nth(index);
-    await row.locator("[data-material-query]").fill(name + "-old.pdf");
-    await row.locator("[data-material-find]").click();
-    const match = row.locator("[data-material-result]").filter({ hasText: name + "-old.pdf" });
-    await match.locator("[data-material-new-file]").setInputFiles(file(name + "-new.pdf"));
-    await expect(match).toContainText(name + "-new.pdf");
-  }
-  await page.locator("[data-material-plus]").click();
-  await rows.last().locator("[data-material-remove-pair]").click();
-  await expect(rows).toHaveCount(2);
-  await selectLibrary(page, "lcs");
-  await page.locator("[data-material-mode=replace]").click();
-  await expect(page.locator("[data-material-new-file]")).toHaveCount(0);
+test("browse mode shows file-type badges without checkboxes or replace mode, and preserves local upload drafts across BU switches", async ({ page }) => {
+  const methods = [];
+  await page.route("**/api/admin/materials/**", async route => {
+    const request = route.request();
+    methods.push(request.method());
+    const url = new URL(request.url());
+    const item = libraries[url.searchParams.get("bu")];
+    if (url.pathname.endsWith("/libraries")) return route.fulfill({ json: { libraries: [item] } });
+    expect(url.pathname).toMatch(/\/folders$/);
+    return route.fulfill({
+      json: {
+        prefix: item.folder,
+        folders: [{ name: "01_製品", path: item.folder + "/01_製品" }],
+        files: [
+          { name: "spec.pdf", path: item.folder + "/spec.pdf", size: 1024 },
+          { name: "sheet.xlsx", path: item.folder + "/sheet.xlsx", size: 2048 },
+          { name: "deck.pptx", path: item.folder + "/deck.pptx", size: 3072 },
+        ],
+        nextPageToken: "",
+      },
+    });
+  });
+  await page.goto("/dashboard?page=materials");
   await selectLibrary(page, "misw");
-  await expect(rows.first()).toContainText("A-new.pdf");
-  await expect(rows.last()).toContainText("B-new.pdf");
+  await expect(page.locator("[data-material-mode]")).toHaveCount(0);
+  await expect(page.locator("tbody input[type=checkbox]")).toHaveCount(0);
+  await expect(page.locator(".materialFileType.is-pdf")).toHaveText("PDF");
+  await expect(page.locator(".materialFileType.is-xlsx")).toHaveText("XLSX");
+  await expect(page.locator(".materialFileType.is-pptx")).toHaveText("PPTX");
+  await page.locator("[data-material-files]").setInputFiles(file("A-new.pdf"));
+  await expect(page.locator("[data-material-draft-file]")).toContainText("A-new.pdf");
+  await selectLibrary(page, "lcs");
+  await expect(page.locator("[data-material-draft-file]")).toHaveCount(0);
+  await selectLibrary(page, "misw");
+  await expect(page.locator("[data-material-draft-file]")).toContainText("A-new.pdf");
   expect(new Set(methods)).toEqual(new Set(["GET"]));
 });
 
@@ -293,14 +306,21 @@ test("v2 layout uses two-tier BU/library nav, clean folders, unified statuses, o
     if (url.pathname.endsWith("/original-registrations")) {
       return route.fulfill({ json: { receipts: [], nextPageToken: "" } });
     }
+    if (url.pathname.endsWith("/recent-updates")) {
+      return route.fulfill({ json: { bu: "misw", entries: [] } });
+    }
     return route.fallback();
   });
   await page.goto("/dashboard?page=materials");
   await page.locator('[data-material-bu="misw"]').click();
   await expect(page.getByRole("heading", { name: libraries.misw.folder, exact: true })).toBeVisible();
 
-  // Two-tier nav, no left sidebar, no technical info toggle
-  await expect(page.locator(".materialBrowserSide, [data-material-tech]")).toHaveCount(0);
+  // Two-tier nav, no left sidebar, no technical info toggle, no checkboxes in browse mode, file-type badges visible
+  await expect(page.locator(".materialBrowserSide, [data-material-tech], [data-material-mode]")).toHaveCount(0);
+  await expect(page.locator("tbody input[type=checkbox]")).toHaveCount(0);
+  await expect(page.locator(".materialFileType.is-pdf").first()).toHaveText("PDF");
+  await expect(page.locator("[data-material-updates-open]")).toBeVisible();
+  await expect(page.locator("[data-material-edit-toggle]")).toHaveText("編集");
   await expect(page.locator(".materialNavCard [data-material-library]")).toHaveText(libraries.misw.folder);
   await expect(page.locator(".materialFolderRow")).toContainText("01_メディセーフフィット");
 

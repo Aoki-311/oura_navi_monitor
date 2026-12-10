@@ -1,12 +1,16 @@
 """Read-only, BU-scoped inventory of original objects and Vertex document references."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
+import json
 import logging
 import re
 from threading import Lock
 from time import monotonic
 from unicodedata import normalize
+from urllib.parse import quote
+from uuid import uuid4
 
 import google.auth
 from google.auth.exceptions import GoogleAuthError
@@ -1003,3 +1007,166 @@ class MaterialCatalog:
         complete = source_complete and index_complete and (bool(matches) or not unlinked)
         return {"matches": matches[:_RESULT_LIMIT], "complete": complete,
                 "truncated": len(matches) > _RESULT_LIMIT}
+
+    def delete_preview(self, lib, paths, folders):
+        """Expand selected file paths and recursive folders into deletable targets."""
+        clean_paths = set()
+        for raw in paths:
+            if not business_file(lib, raw):
+                raise ValueError("選択したライブラリ内のファイルを指定してください。")
+            clean_paths.add(raw)
+        clean_folders = []
+        for raw in folders:
+            folder = raw.rstrip("/")
+            if not safe_path(lib, folder):
+                raise ValueError("選択したライブラリ内のフォルダを指定してください。")
+            clean_folders.append(folder)
+        sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib, fresh=True)
+        if not (source_complete and index_complete):
+            raise InventoryUnavailable("原本と検索登録の照合が完了していません。少し待ってから再試行してください。")
+        matched = set()
+        empty_folders = []
+        for path in clean_paths:
+            if path in sources and sources[path]:
+                matched.add(path)
+        for folder in clean_folders:
+            prefix = folder + "/"
+            found = [p for p, src in sources.items() if src and p.startswith(prefix)]
+            if found:
+                matched.update(found)
+            else:
+                empty_folders.append(folder)
+        items = []
+        for path in sorted(matched):
+            source = sources[path]
+            name = path.rsplit("/", 1)[-1]
+            uri = f"gs://{lib.bucket}/{path}"
+            doc_ids = indexed.get(path, set())
+            ids = sorted(doc_ids or ())
+            metageneration, source_issue = sources.deletion_versions[path]
+            if not ids and doc_ids is not None and not unlinked:
+                if source_issue:
+                    items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                                  "kind": "blocked", "deletable": False, "reason": source_issue})
+                else:
+                    items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                                  "kind": "gcs_only", "deletable": True, "reason": ""})
+            elif len(ids) == 1:
+                doc_id = ids[0]
+                evidence = indexed.documents.get(doc_id)
+                issue = (source_issue or deletion_hierarchy_issue(indexed, doc_id)
+                         or deletion_evidence_issue(evidence, uri, doc_id, source["generation"]))
+                if not issue:
+                    try:
+                        check_path_owners({comparison_path(path), *evidence.citation_keys}, sources, indexed,
+                                          {path}, {(path, doc_id)})
+                    except VersionConflict as exc:
+                        issue = str(exc)
+                if issue:
+                    items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                                  "docId": doc_id, "kind": "blocked", "deletable": False, "reason": issue})
+                else:
+                    selection = deletion_binding(lib, path, source["generation"], metageneration, evidence.manifest_fingerprint)
+                    items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                                  "docId": doc_id, "deleteSelection": selection,
+                                  "kind": "registered", "deletable": True, "reason": ""})
+            else:
+                reason = ("検索登録が複数存在するため自動削除できません。詳細を確認してください。" if len(ids) > 1
+                          else "検索登録との対応を確認できません。少し待ってから再試行してください。")
+                items.append({"path": path, "name": name, "size": source["size"], "generation": source["generation"],
+                              "kind": "blocked", "deletable": False, "reason": reason})
+        return {"files": items, "emptyFolders": empty_folders}
+
+    def delete_unregistered(self, lib, actor, files):
+        """Safely delete GCS-only unregistered files pinned to exact GCS generations."""
+        if not files:
+            raise ValueError("削除するファイルを選択してください。")
+        for entry in files:
+            if not business_file(lib, entry["path"]) or not GENERATION.fullmatch(str(entry["generation"])):
+                raise ValueError("削除対象のファイルとGCSバージョンを確認してください。")
+        sources, source_complete, indexed, index_complete, unlinked = self._snapshot(lib, fresh=True)
+        if not (source_complete and index_complete) or unlinked:
+            raise InventoryUnavailable("原本と検索登録の照合が完了していません。少し待ってから再試行してください。")
+        deleted = []
+        failed = []
+        with self.sessions() as http:
+            for entry in files:
+                path = entry["path"]
+                gen = str(entry["generation"])
+                source = sources.get(path)
+                if not source or source.get("generation") != gen:
+                    failed.append({"path": path, "error": "GCSバージョンが変更されたか、既に削除されています。"})
+                    continue
+                if indexed.get(path):
+                    failed.append({"path": path, "error": "このファイルは既にRAG検索に登録されています。画面を更新してから削除してください。"})
+                    continue
+                _, source_issue = sources.deletion_versions.get(path, ("", "原本の保護状態を確認できません。"))
+                if source_issue:
+                    failed.append({"path": path, "error": source_issue})
+                    continue
+                url = f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(path, safe='')}"
+                resp = http.delete(url, params={"ifGenerationMatch": gen}, timeout=(5, 20))
+                if resp.status_code in (200, 204):
+                    deleted.append({"path": path, "name": path.rsplit("/", 1)[-1], "generation": gen, "status": "deleted"})
+                elif resp.status_code == 412:
+                    failed.append({"path": path, "error": "削除直前にGCSバージョンが変更されました。"})
+                elif resp.status_code == 404:
+                    deleted.append({"path": path, "name": path.rsplit("/", 1)[-1], "generation": gen, "status": "deleted"})
+                else:
+                    failed.append({"path": path, "error": f"削除に失敗しました（HTTP {resp.status_code}）。"})
+            if deleted:
+                now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                receipt = {
+                    "id": str(uuid4()),
+                    "bu": lib.bu,
+                    "libraryId": lib.id,
+                    "libraryFolder": lib.folder,
+                    "action": "delete",
+                    "state": "completed" if not failed else "failed",
+                    "updatedAt": now_iso,
+                    "actor": actor,
+                    "fileCount": len(deleted) + len(failed),
+                    "files": [
+                        {"path": d["path"], "name": d["name"], "status": "deleted", "error": ""}
+                        for d in deleted
+                    ] + [
+                        {"path": f["path"], "name": f["path"].rsplit("/", 1)[-1], "status": "failed", "error": f["error"]}
+                        for f in failed
+                    ],
+                }
+                obj_name = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/gcs-deletes/{now_iso.replace(':', '-')}_{receipt['id']}.json"
+                try:
+                    http.post(
+                        f"https://storage.googleapis.com/upload/storage/v1/b/{lib.bucket}/o",
+                        params={"uploadType": "media", "name": obj_name},
+                        data=json.dumps(receipt, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        timeout=(5, 15),
+                    )
+                except CLOUD_ERRORS as exc:
+                    log.warning("Could not write GCS-only delete audit log for %s (%s)", lib.id, type(exc).__name__)
+        with self._locks[lib.id]:
+            self._cache.pop(lib.id, None)
+        return {"deleted": deleted, "failed": failed}
+
+    def list_gcs_deletes(self, lib, *, limit=15):
+        """Read recent GCS-only unregistered deletion receipts for the update history popup."""
+        prefix = f"_monitor_uploads/v1/{lib.bu}/{lib.id}/gcs-deletes/"
+        results = []
+        try:
+            with self.sessions() as http:
+                page = self._objects(http, lib, prefix, "")
+                names = sorted((item["name"] for item in page.get("items", []) if item["name"].endswith(".json")), reverse=True)[:limit]
+                for name in names:
+                    resp = http.get(
+                        f"https://storage.googleapis.com/storage/v1/b/{lib.bucket}/o/{quote(name, safe='')}",
+                        params={"alt": "media"},
+                        timeout=(3, 8),
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and data.get("libraryId") == lib.id:
+                            results.append(data)
+        except (CLOUD_ERRORS, ValueError) as exc:
+            log.warning("Could not read GCS-only delete history for %s (%s)", lib.id, type(exc).__name__)
+        return results

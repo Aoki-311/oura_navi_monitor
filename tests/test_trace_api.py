@@ -95,6 +95,12 @@ def test_trace_scope_is_derived_from_governed_user_map_scope_not_stored_flags() 
         assert client.get(
             "/api/trace/messages?roster_id=roster_1&conversation_id=conv_1",
             headers=headers,
+        ).status_code == 200
+
+        app.dependency_overrides[get_user_directory_repository] = lambda: _Directory("未知部門")
+        assert client.get(
+            "/api/trace/messages?roster_id=roster_1&conversation_id=conv_1",
+            headers=headers,
         ).status_code == 404
     finally:
         app.dependency_overrides.clear()

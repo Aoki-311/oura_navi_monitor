@@ -105,6 +105,8 @@ export class MaterialMutations {
     this.busy = false;
     this.epoch = 0;
     this.interval = 1000;
+    this.sessionOperations = new Set();
+    this.dismissedOperationId = "";
   }
 
   close() { this.controller.abort(); }
@@ -140,6 +142,10 @@ export class MaterialMutations {
     }
     const previous = this.receipt;
     this.receipt = receipt;
+    if (plan || !finished(receipt.state)) {
+      this.sessionOperations.add(id);
+      if (plan) this.dismissedOperationId = "";
+    }
     const belongs = draft => draft?.operationId === id && receipt.files.some(f =>
       f.fileId === draft.fileId && f.recoveryToken === draft.token && f.recoveryActions?.includes(draft.action));
     if (!belongs(this.restorePrompt)) this.restorePrompt = null;
@@ -205,6 +211,49 @@ export class MaterialMutations {
   cancel() {
     if (this.busy) return;
     this.proposal = null; this.error = ""; this.render(); this.watch();
+  }
+
+  dismissCompleted() {
+    if (!this.receipt || !finished(this.receipt.state) || this.busy) return;
+    this.dismissedOperationId = this.receipt.operationId;
+    this.render();
+  }
+
+  async submitDeletes(items, maxFiles = 100) {
+    if (!items.length || this.signal.aborted) return;
+    const limit = Number.isSafeInteger(maxFiles) && maxFiles > 0 ? maxFiles : 100;
+    this.epoch++;
+    clearTimeout(this.timer);
+    this.busy = true;
+    this.error = "";
+    this.progress = "削除処理を受け付けています…";
+    this.render();
+    try {
+      for (let i = 0; i < items.length; i += limit) {
+        const chunk = items.slice(i, i + limit);
+        const operationId = crypto.randomUUID();
+        const plan = { action: "delete", operationId, items: chunk, newPaths: [] };
+        const body = { action: "delete", operationId, items: chunk, confirmed: true };
+        try {
+          this.useReceipt(await this.request("", body), operationId, plan);
+        } catch (error) {
+          this.signal.throwIfAborted();
+          try { this.useReceipt(await this.request("/" + operationId), operationId, plan); }
+          catch { throw error; }
+        }
+        this.sessionOperations.add(operationId);
+        this.dismissedOperationId = "";
+        this.render();
+        await this.advanceLoop();
+      }
+    } catch (err) {
+      if (!this.signal.aborted) this.error = err.message;
+      throw err;
+    } finally {
+      this.busy = false;
+      this.progress = "";
+      if (!this.signal.aborted) { this.render(); this.watch(); }
+    }
   }
 
   async advanceLoop() {
@@ -380,20 +429,22 @@ export class MaterialMutations {
 
   markup() {
     const r = this.receipt, locked = this.busy || Boolean(this.proposal);
-    const history = this.rows.map(row => {
-      const selected = row.operationId === r?.operationId;
-      const archived = selected && r.files.every(file => file.archivedOriginal);
-      const label = archived ? "復元の履歴" : selected ? stateLabel[r.state] : "";
-      return `<option value="${h(row.operationId)}" ${selected ? "selected" : ""}>${h(operationNames[row.action])} ${h(row.fileCount)}件${label ? " · " + h(label) : ""}${h(displayTime(row.updatedAt))}</option>`;
-    }).join("");
-    return `<section class="materialMutations" aria-label="差し替え・削除の状況">
+    const showReceipt = Boolean(r && (!finished(r.state) || (this.sessionOperations.has(r.operationId) && this.dismissedOperationId !== r.operationId)));
+    if (!showReceipt && !this.proposal && !this.error && !this.reconnecting && !this.progress) return "";
+    const canDismiss = Boolean(showReceipt && finished(r.state) && !locked);
+    const heading = r ? `${operationNames[r.action]}の状況` : "削除の状況";
+    return `<section class="materialMutations${showReceipt && finished(r.state) ? " is-completed" : ""}" aria-label="削除の状況">
       ${this.reconnecting ? '<p role="status">通信が戻り次第、受付状況を確認します。</p>' : ""}
       ${this.proposal ? this.confirmation() : ""}
       ${this.error ? `<p class="materialBrowserError" role="alert">${h(this.error)}</p>` : ""}
-      <div class="materialUploadHeader"><h4>差し替え・削除の履歴</h4>${control("data-material-mutation-refresh", "状況を再読み込み", false, locked)}</div>
-      ${this.rows.length > 1 ? `<label>受付を選択 <select data-material-mutation-select ${locked ? "disabled" : ""}>${history}</select></label>` : ""}
-      ${this.next ? control("data-material-mutation-older","以前の受付を表示", false, locked) : ""}
-      ${r ? this.statusMarkup(r, locked || !this.ready) : `<p class="materialHelp">${this.ready ? "このライブラリには、あなたの差し替え・削除の履歴がありません。" : "受付状況を確認しています…"}</p>`}</section>`;
+      <div class="materialUploadHeader">
+        <h4>${h(heading)}</h4>
+        <div class="materialUploadHeaderTools">
+          <button type="button" class="linkButton" data-material-mutation-refresh ${locked ? "disabled" : ""}>更新</button>
+          ${canDismiss ? '<button type="button" class="materialDetailClose" data-material-mutation-dismiss aria-label="完了通知を閉じる">✕</button>' : ""}
+        </div>
+      </div>
+      ${showReceipt ? this.statusMarkup(r, locked || !this.ready) : this.progress ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(this.progress)}</p>` : ""}</section>`;
   }
 
   statusMarkup(r, locked) {

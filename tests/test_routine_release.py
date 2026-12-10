@@ -33,7 +33,7 @@ def inventory(m):
         schedulers[name] = {"name": f"projects/{r.PROJECT}/locations/{r.REGION}/jobs/{name}",
                             "schedule": "5 * * * *", "timeZone": "Asia/Tokyo", "attemptDeadline": "60s",
                             "state": "PAUSED", "httpTarget": {"uri": r.JOB_URI, "oauthToken": {"serviceAccountEmail": m["schedulerAccounts"][name]}}}
-    pipeline = {source: {"source": source, "published_run_id": source + "-run", "status": "succeeded", "scope_policy_version": "summary_department_v3", "lease_run_id": None, "lease_expires_at": None} for source in ("published", "news_usage")}
+    pipeline = {source: {"source": source, "published_run_id": source + "-run", "status": "succeeded", "scope_policy_version": r.SCOPE_POLICY_VERSION, "lease_run_id": None, "lease_expires_at": None} for source in ("published", "news_usage")}
     pipeline["news_usage"]["roster_snapshot_run_id"] = "published-run"
     return {"schedulers": schedulers, "executions": [], "writers": [], "pipeline": pipeline,
             "service": {"status": {"url": "https://production.example", "traffic": [{"tag": "candidate", "url": "https://candidate.example"}]}},

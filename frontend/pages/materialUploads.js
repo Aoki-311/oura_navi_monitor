@@ -49,6 +49,7 @@ export class MaterialUploads {
   open(library, limits, memory) {
     this.close();
     if (!limits) return;
+    if (!memory.seenActive) memory.seenActive = new Set();
     const controller = new AbortController();
     const view = { library, limits, controller, signal: AbortSignal.any([controller.signal, this.pageSignal]),
       history: [], batch: null, sources: memory.sources, errors: new Map(), error: "", busy: false,
@@ -93,9 +94,12 @@ export class MaterialUploads {
     if (v.batch?.batchId !== expectedId || !batch.files.some(f => f.fileId === v.confirming && f.status === "failed" && f.canExclude))
       v.confirming = "";
     v.batch = batch;
+    if (batch.state !== "closed" && (batch.state !== "awaiting_confirmation" || batch.files.some(f => f.status !== "uploaded" && f.status !== "excluded")))
+      v.memory.seenActive.add(batch.batchId);
     const uploadedCount = batch.files.filter(f => f.status === "uploaded").length;
     const proposal = v.memory.proposal;
     if (proposal?.batchId === batch.batchId) {
+      v.memory.seenActive.add(batch.batchId);
       for (const row of proposal.rows) v.sources.set(row.fileId, row.file);
       proposal.onAccepted();
       v.memory.proposal = null;
@@ -112,7 +116,11 @@ export class MaterialUploads {
       v.registration = null;
       if (canRegister) {
         v.registration = new MaterialRegistration(batch, v.limits.registrationBackground, v.signal, (path, options) =>
-          this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), this.render, receipt => {
+          this.request(v, path, options, batch.mode === "replace" && v.limits.mutationEnabled && !options.method ? {existing_only:"true"} : {}, "通信が途切れました。登録状況を確認してください。"), () => {
+            const st = v.registration?.receipt?.state;
+            if (st && st !== "completed") v.memory.seenActive.add(batch.batchId);
+            this.render();
+          }, receipt => {
             if (batch.mode === "add" && this.view === v && v.batch?.batchId === receipt.batchId) this.onSettled(v.library, receipt.files);
           });
         void v.registration.refresh();
@@ -360,10 +368,11 @@ export class MaterialUploads {
     if (!v) return "";
     const b = v.batch, disabled = v.busy ? "disabled" : "";
     const regState = v.registration?.receipt?.state;
-    if (b && v.dismissedBatchId === b.batchId && regState === "completed" && !v.error && !v.preparing && !v.busy) return "";
-    const hasContent = Boolean(b || v.error || v.preparing || v.busy || v.history.length > 0 || v.nextPageToken || !v.historyReady);
+    const isCompleted = Boolean(b && regState === "completed");
+    if (isCompleted && !v.error && !v.preparing && !v.busy && (v.dismissedBatchId === b.batchId || !v.memory.seenActive.has(b.batchId))) return "";
+    if (!b && !v.error && !v.preparing && !v.busy) return "";
+    const hasContent = Boolean(b || v.error || v.preparing || v.busy);
     if (!hasContent) return "";
-    const options = v.history.map(item => `<option value="${h(item.batchId)}" ${item.batchId === b?.batchId ? "selected" : ""}>${h(item.prefix)} · ${item.mode === "replace" ? "差し替え" : "追加"} ${h(item.fileCount)}件 · ${h(historyTime(item))}</option>`).join("");
     const status = v.preparing === "アップロードを受け付けています…" ? v.preparing :
       v.preparing ? "ファイルの内容を確認しています　" + v.preparing : "";
     const canDismiss = Boolean(b && b.mode === "add" && regState === "completed" && !v.busy);
@@ -371,8 +380,6 @@ export class MaterialUploads {
       <div class="materialUploadHeader">
         ${b ? this.stepperMarkup(b, b.state === "awaiting_confirmation" && b.files.some(f => f.status === "uploaded"), regState) : `<h4>アップロード・RAG登録状況</h4>`}
         <div class="materialUploadHeaderTools">
-          ${v.history.length > 1 ? `<label class="materialHistorySelect"><span>履歴</span><select data-material-receipt-choice ${disabled}>${options}</select></label>` : ""}
-          ${v.nextPageToken ? `<button type="button" class="linkButton" data-material-older-receipts ${disabled}>以前を表示</button>` : ""}
           <button type="button" class="linkButton" data-material-upload-refresh ${disabled}>更新</button>
           ${canDismiss ? `<button type="button" class="materialDetailClose" data-material-upload-dismiss aria-label="完了通知を閉じる">✕</button>` : ""}
         </div>

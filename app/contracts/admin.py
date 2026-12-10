@@ -169,6 +169,7 @@ class IapSync(BaseModel):
     actions: list[IapAction]
     message: str | None = None
     retryReason: Literal["dispatch_unconfirmed", "no_recent_progress"] | None = None
+    updatedAt: str | None = None
 
 
 class UserView(BaseModel):

@@ -104,12 +104,12 @@ def root() -> RedirectResponse:
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon() -> RedirectResponse:
-    return RedirectResponse(url="/dashboard-assets/favicon.svg")
+    return RedirectResponse(url="/dashboard-assets/assets/monitor-logo.png?v=2")
 
 
 @app.head("/favicon.ico", include_in_schema=False)
 def favicon_head() -> RedirectResponse:
-    return RedirectResponse(url="/dashboard-assets/favicon.svg")
+    return RedirectResponse(url="/dashboard-assets/assets/monitor-logo.png?v=2")
 
 
 @app.get("/dashboard", response_class=HTMLResponse)

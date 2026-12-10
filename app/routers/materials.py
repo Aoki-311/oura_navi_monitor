@@ -1,7 +1,9 @@
 """Administrator endpoints for the Monitor materials tab."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import lru_cache
 from io import BytesIO
+import logging
 from threading import BoundedSemaphore
 from uuid import UUID
 from typing import Literal
@@ -59,6 +61,163 @@ def libraries(bu: BU, settings: Settings = Depends(get_settings), driver=Depends
             "maxFileBytes": MAX_UPLOAD_BYTES, "maxFiles": MAX_FILES}
 
 
+def material_uploads(settings: Settings = Depends(get_settings)):
+    return MaterialUploadBatches(allow_replacement_uploads=settings.material_mutations_enabled)
+
+
+def material_registrations(settings: Settings = Depends(get_settings)):
+    return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
+                                 allow_replacement_uploads=settings.material_mutations_enabled, catalog=material_catalog())
+
+
+def material_mutations():
+    return MaterialMutations()
+
+
+@router.get("/recent-updates")
+def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Depends(require_admin),
+                   catalog=Depends(material_catalog), uploads=Depends(material_uploads),
+                   registrations=Depends(material_registrations), mutations=Depends(material_mutations)):
+    """Aggregate recent upload, registration and deletion history across all libraries in one BU."""
+    log = logging.getLogger(__name__)
+    libs = [lib for lib in CATALOG.values() if lib.bu == bu]
+    actor = admin.email
+
+    def collect_library(lib):
+        items = []
+        if settings.material_storage_upload_enabled:
+            try:
+                batches = uploads.list(lib, actor, "").get("batches", [])[:12]
+                for summary in batches:
+                    bid = summary.get("batchId")
+                    if not bid:
+                        continue
+                    try:
+                        batch = uploads.get(lib, actor, UUID(bid))
+                    except Exception:
+                        continue
+                    reg = None
+                    if settings.material_registration_enabled and batch.get("state") == "awaiting_confirmation":
+                        try:
+                            reg = registrations.get(lib, actor, UUID(bid), read_only=True)
+                        except Exception:
+                            reg = None
+                    reg_by_id = {f.get("fileId"): f for f in (reg or {}).get("files", [])}
+                    files_out = []
+                    for f in batch.get("files", []):
+                        rf = reg_by_id.get(f.get("fileId"))
+                        st = rf.get("status") if rf and reg.get("state") != "not_started" else f.get("status", "pending")
+                        err = (rf.get("error") if rf else "") or f.get("error") or ""
+                        p = f.get("targetPath") or ""
+                        files_out.append({"path": p, "name": p.rsplit("/", 1)[-1], "status": st, "error": err})
+                    reg_state = (reg or {}).get("state")
+                    if reg_state == "completed":
+                        overall = "completed"
+                    elif reg_state in {"preparing", "importing", "verifying"}:
+                        overall = "running"
+                    elif reg_state == "failed":
+                        overall = "failed"
+                    elif batch.get("state") == "awaiting_confirmation":
+                        overall = "waiting"
+                    elif batch.get("state") == "closed":
+                        overall = "closed"
+                    else:
+                        overall = "running"
+                    items.append({
+                        "id": f"upload:{bid}",
+                        "updatedAt": (reg or {}).get("updatedAt") or batch.get("updatedAt") or "",
+                        "libraryId": lib.id,
+                        "libraryFolder": lib.folder,
+                        "action": "add",
+                        "state": overall,
+                        "fileCount": len(files_out),
+                        "files": files_out,
+                    })
+            except Exception as exc:
+                log.warning("recent-updates upload scan failed for %s (%s)", lib.id, type(exc).__name__)
+        if settings.material_registration_enabled:
+            try:
+                receipts = registrations.list_existing(lib, actor, "").get("receipts", [])[:12]
+                for summary in receipts:
+                    bid = summary.get("batchId")
+                    if not bid:
+                        continue
+                    try:
+                        rec = registrations.get(lib, actor, UUID(bid), existing_only=True, read_only=True)
+                    except Exception:
+                        continue
+                    files_out = [
+                        {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
+                         "status": f.get("status", "queued"), "error": f.get("error") or ""}
+                        for f in rec.get("files", [])
+                    ]
+                    st = rec.get("state", "preparing")
+                    overall = "completed" if st == "completed" else "failed" if st == "failed" else "running"
+                    items.append({
+                        "id": f"existing:{bid}",
+                        "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                        "libraryId": lib.id,
+                        "libraryFolder": lib.folder,
+                        "action": "register",
+                        "state": overall,
+                        "fileCount": len(files_out),
+                        "files": files_out,
+                    })
+            except Exception as exc:
+                log.warning("recent-updates existing scan failed for %s (%s)", lib.id, type(exc).__name__)
+        if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
+            try:
+                ops = mutations.list(lib, actor, "").get("operations", [])[:12]
+                for summary in ops:
+                    oid = summary.get("operationId")
+                    if not oid:
+                        continue
+                    try:
+                        rec = mutations.get(lib, actor, UUID(oid))
+                    except Exception:
+                        continue
+                    files_out = [
+                        {"path": f.get("path", ""), "name": f.get("path", "").rsplit("/", 1)[-1],
+                         "status": "deleted" if rec.get("action") == "delete" and f.get("status") == "completed" else f.get("status", "running"),
+                         "error": f.get("error") or ""}
+                        for f in rec.get("files", [])
+                    ]
+                    st = rec.get("state", "running")
+                    overall = "completed" if st in {"completed", "restored"} else "failed" if st == "failed" else "running"
+                    items.append({
+                        "id": f"mutation:{oid}",
+                        "updatedAt": rec.get("updatedAt") or summary.get("updatedAt") or "",
+                        "libraryId": lib.id,
+                        "libraryFolder": lib.folder,
+                        "action": rec.get("action", "delete"),
+                        "state": overall,
+                        "fileCount": len(files_out),
+                        "files": files_out,
+                    })
+            except Exception as exc:
+                log.warning("recent-updates mutation scan failed for %s (%s)", lib.id, type(exc).__name__)
+            for rec in catalog.list_gcs_deletes(lib, limit=12):
+                items.append({
+                    "id": f"gcs-delete:{rec.get('id', '')}",
+                    "updatedAt": rec.get("updatedAt", ""),
+                    "libraryId": lib.id,
+                    "libraryFolder": lib.folder,
+                    "action": "delete",
+                    "state": rec.get("state", "completed"),
+                    "fileCount": len(rec.get("files", [])),
+                    "files": rec.get("files", []),
+                })
+        return items
+
+    entries = []
+    if libs:
+        with ThreadPoolExecutor(max_workers=min(5, len(libs))) as pool:
+            for chunk in pool.map(collect_library, libs):
+                entries.extend(chunk)
+    entries.sort(key=lambda row: row.get("updatedAt") or "", reverse=True)
+    return {"bu": bu, "entries": entries[:50]}
+
+
 @router.get("/{library}/folders")
 def folders(prefix: str = Query(default="", max_length=1024), page_token: str = Query(default="", max_length=4096),
             lib=Depends(selected_library), catalog=Depends(material_catalog)):
@@ -110,10 +269,6 @@ def upload_slot():
         yield
     finally:
         _upload_slots.release()
-
-
-def material_uploads(settings: Settings = Depends(get_settings)):
-    return MaterialUploadBatches(allow_replacement_uploads=settings.material_mutations_enabled)
 
 
 def storage_result(operation, *args, **kwargs):
@@ -213,11 +368,6 @@ class AdvanceRegistration(BaseModel):
         if self.retry and self.dispatchToken is not None:
             raise ValueError("ファイルの再試行と起動の再開は別々に選択してください。")
         return self
-
-
-def material_registrations(settings: Settings = Depends(get_settings)):
-    return MaterialRegistrations(originals_only=not settings.material_storage_upload_enabled,
-                                 allow_replacement_uploads=settings.material_mutations_enabled, catalog=material_catalog())
 
 
 class OriginalVersion(BaseModel):
@@ -331,10 +481,6 @@ def advance_registration(body: AdvanceRegistration, batch_id: UUID, lib=Depends(
     return storage_result(driver.dispatch, service, lib, admin.email, batch_id, record, retry=body.retry, **launch)
 
 
-def material_mutations():
-    return MaterialMutations()
-
-
 def mutations_enabled(settings: Settings = Depends(get_settings), _=Depends(require_compatible_ingress)):
     if not (settings.material_storage_upload_enabled and settings.material_mutations_enabled):
         raise HTTPException(403, "この環境では資料の差し替え・削除を利用できません。")
@@ -413,6 +559,39 @@ def confirm_edition_metadata(operation_id: UUID, file_id: UUID, body: ConfirmEdi
     if not changed:
         return receipt
     return storage_result(driver.dispatch, service, lib, admin.email, operation_id, receipt)
+
+
+class DeletePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    paths: list[str] = Field(default_factory=list, max_length=500)
+    folders: list[str] = Field(default_factory=list, max_length=100)
+
+
+class DeleteUnregisteredRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed: StrictBool
+    files: list[OriginalVersion] = Field(min_length=1, max_length=500)
+
+
+@router.post("/{library}/delete-preview", dependencies=[Depends(mutations_enabled)])
+def preview_deletion(body: DeletePreviewRequest, lib=Depends(selected_library), catalog=Depends(material_catalog)):
+    if not body.paths and not body.folders:
+        raise HTTPException(400, "削除するファイルまたはフォルダを選択してください。")
+    try:
+        return storage_result(catalog.delete_preview, lib, body.paths, body.folders)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/{library}/delete-unregistered", dependencies=[Depends(mutations_enabled)])
+def delete_unregistered_files(body: DeleteUnregisteredRequest, lib=Depends(selected_library),
+                              admin=Depends(require_admin), catalog=Depends(material_catalog)):
+    if not body.confirmed:
+        raise HTTPException(400, "削除するファイルを確認してください。")
+    try:
+        return storage_result(catalog.delete_unregistered, lib, admin.email, [f.model_dump() for f in body.files])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.post(MUTATIONS + "/{operation_id}/advance", dependencies=[Depends(mutations_enabled)])

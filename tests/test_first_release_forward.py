@@ -228,7 +228,7 @@ def test_first_plan_refuses_drift_before_freezing(first_plan, source, path, bad_
 
 def test_v2_cannot_bypass_first_install_checks_by_omitting_the_flag(first_plan):
     first_plan.manifest.pop("firstV2Upgrade")
-    with pytest.raises(ValueError, match="successful Chat and News publications under summary_department_v3"):
+    with pytest.raises(ValueError, match="successful Chat and News publications under summary_department_v4"):
         first_plan.plan()
     assert not first_plan.state_path.exists()
 

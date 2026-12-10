@@ -258,6 +258,7 @@ def main():
         if not upload:
             parser.error("--mutation-job is not part of the existing-originals-only release")
         validate_mutation_name(material_image, args.mutation_job)
+        material_flags["MATERIAL_MUTATIONS_ENABLED"] = "true"
         material_flags[MUTATION_JOB_ENV] = args.mutation_job
     validate_web_values(args.audience, args.bucket, args.project_number)
     if args.check_values:

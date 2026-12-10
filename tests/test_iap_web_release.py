@@ -42,6 +42,7 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
               if upload else ["--existing-original-registration", IMAGE])
     expected = registration_environment(IMAGE, upload_enabled=upload)
     if upload:
+        expected["MATERIAL_MUTATIONS_ENABLED"] = "true"
         expected[MUTATION_JOB_ENV] = mutation_job
     monkeypatch.setattr(sys, "argv", ["release_workloads.py", "--audience", audience,
                         "--bucket", manifest["exportBucket"], "--project-number", contract.PROJECT_NUMBER,
@@ -56,7 +57,7 @@ def test_rendered_candidate_and_release_readback_use_same_reviewed_switch(tmp_pa
     assert [row["value"] for row in env if row["name"] == web.FLAG] == [str(enabled).lower()]
     assert [row["value"] for row in env if row["name"] == web.IMAGE] == ([IMAGE] if enabled else [])
     assert [row["value"] for row in env if row["name"] == MUTATION_JOB_ENV] == ([mutation_job] if upload else [])
-    assert [row["value"] for row in env if row["name"] == "MATERIAL_MUTATIONS_ENABLED"] == ["false"]
+    assert [row["value"] for row in env if row["name"] == "MATERIAL_MUTATIONS_ENABLED"] == ["true" if upload else "false"]
     revision = {"spec": {"serviceAccountName": contract.WEB_ACCOUNT, "containers": [{"env": env, "image": IMAGE}]}}
     release_workloads.verify_web_environment(revision, manifest, material_flags=expected)
     for name, value in expected.items():

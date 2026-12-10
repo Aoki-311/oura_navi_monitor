@@ -1025,10 +1025,10 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 .iapManagementActions, .iapDialogActions { display: flex; gap: 8px; flex-wrap: wrap; }
 .accessImpact { grid-column: 1 / -1; }
 .iapFeedbackDialog {
-  width: min(460px, calc(100% - 28px)); max-height: 85dvh; overflow: auto;
+  width: min(640px, calc(100% - 28px)); max-height: 85dvh; overflow: auto;
   border: 1px solid var(--line-strong); border-radius: 16px;
-  background: var(--surface, #101e30); color: var(--text); box-shadow: var(--shadow-lg);
-  padding: 22px;
+  background: #0f1c30; color: var(--text); box-shadow: 0 24px 64px rgba(0, 0, 0, .65);
+  padding: 20px 22px;
 }
 .iapFeedbackDialog::backdrop { background: rgba(3, 9, 19, .72); }
 .iapFeedbackDialog[open] { animation: iapEnter .16s ease-out; }
@@ -1093,8 +1093,53 @@ td code { color: #9eddd8; font-family: ui-monospace, SFMono-Regular, Menlo, mono
 [data-start-unconfirmed] .iapStateMark::after { content: "?"; }
 [data-action-state="superseded"] .iapStateMark::after { content: "↪"; }
 .iapResultList span, .iapHistory strong { overflow-wrap: anywhere; }
-.iapHistory { display: grid; gap: 8px; }
-.iapHistory button { display: grid; gap: 4px; width: 100%; text-align: start; }
+.iapHistoryToolbar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-bottom: 10px;
+}
+.iapHistorySearch { flex: 1 1 180px; min-height: 34px; padding: 5px 10px; font-size: 13px; border-radius: 8px; }
+.iapHistoryTabs { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.iapHistoryTab {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 3px 10px;
+  font-size: 12px; font-weight: 500; border-radius: 999px; border: 1px solid var(--line);
+  background: transparent; color: var(--muted);
+}
+.iapHistoryTab span { font-size: 11px; opacity: .8; }
+.iapHistoryTab[aria-pressed="true"] { border-color: var(--cyan); background: rgba(36, 184, 174, .16); color: var(--text); }
+.iapHistory { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 0; }
+.iapHistory li { border-bottom: 1px solid var(--line); }
+.iapHistory li:last-child { border-bottom: 0; }
+.iapHistoryRow {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 7px 12px;
+  border: 0; border-radius: 0; background: transparent; text-align: left; font-size: 13px;
+}
+.iapHistoryRow:hover { background: rgba(255, 255, 255, .045); }
+.iapHistoryKind {
+  flex: none; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; white-space: nowrap;
+  background: rgba(79, 124, 255, .14); color: #a7c5ff;
+}
+.iapHistoryKind[data-kind="revoke"] { background: rgba(217, 107, 122, .16); color: #ffbcc5; }
+.iapHistoryKind[data-kind="change"] { background: rgba(244, 213, 154, .14); color: #f4d59a; }
+.iapHistoryEmail {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 500; color: var(--text);
+}
+.iapHistoryBadge {
+  flex: none; font-size: 11.5px; font-weight: 600; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+  background: rgba(255, 255, 255, .06); color: var(--text-soft);
+}
+.iapHistoryBadge[data-state="done"] { background: rgba(45, 183, 124, .16); color: #8fe8c7; }
+.iapHistoryBadge[data-state="running"], .iapHistoryBadge[data-state="pending"] { background: rgba(79, 124, 255, .16); color: #a7c5ff; }
+.iapHistoryBadge[data-state="failed"] { background: rgba(245, 158, 11, .18); color: #ffd08a; }
+.iapHistoryTime { flex: none; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.iapHistoryPager {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-top: 10px; font-size: 12px; color: var(--muted);
+}
+.iapHistoryPagerBtns { display: flex; align-items: center; gap: 6px; }
+.iapHistoryPagerBtns button { min-height: 28px; padding: 2px 10px; font-size: 12px; }
+.iapPageNum { min-width: 44px; text-align: center; }
+.iapEmptyFilter { color: var(--muted); font-size: 13px; padding: 14px 4px; }
 .iapFeedbackDialog details { margin-block: 12px; }
 .iapFeedbackDialog summary { cursor: pointer; }
 .iapFeedbackDialog details ul { padding-inline-start: 1.4em; overflow-wrap: anywhere; }

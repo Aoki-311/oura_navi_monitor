@@ -394,3 +394,44 @@ test("roster-only release displays the actual effect of grants and deletions", a
   await page.locator("#deleteUser").click();
   await expect(page.locator("#deleteUserDescription")).toContainText("利用権限は変わりません");
 });
+
+test("IAP history dialog paginates 10 compact rows per page and supports email search and status filters", async ({ page }) => {
+  const ops = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i + 1).padStart(32, "a"),
+    state: i === 0 ? "failed" : i === 1 ? "running" : "done",
+    updatedAt: `2026-12-10T0${i % 9}:15:00Z`,
+    actions: [{
+      email: `member${String(i + 1).padStart(2, "0")}@tc.terumo.co.jp`,
+      grant: i % 2 === 0,
+      state: i === 0 ? "failed" : i === 1 ? "running" : "done",
+      outcome: i >= 2 ? (i % 2 === 0 ? "granted" : "revoked") : null,
+    }],
+  }));
+  await installApiMocks(page, syncEnabled);
+  await page.route(/\/api\/admin\/iap-sync(?:\?.*)?$/, route => route.fulfill({ json: { operations: ops } }));
+  await page.route(/\/api\/admin\/iap-sync\/[a-f0-9]+$/, route => {
+    const id = route.request().url().split("/").pop();
+    return route.fulfill({ json: ops.find(o => o.id === id) || ops[0] });
+  });
+  await page.goto("/dashboard?page=management");
+  await page.locator("#openIapActivity").click();
+  const dialog = page.locator("#iapSyncDialog");
+  await expect(dialog.locator(".iapHistoryRow")).toHaveCount(10);
+  await expect(dialog.locator(".iapHistoryPager")).toContainText("全 15 件中 1〜10 件");
+  await expect(dialog.locator(".iapHistoryRow").first()).toContainText("権限追加");
+  await expect(dialog.locator(".iapHistoryRow").first()).toContainText("エラー");
+
+  await dialog.locator('[data-iap-page="2"]').click();
+  await expect(dialog.locator(".iapHistoryRow")).toHaveCount(5);
+  await expect(dialog.locator(".iapHistoryPager")).toContainText("全 15 件中 11〜15 件");
+
+  await dialog.locator('[data-iap-filter="failed"]').click();
+  await expect(dialog.locator(".iapHistoryRow")).toHaveCount(1);
+  await expect(dialog.locator(".iapHistoryRow").first()).toContainText("member01@tc.terumo.co.jp");
+
+  await dialog.locator('[data-iap-filter="all"]').click();
+  await dialog.locator("#iapHistorySearch").fill("member12");
+  await expect(dialog.locator(".iapHistoryRow")).toHaveCount(1);
+  await expect(dialog.locator(".iapHistoryRow").first()).toContainText("member12@tc.terumo.co.jp");
+  await expect(dialog.locator(".iapHistoryRow").first()).toContainText("権限解除");
+});

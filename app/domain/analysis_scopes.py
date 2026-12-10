@@ -74,19 +74,22 @@ class SummaryCohort(StrEnum):
 
 
 SUMMARY_ROLES: Final[tuple[str, ...]] = ("社員MR", "本社MR", "コントラクトMR")
-SCOPE_POLICY_VERSION: Final[str] = "summary_department_v3"
+SCOPE_POLICY_VERSION: Final[str] = "summary_department_v4"
+V3_SCOPE_POLICY_VERSION: Final[str] = "summary_department_v3"
 PREVIOUS_SCOPE_POLICY_VERSION: Final[str] = "summary_department_v2"
 LEGACY_SCOPE_POLICY_VERSION: Final[str] = "summary_role_v1"
 READABLE_SCOPE_POLICY_VERSIONS: Final[frozenset[str]] = frozenset(
-    {SCOPE_POLICY_VERSION, PREVIOUS_SCOPE_POLICY_VERSION, LEGACY_SCOPE_POLICY_VERSION}
+    {
+        SCOPE_POLICY_VERSION,
+        V3_SCOPE_POLICY_VERSION,
+        PREVIOUS_SCOPE_POLICY_VERSION,
+        LEGACY_SCOPE_POLICY_VERSION,
+    }
 )
 _SUMMARY_DEPARTMENTS: Final[frozenset[Department]] = frozenset(
     {Department.DM_FIELD, Department.HCS_FIELD, Department.BLOCK_FIELD}
 )
-_USER_MAP_DEPARTMENTS: Final[frozenset[Department]] = frozenset(
-    {*_SUMMARY_DEPARTMENTS, Department.HEALTHCARE_HQ, Department.DM_HQ,
-     Department.SALES_MARKETING_HQ}
-)
+_USER_MAP_DEPARTMENTS: Final[frozenset[Department]] = frozenset(Department)
 
 
 def normalize_role(value: object) -> str:
@@ -125,8 +128,8 @@ def evaluate_membership(
     """Safely derive scopes for both valid and legacy roster rows.
 
     Summary membership requires a field department and an exact MR role.
-    DM, healthcare and sales-marketing headquarters remain eligible for USER_MAP.
-    MisW headquarters are management-only. Monitor labels never grant scopes.
+    All valid active departments (field MR + headquarters/admin) are included in USER_MAP.
+    Monitor labels never grant scopes.
     """
 
     del label_ids

@@ -7,6 +7,22 @@ const statuses = { registered: "登録済み", waiting: "RAG反映中…", eligi
 const historyStates = {preparing:"RAG登録準備中", importing:"RAGへ登録中…", verifying:"RAG反映を確認中…", completed:"登録完了", failed:"要確認"};
 const progressLabels = { queued: "準備中", importing: "RAGへ登録中…", verifying: "RAG反映を確認中…", verified: "登録完了", failed: "登録エラー" };
 
+export function fileTypeBadge(name = "") {
+  const ext = (String(name).split(".").pop() || "").toLowerCase();
+  const map = {
+    pdf: { cls: "is-pdf", label: "PDF" },
+    xlsx: { cls: "is-xlsx", label: "XLSX" },
+    xls: { cls: "is-xlsx", label: "XLS" },
+    pptx: { cls: "is-pptx", label: "PPTX" },
+    ppt: { cls: "is-pptx", label: "PPT" },
+    docx: { cls: "is-docx", label: "DOCX" },
+    doc: { cls: "is-docx", label: "DOC" },
+    txt: { cls: "is-txt", label: "TXT" },
+  };
+  const info = map[ext] || { cls: "is-other", label: "FILE" };
+  return `<span class="materialFileType ${info.cls}" aria-hidden="true">${info.label}</span>`;
+}
+
 export function isLegacyRegistered(file) {
   const ids = Array.isArray(file.docIds) ? file.docIds : file.documentId ? [file.documentId] : [];
   return file.registrationStatus === "review" && file.reasonCode === "unknown_generation" &&
@@ -46,6 +62,8 @@ export class MaterialOriginals {
     this.reading = false;
     this.historyEpoch = 0;
     this.nextPageToken = "";
+    this.sessionBatches = new Set();
+    this.dismissedReceiptId = "";
   }
 
   close() { this.controller.abort(); this.progress?.close(); }
@@ -129,6 +147,8 @@ export class MaterialOriginals {
         catch { throw error; }
       }
       this.signal.throwIfAborted();
+      this.sessionBatches.add(proposal.batchId);
+      this.dismissedReceiptId = "";
       this.attach(record, proposal.batchId, proposal.files);
       this.selected.clear(); this.proposal = null;
       this.render();
@@ -156,6 +176,7 @@ export class MaterialOriginals {
     catch (e) { progress.close(); throw e; }
     this.progress?.close();
     this.progress = progress;
+    if (receipt.state !== "completed") this.sessionBatches.add(id);
     if (!this.history.some(row => row.batchId === id)) this.history.unshift({batchId:id, state:receipt.state,
       fileCount:receipt.files.length, firstFilename:receipt.files[0].path.split("/").pop()});
     progress.watch();
@@ -190,7 +211,7 @@ export class MaterialOriginals {
     finally { if (!this.signal.aborted && this.historyEpoch === epoch) { this.reading = false; this.render(); } }
   }
 
-  row(file, sizeLabel, selectable) {
+  row(file, sizeLabel, editMode = false, editChecked = false, canMutate = false) {
     const status = Object.hasOwn(statuses, file.registrationStatus) ? file.registrationStatus : "review";
     const deleting = file.mutationAction === "delete";
     const progress = deleting && fileStatus({stage:file.mutationStage, status:file.mutationStatus});
@@ -198,8 +219,9 @@ export class MaterialOriginals {
       : status === "waiting" && Object.hasOwn(restorationLabels, file.reasonCode) ? restorationLabels[file.reasonCode] : "";
     const legacy = !file.statusOutdated && !deleting && isLegacyRegistered(file);
     const attention = isAttentionFile(file);
-    const checked = this.selected.has(file.path);
-    const disabled = !selectable || !this.eligible(file) || this.busy || this.proposal || (!checked && this.selected.size >= this.limits.maxFiles);
+    const eligible = this.eligible(file);
+    const checked = editMode ? (canMutate ? editChecked : this.selected.has(file.path)) : false;
+    const disabled = !editMode || this.busy || this.proposal || (!canMutate && (!eligible || (!checked && this.selected.size >= this.limits.maxFiles))) || (canMutate && Boolean(deleting));
     let badgeHtml;
     if (file.statusOutdated) {
       badgeHtml = `<span class="materialBrowserTag" data-status="waiting">状態を再確認中</span>`;
@@ -215,7 +237,11 @@ export class MaterialOriginals {
       badgeHtml = `<span class="materialBrowserTag" data-status="eligible">未登録</span>`;
     }
     const rowAttr = file.statusOutdated ? "review" : legacy ? "registered" : status;
-    return `<tr class="${attention ? "is-attention" : ""}" ${attention ? 'data-attention="true"' : ""} data-material-path="${h(file.path)}" data-material-original-status="${rowAttr}"><td class="materialNameCell">${selectable ? `<label class="originalFile${disabled ? " is-disabled" : ""}" title="${h(file.name)}"><input type="checkbox" data-material-original="${h(file.path)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="originalFileName">${h(file.name)}</span></label>` : `<span class="originalFileName" title="${h(file.name)}">${h(file.name)}</span>`}</td>
+    const checkboxAttr = canMutate ? `data-material-edit-file="${h(file.path)}"` : `data-material-original="${h(file.path)}"`;
+    const nameContent = editMode
+      ? `<label class="originalFile${disabled ? " is-disabled" : ""}" title="${h(file.name)}"><input type="checkbox" ${checkboxAttr} ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>${fileTypeBadge(file.name)}<span class="originalFileName">${h(file.name)}</span></label>`
+      : `<div class="materialFileLabel" title="${h(file.name)}">${fileTypeBadge(file.name)}<span class="originalFileName">${h(file.name)}</span></div>`;
+    return `<tr class="${attention ? "is-attention" : ""}${checked ? " is-selected" : ""}" ${attention ? 'data-attention="true"' : ""} data-material-path="${h(file.path)}" data-material-original-status="${rowAttr}"><td class="materialNameCell">${nameContent}</td>
       <td class="materialStatusCell"><div class="materialStatusRow">${badgeHtml}</div></td><td class="materialSizeCell">${sizeLabel}</td><td class="materialActionCell"><button type="button" class="materialDetailBtn" data-material-detail-open="${h(file.path)}">詳細</button></td></tr>`;
   }
 
@@ -277,6 +303,13 @@ export class MaterialOriginals {
     this.render();
   }
 
+  dismissCompleted() {
+    const r = this.progress?.receipt;
+    if (!r || r.state !== "completed" || this.busy) return;
+    this.dismissedReceiptId = r.batchId;
+    this.render();
+  }
+
   selectionMarkup() {
     if (!this.proposal) {
       if (!this.selected.size) return "";
@@ -295,7 +328,8 @@ export class MaterialOriginals {
   historyMarkup() {
     const r = this.progress?.receipt, progress = this.progress, busy = this.busy || this.reading || progress?.busy;
     const error = this.error || progress?.error;
-    if (!r && !error && !this.reading && !this.history.length && !this.nextPageToken) return "";
+    if (!r && !error) return "";
+    if (r && r.state === "completed" && !error && (!this.sessionBatches.has(r.batchId) || this.dismissedReceiptId === r.batchId)) return "";
     const options = this.history.map(item => {
       const date = new Date(item.updatedAt);
       const time = Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP", {timeZone:"Asia/Tokyo"}) : "";
@@ -314,7 +348,8 @@ export class MaterialOriginals {
       <div class="materialUploadHeader"><h4>既存原本の登録状況</h4><div class="materialUploadHeaderTools">
         ${this.history.length > 1 ? `<label class="materialHistorySelect"><span>受付履歴</span><select data-original-history ${busy ? "disabled" : ""}>${options}</select></label>` : ""}
         ${this.nextPageToken ? button("data-original-older","以前の受付",busy) : ""}
-        ${button("data-original-refresh","状況を再読み込み",busy)}</div></div>
+        ${button("data-original-refresh","状況を再読み込み",busy)}
+        ${r?.state === "completed" && !busy ? '<button type="button" class="materialDetailClose" data-original-dismiss aria-label="完了通知を閉じる">✕</button>' : ""}</div></div>
       ${error ? `<p class="materialBrowserError" data-original-error role="alert" tabindex="-1">${h(error)}</p>` : ""}
       ${r ? `<article class="materialReceiptCard" tabindex="-1" data-original-receipt="${h(r.batchId)}" data-registration-state="${h(r.state)}">
         <strong role="status">${heading}${count ? `　${count} / ${files.length} 件完了` : ""}</strong>
