@@ -374,13 +374,22 @@ def test_recent_updates_aggregates_across_admins_with_unmasked_names():
             }
 
     class StubRegs:
-        def get(self, lib, actor, batch_id, read_only=True):
+        def get_stored(self, lib, actor, batch_id, existing_only=False):
             return {"batchId": str(batch_id), "state": "not_started", "files": []}
+
+        def get(self, *args, **kwargs):
+            raise AssertionError("recent_updates should prefer get_stored over live get")
 
         def list_existing(self, lib, actor, token):
             return {"receipts": []}
 
     class StubMuts:
+        def get_stored(self, lib, actor, op_id):
+            raise AssertionError("no mutations expected")
+
+        def get(self, *args, **kwargs):
+            raise AssertionError("recent_updates should prefer get_stored over live get")
+
         def list(self, lib, actor, token):
             return {"operations": []}
 
@@ -468,7 +477,10 @@ def test_create_folder_search_files_and_content_preview_download_routes():
     assert created.json() == {"path": f"{ROOT}/03_新フォルダ", "name": "03_新フォルダ"}
     assert http.posted_folders == [(f"{ROOT}/03_新フォルダ/", "0")]
 
-    # Cross-folder search
+    # Cross-folder search (must NOT invoke live per-row Vertex _searchable probes)
+    def forbid_searchable(*args, **kwargs):
+        raise AssertionError("search_files must not call live _searchable()")
+    catalog._searchable = forbid_searchable
     found = client.get(f"/api/admin/materials/{LIB.id}/search", params={"bu": LIB.bu, "q": "ガイド"})
     assert found.status_code == 200
     body = found.json()
@@ -476,7 +488,7 @@ def test_create_folder_search_files_and_content_preview_download_routes():
     assert body["files"][0]["path"] == f"{ROOT}/01_ガイド/添付文書_製品A.pdf"
     assert body["files"][0]["folder"] == f"{ROOT}/01_ガイド"
 
-    # Inline PDF preview
+    # Inline PDF preview sets sandbox CSP
     pdf_inline = client.get(
         f"/api/admin/materials/{LIB.id}/content",
         params={"bu": LIB.bu, "path": f"{ROOT}/01_ガイド/添付文書_製品A.pdf", "download": "false"},
@@ -484,6 +496,7 @@ def test_create_folder_search_files_and_content_preview_download_routes():
     assert pdf_inline.status_code == 200
     assert pdf_inline.headers["content-type"].startswith("application/pdf")
     assert pdf_inline.headers["content-disposition"].startswith("inline;")
+    assert pdf_inline.headers.get("content-security-policy") == "sandbox"
     assert "UTF-8''" in pdf_inline.headers["content-disposition"]
     assert pdf_inline.content == b"%PDF-1.7 test"
 
@@ -494,6 +507,7 @@ def test_create_folder_search_files_and_content_preview_download_routes():
     )
     assert xlsx_dl.status_code == 200
     assert xlsx_dl.headers["content-disposition"].startswith("attachment;")
+    assert "content-security-policy" not in xlsx_dl.headers
 
 
 def test_iap_public_includes_updated_at_and_favicon_redirects_with_version():

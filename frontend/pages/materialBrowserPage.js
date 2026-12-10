@@ -142,6 +142,7 @@ export class MaterialsPage {
     this.registrationReadOnlyReason = "";
     this.uploads = new MaterialUploads(this.signal, {
       render: () => this.render(), onAccessDenied: () => this.clearAccess(),
+      // Legacy replacement creation is removed from the UI; keep hook empty for historical batch rendering.
       replacementAction: () => "",
       onTransfer: (fileId, loaded, total) => {
         const label = this.host.querySelector(`[data-material-batch-item="${CSS.escape(fileId)}"] [data-material-transfer-text]`);
@@ -1090,12 +1091,20 @@ export class MaterialsPage {
         const ragRes = await this.mutations.submitDeletesAndWait(items, this.uploadLimits?.maxFiles || 100);
         if (this.signal.aborted || this.library !== lib) return;
         if (ragRes.dispatchInterrupted) {
-          // Hand off cleanly to the main-screen dispatch recovery panel.
+          // Hand off cleanly to the main-screen dispatch recovery panel; refresh if GCS-only items already deleted.
+          const savedQuery = state.searchScope === "library" ? state.filterQuery.trim() : "";
           this.deleteModal = null;
           state.editMode = false;
           state.editFiles.clear();
           state.editFolders.clear();
           this.render();
+          if (totalDeleted > 0 || deletedFolders > 0) {
+            await this.openFolder(state.prefix, false, this.folderPages || 1);
+            if (!this.signal.aborted && this.library === lib && savedQuery) {
+              state.filterQuery = savedQuery;
+              void this.runLibrarySearch(savedQuery);
+            }
+          }
           return;
         }
         totalDeleted += ragRes.completed.length;
@@ -1147,6 +1156,19 @@ export class MaterialsPage {
       }
       this.render();
     } catch (e) {
+      if (!this.deleteModal || this.signal.aborted) return;
+      if ((totalDeleted > 0 || deletedFolders > 0) && this.library === lib) {
+        const savedQuery = state.searchScope === "library" ? state.filterQuery.trim() : "";
+        try {
+          await this.openFolder(state.prefix, false, this.folderPages || 1);
+          if (!this.signal.aborted && this.library === lib && savedQuery) {
+            state.filterQuery = savedQuery;
+            void this.runLibrarySearch(savedQuery);
+          }
+        } catch {
+          // Keep showing the delete error below even if refresh fails.
+        }
+      }
       if (!this.deleteModal || this.signal.aborted) return;
       modal.executing = false;
       modal.phase = "error";

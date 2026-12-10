@@ -1154,7 +1154,7 @@ def run_stage(cloud: Cloud, state: dict, path: Path, args: argparse.Namespace) -
         if live["pipeline"]["news_usage"].get("scope_policy_version") != SCOPE_POLICY_VERSION:
             raise ValueError("News current publication is missing")
         if live["pipeline"]["news_usage"].get("roster_snapshot_run_id") != live["pipeline"]["published"].get("published_run_id"):
-            raise ValueError("News is not bound to the current Chat v3 roster")
+            raise ValueError("News is not bound to the current Chat roster")
     elif stage == "restore-schedulers":
         if not state.get("restoredAt"):
             validate_quiescence(live)

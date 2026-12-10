@@ -145,11 +145,14 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
         else:
             owners = [actor]
 
+        read_reg = getattr(registrations, "get_stored", None)
+        read_mut = getattr(mutations, "get_stored", None)
+
         for owner in owners:
             actor_name, actor_email = resolve_actor(owner)
             if settings.material_storage_upload_enabled:
                 try:
-                    batches = uploads.list(lib, owner, "").get("batches", [])[:10]
+                    batches = uploads.list(lib, owner, "").get("batches", [])[:8]
                     for summary in batches:
                         bid = summary.get("batchId")
                         if not bid:
@@ -161,7 +164,8 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                         reg = None
                         if settings.material_registration_enabled and batch.get("state") == "awaiting_confirmation":
                             try:
-                                reg = registrations.get(lib, owner, UUID(bid), read_only=True)
+                                reg = (read_reg(lib, owner, UUID(bid)) if callable(read_reg)
+                                       else registrations.get(lib, owner, UUID(bid), read_only=True))
                             except Exception:
                                 reg = None
                         reg_by_id = {f.get("fileId"): f for f in (reg or {}).get("files", [])}
@@ -201,13 +205,14 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                     log.warning("recent-updates upload scan failed for %s (%s)", lib.id, type(exc).__name__)
             if settings.material_registration_enabled:
                 try:
-                    receipts = registrations.list_existing(lib, owner, "").get("receipts", [])[:10]
+                    receipts = registrations.list_existing(lib, owner, "").get("receipts", [])[:8]
                     for summary in receipts:
                         bid = summary.get("batchId")
                         if not bid:
                             continue
                         try:
-                            rec = registrations.get(lib, owner, UUID(bid), existing_only=True, read_only=True)
+                            rec = (read_reg(lib, owner, UUID(bid), existing_only=True) if callable(read_reg)
+                                   else registrations.get(lib, owner, UUID(bid), existing_only=True, read_only=True))
                         except Exception:
                             continue
                         files_out = [
@@ -233,13 +238,13 @@ def recent_updates(bu: BU, settings: Settings = Depends(get_settings), admin=Dep
                     log.warning("recent-updates existing scan failed for %s (%s)", lib.id, type(exc).__name__)
             if settings.material_storage_upload_enabled and settings.material_mutations_enabled:
                 try:
-                    ops = mutations.list(lib, owner, "").get("operations", [])[:10]
+                    ops = mutations.list(lib, owner, "").get("operations", [])[:8]
                     for summary in ops:
                         oid = summary.get("operationId")
                         if not oid:
                             continue
                         try:
-                            rec = mutations.get(lib, owner, UUID(oid))
+                            rec = read_mut(lib, owner, UUID(oid)) if callable(read_mut) else mutations.get(lib, owner, UUID(oid))
                         except Exception:
                             continue
                         files_out = [
@@ -332,6 +337,8 @@ def file_content(path: str = Query(min_length=1, max_length=1024), download: boo
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
     }
+    if disposition == "inline":
+        headers["Content-Security-Policy"] = "sandbox"
     if content_length and str(content_length).isdecimal():
         headers["Content-Length"] = str(content_length)
     return StreamingResponse(chunks, media_type=content_type, headers=headers)
@@ -591,7 +598,7 @@ def advance_registration(body: AdvanceRegistration, batch_id: UUID, lib=Depends(
 
 def mutations_enabled(settings: Settings = Depends(get_settings), _=Depends(require_compatible_ingress)):
     if not (settings.material_storage_upload_enabled and settings.material_mutations_enabled):
-        raise HTTPException(403, "この環境では資料の差し替え・削除を利用できません。")
+        raise HTTPException(403, "この環境では資料の削除を利用できません。")
 
 
 MUTATIONS = "/{library}/mutations"

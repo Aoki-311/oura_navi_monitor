@@ -428,6 +428,12 @@ class MaterialMutations(DispatchReceipts):
             raise UploadIssue(404, "この資料庫に該当する受付がありません。")
         return record, version
 
+    def get_stored(self, lib, actor, operation_id):
+        """Read persisted mutation receipt JSON from GCS without live Vertex AI Search probes."""
+        with self.connection(lib) as cloud:
+            record, _ = self.required(cloud, lib, actor, operation_id)
+            return self.present(record)
+
     def get(self, lib, actor, operation_id):
         with self.connection(lib) as cloud:
             record, _ = self.required(cloud, lib, actor, operation_id)

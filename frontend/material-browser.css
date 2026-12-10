@@ -1,7 +1,7 @@
 .materialBrowser { display: grid; gap: 16px; }
 .materialBrowser h3, .materialBrowser h4, .materialBrowser p { margin: 0; }
 .materialBrowser button { overflow-wrap: anywhere; }
-.materialActions, .materialModeBar, .materialQuery, .materialCrumb, .materialTags, .materialPairHeading {
+.materialActions, .materialCrumb, .materialTags {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
 }
 .materialBrowser button[aria-pressed=true] { border-color: var(--cyan); background: rgba(36, 184, 174, .16); color: var(--text); }
@@ -77,7 +77,6 @@
   padding: 10px 14px; border-radius: var(--radius-sm); font-size: 13px; color: #b7f5dd;
   background: rgba(45, 183, 124, .12); border: 1px solid rgba(45, 183, 124, .4);
 }
-.materialModeBar { padding: 8px 0 12px; border-bottom: 1px solid var(--line); }
 .materialBrowser h4 { font-size: 15px; font-weight: 600; }
 
 /* Always-visible Slim Drag-and-Drop Bar */
@@ -116,7 +115,7 @@
 .materialDraftList li div { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .materialDraftList li small { color: var(--muted); font-size: 12px; }
 
-.materialHelp, .materialBrowserFeedback, .materialCount, .materialCandidate small { color: var(--muted); font-size: 13px; }
+.materialHelp, .materialBrowserFeedback, .materialCount { color: var(--muted); font-size: 13px; }
 .materialBrowserFeedback { display: flex; align-items: center; gap: 10px; }
 .materialBrowser .materialBrowserError { color: #ffd7c5; }
 
@@ -546,25 +545,13 @@
 }
 .materialTechFoldBox code { color: var(--text-soft); font-family: Consolas, monospace; font-size: 11.5px; word-break: break-all; }
 
-/* Search / Replace / Delete Modes */
+/* File Picker & Mutation Recovery (keeps historical receipt recovery styles) */
 .materialDraft > .ghostButton, .materialDirectory > .ghostButton { justify-self: start; }
-.materialPair, .materialCandidate { display: grid; gap: 8px; border: 1px solid var(--line); padding: 12px; border-radius: var(--radius-sm); min-width: 0; }
-.materialPairHeading { justify-content: space-between; }
-.materialPair [data-material-results] { display: grid; gap: 7px; }
-.materialCandidate.chosen { border-color: var(--cyan); }
-.materialQuery input { flex: 1 1 140px; min-width: 0; }
-.materialCandidate label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; overflow-wrap: anywhere; }
-.materialCandidate label strong { min-width: 0; }
-.materialCandidate input[type=checkbox] { width: 1rem; height: 1rem; min-height: auto; }
-.materialCandidate summary { color: var(--text-soft); cursor: pointer; }
-.materialPairFile { display: grid; gap: 6px; padding: 10px; border-left: 3px solid var(--cyan); background: rgba(60, 165, 150, .07); overflow-wrap: anywhere; }
-.materialPairFile input { max-width: 100%; min-width: 0; }
-.materialPairFile small { font-weight: normal; }
 .materialPickerButton { justify-self: start; padding: 7px 11px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-raised); cursor: pointer; }
 .materialPickerButton:focus-within { outline: 2px solid var(--cyan); outline-offset: 2px; }
 .materialDraftFields { min-width: 0; margin: 0; padding: 0; border: 0; }
 
-/* Mutations & Replacement Review */
+/* Deletion Status & Historical Receipt Recovery */
 .materialMutations, .materialMutationConfirm { display: grid; gap: 10px; min-width: 0; }
 .materialMutations {
   padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm);

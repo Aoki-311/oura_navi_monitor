@@ -550,6 +550,18 @@ class MaterialRegistrations(DispatchReceipts):
                 return ctx.read()
         return ctx.read()
 
+    def get_stored(self, lib, actor, batch_id, *, existing_only=False):
+        """Read persisted registration receipt JSON from GCS without live Vertex AI Search probes."""
+        with self.receipt_context(lib, actor, batch_id, publish=False) as (ctx, initial):
+            record, _ = ctx.read()
+            if record is None:
+                record = initial
+            if record and record.get("kind") == PER_FILE and not isinstance(ctx, UploadedFiles):
+                ctx = UploadedFiles(ctx, self.verification_cloud)
+            if record is None:
+                return {"batchId": ctx.batch_id, "state": "not_started", "files": []}
+            return ctx.public(record)
+
     def get(self, lib, actor, batch_id, *, existing_only=False, read_only=False):
         with self.receipt_context(lib, actor, batch_id, publish=not read_only) as (ctx, initial):
             record, _ = self.read_request(ctx, persist=not read_only)

@@ -1,4 +1,4 @@
-"""Read-only, BU-scoped inventory of original objects and Vertex document references."""
+"""BU-scoped catalog of original GCS objects, Vertex document references, and admin material operations."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -105,7 +105,7 @@ class MaterialCatalog:
         if not directory:
             fields += ",metageneration,temporaryHold,eventBasedHold,retentionExpirationTime,retention"
         params = {"prefix": prefix, "fields": f"items({fields}),prefixes,nextPageToken",
-                  "maxResults": 200 if directory else 1000}
+                  "maxResults": 100 if directory else 1000}
         if directory:
             params["delimiter"] = "/"
         if token:
@@ -890,8 +890,8 @@ class MaterialCatalog:
             return None
 
     def _match_legacy_receipts(self, lib, inventory, rows, tags):
-        # Never enumerate another administrator's history. Only check the exact
-        # receipts referenced by this directory page, with bounded concurrency.
+        # On directory listings, only read the exact legacy receipts referenced
+        # by this page to keep latency bounded (cross-admin history lives in recent-updates).
         groups = {}
         for row in rows:
             if row.get("reasonCode") != "unknown_generation" or row["path"] not in tags:
@@ -1043,7 +1043,7 @@ class MaterialCatalog:
             except CLOUD_ERRORS:
                 continue
             items = page.get("items", [])
-            if any(business_file(lib, item["name"]) for item in items):
+            if page.get("nextPageToken") or any(business_file(lib, item["name"]) for item in items):
                 continue
             placeholders = [
                 item for item in items
@@ -1274,8 +1274,8 @@ class MaterialCatalog:
             self._cache.pop(lib.id, None)
         return {"path": target, "name": folder_name}
 
-    def search_files(self, lib, query, *, limit=100):
-        """Search files across all folders of the selected library with authoritative RAG status."""
+    def search_files(self, lib, query, *, limit=50):
+        """Search files across all folders of the selected library without per-row live Vertex search probes."""
         term = normalize("NFC", str(query or "").strip()).casefold()
         if not term:
             return {"query": "", "files": [], "total": 0, "truncated": False, "complete": True}
@@ -1300,12 +1300,22 @@ class MaterialCatalog:
                 row.update(inventory.classify(row))
             self._match_legacy_receipts(lib, inventory, rows, tags)
             self._apply_parse_failures(lib, inventory, rows)
-            self._apply_search_state(lib, inventory, rows, tags)
+            inflight = self._active_inflight_reasons(lib, rows, tags)
+            for row in rows:
+                if row["path"] in inflight and row.get("registrationStatus") not in {"registered"}:
+                    row.update(registrationStatus="waiting", retryable=True, reason="")
             by_folder = {}
             for row in rows:
                 by_folder.setdefault(row["folder"], []).append(row)
-            for folder, members in by_folder.items():
+            if len(by_folder) == 1:
+                folder, members = next(iter(by_folder.items()))
                 self._apply_deletions(lib, folder, members, selected=[r["path"] for r in members])
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(by_folder))) as pool:
+                    list(pool.map(
+                        lambda pair: self._apply_deletions(lib, pair[0], pair[1], selected=[r["path"] for r in pair[1]]),
+                        by_folder.items(),
+                    ))
         return {"query": str(query).strip(), "files": rows, "total": total, "truncated": total > limit, "complete": inventory.complete}
 
     def read_content(self, lib, path):

@@ -3,6 +3,7 @@ import { displayDepartment } from "../contracts/analysisScopes.js";
 import { escapeHtml as h } from "./dom.js";
 
 const PREVIEW_PAGE_SIZE = 10;
+const APPLY_BATCH_SIZE = 50;
 
 const ACTION_BADGE = {
   create: { cls: "is-create", label: "新規追加" },
@@ -38,6 +39,7 @@ export function showBulkImportDialog(root, { signal, iapEnabled = false, onImpor
     updateExisting: false,
     loading: false,
     applying: false,
+    applyProgress: { done: 0, total: 0 },
     error: "",
     preview: null,
     filter: "all",
@@ -92,37 +94,55 @@ export function showBulkImportDialog(root, { signal, iapEnabled = false, onImpor
     const actionable = (state.preview.rows || []).filter((r) => r.action === "create" || (state.updateExisting && r.action === "update"));
     if (!actionable.length) return;
     state.applying = true;
+    state.applyProgress = { done: 0, total: actionable.length };
     state.error = "";
     render();
+    const totals = { created: 0, updated: 0, skipped: 0, failed: [], iapQueued: 0 };
     try {
-      const payload = {
-        confirmed: true,
-        updateExisting: Boolean(state.updateExisting),
-        expectedScopePolicyVersion: state.preview.scopePolicyVersion,
-        rows: actionable.map((r) => ({
-          rowNumber: r.rowNumber,
-          action: r.action,
-          name: r.name,
-          email: r.email,
-          area: r.area,
-          workplace: r.workplace,
-          role: r.role,
-          department: r.department,
-          mrExperience: r.mrExperience || "-",
-          team: r.team || "",
-          hireYear: r.hireYear ?? null,
-          expectedUpdatedAt: r.expectedUpdatedAt || "",
-        })),
-      };
-      const result = await applyBulkImportUsers(payload, { signal: ctrl.signal });
-      if (!dialog.open) return;
-      state.result = result;
-      if ((result.created || 0) + (result.updated || 0) > 0) {
-        onImported?.(result);
+      for (let offset = 0; offset < actionable.length; offset += APPLY_BATCH_SIZE) {
+        const chunk = actionable.slice(offset, offset + APPLY_BATCH_SIZE);
+        const payload = {
+          confirmed: true,
+          updateExisting: Boolean(state.updateExisting),
+          expectedScopePolicyVersion: state.preview.scopePolicyVersion,
+          rows: chunk.map((r) => ({
+            rowNumber: r.rowNumber,
+            action: r.action,
+            name: r.name,
+            email: r.email,
+            area: r.area,
+            workplace: r.workplace,
+            role: r.role,
+            department: r.department,
+            mrExperience: r.mrExperience || "-",
+            team: r.team || "",
+            hireYear: r.hireYear ?? null,
+            expectedUpdatedAt: r.expectedUpdatedAt || "",
+          })),
+        };
+        const part = await applyBulkImportUsers(payload, { signal: ctrl.signal });
+        if (!dialog.open) return;
+        totals.created += Number(part.created || 0);
+        totals.updated += Number(part.updated || 0);
+        totals.skipped += Number(part.skipped || 0);
+        totals.iapQueued += Number(part.iapQueued || 0);
+        if (Array.isArray(part.failed)) totals.failed.push(...part.failed);
+        state.applyProgress = { done: Math.min(offset + chunk.length, actionable.length), total: actionable.length };
+        if (offset + chunk.length < actionable.length) render();
+      }
+      state.result = totals;
+      if (totals.created + totals.updated > 0) {
+        onImported?.(totals);
       }
     } catch (err) {
       if (isCancellation(err) || ctrl.signal.aborted) return;
-      state.error = err?.message || "インポートの実行に失敗しました。";
+      if (totals.created + totals.updated > 0) {
+        totals.failed.push({ rowNumber: 0, email: "", name: "", error: err?.message || "途中で通信エラーが発生しました。" });
+        state.result = totals;
+        onImported?.(totals);
+      } else {
+        state.error = err?.message || "インポートの実行に失敗しました。";
+      }
     } finally {
       if (dialog.open) {
         state.applying = false;
@@ -177,10 +197,14 @@ export function showBulkImportDialog(root, { signal, iapEnabled = false, onImpor
       ...(counts.error ? [["error", "エラー", counts.error]] : []),
     ];
 
+    const formatChangeValue = (c, value) => {
+      if (!value) return "未設定";
+      return c.field === "department" ? (displayDepartment(value) || value) : value;
+    };
     const detailCell = (row) => {
       if (row.action === "error") return `<span class="bulkImportErrText">${h(row.error)}</span>`;
       if (row.action === "update" && Array.isArray(row.changes) && row.changes.length) {
-        return `<div class="bulkImportDiffList">${row.changes.map((c) => `<span>${h(c.label)}：${h(c.before || "未設定")} → <b>${h(c.after || "未設定")}</b></span>`).join("")}</div>`;
+        return `<div class="bulkImportDiffList">${row.changes.map((c) => `<span>${h(c.label)}：${h(formatChangeValue(c, c.before))} → <b>${h(formatChangeValue(c, c.after))}</b></span>`).join("")}</div>`;
       }
       return `<span class="muted">${h(row.reason || "")}</span>`;
     };
@@ -252,7 +276,7 @@ export function showBulkImportDialog(root, { signal, iapEnabled = false, onImpor
           <span>既存ユーザーの氏名・所属・エリア・役割も上書き更新する（オフの場合は既存メールを自動スキップ）</span>
         </label>
       </div>
-      ${state.applying ? `<div class="bulkImportLoading" role="status"><i class="loadingSpinner" aria-hidden="true"></i><span>${actionableCount}名のインポートと権限設定を実行しています…</span></div>` : renderPreviewSection()}`;
+      ${state.applying ? `<div class="bulkImportLoading" role="status"><i class="loadingSpinner" aria-hidden="true"></i><span>${state.applyProgress.total > APPLY_BATCH_SIZE ? `インポートと権限設定を実行しています…（${state.applyProgress.done} / ${state.applyProgress.total}名完了）` : `${actionableCount}名のインポートと権限設定を実行しています…`}</span></div>` : renderPreviewSection()}`;
 
     footerEl.innerHTML = `<button type="button" class="ghostButton" id="bulkImportCancel" ${state.applying ? "disabled" : ""}>キャンセル</button>
       <button type="button" class="primaryButton" id="bulkImportApply" ${state.loading || state.applying || !actionableCount ? "disabled" : ""}>${state.applying ? "インポート実行中…" : actionableCount ? `${actionableCount}名をインポート実行` : "インポート実行"}</button>`;
