@@ -1,6 +1,6 @@
 import { escapeHtml as h } from "../components/dom.js";
 import { bindDateRangeControl, renderDateRangeControl } from "../components/dateRangeControl.js";
-import { MaterialMutations, materialPathKey as targetKey } from "./materialMutations.js";
+import { MaterialMutations, deleteStageLabel, materialPathKey as targetKey } from "./materialMutations.js";
 import { MaterialDirectoryStatus } from "./materialDirectoryStatus.js";
 import { MaterialOriginals, fileTypeBadge, isRegisteredDisplay } from "./materialOriginals.js";
 import { MaterialUploads } from "./materialUploads.js";
@@ -42,6 +42,12 @@ const jstDateTime = new Intl.DateTimeFormat("ja-JP", {
 function formatJstTime(iso) {
   const t = Date.parse(iso || "");
   return Number.isFinite(t) ? jstDateTime.format(t) : "—";
+}
+function formatElapsed(sec) {
+  const total = Math.max(0, Math.floor(sec || 0));
+  const m = String(Math.floor(total / 60)).padStart(2, "0");
+  const s = String(total % 60).padStart(2, "0");
+  return `経過 ${m}:${s}`;
 }
 function fileProblem(file, prefix, maxBytes, relPath = "") {
   const path = relPath || file.webkitRelativePath || file.name;
@@ -134,6 +140,7 @@ export class MaterialsPage {
     this.listing = null;
     this.detailPath = "";
     this.deleteModal = null;
+    this.deleteTimer = null;
     this.updatesModal = null;
     this.updatesDateControl = null;
     this.updatesRequestSeq = 0;
@@ -180,6 +187,8 @@ export class MaterialsPage {
     this.signal.addEventListener("abort", () => {
       clearTimeout(this.listingTimer);
       clearTimeout(this.searchTimer);
+      clearInterval(this.deleteTimer);
+      this.deleteTimer = null;
       this.searchController?.abort();
       this.updatesDateControl?.destroy();
       this.updatesDateControl = null;
@@ -1119,12 +1128,32 @@ export class MaterialsPage {
     modal.error = "";
     modal.failedItems = [];
     modal.completedCount = 0;
+    modal.elapsedSec = 0;
+    modal.ragDone = 0;
+    modal.ragTotal = registered.length;
+    modal.stageText = registered.length
+      ? (gcsOnly.length ? "未登録の原本を削除しています…" : "削除処理を受け付けています…")
+      : gcsOnly.length
+        ? "原本ファイル（GCS）を削除しています…"
+        : "空フォルダを整理しています…";
     const totalFiles = gcsOnly.length + registered.length;
     modal.statusText = registered.length
       ? `${totalFiles}件の原本とRAG検索登録を削除・確認しています…`
       : totalFiles
         ? `${totalFiles}件の原本を削除しています…`
         : `${emptyFolders.length}件の空フォルダを削除しています…`;
+    const startedAt = Date.now();
+    clearInterval(this.deleteTimer);
+    this.deleteTimer = setInterval(() => {
+      if (!this.deleteModal || this.deleteModal.phase !== "deleting" || this.signal.aborted) {
+        clearInterval(this.deleteTimer);
+        this.deleteTimer = null;
+        return;
+      }
+      this.deleteModal.elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      const el = this.host?.querySelector("[data-delete-elapsed]");
+      if (el) el.textContent = formatElapsed(this.deleteModal.elapsedSec);
+    }, 1000);
     this.render();
 
     let totalDeleted = 0;
@@ -1160,7 +1189,18 @@ export class MaterialsPage {
           deleteSelection: f.deleteSelection,
           old: { path: f.path, docId: f.docId, generation: f.generation },
         }));
-        const ragRes = await this.mutations.submitDeletesAndWait(items, this.uploadLimits?.maxFiles || 100);
+        const ragRes = await this.mutations.submitDeletesAndWait(items, this.uploadLimits?.maxFiles || 100, {
+          onProgress: ({ done, total, receipt }) => {
+            if (!this.deleteModal || this.deleteModal !== modal || this.signal.aborted) return;
+            const nextStage = deleteStageLabel(receipt) || modal.stageText;
+            const changed = nextStage !== modal.stageText || done !== modal.ragDone || total !== modal.ragTotal;
+            modal.stageText = nextStage;
+            modal.ragDone = done;
+            modal.ragTotal = total;
+            modal.elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+            if (changed) this.render();
+          },
+        });
         if (this.signal.aborted || this.library !== lib) return;
         if (ragRes.dispatchInterrupted) {
           // Hand off cleanly to the main-screen dispatch recovery panel; refresh if GCS-only items already deleted.
@@ -1247,6 +1287,9 @@ export class MaterialsPage {
       modal.completedCount = totalDeleted;
       modal.failedItems = [{ path: "", error: e.message || "削除の実行に失敗しました。" }];
       this.render();
+    } finally {
+      clearInterval(this.deleteTimer);
+      this.deleteTimer = null;
     }
   }
 
@@ -1273,10 +1316,15 @@ export class MaterialsPage {
 
     if (m.phase === "deleting") {
       const waitNote = registeredCount > 0
-        ? "通常 15〜45 秒ほどかかります。完了するまで画面を閉じずにお待ちください。"
+        ? "原本とRAG検索の完全な削除確認まで、通常 1〜3 分ほどかかります（初回起動時や複数件の場合はさらに時間がかかる場合があります）。完了するまで画面を閉じずにお待ちください。"
         : "まもなく完了します。画面を閉じずにお待ちください。";
+      const progressMeta = m.ragTotal > 1 ? `<span>完了 ${m.ragDone || 0} / ${m.ragTotal} 件</span>` : "";
       body = `<div class="materialDeleteBlocking" data-material-delete-waiting>
         <div class="materialDeleteSpinnerRow"><i class="loadingSpinner" aria-hidden="true"></i><strong>${h(m.statusText || "削除を実行しています…")}</strong></div>
+        <div class="materialDeleteStageRow" role="status">
+          <span class="materialDeleteStageLabel" data-delete-stage>${h(m.stageText || "処理状況を確認しています…")}</span>
+          <span class="materialDeleteStageMeta">${progressMeta}<span data-delete-elapsed>${formatElapsed(m.elapsedSec)}</span></span>
+        </div>
         <p class="materialHelp">${h(waitNote)}</p>
         <div class="materialDeleteSummary">
           ${registeredCount ? `<span class="materialDeletePill is-registered">原本＋RAG削除 ${registeredCount}件</span>` : ""}

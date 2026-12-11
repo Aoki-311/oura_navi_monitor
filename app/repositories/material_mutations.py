@@ -668,7 +668,11 @@ class MutationCloud(RegistrationCloud):
         query = {"id": old_id, "structData": {"title": frozen["oldTitle"]}}
         return "search" if self._searchable(query, cursor) else None
 
-    def _searchable(self, row, cursor):
+    def _searchable(self, row, cursor, *, worker=False, documents_only=False):
+        if documents_only and hasattr(self.index, "searchable_documents"):
+            return self.index.searchable_documents(row, cursor=cursor)
+        if worker and hasattr(self.index, "searchable_worker"):
+            return self.index.searchable_worker(row, cursor=cursor)
         return self.index.searchable(row, cursor=cursor) if cursor is not None else self.index.searchable(row)
 
     def _old_source(self, f, *, can_be_missing):
@@ -920,9 +924,27 @@ class MutationCloud(RegistrationCloud):
                 original_present = str(current.get("metageneration")) == str(f["oldMetageneration"])
             if original_present:
                 raise VersionConflict("削除済みの原本が現在も存在します。管理者にご確認ください。")
-            visible = self.old_index_visibility(f, cursor)
+            if current and not entry.get("keptConcurrentSource") and hasattr(self, "index"):
+                # A newer GCS generation already occupies this path. Verify in O(1)
+                # that the retired document ID is gone so historical deletions never
+                # stall on full-text pagination or shadow the newer file's RAG status.
+                if self.index.document(old["docId"]) is not None:
+                    raise VersionConflict("削除済みの原本または文書IDが現在も存在します。管理者にご確認ください。")
+                return {"archivedOriginal": True}
+            if ("old_index_visibility" not in vars(self)
+                    and type(self).old_index_visibility is MutationCloud.old_index_visibility
+                    and hasattr(self, "index") and hasattr(self.index, "searchable_documents")):
+                if self.index.document(old["docId"]) is not None:
+                    visible = "document"
+                else:
+                    query = {"id": old["docId"], "structData": {"title": f["oldTitle"]}}
+                    visible = "search" if self._searchable(query, cursor, documents_only=True) else None
+            else:
+                visible = self.old_index_visibility(f, cursor)
             if visible == "document":
                 raise VersionConflict("削除済みの原本または文書IDが現在も存在します。管理者にご確認ください。")
+        except SearchObservationPending:
+            raise
         except VersionConflict as exc:
             return {"stage": "verifying_absence", "status": "failed", "error": str(exc),
                     "errorKind": "delete_conflict", "observationOnly": True}
@@ -969,7 +991,7 @@ class MutationCloud(RegistrationCloud):
             return doc is None and self._old_source(f, can_be_missing=True) is None
 
         query = {"id": f["old"]["docId"], "structData": {"title": f["oldTitle"]}}
-        if not absent() or self._searchable(query, cursor):
+        if not absent() or self._searchable(query, cursor, worker=True):
             return False
         return absent() and (not f["staged"] or self._current_successor(f))
 

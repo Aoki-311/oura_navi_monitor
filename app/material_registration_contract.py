@@ -259,6 +259,7 @@ def _job_spec(image, name, module, env):
         "template": {"taskCount": 1, "parallelism": 1, "template": {
             "serviceAccount": JOB_ACCOUNT, "maxRetries": 0, "timeout": "3600s",
             "containers": [{"image": image, "command": ["python"], "args": ["-m", module],
+                            "resources": {"limits": {"cpu": "2", "memory": "1Gi"}},
                             "env": [{"name": key, "value": value} for key, value in env.items()]}],
         }},
     }

@@ -30,6 +30,27 @@ function displayTime(value) {
 }
 const stateLabel = { running: "未完了", completed: "完了", failed: "要確認", reviewing_metadata: "登録内容の確認待ち", restored: "処理済み（旧版を保持）" };
 const finished = state => state === "completed" || state === "restored";
+export function deleteStageLabel(receipt) {
+  if (!receipt) return "";
+  if (receipt.state === "completed") return "削除完了を確認しました。一覧を更新しています…";
+  const files = Array.isArray(receipt.files) ? receipt.files : [];
+  const active = files.find(f => f.status === "running") || files.find(f => f.status === "pending");
+  if (!active) return "";
+  if (active.stage === "queued" && receipt.dispatch?.state === "accepted") {
+    return "削除ワーカーを起動しています…";
+  }
+  const labels = {
+    queued: "削除処理を開始しています…",
+    freezing: "対象ファイルの版と保護設定を確認しています…",
+    deleting_source: "原本ファイル（GCS）を削除しています…",
+    removing_old_source: "原本ファイル（GCS）を削除しています…",
+    deleting_document: "RAG検索の文書登録を削除しています…",
+    removing_old_document: "RAG検索の文書登録を削除しています…",
+    verifying_absence: "RAG検索から完全に消えたことを確認しています…",
+  };
+  return labels[active.stage] || stageLabels[active.stage] || "";
+}
+
 export function fileStatus(file, action) {
   if (file.supersededBy) return "この版は後続の受付で処理済みです。";
   if (file.archivedOriginal) return "当時の受付記録です。現在の原本は更新または移動されています。";
@@ -215,7 +236,7 @@ export class MaterialMutations {
   }
 
   dismissCompleted() {
-    if (!this.receipt || !finished(this.receipt.state) || this.busy) return;
+    if (!this.receipt || (!finished(this.receipt.state) && this.receipt.state !== "failed") || this.busy) return;
     this.dismissedOperationId = this.receipt.operationId;
     this.render();
   }
@@ -229,13 +250,16 @@ export class MaterialMutations {
     this.signal.throwIfAborted();
   }
 
-  async submitDeletesAndWait(items, maxFiles = 100, { onProgress, pollMs = 2000, timeoutMs = 360000 } = {}) {
+  async submitDeletesAndWait(items, maxFiles = 100, { onProgress, pollMs = 2000, timeoutMs } = {}) {
     const completed = [];
     const failed = [];
     const operationIds = [];
     if (!items.length || this.signal.aborted) {
       return { completed, failed, operationIds, dispatchInterrupted: false, timedOut: false };
     }
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : Math.min(360000 + Math.max(0, items.length - 1) * 60000, 1800000);
     const limit = Number.isSafeInteger(maxFiles) && maxFiles > 0 ? maxFiles : 100;
     this.epoch++;
     clearTimeout(this.timer);
@@ -261,11 +285,16 @@ export class MaterialMutations {
         operationIds.push(operationId);
         this.sessionOperations.add(operationId);
         this.dismissedOperationId = "";
+        onProgress?.({
+          done: completed.length + (this.receipt?.files || []).filter(f => f.status === "completed").length,
+          total: items.length,
+          receipt: this.receipt,
+        });
 
         if (!this.background) {
           await this.advanceLoop();
         } else {
-          const deadline = Date.now() + timeoutMs;
+          const deadline = Date.now() + effectiveTimeoutMs;
           let transientErrors = 0;
           while (this.receipt?.state === "running" && !this.signal.aborted) {
             const dState = this.receipt.dispatch?.state;
@@ -284,6 +313,8 @@ export class MaterialMutations {
               const latest = await this.request("/" + operationId);
               this.useReceipt(latest, operationId);
               transientErrors = 0;
+              const latestDone = (this.receipt?.files || []).filter(f => f.status === "completed").length;
+              onProgress?.({ done: completed.length + latestDone, total: items.length, receipt: this.receipt });
             } catch (err) {
               this.signal.throwIfAborted();
               if (err instanceof MutationConnectionError && transientErrors < 8) {
@@ -450,8 +481,9 @@ export class MaterialMutations {
     clearTimeout(this.timer);
     const current = this.receipt;
     if (!current || this.busy || this.proposal || this.signal.aborted || document.hidden || this.error) return;
-    const visible = !finished(current.state)
-      || (this.sessionOperations.has(current.operationId) && this.dismissedOperationId !== current.operationId);
+    const isDismissed = Boolean(current && this.dismissedOperationId === current.operationId && (finished(current.state) || current.state === "failed"));
+    const isArchivedHistory = Boolean(current && finished(current.state) && current.files.every(f => f.archivedOriginal) && !this.sessionOperations.has(current.operationId));
+    const visible = !isDismissed && !isArchivedHistory && (!finished(current.state) || this.sessionOperations.has(current.operationId));
     if (!visible) return;
     const watchingWorker = current.state === "running" && (this.background || current.observationOnly);
     const checkingOld = current.observationOnly && current.files.some(f => f.errorKind === "retired_document_visible");
@@ -500,9 +532,12 @@ export class MaterialMutations {
   markup() {
     if (this.modalManaged) return "";
     const r = this.receipt, locked = this.busy || Boolean(this.proposal);
-    const showReceipt = Boolean(r && (!finished(r.state) || (this.sessionOperations.has(r.operationId) && this.dismissedOperationId !== r.operationId)));
+    const isDismissed = Boolean(r && this.dismissedOperationId === r.operationId && (finished(r.state) || r.state === "failed"));
+    const isArchivedHistory = Boolean(r && finished(r.state) && r.files.every(f => f.archivedOriginal) && !this.sessionOperations.has(r.operationId));
+    const showReceipt = Boolean(r && !isDismissed && !isArchivedHistory && (!finished(r.state) || this.sessionOperations.has(r.operationId)));
     if (!showReceipt && !this.proposal && !this.error && !this.reconnecting && !this.progress) return "";
-    const canDismiss = Boolean(showReceipt && finished(r.state) && !locked);
+    const canDismiss = Boolean(showReceipt && (finished(r.state) || r.state === "failed") && !locked);
+    const dismissLabel = r && finished(r.state) ? "完了通知を閉じる" : "通知を閉じる";
     const heading = r ? `${operationNames[r.action]}の状況` : "削除の状況";
     return `<section class="materialMutations${showReceipt && finished(r.state) ? " is-completed" : ""}" aria-label="削除の状況">
       ${this.reconnecting ? '<p role="status">通信が戻り次第、受付状況を確認します。</p>' : ""}
@@ -512,7 +547,7 @@ export class MaterialMutations {
         <h4>${h(heading)}</h4>
         <div class="materialUploadHeaderTools">
           <button type="button" class="linkButton" data-material-mutation-refresh ${locked ? "disabled" : ""}>更新</button>
-          ${canDismiss ? '<button type="button" class="materialDetailClose" data-material-mutation-dismiss aria-label="完了通知を閉じる">✕</button>' : ""}
+          ${canDismiss ? `<button type="button" class="materialDetailClose" data-material-mutation-dismiss aria-label="${dismissLabel}">✕</button>` : ""}
         </div>
       </div>
       ${showReceipt ? this.statusMarkup(r, locked || !this.ready) : this.progress ? `<p class="materialBrowserFeedback" role="status"><i class="loadingSpinner" aria-hidden="true"></i>${h(this.progress)}</p>` : ""}</section>`;
@@ -533,8 +568,9 @@ export class MaterialMutations {
     const title = archived === r.files.length ? "復元の履歴"
       : r.state === "completed" ? r.files.length + "件の" + name + "が完了しました"
       : r.state === "restored" && restoredVersion === r.files.length ? "旧版に復元しました"
-      : r.state === "restored" && !done ? "元の資料を保持しました" : name + "の状況";
-    return `<article data-material-operation-state="${h(r.state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""}><h5>${h(title)}</h5>
+      : r.state === "restored" && !done ? "元の資料を保持しました"
+      : r.state === "failed" ? name + "の確認が必要です" : "";
+    return `<article data-material-operation-state="${h(r.state)}" ${launch ? `data-material-dispatch-state="${h(launch.state)}"` : ""}>${title ? `<h5>${h(title)}</h5>` : ""}
       <p>${restored || archived ? `${name}済み ${done} 件` : `${done} / ${r.files.length} 件完了`}${restoredVersion ? " · 旧版に復元 " + restoredVersion + " 件" : ""}${restored > restoredVersion ? " · 元の資料を保持 " + (restored - restoredVersion) + " 件" : ""}${archived ? " · 過去の受付記録 " + archived + " 件" : ""}${failed ? " · 要確認 " + failed + " 件" : ""}</p>
       ${launch ? `<div class="materialDispatchNotice"><strong role="status">${h(launch.title)}</strong>
         ${launch.reason ? `<p>${h(launch.reason)}</p>` : ""}

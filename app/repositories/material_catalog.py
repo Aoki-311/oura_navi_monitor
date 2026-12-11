@@ -1293,11 +1293,15 @@ class MaterialCatalog:
             if term in normalize("NFC", name).casefold() or term in normalize("NFC", rel).casefold():
                 matched.append(src)
         total = len(matched)
-        rows = [dict(src, folder=src["path"].rpartition("/")[0]) for src in matched[:limit]]
-        if rows:
+        rows = []
+        if matched:
             tags = getattr(sources, "tags", {})
-            for row in rows:
-                row.update(inventory.classify(row))
+            for src in matched[:limit]:
+                # Pass the unmodified source dict into inventory.classify() so its
+                # exact equality guard against self.sources[path] succeeds, then attach folder.
+                row = inventory.classify(src)
+                row["folder"] = src["path"].rpartition("/")[0]
+                rows.append(row)
             self._match_legacy_receipts(lib, inventory, rows, tags)
             self._apply_parse_failures(lib, inventory, rows)
             inflight = self._active_inflight_reasons(lib, rows, tags)

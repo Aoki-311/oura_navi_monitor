@@ -296,8 +296,20 @@ class VertexLibrary:
         return identity == ("lcs-general", "global", "default_collection", self.library.id, "default_branch", doc_id)
 
     def searchable(self, row, *, deadline=None, cursor=None):
-        body = {"query": row["structData"]["title"], "pageSize": 50,
-                "contentSearchSpec": {"searchResultMode": "CHUNKS"}}
+        return self._search(row, deadline=deadline, cursor=cursor, mode="CHUNKS", page_size=100, max_pages=3)
+
+    def searchable_worker(self, row, *, deadline=None, cursor=None):
+        """Background worker full-chunk verification without 3-page artificial pauses."""
+        worker_deadline = monotonic() + 30 if deadline is None else deadline
+        return self._search(row, deadline=worker_deadline, cursor=cursor, mode="CHUNKS", page_size=100, max_pages=None)
+
+    def searchable_documents(self, row, *, deadline=None, cursor=None):
+        """Fast document-level readback check for already-settled deletions."""
+        return self._search(row, deadline=deadline, cursor=cursor, mode="DOCUMENTS", page_size=100, max_pages=10)
+
+    def _search(self, row, *, deadline=None, cursor=None, mode="CHUNKS", page_size=100, max_pages=3):
+        body = {"query": row["structData"]["title"], "pageSize": page_size,
+                "contentSearchSpec": {"searchResultMode": mode}}
         if deadline is None:
             deadline = monotonic() + 15
         progress = cursor if cursor is not None else {}
@@ -351,7 +363,7 @@ class VertexLibrary:
             seen.add(page)
             token = page
             progress.update(nextPage=token, incomplete=missing_identity)
-            if monotonic() >= deadline or (cursor is not None and pages >= 3):
+            if monotonic() >= deadline or (cursor is not None and max_pages is not None and pages >= max_pages):
                 raise SearchObservationPending(SearchObservationPending.TIME_LIMIT)
 
 

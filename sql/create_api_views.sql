@@ -344,11 +344,12 @@ CREATE OR REPLACE TABLE FUNCTION `${PROJECT_ID}.${DATASET_ID}.dashboard_user_lis
     WHERE snapshot_run_id = p_run_id
       AND is_active = TRUE AND user_map_scope_enabled = TRUE
   ), publication AS (
-    -- v2 never wrote the new column. v3 stamps each row in its atomic snapshot.
+    -- v2 never wrote the new column. v3/v4 stamp each row in their atomic snapshot.
     -- This stays bound to the requested run even after the hourly pointer advances.
     SELECT CASE
       WHEN COUNTIF(COALESCE(snapshot_scope_policy_version, 'summary_department_v2') != 'summary_department_v2') = 0 THEN TRUE
       WHEN COUNTIF(COALESCE(snapshot_scope_policy_version, '') != 'summary_department_v3') = 0 THEN FALSE
+      WHEN COUNTIF(COALESCE(snapshot_scope_policy_version, '') != 'summary_department_v4') = 0 THEN FALSE
       ELSE ERROR('Mixed or unsupported Monitor roster snapshot policy')
     END AS use_previous_count
     FROM current_scope

@@ -1443,14 +1443,20 @@ def test_old_roster_keeps_its_own_count_contract_after_the_next_publication():
         def publish(run, version, employee="one"):
             db.execute("INSERT INTO user_scope(snapshot_run_id, snapshot_scope_policy_version, roster_id) VALUES (?,?,?)",
                        [run, version, employee])
+        from app.domain.analysis_scopes import SCOPE_POLICY_VERSION
         publish("old", None)
         assert count("old") == 2
-        publish("current", "summary_department_v3")
+        publish("v3run", "summary_department_v3")
+        assert count("v3run") == 1
+        publish("current", SCOPE_POLICY_VERSION)
         assert count("current") == 1
         assert count("old") == 2
         publish("old", "summary_department_v3", "two")
         with pytest.raises(duckdb.Error, match="Mixed or unsupported"):
             count("old")
+        publish("v3run", SCOPE_POLICY_VERSION, "two")
+        with pytest.raises(duckdb.Error, match="Mixed or unsupported"):
+            count("v3run")
         publish("unknown", "unreviewed")
         with pytest.raises(duckdb.Error, match="Mixed or unsupported"):
             count("unknown")

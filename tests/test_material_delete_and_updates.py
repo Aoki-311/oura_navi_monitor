@@ -627,6 +627,8 @@ def test_create_folder_search_files_and_content_preview_download_routes():
     assert body["total"] == 1
     assert body["files"][0]["path"] == f"{ROOT}/01_ガイド/添付文書_製品A.pdf"
     assert body["files"][0]["folder"] == f"{ROOT}/01_ガイド"
+    assert body["files"][0]["registrationStatus"] == "registered"
+    assert body["files"][0]["documentId"] == "doc-701"
 
     # Inline PDF preview sets sandbox CSP
     pdf_inline = client.get(
@@ -663,3 +665,103 @@ def test_iap_public_includes_updated_at_and_favicon_redirects_with_version():
     resp = client.get("/favicon.ico", follow_redirects=False)
     assert resp.status_code in (302, 307)
     assert resp.headers["location"] == "/dashboard-assets/assets/monitor-logo.png?v=2"
+
+
+def test_delete_observation_does_not_swallow_search_pending_and_isolates_newer_file():
+    from app.domain.rag_versions import SearchObservationPending
+    from app.repositories.material_directory_requests import deletion_view
+    from app.repositories.material_mutations import MutationCloud
+    from app.repositories.rag_versions import VertexLibrary
+
+    old = {"path": f"{ROOT}/01_添付文書/guide.pdf", "docId": "old-doc-id", "generation": "100"}
+    entry = {
+        "old": old,
+        "stage": "completed",
+        "frozen": {"old": old, "oldTitle": "guide.pdf", "oldMetageneration": "1"},
+    }
+
+    # 1. SearchObservationPending during empty-path readback must propagate (not turn into fake delete_conflict).
+    calls = []
+
+    class PendingIndex:
+        def document(self, doc_id):
+            calls.append(("doc", doc_id))
+            return None
+
+        def searchable_documents(self, row, *, cursor=None):
+            calls.append(("search_docs", row["id"]))
+            raise SearchObservationPending(SearchObservationPending.TIME_LIMIT)
+
+        def searchable(self, row, *, cursor=None):
+            raise AssertionError("empty-path readback must prefer searchable_documents over CHUNKS")
+
+    cloud = MutationCloud.__new__(MutationCloud)
+    cloud.lib = LIB
+    cloud.storage = SimpleNamespace(metadata=lambda path: None)
+    cloud.index = PendingIndex()
+
+    with pytest.raises(SearchObservationPending):
+        cloud.delete_observation(entry, {})
+    assert calls == [("doc", "old-doc-id"), ("search_docs", "old-doc-id")]
+
+    view = deletion_view(cloud, LIB, entry)
+    assert view["status"] == "running"
+    assert view["stage"] == "verifying_absence"
+    assert view["error"] == ""
+    assert view.get("observationOnly") is True
+
+    # 2. When a newer generation already occupies the same path and old docId is 404,
+    # delete_observation returns archivedOriginal in O(1) without calling any search RPC.
+    class NewerFileIndex:
+        def __init__(self, old_present=False):
+            self.old_present = old_present
+            self.doc_calls = []
+
+        def document(self, doc_id):
+            self.doc_calls.append(doc_id)
+            return {"id": doc_id} if self.old_present else None
+
+        def searchable_documents(self, *args, **kwargs):
+            raise AssertionError("replaced path must not trigger search pagination")
+
+        def searchable(self, *args, **kwargs):
+            raise AssertionError("replaced path must not trigger CHUNKS search")
+
+    cloud.storage = SimpleNamespace(metadata=lambda path: {"name": path, "generation": "200", "metageneration": "1"})
+    cloud.index = NewerFileIndex(old_present=False)
+    assert cloud.delete_observation(entry, {}) == {"archivedOriginal": True}
+    assert cloud.index.doc_calls == ["old-doc-id"]
+
+    # Completed deletion with archivedOriginal stays status="completed" in deletion_view so _apply_deletions
+    # never overwrites the newer file's registered status.
+    settled_view = deletion_view(cloud, LIB, entry)
+    assert settled_view["status"] == "completed"
+    assert settled_view["archivedOriginal"] is True
+
+    # 3. If the old document ID actually reappears, delete_observation still strictly raises delete_conflict.
+    cloud.index = NewerFileIndex(old_present=True)
+    conflict = cloud.delete_observation(entry, {})
+    assert conflict["status"] == "failed"
+    assert conflict["errorKind"] == "delete_conflict"
+
+    # 4. VertexLibrary.searchable_worker uses CHUNKS pageSize=100 and traverses >3 pages without 3-page cutoff,
+    # while searchable_documents uses DOCUMENTS pageSize=100.
+    gateway = VertexLibrary(LIB)
+    seen_bodies = []
+
+    def fake_api(method, path, *, json):
+        seen_bodies.append(json.copy())
+        page_num = int(json.get("pageToken", "0"))
+        if page_num < 4:
+            return {"results": [], "nextPageToken": str(page_num + 1)}
+        return {"results": []}
+
+    gateway._api = fake_api
+    assert gateway.searchable_worker({"id": "old-doc-id", "structData": {"title": "guide.pdf"}}, cursor={}) is False
+    assert len(seen_bodies) == 5
+    assert all(b["pageSize"] == 100 and b["contentSearchSpec"]["searchResultMode"] == "CHUNKS" for b in seen_bodies)
+
+    seen_bodies.clear()
+    assert gateway.searchable_documents({"id": "old-doc-id", "structData": {"title": "guide.pdf"}}, cursor={}) is False
+    assert len(seen_bodies) == 5
+    assert all(b["pageSize"] == 100 and b["contentSearchSpec"]["searchResultMode"] == "DOCUMENTS" for b in seen_bodies)

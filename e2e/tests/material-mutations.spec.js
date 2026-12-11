@@ -257,8 +257,11 @@ test("edit mode selects files and folders, shows paginated 10/page delete confir
   api.loseAck = true;
   await modal.locator("[data-material-delete-confirm]").click();
 
-  // Modal stays locked open showing calm blocking wait while RAG deletion finishes (no premature folder refreshes)
+  // Modal stays locked open showing calm blocking wait + live stage & elapsed timer while RAG deletion finishes
   await expect(modal.locator("[data-material-delete-waiting]")).toBeVisible();
+  await expect(modal.locator("[data-delete-stage]")).not.toBeEmpty();
+  await expect(modal.locator("[data-delete-elapsed]")).toContainText("経過");
+  await expect(modal.locator("[data-material-delete-waiting]")).not.toContainText("15〜45");
   await expect(modal.locator("[data-material-delete-cancel]")).toBeDisabled();
   await expect(page.locator("[data-material-operation-state]")).toHaveCount(0);
   expect(api.folderGets).toBe(folderGetsBefore);
@@ -276,14 +279,22 @@ test("edit mode selects files and folders, shows paginated 10/page delete confir
   expect(api.posts).toHaveLength(1);
   expect(api.posts[0].body.items.map(i => i.old)).toEqual([{ path: lib.folder + "/資料A.pdf", docId: "indexed-a", generation: "123" }]);
 
-  // Partial failure -> reload -> retry -> completion -> dismiss (main-screen recovery still works on reopened failed receipt)
+  // Partial failure -> reload -> non-duplicate heading + dismissible + retry -> completion -> dismiss
   api.receipt.files[0].status = "failed";
   api.receipt.files[0].stage = "verifying_absence";
   api.receipt.files[0].error = "検索結果の更新を待っています。";
   api.receipt.state = "failed";
   api.receipt.retryable = true;
   await openMaterials(page);
+  await expect(page.locator(".materialMutations h4")).toHaveText("削除の状況");
+  await expect(page.locator(".materialMutations h5")).toHaveText("削除の確認が必要です");
+  await expect(page.locator("[data-material-mutation-dismiss]")).toBeVisible();
   await expect(page.locator("[data-material-operation-state]")).toContainText("検索結果の更新を待っています。");
+  // Failed receipt can be dismissed cleanly without trapping the user
+  await page.locator("[data-material-mutation-dismiss]").click();
+  await expect(page.locator("[data-material-operation-state]")).toHaveCount(0);
+  // Reload restores the failed receipt for retry -> completion -> dismiss
+  await openMaterials(page);
   await page.locator("[data-material-mutation-retry]").click();
   await expect(page.locator("[data-material-operation-state]")).toHaveAttribute("data-material-operation-state", "running");
   api.receipt.state = "completed";
